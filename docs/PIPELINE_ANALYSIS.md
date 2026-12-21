@@ -45,10 +45,13 @@ Beyond tuning flags and quantization bit-widths, this document audits the **enti
 ### Replacement 1 — Interleaved Async Double-Buffered DMA Staging (`libmuse_dma_stage.so`)
 - **What it replaces:** Zero-copy `cudaHostAllocMapped` reads on offloaded MLP weights.
 - **How:** Pure CUDA Driver API `LD_PRELOAD` interposer (`cuLaunchKernel`, `cuGetProcAddress_v2`, `cuStreamEndCapture`) paired with a tiny weight registry exported by `shims/memory.cpp` (`scripts/patch_executorch_c7.py`). Copies each offloaded MLP bundle **once** into a `2 × 192 MiB` VRAM ring on a dedicated non-blocking DMA stream using sequence-learned lookahead prefetch. Offloading **interleaved layers (`3,7,11,...,47.mlp.`)** instead of trailing (`40..51.mlp.`) gives `~2 ms` of GPU compute between offloaded bundles to hide PCIe Gen5 H2D transfers.
-- **Status:** **Implemented in `workers/c7`** (`exp-16gb-c7-turbo` measuring live A/B — results appended below once complete).
-- **Expected payoff:**
-  - **16 GB prefill:** `~5–8×` faster (`16K` in `~4–6 s`, `256K` in `~50–70 s`) by eliminating zero-copy L2 thrash.
-  - **16 GB decode:** `101 ms → ~55–70 ms` when DMA overlaps on-GPU compute.
+- **Status:** **VALIDATED in `workers/c7-v3` (`exp-16gb-c7-v3`, `MUSE_OPT_DMA_STAGE_GRAPH=1`, `0` `draft_spilled`, `0` `C3` fallbacks, `96.0%` GSM8K `n=25`).**
+- **Measured payoff on 16 GB RTX 5080 (stock `cuda-nvfp4-text`, `52.8 GB/s` Gen5 x16):**
+  - **`med_code` (2.6K) TTFT:** `4,774 ms →` **`792 ms` (`6.02×` faster)**
+  - **`code_edit` (1.2K) TTFT:** `1,906 ms →` **`360 ms` (`5.30×` faster)**
+  - **`long_ctx_16k` (19.5K cold) TTFT:** `39.46 s →` **`9.75 s` (`4.05×` vs `c7a`, `11.34×` vs `c5c`'s `110.3 s`!)**
+  - **Decode (`short_cold`):** `vstep 153.5 →` **`103.4 ms` (`-32.7%`)**, `35.0 →` **`53.3 tok/s`** (`+52.2%`), `ttft 410 →` **`196 ms`**
+  - **`32K → 241K` ladder (`c7c`, 16 interleaved MLPs, `columns=2`):** **`32K` in `10.2 s` (`3,153 tok/s`, `102.3 tok/s` decode)**, **`128K` in `54.7–63.6 s` (`78.1 tok/s` decode)**, **`241K` in `185.7 s` (`30.3 / 27.5 / 22.7 tok/s`)** — **`24/24` (`100%`) exact needles, `0` OOMs!**
 
 ### Replacement 2 — Persistent End-to-End `Draft + Verify + Sample` Loop (Kills Stream-13 Overhead)
 - **What it replaces:** Stream 13's `38,855` eager `cuLaunchKernel` calls, `27,544` `cudaMallocFromPoolAsync` calls, `899` sync `cudaMemcpy` calls, and `2` host-device syncs per verify step (`cuda_dflash_executor.cpp`).
@@ -69,7 +72,7 @@ Beyond tuning flags and quantization bit-widths, this document audits the **enti
 ### Replacement 4 — Hybrid Prompt-Lookup + DFlash-2 Speculation (Lossless `2–3×` Code-Edit Boost)
 - **What it replaces:** Calling the 5-layer `1.75 GiB` DFlash-2 draft model on every decode step even when copying/editing existing code verbatim.
 - **How:** CPU-side 4-gram suffix index over `state.token_history` inside `cuda_dflash_executor.cpp` proposes `proposals_` exact continuation tokens on match, skipping `draft_forward` and preserving `draft_pos + hidden.rows() == frontier` exactly.
-- **Status:** **Implemented in `workers/c7`** (`MUSE_OPT_PROMPT_LOOKUP=1`, measuring on `bench_code_edit_lookup.py` in `exp-16gb-c7-turbo`).
+- **Status:** **VALIDATED in `workers/c7-v3` (`MUSE_OPT_PROMPT_LOOKUP=1`):** `code_edit` jumped `75.82 →` **`112.83 tok/s` (`+48.8%`)** with **bit-for-bit identical SHA-256** (`5f7d953e06067a33` / `6ba1f72cedd8daa2`). *(Most of the speedup came from `libmuse_dma_stage.so`'s `153.5 → 103.4 ms` step drop, with Prompt-Lookup skipping extra `draft_forward` rounds on verbatim spans.)*
 - **Bonus future replacement:** Swap the 5-layer `1.75 GiB` DFlash-2 drafter for a **1-layer EAGLE-3 / Medusa head (`~180 MiB`)**, freeing **`~1.57 GiB` VRAM on 16 GB** (fits ~7 more MLPs on-GPU!) and cutting draft compute `~4×`.
 
 ### Replacement 5 — Host-RAM / NVMe "Repo-Spine" Persistent KV Snapshots
@@ -102,4 +105,4 @@ Beyond tuning flags and quantization bit-widths, this document audits the **enti
 | 6 | 1-layer EAGLE-3 drafter (`~180 MiB`) | Training + export | No | 16 GB 5080 + 24 GB | **`+1.57 GiB` VRAM free, `4×` faster draft** |
 | 7 | Sparse global-layer KV paging | 1–2 weeks CUDA | No (custom attn) | 5080 / 24 GB at 512K–1M | **$O(1)$ speed & `<2 GiB` KV at 1M** |
 
-*(Live `exp-16gb-c7-turbo` validation results for #1 and #2 will be recorded in `docs/OVERNIGHT_RESULTS.md` §12 once the Vast run completes.)*
+*(Verified live results for #1 and #2 are recorded in [OVERNIGHT_RESULTS.md](OVERNIGHT_RESULTS.md) §12.)*
