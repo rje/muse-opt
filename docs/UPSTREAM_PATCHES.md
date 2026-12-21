@@ -1,0 +1,65 @@
+# Upstream Patch Series (`muse-opt` → `pytorch/executorch` & `muse-inference`)
+
+This document packages every verified, opt-in C++/Python patch we built and benchmarked in `muse-opt`, along with exact reproduction commands, test coverage, and measured deltas.
+
+All C++ patches are **opt-in / backward-compatible** (stock behavior preserved when env vars are unset, except `b2`'s bug fixes for `static_output_sizes` resize and global throttling removal).
+
+---
+
+## 1. Summary of Patches
+
+| # | Patcher Script | Target File(s) | Summary | Key Env Var(s) |
+|---|---|---|---|---|
+| 1 | `scripts/patch_executorch_b2.py` | `backends/cuda/runtime/cuda_backend.cpp`, `examples/models/muse-glimmer/runtime/cuda_dflash_executor.{h,cpp}` | Fixes `static_output_sizes` resize bug (HTTP 500 on shape transitions), removes `15→7→3` global throttling, adds `-DET_MIN_LOG_LEVEL=Error`, optional session bypass | `MUSE_OPT_SESSION_BYPASS=1` (default OFF) |
+| 2 | `scripts/patch_executorch_b2_kv.py` | `backends/cuda/runtime/cuda_kv_pool.cpp` | Caps speculative `rows_ * 2` KV doubling to a VRAM budget | `MUSE_OPT_KV_VRAM_BUDGET_MB` |
+| 3 | `scripts/patch_executorch_c2.py` | `backends/cuda/runtime/cuda_delegate_handle.h`, `cuda_weight_cache.cpp` | Adds pinned zero-copy (`cudaHostAllocMapped`), managed (`cudaMallocManaged`), and VRAM-reserve fallback placement for FQN weights | `MUSE_OPT_HOST_MAPPED_PATTERNS`, `MUSE_OPT_MANAGED_PATTERNS`, `MUSE_OPT_VRAM_RESERVE_MB` |
+| 4 | `scripts/patch_executorch_c3.py` | `extension/cuda/cuda_allocator.cpp` | On OOM in `allocate_async`, trims mempool + retries, then falls back to `cudaMallocManaged` (freed via `cudaFree` instead of `cudaFreeAsync`) | `MUSE_OPT_ALLOC_MANAGED_FALLBACK=1` |
+| 5 | **`scripts/patch_executorch_c4.py`** | `cuda_kv_pool.cpp`, `cuda_weight_cache.cpp` | Fixes B2-kv single-step realloc thrash via chunked growth (`148+` → `~2–6` reallocs on 16k), and skips reserve-fallback for tiny `<min_mb` tensors + pinned patterns (`draft.`) | `MUSE_OPT_KV_GROW_STEP_MB=64`, `MUSE_OPT_HOST_MAPPED_MIN_MB=1.0`, `MUSE_OPT_KEEP_VRAM_PATTERNS=draft.` |
+| 6 | **`scripts/patch_executorch_export_b2.py`** | `examples/models/muse-glimmer/{loaders/dflash_loader.py, source_transformations/cuda.py, export/export_dflash.py}` | Adds `--draft-torchao` with **lossless bit-exact BF16 W4A16 drafter wrapping** (`CudaCoalescedInt4Tensor`, `scale_code=1, zero_code=1`) for native `sm_86`/`sm_89` exports | `MUSE_OPT_DRAFT_QUANT=w4a16` (default) |
+
+---
+
+## 2. Why Each Patch Matters (Measured Impact)
+
+### Patch 1 + 6: Native `sm_86` Export + Bit-Exact W4A16 Drafter (`workers/c3` + `glimmer15-b2-sm86-v6`)
+- **Problem:**
+  - Stock `cuda-int4-text` runs portable `sm_80` PTX on RTX 3090 (leaving ~20% MLP performance on the table).
+  - Naive W4A8 drafter export (`v5`) collapses speculative acceptance (`7.22 → 1.13`) because `Muse-Glimmer-1.5-30B-INT4-assistant` was trained with unquantized BF16 activations; per-token INT8 activation quantization compounds across the 5 DFlash-2 layers (`norm_out cos=0.6013` even on pure `N(0,1)` input).
+- **Fix:** Wrap all 36 `group_size=256` `Int4WeightInt8ActTensor` draft linears as `group_size=32` `CudaCoalescedInt4Tensor` using `scale_code=1, zero_code=1` (uint8) with signed FP16 `scale` and `-offset` as per-256-super-block steps, self-verified with `torch.equal` before compile.
+- **Result (same-host RTX 3090 A/B vs stock `cuda-int4-text`):**
+  - `verify_step_ms`: **`-18.0%` to `-23.4%`** (`33.32 → 26.13 ms` short, `32.01 → 24.51 ms` reasoning, `36.77 → 29.59 ms` 16k, `36.88 → 28.83 ms` 32k).
+  - Greedy decode: **`178.02 tok/s`** short (`+27.1%`), **`230.28 tok/s`** reasoning (`+35.8%`), **`151.31 tok/s`** 16k (`+22.9%`), **`210.60 tok/s`** 32k (`+25.8%`).
+  - `aiperf_cold`: **`67.68 tok/s/user p50`** (`+10.5%` vs B2-clean, `+12.8%` vs Phase-0b).
+  - Parity: **GSM8K `98.0%`**, **HumanEval / HumanEval+ `96.95% / 92.07%`** (164, 0 errors).
+
+### Patches 2–5: OOM-Free 16 GB Consumer GPU Support (`workers/c3` → `workers/c4`)
+- **Problem:** Glimmer 1.5 30B INT4 + DFlash-2 requires `~17.6–20.4 GiB` VRAM (`14.61 GiB` target + `1.75 GiB` draft + `1.20 GiB` runtime + KV), causing immediate OOM on 16 GB cards (RTX 4080S / 5080).
+- **Bugs discovered & fixed in `c4`:**
+  1. `b2-kv`'s exact-`required_rows` clamp caused **148+ full 640 MiB `cudaMemcpy` reallocations** in a single 16k request (`~174 ms/step` pure stall, `40.78 ms` vs `28.83 ms` on RTX 3090 `b2-kv`, `16k` timeout & `cudaGraphLaunch out of memory` on 16 GB). Fixed with `MUSE_OPT_KV_GROW_STEP_MB=64`.
+  2. `c2`/`c3` reserve-fallback spilled ~600+ tiny `<1 MiB` scalar/RoPE/norm tensors and all 5 `draft.*` layers over PCIe. Fixed with `MUSE_OPT_HOST_MAPPED_MIN_MB=1.0` and `MUSE_OPT_KEEP_VRAM_PATTERNS=draft.`.
+- **Result (`c3-gen5` baseline before `c4` re-benchmark):**
+  - First OOM-free ExecuTorch serving on 16 GB RTX 5080 PCIe Gen5 x16 (`55.03 / 54.66 GB/s`): **`31.40–31.50 tok/s` p50** short (up to `38.53`), **`35.30–37.19 tok/s` p50** reasoning, **GSM8K `98.0%`**, **HumanEval / HumanEval+ `98.0% / 98.0%`** (49/50, 0 errors).
+
+---
+
+## 3. Reproducing Locally
+
+```bash
+# 1. Verify all patchers and helpers on CPU (local GPU untouched)
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=src pytest -q
+
+# 2. Build portable GLIBC_2.34 worker binary on CPU-only Docker (no --gpus)
+CUDA_VISIBLE_DEVICES="" bash scripts/build_worker_local.sh \
+  --patcher scripts/patch_executorch_c4.py \
+  --push workers/c4
+
+# 3. Export native sm_86 / sm_89 artifact with bit-exact W4A16 drafter
+B2_ARTIFACT_NAME=glimmer15-b2-sm86-v6 MUSE_OPT_DRAFT_QUANT=w4a16 \
+  bash scripts/run_export_b2_sm86.sh "$RUN_DIR" export-sm86-b2-v6
+```
+
+### Recommended Upstream PR Split
+1. **PR 1 (`pytorch/executorch`):** `cuda_dflash_executor` `static_output_sizes` resize fix + `cuda_kv_pool` optional chunked VRAM budget clamp (`b2` + `b2-kv` + `c4` chunked growth).
+2. **PR 2 (`pytorch/executorch`):** Opt-in zero-copy/managed weight placement & `cuda_allocator` pool-trim/managed fallback (`c2` + `c3` + `c4` min-size/keep-patterns).
+3. **PR 3 (`pytorch/executorch`):** `--draft-torchao` loader with lossless `scale_code=1, zero_code=1` `CudaCoalescedInt4Tensor` wrapper (`export_b2`).
+4. **PR 4 (`muse-inference`):** Remove global `15→7→3` throttling (or expose as configurable CLI flag).
