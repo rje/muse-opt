@@ -489,7 +489,19 @@ extern "C" void muse_opt_dma_register_weight(
             entry.fqn.c_str());
       }"""
 
-    return _replace_exact(src, old_log, new_log, "cuda_weight_cache.c7_register")
+    src = _replace_exact(src, old_log, new_log, "cuda_weight_cache.c7_register")
+
+    old_want = """    const bool want_host_mapped =
+        matches_csv_patterns(host_mapped_env, entry.fqn) && !too_small_for_hm;"""
+
+    new_want = """    // [muse-opt C7] respect MUSE_OPT_KEEP_VRAM_PATTERNS for explicit host-mapped patterns too
+    const bool keep_vram_explicit = matches_csv_patterns(
+        std::getenv("MUSE_OPT_KEEP_VRAM_PATTERNS"), entry.fqn);
+    const bool want_host_mapped =
+        matches_csv_patterns(host_mapped_env, entry.fqn) && !too_small_for_hm &&
+        !keep_vram_explicit;"""
+
+    return _replace_exact(src, old_want, new_want, "cuda_weight_cache.c7_keep_vram")
 
 
 def apply_all(root: pathlib.Path) -> list[pathlib.Path]:

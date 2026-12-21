@@ -208,15 +208,55 @@ void check_env_locked(DmaState& s) {
   }
 }
 
+void ensure_symbols_locked(DmaState& s);
+
+}  // namespace
+
+extern "C" {
+CUresult cuLaunchKernel(
+    CUfunction, unsigned int, unsigned int, unsigned int,
+    unsigned int, unsigned int, unsigned int, unsigned int,
+    CUstream, void**, void**);
+CUresult cuStreamEndCapture(CUstream, CUgraph*);
+CUresult cuGetProcAddress_v2(const char*, void**, int, uint64_t, int*);
+}
+
+namespace {
+
 void ensure_symbols_locked(DmaState& s) {
+  auto resolve_sym = [](void* handle, const char* name, void* self_fn) -> void* {
+    void* p = dlsym(RTLD_NEXT, name);
+    if (!p || p == self_fn) {
+      p = handle ? dlsym(handle, name) : nullptr;
+    }
+    return (p == self_fn) ? nullptr : p;
+  };
+  static void* libcuda = nullptr;
+  static bool logged_resolve = false;
+  if (!libcuda) {
+    libcuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  }
   if (!s.real_launch) {
-    s.real_launch = reinterpret_cast<FnCuLaunchKernel>(dlsym(RTLD_NEXT, "cuLaunchKernel"));
+    s.real_launch = reinterpret_cast<FnCuLaunchKernel>(
+        resolve_sym(libcuda, "cuLaunchKernel", reinterpret_cast<void*>(&cuLaunchKernel)));
   }
   if (!s.real_end_capture) {
-    s.real_end_capture = reinterpret_cast<FnCuStreamEndCapture>(dlsym(RTLD_NEXT, "cuStreamEndCapture"));
+    s.real_end_capture = reinterpret_cast<FnCuStreamEndCapture>(
+        resolve_sym(libcuda, "cuStreamEndCapture", reinterpret_cast<void*>(&cuStreamEndCapture)));
   }
   if (!s.real_get_proc_v2) {
-    s.real_get_proc_v2 = reinterpret_cast<FnCuGetProcAddress>(dlsym(RTLD_NEXT, "cuGetProcAddress_v2"));
+    s.real_get_proc_v2 = reinterpret_cast<FnCuGetProcAddress>(
+        resolve_sym(libcuda, "cuGetProcAddress_v2", reinterpret_cast<void*>(&cuGetProcAddress_v2)));
+  }
+  if (!logged_resolve) {
+    logged_resolve = true;
+    std::fprintf(
+        stderr,
+        "[muse-opt DMA] resolved real cuLaunchKernel=%p endCapture=%p getProcV2=%p\n",
+        reinterpret_cast<void*>(s.real_launch),
+        reinterpret_cast<void*>(s.real_end_capture),
+        reinterpret_cast<void*>(s.real_get_proc_v2));
+    std::fflush(stderr);
   }
 }
 
@@ -434,7 +474,11 @@ CUresult intercept_launch(
     check_env_locked(s);
     ensure_symbols_locked(s);
     real_fn = s.real_launch;
-    if (!real_fn) return kCudaErrorInvalidValue;
+    if (!real_fn) {
+      std::fprintf(stderr, "[muse-opt DMA] ERROR: real cuLaunchKernel is NULL\n");
+      std::fflush(stderr);
+      return kCudaErrorInvalidValue;
+    }
     if (!s.enabled || !kernelParams) {
       return real_fn(
           f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,

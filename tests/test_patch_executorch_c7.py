@@ -97,6 +97,8 @@ def test_patch_dma_registry_and_interposer_file():
     assert c7.patch_shims_memory_dma_registry(mem_out) == mem_out
 
     wc = """#include <executorch/backends/cuda/runtime/cuda_weight_cache.h>
+    const bool want_host_mapped =
+        matches_csv_patterns(host_mapped_env, entry.fqn) && !too_small_for_hm;
       ET_LOG(
           Error,
           "[muse-opt C2] host-mapped '%s' (%.2f MiB)",
@@ -107,6 +109,8 @@ def test_patch_dma_registry_and_interposer_file():
     assert "muse_opt_dma_register_weight(" in wc_out
     assert "embed_tokens" in wc_out
     assert "lm_head" in wc_out
+    assert "keep_vram_explicit" in wc_out
+    assert "MUSE_OPT_KEEP_VRAM_PATTERNS" in wc_out
     assert c7.patch_weight_cache_dma_register(wc_out) == wc_out
 
     dma = DMA_CPP_PATH.read_text(encoding="utf-8")
@@ -115,4 +119,5 @@ def test_patch_dma_registry_and_interposer_file():
     assert "cuStreamEndCapture" in dma
     assert "cuFuncGetParamInfo" in dma
     assert "num_params" in dma
+    assert "dlopen(\"libcuda.so.1\"" in dma
     assert "muse_opt_dma_get_weights" in dma
