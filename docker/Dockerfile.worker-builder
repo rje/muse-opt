@@ -1,0 +1,27 @@
+# CPU-only glibc-2.35 builder for muse_glimmer_batching_worker (CUDA 13.2 toolkit).
+# Builds binaries compatible with both Ubuntu 22.04 (glibc 2.35) and Ubuntu 24.04 (glibc 2.39) Vast hosts.
+# NEVER pass --gpus to docker build or docker run.
+FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV CUDA_VISIBLE_DEVICES=""
+
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do \
+      [ -f "$f" ] && sed -i 's|http://mirror\.rabisu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' "$f" || true; \
+    done; \
+    python -c "import urllib.request; urllib.request.urlretrieve('https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb', '/tmp/cuda-keyring.deb')"; \
+    dpkg -i /tmp/cuda-keyring.deb; \
+    rm -f /tmp/cuda-keyring.deb; \
+    apt-get update -qq; \
+    apt-get install -y -qq --no-install-recommends \
+      git build-essential pkg-config python3-dev \
+      cuda-nvcc-13-2 cuda-cudart-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2 cuda-cccl-13-2 cuda-nvml-dev-13-2; \
+    rm -rf /var/lib/apt/lists/*; \
+    pip install --no-cache-dir -q "cmake>=3.28" ninja
+
+ENV PATH="/usr/local/cuda-13.2/bin:${PATH}"
+ENV CUDACXX="/usr/local/cuda-13.2/bin/nvcc"
+ENV CUDA_HOME="/usr/local/cuda-13.2"
+
+WORKDIR /cache
