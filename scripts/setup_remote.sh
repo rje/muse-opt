@@ -24,11 +24,17 @@ if v < (2, 34):
 print('glibc check OK:', v)
 "
 
-GLIBCXX_OK=$(strings /usr/lib/x86_64-linux-gnu/libstdc++.so.6 2>/dev/null | grep -c '^GLIBCXX_3.4.30$' || true)
-echo "GLIBCXX_3.4.30 symbols found: $GLIBCXX_OK"
-if [ "$GLIBCXX_OK" -eq 0 ]; then
-  echo "WARNING: GLIBCXX_3.4.30 not found in /usr/lib/x86_64-linux-gnu/libstdc++.so.6; muse-inference wheel may fail to load"
-fi
+python -c "
+p = '/usr/lib/x86_64-linux-gnu/libstdc++.so.6'
+try:
+    found = b'GLIBCXX_3.4.30' in open(p, 'rb').read()
+except OSError as exc:
+    found = False
+    print(f'WARNING: could not inspect {p}: {exc}')
+print('GLIBCXX_3.4.30 found:', found)
+if not found:
+    print('WARNING: GLIBCXX_3.4.30 not found; muse-inference wheel may fail to load')
+"
 
 echo "=== [setup_remote] NSIGHT TOOLS ==="
 find_nsys() {
@@ -63,9 +69,14 @@ if ! NSYS_BIN=$(find_nsys); then
   echo "nsys not found; attempting apt-get install..."
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
+    # Vast pytorch:2.8.0 runtime images can ship a broken mirror.rabisu.com apt source.
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+      [ -f "$f" ] && sed -i 's|http://mirror\.rabisu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' "$f" || true
+    done
     apt-get update -qq || true
     apt-get install -y -qq --no-install-recommends nsight-systems-cli 2>/dev/null \
       || apt-get install -y -qq --no-install-recommends cuda-nsight-systems-12-8 2>/dev/null \
+      || apt-get install -y -qq --no-install-recommends 'nsight-systems-*' 2>/dev/null \
       || echo "WARNING: could not install nsight-systems via apt"
   fi
   NSYS_BIN=$(find_nsys || true)
@@ -81,11 +92,6 @@ if NCU_BIN=$(find_ncu); then
   echo "ncu found: $NCU_BIN ($("$NCU_BIN" --version 2>/dev/null | head -n1 || true))"
 else
   echo "ncu not found (optional for Phase 0)"
-fi
-
-if ! command -v curl >/dev/null 2>&1; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq && apt-get install -y -qq --no-install-recommends curl || true
 fi
 
 echo "=== [setup_remote] UV & VENVS ==="
