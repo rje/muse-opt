@@ -189,37 +189,98 @@ def patch_source_transformations_cuda(src: str) -> str:
 
 
 {marker}
-def replace_dflash_8da4w_weights_for_cuda(model: nn.Module) -> int:
-    """Replace quantized Int4WeightInt8ActTensor nn.Linear layers in a DFlash2 draft
-    with CUDA q4_zpf16_a8 `_PackedLinear` modules, leaving BF16 selector/conv/norm
-    layers untouched."""
-    from executorch.backends.cuda.q4_zpf16_a8_linear import q4_zpf16_a8_linear
-    from executorch.backends.cuda.triton.kernels.q4_zpf16_a8_quantized_gemm import (
-        pack_q4_zpf16_linear,
+def _int4_8da4w_to_cuda_coalesced_w4a16(w, name: str):
+    """Losslessly wrap a group_size=256 fractional_q4 Int4WeightInt8ActTensor as a
+    group_size=32 CudaCoalescedInt4Tensor for exact BF16 W4A16 inference.
+
+    Uses scale_code=1, zero_code=1 (uint8) with the original signed FP16
+    scale and -offset as the per-256-super-block steps so dequantization is
+    bit-exact with zero uint8 quantization loss and zero sign clamping.
+    """
+    from executorch.backends.cuda.coalesced_int4_tensor import CudaCoalescedInt4Tensor
+
+    qdata = w.codes.detach().contiguous()
+    n, half_k = qdata.shape
+    k = half_k * 2
+    if w.group_size != 256 or k % 256 != 0:
+        raise ValueError(
+            f"W4A16 draft conversion for {{name}} expects group_size=256 and K%256==0, "
+            f"got group_size={{w.group_size}}, shape={{tuple(w.shape)}}"
+        )
+    scale_step = w.scale.detach().to(torch.float16).contiguous()
+    zero_point_step = (-w.offset.detach()).to(torch.float16).contiguous()
+    scale_codes = torch.ones((n, k // 32), dtype=torch.uint8, device=qdata.device)
+    zero_codes = torch.ones((n, k // 32), dtype=torch.uint8, device=qdata.device)
+    return CudaCoalescedInt4Tensor(
+        qdata,
+        scale_codes,
+        scale_step,
+        zero_codes,
+        zero_point_step,
+        [1, 32],
+        w.shape,
     )
+
+
+def replace_dflash_8da4w_weights_for_cuda(model: nn.Module, mode: str | None = None) -> int:
+    """Replace quantized Int4WeightInt8ActTensor nn.Linear layers in a DFlash2 draft.
+
+    Modes (via argument or MUSE_OPT_DRAFT_QUANT env var; default 'w4a16'):
+      - 'w4a16': exact BF16 W4A16 via CudaCoalescedInt4Tensor (matches
+        packed_quant_config.json; prevents 5-layer W4A8 activation-quant collapse).
+      - 'w4a8':  CUDA q4_zpf16_a8 `_PackedLinear` (legacy v5 mode).
+    Leaves BF16 selector/conv/norm layers untouched.
+    """
+    import os
+
     from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
         Int4WeightInt8ActTensor,
     )
-    from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-        _PackedLinear,
-    )
+
+    quant_mode = (mode or os.environ.get("MUSE_OPT_DRAFT_QUANT", "w4a16")).strip().lower()
+    if quant_mode not in ("w4a16", "w4a8"):
+        raise ValueError(f"Unsupported MUSE_OPT_DRAFT_QUANT={{quant_mode!r}}; expected 'w4a16' or 'w4a8'")
+
+    if quant_mode == "w4a8":
+        from executorch.backends.cuda.q4_zpf16_a8_linear import q4_zpf16_a8_linear
+        from executorch.backends.cuda.triton.kernels.q4_zpf16_a8_quantized_gemm import (
+            pack_q4_zpf16_linear,
+        )
+        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+            _PackedLinear,
+        )
 
     replaced = 0
+    verified = False
     for name, child in list(model.named_modules()):
         if isinstance(child, nn.Linear) and isinstance(
             child.weight, Int4WeightInt8ActTensor
         ):
             if child.bias is not None:
                 raise ValueError(f"Expected bias-free draft projection for {{name}}")
-            model.set_submodule(
-                name,
-                _PackedLinear(
-                    child.weight,
-                    q4_zpf16_a8_linear,
-                    quantize_activations=False,
-                    pack_codes=pack_q4_zpf16_linear,
-                ),
-            )
+            if quant_mode == "w4a16":
+                packed = _int4_8da4w_to_cuda_coalesced_w4a16(child.weight, name)
+                if not verified:
+                    # Verify bit-exact equivalence before investing in a long compile.
+                    ref_rows = child.weight._rows(slice(0, min(4, child.weight.shape[0])))
+                    cand_rows = packed.dequantize(torch.bfloat16)[: ref_rows.shape[0]]
+                    if not torch.equal(ref_rows, cand_rows):
+                        max_diff = (ref_rows.float() - cand_rows.float()).abs().max().item()
+                        raise RuntimeError(
+                            f"W4A16 draft conversion mismatch on {{name}}: max_diff={{max_diff}}"
+                        )
+                    verified = True
+                child.weight = nn.Parameter(packed, requires_grad=False)
+            else:
+                model.set_submodule(
+                    name,
+                    _PackedLinear(
+                        child.weight,
+                        q4_zpf16_a8_linear,
+                        quantize_activations=False,
+                        pack_codes=pack_q4_zpf16_linear,
+                    ),
+                )
             replaced += 1
     model.requires_grad_(False)
     return replaced'''
@@ -301,9 +362,12 @@ def _draft_loader(
             replace_dflash_8da4w_weights_for_cuda,
         )
 
-        n_replaced = replace_dflash_8da4w_weights_for_cuda(draft_model)
+        import os
+
+        draft_mode = os.environ.get("MUSE_OPT_DRAFT_QUANT", "w4a16").strip().lower()
+        n_replaced = replace_dflash_8da4w_weights_for_cuda(draft_model, mode=draft_mode)
         print(
-            f"[muse_glimmer dflash] replaced {n_replaced} 8da4w draft linears with q4_zpf16_a8"
+            f"[muse_glimmer dflash] replaced {n_replaced} 8da4w draft linears with {draft_mode}"
         )
     else:
         convert_quantized_tensors_for_cuda(draft_model)
