@@ -1,4 +1,4 @@
-"""Unit tests for scripts/bench_muse.py (SSE/usage parsing, cold nonces, growing multi-turn, invariance diff, dry-run)."""
+"""Unit tests for scripts/bench_muse.py (SSE/usage/kind parsing, steady-state & verify-step diagnostics, cold nonces, growing multi-turn, invariance diff, dry-run)."""
 
 from __future__ import annotations
 
@@ -27,10 +27,13 @@ def test_parse_sse_delta_and_event_usage():
     assert mod.parse_sse_delta(b"data: [DONE]\n") == (None, True)
     assert mod.parse_sse_delta(b": keepalive\n") == (None, False)
 
-    delta, done, usage = mod.parse_sse_event(
+    assert mod.parse_sse_event(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n') == ("hi", "content", False, None)
+    assert mod.parse_sse_event(b'data: {"choices":[{"delta":{"reasoning_content":"th"}}]}\n') == ("th", "reasoning", False, None)
+
+    delta, kind, done, usage = mod.parse_sse_event(
         b'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":750}}}\n'
     )
-    assert delta is None and done is False
+    assert delta is None and kind is None and done is False
     assert usage is not None
     um = mod.extract_usage_metrics(usage)
     assert um == {
@@ -49,7 +52,7 @@ def test_stream_true_vs_chunk_tok_s(monkeypatch):
 
         def __init__(self):
             self._lines = [
-                b'data: {"choices":[{"delta":{"content":"a b "}}]}\n',
+                b'data: {"choices":[{"delta":{"reasoning_content":"a b "}}]}\n',
                 b'data: {"choices":[{"delta":{"content":"c d"}}]}\n',
                 b'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":11,"prompt_tokens_details":{"cached_tokens":0}}}\n',
                 b"data: [DONE]\n",
@@ -74,11 +77,29 @@ def test_stream_true_vs_chunk_tok_s(monkeypatch):
 
     out = mod.stream_chat_completion("http://127.0.0.1:8000", "glimmer_1_5", [{"role": "user", "content": "hi"}], 32)
     assert out["n_chunks"] == 2
+    assert out["n_reasoning_chunks"] == 1
+    assert out["n_content_chunks"] == 1
     assert out["completion_tokens"] == 11
     assert out["ttft_ms"] == 200.0
-    # 2 chunks across 1.0s => 1.0 chunk/s; 11 true tokens across 1.0s => 10.0 tok/s.
     assert out["chunk_tok_s"] == 1.0
     assert out["decode_tok_s"] == 10.0
+
+
+def test_compute_decode_diagnostics_bursty_dflash():
+    mod = _load_bench()
+    # Simulate 200 chunks emitted in bursts of 4 tokens every 36ms (0.7ms intra-burst).
+    times = []
+    t = 0.0
+    for step in range(50):
+        for j in range(4):
+            times.append(t + j * 0.0007)
+        t += 0.036
+    diag = mod.compute_decode_diagnostics(times, completion_tokens=200)
+    assert diag["n_verify_steps"] == 50
+    assert 33.0 <= diag["verify_step_ms_p50"] <= 35.0
+    assert diag["est_accepted_per_step"] == 4.0
+    assert diag["steady_decode_tok_s"] is not None
+    assert 95.0 <= diag["steady_decode_tok_s"] <= 125.0
 
 
 def test_cold_nonce_uniqueness_and_growing_multiturn():
@@ -122,7 +143,14 @@ def test_build_workloads_and_dry_run(tmp_path, monkeypatch, capsys):
     mod = _load_bench()
     wl = mod.build_workloads()
     names = [w["name"] for w in wl]
-    assert names == ["short_cold", "reasoning_cold", "med_code", "long_ctx_16k", "agent_multiturn"]
+    assert names == ["short_cold", "reasoning_cold", "med_code", "long_ctx_16k", "long_ctx_32k", "agent_multiturn"]
+    by_name = {w["name"]: w for w in wl}
+    assert by_name["short_cold"]["max_tokens"] == 512
+    assert by_name["reasoning_cold"]["max_tokens"] == 512
+    assert by_name["med_code"]["max_tokens"] == 512
+    assert by_name["long_ctx_16k"]["max_tokens"] == 512
+    assert by_name["long_ctx_32k"]["max_tokens"] == 256
+    assert by_name["agent_multiturn"]["max_tokens"] == 256
 
     out_json = tmp_path / "dry.json"
     monkeypatch.setattr(sys, "argv", ["bench_muse.py", "--dry-run", "--out", str(out_json)])
@@ -131,7 +159,7 @@ def test_build_workloads_and_dry_run(tmp_path, monkeypatch, capsys):
     data = json.loads(out_json.read_text())
     assert data["dry_run"] is True
     assert set(data["cases"].keys()) == set(names)
-    assert '"step": 5' in capsys.readouterr().out
+    assert '"step": 6' in capsys.readouterr().out
 
 
 def test_per_case_error_continues_remaining_cases(tmp_path, monkeypatch):
@@ -144,6 +172,8 @@ def test_per_case_error_continues_remaining_cases(tmp_path, monkeypatch):
             raise RuntimeError("HTTP 500: simulated OOM")
         return {
             "n_chunks": 2,
+            "n_reasoning_chunks": 0,
+            "n_content_chunks": 2,
             "prompt_tokens": 50,
             "completion_tokens": 2,
             "cached_tokens": 0,
@@ -154,6 +184,11 @@ def test_per_case_error_continues_remaining_cases(tmp_path, monkeypatch):
             "itl_mean_ms": 10.0,
             "chunk_tok_s": 100.0,
             "decode_tok_s": 100.0,
+            "steady_decode_tok_s": None,
+            "n_verify_steps": 2,
+            "verify_step_ms_p50": 10.0,
+            "verify_step_ms_p95": 10.0,
+            "est_accepted_per_step": 1.0,
             "e2e_ms": 110.0,
             "output_preview": "ok",
         }
@@ -184,4 +219,3 @@ def test_per_case_error_continues_remaining_cases(tmp_path, monkeypatch):
     assert "error" in report["results"]["short_cold"]
     assert "simulated OOM" in report["results"]["short_cold"]["error"]
     assert report["results"]["reasoning_cold"]["n_runs"] == 1
-

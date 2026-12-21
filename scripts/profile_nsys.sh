@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Profile muse-inference serve (and its native C++ muse_glimmer_batching_worker subprocess) with Nsight Systems.
+# Startup-free, isolated Nsight Systems profiling for muse-inference via `nsys launch` / `start` / `stop`.
+#
+# Runs warmup FIRST (profiling paused) so model load, .so extraction, offgraph_kv growth, and
+# CUDA graph captures finish BEFORE recording begins. Produces two clean reports per label:
+#   <out_dir>/<label>_decode.{nsys-rep,csv}       -- isolated steady-state decode (med_code)
+#   <out_dir>/<label>_prefill16k.{nsys-rep,csv}   -- isolated 16k cold prefill (-> 8 tok)
 #
 # Usage:
-#   bash scripts/profile_nsys.sh <out_dir> <label> [extra muse-inference serve flags...]
+#   bash scripts/profile_nsys.sh <out_dir> <label> <decode_tokens> [extra serve_muse.py flags...]
 #   bash scripts/profile_nsys.sh --ncu-probe <out_dir>
 set -euo pipefail
 
-MUSE_BIN="${MUSE_BIN:-/opt/venvs/muse/bin/muse-inference}"
+MUSE_PY="${MUSE_PY:-/opt/venvs/muse/bin/python}"
 PORT="${MUSE_PORT:-8000}"
 
 find_nsys() {
@@ -37,6 +42,42 @@ find_ncu() {
   return 1
 }
 
+cleanup_procs() {
+  python - <<'PY'
+import os, signal, time
+
+def matching_pids():
+    me = os.getpid()
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == me:
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "serve_muse.py" in cmd or "muse_glimmer_batching_worker" in cmd or "muse-inference serve" in cmd:
+            pids.append(pid)
+    return pids
+
+for sig in (signal.SIGTERM, signal.SIGKILL):
+    pids = matching_pids()
+    if not pids:
+        break
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + (10 if sig == signal.SIGTERM else 3)
+    while time.time() < deadline and matching_pids():
+        time.sleep(0.5)
+PY
+}
+
 if [ "${1:-}" = "--ncu-probe" ]; then
   OUT_DIR="${2:?OUT_DIR required}"
   mkdir -p "$OUT_DIR"
@@ -59,13 +100,16 @@ fi
 
 OUT_DIR="${1:?OUT_DIR required}"
 LABEL="${2:?LABEL required}"
-shift 2 || true
+DECODE_TOKS="${3:?DECODE_TOKS required}"
+shift 3 || true
 EXTRA_FLAGS=("$@")
 
 mkdir -p "$OUT_DIR"
-REPORT_BASE="$OUT_DIR/$LABEL"
-if [ -f "${REPORT_BASE}_cuda_gpu_kern_sum.csv" ]; then
-  echo "[profile_nsys] ${REPORT_BASE}_cuda_gpu_kern_sum.csv already exists; skipping."
+DEC_BASE="$OUT_DIR/${LABEL}_decode"
+PRE_BASE="$OUT_DIR/${LABEL}_prefill16k"
+
+if [ -f "${DEC_BASE}_cuda_gpu_kern_sum.csv" ] && [ -f "${PRE_BASE}_cuda_gpu_kern_sum.csv" ]; then
+  echo "[profile_nsys] ${LABEL} CSVs already exist; skipping."
   exit 0
 fi
 
@@ -74,37 +118,34 @@ if ! NSYS_BIN=$(find_nsys); then
   exit 0
 fi
 
-echo "[profile_nsys] starting nsys profile ($LABEL) with: $MUSE_BIN serve --port $PORT ${EXTRA_FLAGS[*]:-}"
-"$NSYS_BIN" profile \
-  --trace=cuda,nvtx,osrt \
-  --trace-fork-before-exec=true \
-  --cuda-graph-trace=node \
-  --sample=none \
-  --cpuctxsw=none \
-  -o "$REPORT_BASE" \
-  --force-overwrite=true \
-  "$MUSE_BIN" serve --port "$PORT" "${EXTRA_FLAGS[@]}" > "$OUT_DIR/${LABEL}_serve.log" 2>&1 &
-NSYS_PID=$!
+SESSION="muse_${LABEL}_$$"
+LAUNCH_PID=""
 
 cleanup() {
-  if [ -n "${NSYS_PID:-}" ] && kill -0 "$NSYS_PID" 2>/dev/null; then
-    echo "[profile_nsys] sending SIGTERM to nsys wrapper (pid=$NSYS_PID)..."
-    kill -TERM "$NSYS_PID" 2>/dev/null || true
-    # Wait up to 90s for nsys to finalize .nsys-rep cleanly; do NOT SIGKILL early.
-    for _ in $(seq 1 45); do
-      kill -0 "$NSYS_PID" 2>/dev/null || break
-      sleep 2
-    done
-    wait "$NSYS_PID" 2>/dev/null || true
+  if [ -n "${NSYS_BIN:-}" ]; then
+    timeout 30 "$NSYS_BIN" shutdown --session="$SESSION" >/dev/null 2>&1 || true
+  fi
+  cleanup_procs || true
+  if [ -n "${LAUNCH_PID:-}" ]; then
+    wait "$LAUNCH_PID" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT INT TERM
 
+echo "[profile_nsys] launching session=$SESSION ($LABEL): $MUSE_PY scripts/serve_muse.py --port $PORT ${EXTRA_FLAGS[*]:-}"
+"$NSYS_BIN" launch \
+  --session-new="$SESSION" \
+  --trace=cuda,nvtx,osrt \
+  --trace-fork-before-exec=true \
+  --cuda-graph-trace=node \
+  "$MUSE_PY" scripts/serve_muse.py --port "$PORT" "${EXTRA_FLAGS[@]}" > "$OUT_DIR/${LABEL}_serve.log" 2>&1 &
+LAUNCH_PID=$!
+
 READY=0
 for i in $(seq 1 120); do
-  if ! kill -0 "$NSYS_PID" 2>/dev/null; then
-    echo "[profile_nsys] ERROR: nsys/server exited early; tail of log:"
-    tail -n 60 "$OUT_DIR/${LABEL}_serve.log" || true
+  if ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
+    echo "[profile_nsys] ERROR: nsys launch exited early; tail of log:" >&2
+    tail -n 60 "$OUT_DIR/${LABEL}_serve.log" >&2 || true
     exit 1
   fi
   if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=2)" >/dev/null 2>&1; then
@@ -116,50 +157,74 @@ for i in $(seq 1 120); do
 done
 
 if [ "$READY" -ne 1 ]; then
-  echo "[profile_nsys] ERROR: server did not become ready; tail of log:"
-  tail -n 60 "$OUT_DIR/${LABEL}_serve.log" || true
+  echo "[profile_nsys] ERROR: server did not become ready; tail of log:" >&2
+  tail -n 60 "$OUT_DIR/${LABEL}_serve.log" >&2 || true
   exit 1
 fi
 
-echo "[profile_nsys] sending compact profile workload (warmup + med_code + long_ctx_16k)..."
+echo "[profile_nsys] running unprofiled warmup (med_code + long_ctx_16k) to stabilize KV pool & CUDA graphs..."
 python scripts/bench_muse.py \
   --base-url "http://127.0.0.1:$PORT" \
   --cases "med_code" \
-  --reps 1 \
-  --warmup 1 \
-  --max-tokens-override 128 \
-  --tag "nsys-${LABEL}-med" \
-  --out "$OUT_DIR/${LABEL}_med_bench.json"
-
+  --reps 1 --warmup 0 --max-tokens-override 64 \
+  --tag "nsys-warmup-${LABEL}-med" \
+  --out "$OUT_DIR/${LABEL}_warmup_med.json"
 python scripts/bench_muse.py \
   --base-url "http://127.0.0.1:$PORT" \
   --cases "long_ctx_16k" \
-  --reps 1 \
-  --warmup 0 \
-  --max-tokens-override 64 \
-  --tag "nsys-${LABEL}-16k" \
-  --out "$OUT_DIR/${LABEL}_16k_bench.json"
+  --reps 1 --warmup 0 --max-tokens-override 16 \
+  --tag "nsys-warmup-${LABEL}-16k" \
+  --out "$OUT_DIR/${LABEL}_warmup_16k.json"
 
-echo "[profile_nsys] stopping server cleanly to finalize ${REPORT_BASE}.nsys-rep..."
-# Find child muse-inference process so it shuts down cleanly and lets nsys flush.
-pkill -TERM -P "$NSYS_PID" 2>/dev/null || kill -TERM "$NSYS_PID" 2>/dev/null || true
-for _ in $(seq 1 60); do
-  kill -0 "$NSYS_PID" 2>/dev/null || break
-  sleep 2
-done
-wait "$NSYS_PID" 2>/dev/null || true
-NSYS_PID=""
+# Capture 1: Isolated steady-state decode (med_code -> DECODE_TOKS)
+if [ ! -f "${DEC_BASE}_cuda_gpu_kern_sum.csv" ]; then
+  echo "[profile_nsys] capture 1: ${LABEL}_decode (${DECODE_TOKS} tok)..."
+  timeout 60 "$NSYS_BIN" start --session="$SESSION" --sample=none --cpuctxsw=none \
+    -o "$DEC_BASE" --force-overwrite=true
+  python scripts/bench_muse.py \
+    --base-url "http://127.0.0.1:$PORT" \
+    --cases "med_code" \
+    --reps 1 --warmup 0 --max-tokens-override "$DECODE_TOKS" \
+    --tag "nsys-${LABEL}-decode" \
+    --out "$OUT_DIR/${LABEL}_decode_bench.json"
+  timeout 180 "$NSYS_BIN" stop --session="$SESSION" || echo "[profile_nsys] WARNING: nsys stop decode returned nonzero"
+fi
+
+# Capture 2: Isolated 16k cold prefill (long_ctx_16k -> 8 tok)
+if [ ! -f "${PRE_BASE}_cuda_gpu_kern_sum.csv" ]; then
+  echo "[profile_nsys] capture 2: ${LABEL}_prefill16k (16k -> 8 tok)..."
+  timeout 60 "$NSYS_BIN" start --session="$SESSION" --sample=none --cpuctxsw=none \
+    -o "$PRE_BASE" --force-overwrite=true
+  python scripts/bench_muse.py \
+    --base-url "http://127.0.0.1:$PORT" \
+    --cases "long_ctx_16k" \
+    --reps 1 --warmup 0 --max-tokens-override 8 \
+    --tag "nsys-${LABEL}-prefill16k" \
+    --out "$OUT_DIR/${LABEL}_prefill16k_bench.json"
+  timeout 180 "$NSYS_BIN" stop --session="$SESSION" || echo "[profile_nsys] WARNING: nsys stop prefill16k returned nonzero"
+fi
+
+echo "[profile_nsys] shutting down nsys session=$SESSION and cleaning worker PIDs..."
+timeout 30 "$NSYS_BIN" shutdown --session="$SESSION" >/dev/null 2>&1 || true
+cleanup_procs || true
+wait "$LAUNCH_PID" 2>/dev/null || true
+LAUNCH_PID=""
 trap - EXIT INT TERM
 
-if [ -f "${REPORT_BASE}.nsys-rep" ]; then
-  echo "[profile_nsys] report created: $(du -h "${REPORT_BASE}.nsys-rep" | cut -f1)"
-  for rpt in cuda_gpu_kern_sum cuda_api_sum cuda_gpu_mem_time_sum; do
-    "$NSYS_BIN" stats --report "$rpt" --format csv "${REPORT_BASE}.nsys-rep" \
-      > "${REPORT_BASE}_${rpt}.csv" 2>"${REPORT_BASE}_${rpt}.err" || true
-    # Drop empty stderr files.
-    [ -s "${REPORT_BASE}_${rpt}.err" ] || rm -f "${REPORT_BASE}_${rpt}.err"
-  done
-  ls -lh "$OUT_DIR" | grep "$LABEL" || true
-else
-  echo "[profile_nsys] WARNING: ${REPORT_BASE}.nsys-rep was not produced" | tee "$OUT_DIR/${LABEL}_missing.txt"
-fi
+for BASE in "$DEC_BASE" "$PRE_BASE"; do
+  REP="${BASE}.nsys-rep"
+  if [ -f "$REP" ]; then
+    echo "[profile_nsys] report ready: $REP ($(du -h "$REP" | cut -f1))"
+    for rpt in cuda_gpu_kern_sum cuda_api_sum cuda_gpu_mem_time_sum; do
+      timeout 180 "$NSYS_BIN" stats --report "$rpt" --format csv "$REP" \
+        > "${BASE}_${rpt}.csv" 2>"${BASE}_${rpt}.err" || true
+      [ -s "${BASE}_${rpt}.err" ] || rm -f "${BASE}_${rpt}.err"
+    done
+    if [ -s "${BASE}_cuda_gpu_kern_sum.csv" ]; then
+      echo "=== TOP 15 KERNELS: $(basename "$BASE") ==="
+      head -n 16 "${BASE}_cuda_gpu_kern_sum.csv" || true
+    fi
+  else
+    echo "[profile_nsys] WARNING: missing $REP" | tee "${BASE}_missing.txt"
+  fi
+done

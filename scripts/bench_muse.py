@@ -189,19 +189,19 @@ def build_workloads(selected: list[str] | None = None, source: str = "builtin") 
         {
             "name": "short_cold",
             "cold": True,
-            "max_tokens": 128,
+            "max_tokens": 512,
             "turns": [[{"role": "user", "content": code_prompt}]],
         },
         {
             "name": "reasoning_cold",
             "cold": True,
-            "max_tokens": 256,
+            "max_tokens": 512,
             "turns": [[{"role": "user", "content": reasoning_prompt}]],
         },
         {
             "name": "med_code",
             "cold": True,
-            "max_tokens": 256,
+            "max_tokens": 512,
             "turns": [
                 [
                     {
@@ -218,7 +218,7 @@ def build_workloads(selected: list[str] | None = None, source: str = "builtin") 
         {
             "name": "long_ctx_16k",
             "cold": True,
-            "max_tokens": 128,
+            "max_tokens": 512,
             "turns": [
                 [
                     {
@@ -233,10 +233,27 @@ def build_workloads(selected: list[str] | None = None, source: str = "builtin") 
             ],
         },
         {
+            "name": "long_ctx_32k",
+            "cold": True,
+            "max_tokens": 256,
+            "turns": [
+                [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Identify the highest-numbered module in this file and explain its time complexity:\n\n```python\n"
+                            + _make_filler_code(31500, seed_offset=4)
+                            + "```"
+                        ),
+                    }
+                ]
+            ],
+        },
+        {
             "name": "agent_multiturn",
             "cold": False,
             "growing": True,
-            "max_tokens": 128,
+            "max_tokens": 256,
             "system_prefix": shared_prefix,
             "turns": [
                 {"user": "Turn 1: What does compute_tile_checksum return on an empty list?", "tool_append": ""},
@@ -297,34 +314,41 @@ def build_growing_turn_messages(
     return msgs
 
 
-def parse_sse_event(line: bytes) -> tuple[str | None, bool, dict | None]:
-    """Parse one SSE `data: ...` line. Returns `(text_delta_or_none, is_done, usage_or_none)`."""
+def parse_sse_event(line: bytes) -> tuple[str | None, str | None, bool, dict | None]:
+    """Parse one SSE `data: ...` line.
+
+    Returns `(text_delta_or_none, delta_kind_or_none, is_done, usage_or_none)` where
+    `delta_kind` is `"content"`, `"reasoning"`, or `None`.
+    """
     s = line.decode("utf-8", errors="replace").strip()
     if not s.startswith("data:"):
-        return None, False, None
+        return None, None, False, None
     payload = s[5:].strip()
     if payload == "[DONE]":
-        return None, True, None
+        return None, None, True, None
     try:
         obj = json.loads(payload)
     except json.JSONDecodeError:
-        return None, False, None
+        return None, None, False, None
     usage = obj.get("usage")
     if not isinstance(usage, dict):
         usage = None
     choices = obj.get("choices") or []
     if not choices:
-        return None, False, usage
+        return None, None, False, usage
     delta = choices[0].get("delta") or {}
     content = delta.get("content")
-    if not content:
-        content = delta.get("reasoning_content")
-    return (content if content else None), False, usage
+    if content:
+        return content, "content", False, usage
+    reasoning = delta.get("reasoning_content")
+    if reasoning:
+        return reasoning, "reasoning", False, usage
+    return None, None, False, usage
 
 
 def parse_sse_delta(line: bytes) -> tuple[str | None, bool]:
     """Backward-compatible wrapper returning `(text_delta_or_none, is_done)`."""
-    delta, done, _ = parse_sse_event(line)
+    delta, _, done, _ = parse_sse_event(line)
     return delta, done
 
 
@@ -445,12 +469,50 @@ class PeakVramSampler:
             self._thread.join(timeout=2.0)
 
 
+def compute_decode_diagnostics(
+    token_times: list[float],
+    completion_tokens: int | None,
+    *,
+    gap_threshold_ms: float = 5.0,
+) -> dict:
+    """Compute steady-state decode speed (excluding initial prompt-echo tail) and GPU verify-step stats."""
+    itls_ms = [(b - a) * 1000.0 for a, b in zip(token_times, token_times[1:])]
+    n_chunks = len(token_times)
+
+    # Steady-state speed: drop initial prompt-echo chunks (first min(128, n//2)) when stream is long enough.
+    steady_tok_s = None
+    if n_chunks >= 40:
+        start_idx = min(128, n_chunks // 2)
+        steady_s = token_times[-1] - token_times[start_idx]
+        if steady_s > 0 and n_chunks - 1 > start_idx:
+            steady_chunks = n_chunks - 1 - start_idx
+            scale = (completion_tokens / n_chunks) if (isinstance(completion_tokens, int) and completion_tokens > 0) else 1.0
+            steady_tok_s = round((steady_chunks * scale) / steady_s, 2)
+
+    # Burst gaps >= 5ms correspond to GPU verify/decode step boundaries under SSE streaming.
+    step_gaps = [dt for dt in itls_ms if dt >= gap_threshold_ms]
+    n_verify_steps = len(step_gaps) + (1 if n_chunks > 0 else 0)
+    est_accepted = None
+    if isinstance(completion_tokens, int) and completion_tokens > 0 and n_verify_steps > 0:
+        est_accepted = round(completion_tokens / n_verify_steps, 2)
+
+    return {
+        "steady_decode_tok_s": steady_tok_s,
+        "n_verify_steps": n_verify_steps,
+        "verify_step_ms_p50": round(_percentile(step_gaps, 50), 2) if step_gaps else None,
+        "verify_step_ms_p95": round(_percentile(step_gaps, 95), 2) if step_gaps else None,
+        "est_accepted_per_step": est_accepted,
+    }
+
+
 def stream_chat_completion(
     base_url: str,
     model: str,
     messages: list[dict],
     max_tokens: int,
     temperature: float = 0.0,
+    top_p: float = 1.0,
+    seed: int | None = None,
     timeout: float = 300.0,
     session_id: str | None = None,
     reasoning_effort: str | None = None,
@@ -464,6 +526,10 @@ def stream_chat_completion(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if top_p < 1.0:
+        payload["top_p"] = top_p
+    if seed is not None:
+        payload["seed"] = seed
     if session_id:
         payload["session_id"] = session_id
     if reasoning_effort:
@@ -476,6 +542,8 @@ def stream_chat_completion(
     t_start = time.perf_counter()
     token_times: list[float] = []
     text_parts: list[str] = []
+    n_reasoning_chunks = 0
+    n_content_chunks = 0
     last_usage: dict | None = None
     try:
         conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
@@ -487,7 +555,7 @@ def stream_chat_completion(
             raw = resp.readline()
             if not raw:
                 break
-            delta, done, usage = parse_sse_event(raw)
+            delta, delta_kind, done, usage = parse_sse_event(raw)
             if usage is not None:
                 last_usage = usage
             if done:
@@ -495,6 +563,10 @@ def stream_chat_completion(
             if delta is not None:
                 token_times.append(time.perf_counter())
                 text_parts.append(delta)
+                if delta_kind == "reasoning":
+                    n_reasoning_chunks += 1
+                elif delta_kind == "content":
+                    n_content_chunks += 1
     finally:
         conn.close()
 
@@ -513,9 +585,12 @@ def stream_chat_completion(
         true_tok_s = chunk_tok_s
         true_itl_mean_ms = statistics.mean(itls_ms) if itls_ms else 0.0
 
+    diag = compute_decode_diagnostics(token_times, comp_toks)
     full_text = "".join(text_parts)
     out = {
         "n_chunks": len(token_times),
+        "n_reasoning_chunks": n_reasoning_chunks,
+        "n_content_chunks": n_content_chunks,
         **um,
         "ttft_ms": round(ttft_ms, 2),
         "itl_p50_ms": round(_percentile(itls_ms, 50), 2),
@@ -523,6 +598,7 @@ def stream_chat_completion(
         "itl_mean_ms": round(true_itl_mean_ms, 2),
         "chunk_tok_s": round(chunk_tok_s, 2),
         "decode_tok_s": round(true_tok_s, 2),
+        **diag,
         "e2e_ms": round((t_end - t_start) * 1000.0, 2),
         "output_preview": full_text[:160],
     }
@@ -613,13 +689,19 @@ def summarize_runs(runs: list[dict]) -> dict:
     itls = [r["itl_p50_ms"] for r in runs]
     tps = [r["decode_tok_s"] for r in runs]
     chunk_tps = [r.get("chunk_tok_s", r["decode_tok_s"]) for r in runs]
+    steady_tps = [r["steady_decode_tok_s"] for r in runs if r.get("steady_decode_tok_s") is not None]
+    vstep_ms = [r["verify_step_ms_p50"] for r in runs if r.get("verify_step_ms_p50") is not None]
+    acc_toks = [r["est_accepted_per_step"] for r in runs if r.get("est_accepted_per_step") is not None]
     return {
         "n_runs": len(runs),
         "ttft_p50_ms": round(_percentile(ttfts, 50), 2),
         "ttft_p95_ms": round(_percentile(ttfts, 95), 2),
         "itl_p50_ms": round(_percentile(itls, 50), 2),
         "decode_tok_s_p50": round(_percentile(tps, 50), 2),
+        "steady_decode_tok_s_p50": round(_percentile(steady_tps, 50), 2) if steady_tps else None,
         "chunk_tok_s_p50": round(_percentile(chunk_tps, 50), 2),
+        "verify_step_ms_p50": round(_percentile(vstep_ms, 50), 2) if vstep_ms else None,
+        "est_accepted_per_step_p50": round(_percentile(acc_toks, 50), 2) if acc_toks else None,
         "runs": runs,
     }
 
@@ -634,14 +716,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Benchmark TTFT & ITL against muse-inference OpenAI server.")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="", help="Model id (auto-discovered via /v1/models if empty)")
-    ap.add_argument("--cases", default="short_cold,reasoning_cold,med_code,long_ctx_16k,agent_multiturn")
+    ap.add_argument("--cases", default="short_cold,reasoning_cold,med_code,long_ctx_16k,long_ctx_32k,agent_multiturn")
     ap.add_argument("--source", choices=("builtin", "real"), default="builtin", help="Prompt source for short/reasoning cases")
     ap.add_argument("--reps", type=int, default=3, help="Timed repetitions per single-turn case (after warmup)")
     ap.add_argument("--warmup", type=int, default=1)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--max-tokens-override", type=int, default=0, help="If >0, cap max_tokens for every case (useful for nsys profiling)")
     ap.add_argument("--reasoning-effort", default="", help="Optional reasoning_effort passed to server (e.g. low)")
     ap.add_argument("--send-timings-header", action="store_true", help="Run 1 non-streaming probe with x-muse-inference-timings: 1")
-    ap.add_argument("--invariance-out", default="", help="If set, run 5 deterministic greedy prompts and write JSON snapshot")
+    ap.add_argument("--invariance-out", default="", help="If set, run 5 deterministic greedy prompts (256 tok) and write JSON snapshot")
+    ap.add_argument("--prefix-invariance-out", default="", help="If set, compare warm 2-turn cached session vs cold full-history call")
     ap.add_argument("--diff-invariance", nargs=2, metavar=("REF_JSON", "CAND_JSON"), help="Diff two invariance JSON files and exit")
     ap.add_argument("--tag", default="baseline", help="Label for this run (e.g. baseline, no-drafter, opt-v1)")
     ap.add_argument("--out", default="", help="Output JSON path")
@@ -657,8 +743,8 @@ def main() -> int:
         print(json.dumps(res, indent=2), flush=True)
         return 0
 
-    if not a.out and not a.invariance_out:
-        ap.error("--out or --invariance-out is required")
+    if not a.out and not a.invariance_out and not a.prefix_invariance_out:
+        ap.error("--out, --invariance-out, or --prefix-invariance-out is required")
 
     selected = [x.strip() for x in a.cases.split(",") if x.strip()]
     workloads = build_workloads(selected, source=a.source)
@@ -697,7 +783,7 @@ def main() -> int:
                 a.base_url,
                 model,
                 p["messages"],
-                max_tokens=128,
+                max_tokens=256,
                 temperature=0.0,
                 session_id=sid,
                 reasoning_effort=effort,
@@ -711,11 +797,60 @@ def main() -> int:
                     "output_text": m.get("output_text", ""),
                     "ttft_ms": m["ttft_ms"],
                     "decode_tok_s": m["decode_tok_s"],
+                    "steady_decode_tok_s": m["steady_decode_tok_s"],
+                    "est_accepted_per_step": m["est_accepted_per_step"],
                 }
             )
             print(f'[bench] {{"step": {idx}, "invariance": "{p["id"]}", "toks": {m["completion_tokens"]}}}', flush=True)
         _write_json(a.invariance_out, {"tag": a.tag, "model": model, "reasoning_effort": effort, "records": inv_records})
         print(f"[bench] wrote invariance snapshot {a.invariance_out}", flush=True)
+        if not a.out and not a.prefix_invariance_out:
+            return 0
+
+    if a.prefix_invariance_out:
+        nonce = uuid.uuid4().hex[:8]
+        sys_txt = f"[prefix-inv:{nonce}]\nYou are a precise GPU systems engineer.\n\n```python\n{_make_filler_code(1800, seed_offset=20)}```"
+        t1_msgs = [{"role": "system", "content": sys_txt}, {"role": "user", "content": "Briefly explain compute_tile_checksum."}]
+        warm_sid = f"pinv-warm-{nonce}"
+        t1 = stream_chat_completion(
+            a.base_url, model, t1_msgs, max_tokens=128, temperature=0.0, session_id=warm_sid, reasoning_effort=effort, keep_full_text=True
+        )
+        t2_msgs = [
+            *t1_msgs,
+            {"role": "assistant", "content": t1.get("output_text", "OK.")},
+            {"role": "user", "content": "Give 2 edge cases for compute_tile_checksum as short bullets."},
+        ]
+        warm_t2 = stream_chat_completion(
+            a.base_url, model, t2_msgs, max_tokens=256, temperature=0.0, session_id=warm_sid, reasoning_effort=effort, keep_full_text=True
+        )
+        close_session(a.base_url, warm_sid)
+
+        # Fresh cold session with unique nonce on the exact same semantic conversation structure.
+        cold_msgs = [dict(m) for m in t2_msgs]
+        cold_msgs[0] = {"role": "system", "content": sys_txt.replace(f"[prefix-inv:{nonce}]", f"[prefix-inv:cold-{nonce}]")}
+        cold_sid = f"pinv-cold-{nonce}"
+        cold_t2 = stream_chat_completion(
+            a.base_url, model, cold_msgs, max_tokens=256, temperature=0.0, session_id=cold_sid, reasoning_effort=effort, keep_full_text=True
+        )
+        close_session(a.base_url, cold_sid)
+
+        diff = diff_invariance(
+            [{"id": "prefix_turn2", "output_text": cold_t2.get("output_text", "")}],
+            [{"id": "prefix_turn2", "output_text": warm_t2.get("output_text", "")}],
+        )
+        _write_json(
+            a.prefix_invariance_out,
+            {
+                "tag": a.tag,
+                "warm_cached_tokens": warm_t2["cached_tokens"],
+                "warm_cache_hit_ratio": warm_t2["cache_hit_ratio"],
+                "warm_ttft_ms": warm_t2["ttft_ms"],
+                "cold_cached_tokens": cold_t2["cached_tokens"],
+                "cold_ttft_ms": cold_t2["ttft_ms"],
+                "diff": diff,
+            },
+        )
+        print(f"[bench] wrote prefix invariance {a.prefix_invariance_out}", flush=True)
         if not a.out:
             return 0
 
@@ -739,7 +874,15 @@ def main() -> int:
                         wmsgs = inject_cold_nonce(turns[0], f"warmup-{wi}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
                     wsid = f"warm-{name}-{uuid.uuid4().hex[:8]}"
                     stream_chat_completion(
-                        a.base_url, model, wmsgs, max_tokens=min(32, max_tokens), session_id=wsid, reasoning_effort=effort
+                        a.base_url,
+                        model,
+                        wmsgs,
+                        max_tokens=min(32, max_tokens),
+                        temperature=a.temperature,
+                        top_p=a.top_p,
+                        seed=a.seed,
+                        session_id=wsid,
+                        reasoning_effort=effort,
                     )
                     close_session(a.base_url, wsid)
 
@@ -749,7 +892,15 @@ def main() -> int:
                         msgs = inject_cold_nonce(turns[0], f"{name}-r{rep}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
                         sid = f"bench-{name}-{uuid.uuid4().hex[:8]}"
                         m = stream_chat_completion(
-                            a.base_url, model, msgs, max_tokens=max_tokens, session_id=sid, reasoning_effort=effort
+                            a.base_url,
+                            model,
+                            msgs,
+                            max_tokens=max_tokens,
+                            temperature=a.temperature,
+                            top_p=a.top_p,
+                            seed=(a.seed + rep) if a.seed is not None else None,
+                            session_id=sid,
+                            reasoning_effort=effort,
                         )
                         close_session(a.base_url, sid)
                         m["rep"] = rep + 1
@@ -757,9 +908,10 @@ def main() -> int:
                         step += 1
                         print(
                             f'[bench] {{"step": {step}, "case": "{name}", "rep": {rep + 1}, '
-                            f'"ttft_ms": {m["ttft_ms"]}, "itl_p50_ms": {m["itl_p50_ms"]}, '
-                            f'"tok_s": {m["decode_tok_s"]}, "chunk_tok_s": {m["chunk_tok_s"]}, '
-                            f'"cached": {m["cached_tokens"]}}}',
+                            f'"ttft_ms": {m["ttft_ms"]}, "tok_s": {m["decode_tok_s"]}, '
+                            f'"steady_tok_s": {m["steady_decode_tok_s"]}, '
+                            f'"vstep_ms": {m["verify_step_ms_p50"]}, '
+                            f'"acc": {m["est_accepted_per_step"]}, "cached": {m["cached_tokens"]}}}',
                             flush=True,
                         )
                     summary = summarize_runs(runs)
@@ -787,6 +939,9 @@ def main() -> int:
                                 model,
                                 msgs,
                                 max_tokens=max_tokens,
+                                temperature=a.temperature,
+                                top_p=a.top_p,
+                                seed=(a.seed + t_idx) if a.seed is not None else None,
                                 session_id=sid,
                                 reasoning_effort=effort,
                                 keep_full_text=is_growing,
@@ -798,8 +953,10 @@ def main() -> int:
                             step += 1
                             print(
                                 f'[bench] {{"step": {step}, "case": "{name}", "turn": {t_idx + 1}, '
-                                f'"ttft_ms": {m["ttft_ms"]}, "itl_p50_ms": {m["itl_p50_ms"]}, '
-                                f'"tok_s": {m["decode_tok_s"]}, "cache_hit": {m["cache_hit_ratio"]}}}',
+                                f'"ttft_ms": {m["ttft_ms"]}, "tok_s": {m["decode_tok_s"]}, '
+                                f'"steady_tok_s": {m["steady_decode_tok_s"]}, '
+                                f'"vstep_ms": {m["verify_step_ms_p50"]}, '
+                                f'"acc": {m["est_accepted_per_step"]}, "cache_hit": {m["cache_hit_ratio"]}}}',
                                 flush=True,
                             )
                     finally:
@@ -839,6 +996,9 @@ def main() -> int:
         "tag": a.tag,
         "model": model,
         "source": a.source,
+        "temperature": a.temperature,
+        "top_p": a.top_p,
+        "seed": a.seed,
         "reasoning_effort": effort,
         "base_url": a.base_url,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
