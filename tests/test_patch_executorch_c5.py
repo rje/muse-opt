@@ -21,14 +21,18 @@ def test_c5_executor_prefill_chunk_and_idempotent():
 Error CudaExecutor::load() {
   const auto dynamic = methods.end();
   const int max_step_tokens = methods.back().max_tokens;
+  cfg.max_write = max_step_tokens;
+  ET_CHECK_OK_OR_RETURN_ERROR(set_backend_options(options, methods));
   return Error::Ok;
 }
 """
     patched = c5.patch_cuda_executor_prefill_chunk(sample)
     assert "#include <cstdlib>" in patched
     assert "MUSE_OPT_MAX_PREFILL_CHUNK" in patched
-    assert "*static_widths.rbegin() + 1" in patched
-    assert "clamped prefill chunk %d -> %d" in patched
+    assert "min_selected_rows" in patched
+    assert "kv max_write stays %d" in patched
+    # Clamp MUST happen AFTER cfg.max_write = max_step_tokens so KV ring-buffer shape matches .so
+    assert patched.index("cfg.max_write = max_step_tokens;") < patched.index("MUSE_OPT_MAX_PREFILL_CHUNK")
     assert c5.patch_cuda_executor_prefill_chunk(patched) == patched
 
 
