@@ -22,14 +22,14 @@ episode_hours = 1.25
 download_gb = 25.0
 upload_gb = 0.5
 interruptible = false
-exclude_geo = ["CN", "China", "Alberta"]
+exclude_geo = ["CN", "China", "Alberta", "South Korea"]
 min_reliability = 0.97
 min_disk_gb = 80
 min_gpu_ram_gb = 15
 max_gpu_ram_gb = 18
 min_pcie_bw = 45
 min_cpu_cores = 12
-min_ram_gb = 48
+min_ram_gb = 28
 min_inet_down_mbps = 500
 
 [budget]
