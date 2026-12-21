@@ -107,7 +107,7 @@ for i in $(seq 1 120); do
     tail -n 60 "$OUT_DIR/${LABEL}_serve.log" || true
     exit 1
   fi
-  if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+  if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=2)" >/dev/null 2>&1; then
     echo "[profile_nsys] server ready after ~$((i * 2))s"
     READY=1
     break

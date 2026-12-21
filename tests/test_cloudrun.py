@@ -159,6 +159,14 @@ def test_rank_is_cheapest_planned_rate_first():
     assert [o["id"] for _, _, o in r] == [2, 1]
 
 
+def test_download_gb_shifts_ranking_toward_cheaper_bandwidth():
+    m_dl = dc.replace(M, interruptible=False, episode_hours=1.0, download_gb=22.0)
+    high_bw_cost = offer(id=1, dph_total=0.20, inet_down_cost=0.0326)   # 0.20 + 0.72 = 0.92
+    low_bw_cost = offer(id=2, dph_total=0.24, inet_down_cost=0.0026)    # 0.24 + 0.06 = 0.30
+    assert episode_cost(0.20, high_bw_cost, m_dl, 0.0) > episode_cost(0.24, low_bw_cost, m_dl, 0.0)
+    assert [o["id"] for _, _, o in rank([high_bw_cost, low_bw_cost], m_dl)] == [2, 1]
+
+
 # ---------- decisions ----------
 
 def obs(**kw):

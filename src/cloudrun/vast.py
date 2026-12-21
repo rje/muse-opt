@@ -174,7 +174,7 @@ def bandwidth_usd(inst: dict) -> float:
 
 def episode_cost(rate: float, o: dict, m: Machine, down_gb: float) -> float:
     """Expected $ for one episode on this offer: GPU hours plus data in and checkpoints out."""
-    return (rate * m.episode_hours + down_gb * (o.get("inet_down_cost") or 0)
+    return (rate * m.episode_hours + (down_gb + m.download_gb) * (o.get("inet_down_cost") or 0)
             + m.upload_gb * (o.get("inet_up_cost") or 0))
 
 

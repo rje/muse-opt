@@ -122,7 +122,7 @@ def main(argv=None) -> int:
         ranked = rank(vast.search_all(job.machine), job.machine, down_gb)
         print(f"{len(ranked)} eligible offers for {job.machine.gpus} x{job.machine.num_gpus} "
               f"at <= ${job.machine.max_price_per_gpu}/GPU-h; ranked by expected episode $ "
-              f"({job.machine.episode_hours} h + {down_gb:.1f} GB in + {job.machine.upload_gb} GB out)")
+              f"({job.machine.episode_hours} h + {down_gb + job.machine.download_gb:.1f} GB in + {job.machine.upload_gb} GB out)")
         print(fmt_offers(ranked, m=job.machine, down_gb=down_gb))
         if a.cmd == "offers":
             return 0

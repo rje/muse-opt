@@ -55,6 +55,7 @@ class Machine:
     # offers are ranked by the cost of one episode, not the hourly rate: hosts charge per GB moved, and
     # pulling the job's data onto a fresh box can cost more than hours of GPU time
     episode_hours: float = 4.0          # expected GPU hours per episode
+    download_gb: float = 0.0            # expected non-B2 downloads per episode (e.g., HuggingFace model weights)
     upload_gb: float = 0.0              # expected GB synced to B2 per episode (checkpoints, logs)
     exclude_geo: list[str] = dc.field(default_factory=list)  # location substrings to skip (e.g. ["CN", "China"])
 

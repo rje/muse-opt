@@ -65,7 +65,7 @@ start_server() {
       tail -n 60 "$log_file" >&2 || true
       return 1
     fi
-    if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=2)" >/dev/null 2>&1; then
       echo "[run_baseline] server ready after ~$((i * 2))s"
       return 0
     fi
