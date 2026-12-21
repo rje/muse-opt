@@ -1,0 +1,10 @@
+# cloudrun project config for muse-opt (see docs/CLOUDRUN_GUIDE.md)
+# Reuses microlab's Vast and B2 checkpoint credentials cleanly under the isolated `muse-opt/` B2 prefix.
+# Before running `cloudrun launch`, push this repo to GitHub at `repo` below (or switch to B2 code tarballs).
+bucket = "microlab-checkpoints"
+root = "muse-opt"
+b2_env = "~/.config/microlab/b2_checkpoints.env"
+instance_b2_env = ""
+vast_env = "~/.config/microlab/vast.env"
+repo = "rje/muse-opt"
+state_dir = "/mnt/data/muse-opt/cloud/state"
