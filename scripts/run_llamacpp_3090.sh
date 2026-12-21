@@ -66,7 +66,7 @@ if [ ! -x "$LLAMA_BIN" ]; then
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
     git cmake ninja-build build-essential pkg-config \
-    cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-cccl-12-8
+    cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-cccl-12-8 cuda-nvml-dev-12-8
 
   if [ ! -d "$LLAMA_DIR/.git" ]; then
     echo "[llamacpp_3090] cloning ggml-org/llama.cpp..."

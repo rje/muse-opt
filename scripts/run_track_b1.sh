@@ -83,18 +83,26 @@ if [ ! -x "$PATCHED_BIN" ]; then
   fi
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
-    git cmake ninja-build build-essential pkg-config python3-dev
+    git ninja-build build-essential pkg-config python3-dev
+
+  # Ubuntu 22.04 apt ships cmake 3.22.1, but muse-inference/packaging/native requires cmake >= 3.26.
+  if [ ! -x /opt/venvs/build/bin/cmake ]; then
+    uv venv --python ">=3.11" /opt/venvs/build
+    uv pip install --python /opt/venvs/build/bin/python "cmake>=3.28" ninja
+  fi
+  export PATH="/opt/venvs/build/bin:$PATH"
+  cmake --version | head -n1
 
   if apt-cache show cuda-nvcc-13-2 >/dev/null 2>&1; then
     echo "[track_b1] installing CUDA 13.2 compiler packages..."
     apt-get install -y -qq --no-install-recommends \
-      cuda-nvcc-13-2 cuda-cudart-dev-13-2 libcublas-dev-13-2 cuda-cccl-13-2
+      cuda-nvcc-13-2 cuda-cudart-dev-13-2 libcublas-dev-13-2 cuda-cccl-13-2 cuda-nvml-dev-13-2
     NVCC_BIN="/usr/local/cuda-13.2/bin/nvcc"
     CUDA_ROOT="/usr/local/cuda-13.2"
   else
     echo "[track_b1] WARNING: cuda-nvcc-13-2 not in apt repo; falling back to cuda-nvcc-12-8..."
     apt-get install -y -qq --no-install-recommends \
-      cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-cccl-12-8
+      cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-cccl-12-8 cuda-nvml-dev-12-8
     NVCC_BIN="/usr/local/cuda-12.8/bin/nvcc"
     CUDA_ROOT="/usr/local/cuda-12.8"
   fi
@@ -141,10 +149,12 @@ if [ ! -x "$PATCHED_BIN" ]; then
     -DMUSE_GLIMMER_BUILD_BATCHING=ON \
     -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=OFF \
     -DPython3_EXECUTABLE="$MUSE_PY" \
-    > "$RUN_DIR/cmake_configure.log" 2>&1
+    > "$RUN_DIR/cmake_configure.log" 2>&1 \
+    || { echo "[track_b1] ERROR: cmake configure failed; tail:"; tail -n 80 "$RUN_DIR/cmake_configure.log"; exit 1; }
 
   cmake --build "$BUILD_DIR" --target muse_glimmer_batching_worker --parallel "$(nproc)" \
-    > "$RUN_DIR/cmake_build.log" 2>&1
+    > "$RUN_DIR/cmake_build.log" 2>&1 \
+    || { echo "[track_b1] ERROR: cmake build failed; tail:"; tail -n 80 "$RUN_DIR/cmake_build.log"; exit 1; }
   echo "[track_b1] build succeeded: $PATCHED_BIN"
 fi
 

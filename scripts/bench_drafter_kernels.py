@@ -23,6 +23,7 @@ import os
 import sys
 import time
 import traceback
+import types
 
 import torch
 
@@ -78,9 +79,27 @@ def make_q4_zpf16_inputs(M: int, N: int, K: int, device="cuda"):
     return codes, a_scale, group_sum, qdata, scale, offset
 
 
+def _install_lightweight_executorch_ns(et_root: str) -> None:
+    """Register lightweight namespace packages so importing pure-Python Triton kernels
+    under executorch/backends/cuda/triton/kernels never triggers heavy top-level __init__.py."""
+    pkgs = [
+        ("executorch", et_root),
+        ("executorch.backends", os.path.join(et_root, "backends")),
+        ("executorch.backends.cuda", os.path.join(et_root, "backends", "cuda")),
+        ("executorch.backends.cuda.autotune", os.path.join(et_root, "backends", "cuda", "autotune")),
+        ("executorch.backends.cuda.triton", os.path.join(et_root, "backends", "cuda", "triton")),
+        ("executorch.backends.cuda.triton.kernels", os.path.join(et_root, "backends", "cuda", "triton", "kernels")),
+    ]
+    for mod_name, path in pkgs:
+        if os.path.isdir(path) and mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            m.__path__ = [path]
+            sys.modules[mod_name] = m
+
+
 def run_benchmark(executorch_root: str | None) -> dict:
-    if executorch_root and executorch_root not in sys.path:
-        sys.path.insert(0, executorch_root)
+    if executorch_root:
+        _install_lightweight_executorch_ns(executorch_root)
 
     props = torch.cuda.get_device_properties(0)
     # Approximate peak memory bandwidth for known consumer GPUs if not reported.
@@ -145,6 +164,7 @@ def run_benchmark(executorch_root: str | None) -> dict:
             print(f"[microbench] w4a16_splitk (sk={sk}): {total_layer_ms * NUM_LAYERS:.3f} ms/step")
         report["candidates"]["int4_w4a16_splitk"] = splitk_sweep
     except Exception as exc:
+        print(f"[microbench] int4_w4a16_splitk FAILED: {exc!r}")
         report["candidates"]["int4_w4a16_splitk"] = {"error": repr(exc), "trace": traceback.format_exc()[-1000:]}
 
     # 3. q4_zpf16_a8_small_m_gemm (M=16 INT8 tensor cores)
@@ -169,6 +189,7 @@ def run_benchmark(executorch_root: str | None) -> dict:
         }
         print(f"[microbench] q4_zpf16_a8_small_m_16: {total_layer_ms * NUM_LAYERS:.3f} ms/step")
     except Exception as exc:
+        print(f"[microbench] q4_zpf16_a8_small_m_16 FAILED: {exc!r}")
         report["candidates"]["q4_zpf16_a8_small_m_16"] = {"error": repr(exc), "trace": traceback.format_exc()[-1000:]}
 
     # 4. q4_zpf16_a8_gated_gemm (fused gate_up + SwiGLU at M=16)
@@ -195,6 +216,7 @@ def run_benchmark(executorch_root: str | None) -> dict:
         }
         print(f"[microbench] q4_zpf16_a8_fused_gate_up_16: {total_layer_ms * NUM_LAYERS:.3f} ms/step")
     except Exception as exc:
+        print(f"[microbench] q4_zpf16_a8_fused_gate_up_16 FAILED: {exc!r}")
         report["candidates"]["q4_zpf16_a8_fused_gate_up_16"] = {"error": repr(exc), "trace": traceback.format_exc()[-1000:]}
 
     return report
@@ -206,21 +228,8 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    # ExecuTorch imports expect package root `executorch.backends...`
-    parent_dir = None
     et_root = os.path.abspath(args.executorch_root)
-    if os.path.basename(et_root) == "executorch":
-        parent_dir = os.path.dirname(et_root)
-    elif os.path.isdir(os.path.join(et_root, "backends")):
-        # Create symlink alias /tmp/et_pkg/executorch -> et_root
-        alias_root = "/tmp/et_pkg"
-        os.makedirs(alias_root, exist_ok=True)
-        link = os.path.join(alias_root, "executorch")
-        if not os.path.exists(link):
-            os.symlink(et_root, link)
-        parent_dir = alias_root
-
-    report = run_benchmark(parent_dir)
+    report = run_benchmark(et_root)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)

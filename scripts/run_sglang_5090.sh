@@ -221,6 +221,9 @@ PY
 echo "[sglang_5090] sglang has use_ij_pos_encoding (PR #59492): $HAS_MUSE_GLIMMER"
 
 if [ "$HAS_MUSE_GLIMMER" != "YES" ]; then
+  if ! command -v git >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git
+  fi
   echo "[sglang_5090] installing sglang from git main (PR #59492)..."
   uv pip install --python "$SGLANG_VENV/bin/python" --no-deps --force-reinstall \
     "git+https://github.com/sgl-project/sglang.git@main#subdirectory=python" \
