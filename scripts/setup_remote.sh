@@ -70,18 +70,29 @@ find_ncu() {
 }
 
 if ! NSYS_BIN=$(find_nsys); then
-  echo "nsys not found; attempting apt-get install..."
+  echo "nsys not found; attempting install from NVIDIA CUDA repo (avoiding Ubuntu libnvidia-compute-* conflict)..."
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     # Vast pytorch:2.8.0 runtime images can ship a broken mirror.rabisu.com apt source.
     for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
       [ -f "$f" ] && sed -i 's|http://mirror\.rabisu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' "$f" || true
     done
+    # Use NVIDIA's official CUDA keyring repo so we get modern nsight-systems-cli without pulling Ubuntu driver packages.
+    python -c "import urllib.request; urllib.request.urlretrieve('https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb', '/tmp/cuda-keyring.deb')" \
+      && dpkg -i /tmp/cuda-keyring.deb >/dev/null 2>&1 \
+      && rm -f /tmp/cuda-keyring.deb \
+      || echo "WARNING: could not install cuda-keyring"
     apt-get update -qq || true
-    apt-get install -y -qq --no-install-recommends nsight-systems-cli 2>/dev/null \
-      || apt-get install -y -qq --no-install-recommends cuda-nsight-systems-12-8 2>/dev/null \
-      || apt-get install -y -qq --no-install-recommends 'nsight-systems-*' 2>/dev/null \
-      || echo "WARNING: could not install nsight-systems via apt"
+    NSYS_PKG=$(apt-cache search '^nsight-systems-202' 2>/dev/null | sort -V | tail -n1 | awk '{print $1}' || true)
+    if [ -n "${NSYS_PKG:-}" ]; then
+      echo "Installing NVIDIA package: $NSYS_PKG"
+      apt-get install -y -qq --no-install-recommends "$NSYS_PKG" \
+        || echo "WARNING: failed to install $NSYS_PKG"
+    else
+      apt-get install -y -qq --no-install-recommends -t "o=NVIDIA" nsight-systems-cli 2>/dev/null \
+        || apt-get install -y -qq --no-install-recommends cuda-nsight-systems-12-8 2>/dev/null \
+        || echo "WARNING: could not install nsight-systems from NVIDIA repo"
+    fi
   fi
   NSYS_BIN=$(find_nsys || true)
 fi

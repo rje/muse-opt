@@ -731,86 +731,94 @@ def main() -> int:
         is_growing = bool(w.get("growing", False))
 
         with PeakVramSampler(interval_s=0.25) as sampler:
-            for wi in range(a.warmup):
-                if is_growing:
-                    wmsgs = build_growing_turn_messages([], turns[0], system_prefix=w.get("system_prefix"))
-                else:
-                    wmsgs = inject_cold_nonce(turns[0], f"warmup-{wi}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
-                wsid = f"warm-{name}-{uuid.uuid4().hex[:8]}"
-                stream_chat_completion(
-                    a.base_url, model, wmsgs, max_tokens=min(32, max_tokens), session_id=wsid, reasoning_effort=effort
-                )
-                close_session(a.base_url, wsid)
+            try:
+                for wi in range(a.warmup):
+                    if is_growing:
+                        wmsgs = build_growing_turn_messages([], turns[0], system_prefix=w.get("system_prefix"))
+                    else:
+                        wmsgs = inject_cold_nonce(turns[0], f"warmup-{wi}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
+                    wsid = f"warm-{name}-{uuid.uuid4().hex[:8]}"
+                    stream_chat_completion(
+                        a.base_url, model, wmsgs, max_tokens=min(32, max_tokens), session_id=wsid, reasoning_effort=effort
+                    )
+                    close_session(a.base_url, wsid)
 
-            if not is_growing and len(turns) == 1:
-                runs = []
-                for rep in range(a.reps):
-                    msgs = inject_cold_nonce(turns[0], f"{name}-r{rep}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
-                    sid = f"bench-{name}-{uuid.uuid4().hex[:8]}"
-                    m = stream_chat_completion(
-                        a.base_url, model, msgs, max_tokens=max_tokens, session_id=sid, reasoning_effort=effort
-                    )
-                    close_session(a.base_url, sid)
-                    m["rep"] = rep + 1
-                    runs.append(m)
-                    step += 1
-                    print(
-                        f'[bench] {{"step": {step}, "case": "{name}", "rep": {rep + 1}, '
-                        f'"ttft_ms": {m["ttft_ms"]}, "itl_p50_ms": {m["itl_p50_ms"]}, '
-                        f'"tok_s": {m["decode_tok_s"]}, "chunk_tok_s": {m["chunk_tok_s"]}, '
-                        f'"cached": {m["cached_tokens"]}}}',
-                        flush=True,
-                    )
-                summary = summarize_runs(runs)
-                summary["peak_vram_mib"] = sampler.peak_mib
-                results[name] = summary
-            else:
-                turn_runs = []
-                history: list[dict] = []
-                prev_reply: str | None = None
-                sid = f"mt-{name}-{uuid.uuid4().hex[:8]}"
-                try:
-                    for t_idx, turn_spec in enumerate(turns):
-                        if is_growing:
-                            msgs = build_growing_turn_messages(
-                                history,
-                                turn_spec,
-                                system_prefix=w.get("system_prefix") if t_idx == 0 else None,
-                                prev_assistant_text=prev_reply,
-                            )
-                            history = msgs
-                        else:
-                            msgs = turn_spec
+                if not is_growing and len(turns) == 1:
+                    runs = []
+                    for rep in range(a.reps):
+                        msgs = inject_cold_nonce(turns[0], f"{name}-r{rep}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
+                        sid = f"bench-{name}-{uuid.uuid4().hex[:8]}"
                         m = stream_chat_completion(
-                            a.base_url,
-                            model,
-                            msgs,
-                            max_tokens=max_tokens,
-                            session_id=sid,
-                            reasoning_effort=effort,
-                            keep_full_text=is_growing,
+                            a.base_url, model, msgs, max_tokens=max_tokens, session_id=sid, reasoning_effort=effort
                         )
-                        if is_growing:
-                            prev_reply = m.pop("output_text", "")
-                        m["turn"] = t_idx + 1
-                        turn_runs.append(m)
+                        close_session(a.base_url, sid)
+                        m["rep"] = rep + 1
+                        runs.append(m)
                         step += 1
                         print(
-                            f'[bench] {{"step": {step}, "case": "{name}", "turn": {t_idx + 1}, '
+                            f'[bench] {{"step": {step}, "case": "{name}", "rep": {rep + 1}, '
                             f'"ttft_ms": {m["ttft_ms"]}, "itl_p50_ms": {m["itl_p50_ms"]}, '
-                            f'"tok_s": {m["decode_tok_s"]}, "cache_hit": {m["cache_hit_ratio"]}}}',
+                            f'"tok_s": {m["decode_tok_s"]}, "chunk_tok_s": {m["chunk_tok_s"]}, '
+                            f'"cached": {m["cached_tokens"]}}}',
                             flush=True,
                         )
-                finally:
-                    close_session(a.base_url, sid)
-                warm_ratios = [r["cache_hit_ratio"] for r in turn_runs[1:] if r["cache_hit_ratio"] is not None]
-                results[name] = {
-                    "turn1_ttft_ms": turn_runs[0]["ttft_ms"],
-                    "warm_turns_ttft_p50_ms": round(_percentile([r["ttft_ms"] for r in turn_runs[1:]], 50), 2),
-                    "warm_cache_hit_ratio_p50": round(_percentile(warm_ratios, 50), 4) if warm_ratios else None,
-                    "peak_vram_mib": sampler.peak_mib,
-                    "summary": summarize_runs(turn_runs),
-                }
+                    summary = summarize_runs(runs)
+                    summary["peak_vram_mib"] = sampler.peak_mib
+                    results[name] = summary
+                else:
+                    turn_runs = []
+                    history: list[dict] = []
+                    prev_reply: str | None = None
+                    sid = f"mt-{name}-{uuid.uuid4().hex[:8]}"
+                    try:
+                        for t_idx, turn_spec in enumerate(turns):
+                            if is_growing:
+                                msgs = build_growing_turn_messages(
+                                    history,
+                                    turn_spec,
+                                    system_prefix=w.get("system_prefix") if t_idx == 0 else None,
+                                    prev_assistant_text=prev_reply,
+                                )
+                                history = msgs
+                            else:
+                                msgs = turn_spec
+                            m = stream_chat_completion(
+                                a.base_url,
+                                model,
+                                msgs,
+                                max_tokens=max_tokens,
+                                session_id=sid,
+                                reasoning_effort=effort,
+                                keep_full_text=is_growing,
+                            )
+                            if is_growing:
+                                prev_reply = m.pop("output_text", "")
+                            m["turn"] = t_idx + 1
+                            turn_runs.append(m)
+                            step += 1
+                            print(
+                                f'[bench] {{"step": {step}, "case": "{name}", "turn": {t_idx + 1}, '
+                                f'"ttft_ms": {m["ttft_ms"]}, "itl_p50_ms": {m["itl_p50_ms"]}, '
+                                f'"tok_s": {m["decode_tok_s"]}, "cache_hit": {m["cache_hit_ratio"]}}}',
+                                flush=True,
+                            )
+                    finally:
+                        close_session(a.base_url, sid)
+                    warm_ratios = [r["cache_hit_ratio"] for r in turn_runs[1:] if r["cache_hit_ratio"] is not None]
+                    results[name] = {
+                        "turn1_ttft_ms": turn_runs[0]["ttft_ms"],
+                        "warm_turns_ttft_p50_ms": round(_percentile([r["ttft_ms"] for r in turn_runs[1:]], 50), 2),
+                        "warm_cache_hit_ratio_p50": round(_percentile(warm_ratios, 50), 4) if warm_ratios else None,
+                        "peak_vram_mib": sampler.peak_mib,
+                        "summary": summarize_runs(turn_runs),
+                    }
+            except Exception as exc:
+                step += 1
+                print(
+                    f'[bench] {{"step": {step}, "case": "{name}", "error": {json.dumps(repr(exc))}}}',
+                    flush=True,
+                )
+                results[name] = {"error": repr(exc), "peak_vram_mib": sampler.peak_mib}
 
         if sampler.peak_mib is not None and (overall_peak_mib is None or sampler.peak_mib > overall_peak_mib):
             overall_peak_mib = sampler.peak_mib

@@ -19,6 +19,13 @@ RUN_DIR="${1:-${RUN_DIR:?RUN_DIR must be set}}"
 TAG="${2:-baseline}"
 PORT="${MUSE_PORT:-8000}"
 
+# 24 GB-safe serving flags for consumer cards (e.g. RTX 3090).
+# Finding from ep6: default muse-inference serve (--concurrency 4 --prefix-cache-entries 8
+# --prefix-checkpoint-prompt-end every) caused offgraph_kv to grow to 89,352 tokens (5.38 GiB)
+# and OOM on long_ctx_16k after 3x 2k cold prompts (plus 5x forward_16 CUDA graph re-captures).
+COMMON_SERVE_FLAGS=(--context 65536 --concurrency 2 --prefix-cache-entries 2)
+COLD_SERVE_FLAGS=(--context 65536 --concurrency 1 --prefix-cache-entries 0)
+
 MUSE_VENV="/opt/venvs/muse"
 EVAL_VENV="/opt/venvs/eval"
 MUSE_BIN="$MUSE_VENV/bin/muse-inference"
@@ -121,7 +128,7 @@ for f in bench_dflash_on.json invariance_dflash_on.json aiperf_cold/profile_expo
 done
 
 if [ "$NEED_STAGE1" -eq 1 ]; then
-  start_server "$RUN_DIR/serve_dflash_on.log"
+  start_server "$RUN_DIR/serve_dflash_on.log" "${COMMON_SERVE_FLAGS[@]}"
 
   if [ ! -f "$RUN_DIR/bench_dflash_on.json" ]; then
     echo "[run_baseline] Stage 1a: bench_muse.py (DFlash-2 ON)..."
@@ -197,7 +204,7 @@ fi
 # Stage 2: DFlash-2 OFF + Quick Knobs Probes (n_draft=7, --no-helion-kernels)
 # ==============================================================================
 if [ ! -f "$RUN_DIR/bench_dflash_off.json" ] || [ ! -f "$RUN_DIR/invariance_dflash_off.json" ]; then
-  start_server "$RUN_DIR/serve_dflash_off.log" --no-dflash --prefix-cache-entries 0
+  start_server "$RUN_DIR/serve_dflash_off.log" "${COLD_SERVE_FLAGS[@]}" --no-dflash
 
   if [ ! -f "$RUN_DIR/bench_dflash_off.json" ]; then
     echo "[run_baseline] Stage 2a: bench_muse.py (DFlash-2 OFF, prefix cache OFF)..."
@@ -231,7 +238,7 @@ fi
 
 # Quick Phase-1 knob probe A: dflash_n_draft=7 vs default 15
 if [ ! -f "$RUN_DIR/bench_dflash_n7.json" ]; then
-  if start_server "$RUN_DIR/serve_dflash_n7.log" --dflash --dflash-n-draft 7; then
+  if start_server "$RUN_DIR/serve_dflash_n7.log" "${COMMON_SERVE_FLAGS[@]}" --dflash --dflash-n-draft 7; then
     "$EVAL_VENV/bin/python" scripts/bench_muse.py \
       --base-url "http://127.0.0.1:$PORT" \
       --source real \
@@ -246,7 +253,7 @@ fi
 
 # Quick Phase-1 knob probe B: Helion kernels OFF vs ON on long_ctx_16k prefill
 if [ ! -f "$RUN_DIR/bench_no_helion.json" ]; then
-  if start_server "$RUN_DIR/serve_no_helion.log" --no-dflash --no-helion-kernels --prefix-cache-entries 0; then
+  if start_server "$RUN_DIR/serve_no_helion.log" "${COLD_SERVE_FLAGS[@]}" --no-dflash --no-helion-kernels; then
     "$EVAL_VENV/bin/python" scripts/bench_muse.py \
       --base-url "http://127.0.0.1:$PORT" \
       --cases "med_code,long_ctx_16k" \
@@ -263,12 +270,12 @@ fi
 # ==============================================================================
 echo "[run_baseline] Stage 3a: nsys trace (dflash_on)..."
 echo '[bench] {"step": 901, "stage": "nsys_dflash_on"}'
-bash scripts/profile_nsys.sh "$RUN_DIR/profiles" dflash_on \
+bash scripts/profile_nsys.sh "$RUN_DIR/profiles" dflash_on "${COMMON_SERVE_FLAGS[@]}" \
   || echo "[run_baseline] WARNING: nsys dflash_on failed"
 
 echo "[run_baseline] Stage 3b: nsys trace (dflash_off)..."
 echo '[bench] {"step": 902, "stage": "nsys_dflash_off"}'
-bash scripts/profile_nsys.sh "$RUN_DIR/profiles" dflash_off --no-dflash \
+bash scripts/profile_nsys.sh "$RUN_DIR/profiles" dflash_off "${COLD_SERVE_FLAGS[@]}" --no-dflash \
   || echo "[run_baseline] WARNING: nsys dflash_off failed"
 
 echo "[run_baseline] Stage 3c: ncu permission probe..."
@@ -284,7 +291,7 @@ NEED_EVAL=0
 [ -d "$RUN_DIR/eval/evalplus" ] || NEED_EVAL=1
 
 if [ "$NEED_EVAL" -eq 1 ]; then
-  if start_server "$RUN_DIR/serve_eval.log"; then
+  if start_server "$RUN_DIR/serve_eval.log" "${COMMON_SERVE_FLAGS[@]}"; then
     if [ -x "$LMEVAL_BIN" ]; then
       if [ ! -d "$RUN_DIR/eval/gsm8k" ]; then
         echo "[run_baseline] Stage 4a: lm-eval gsm8k (--limit 50)..."
