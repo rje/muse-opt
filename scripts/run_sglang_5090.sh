@@ -247,6 +247,9 @@ if [ "$HAS_MUSE_GLIMMER" != "YES" ]; then
     "git+https://github.com/sgl-project/sglang.git@main#subdirectory=python" \
     || SGLANG_BUILD_RUST_EXTS=none uv pip install --python "$SGLANG_VENV/bin/python" \
       "git+https://github.com/sgl-project/sglang.git@main#subdirectory=python"
+  echo "[sglang_5090] upgrading flashinfer-python>=0.7.8 & flashinfer-cubin..."
+  uv pip install --python "$SGLANG_VENV/bin/python" --upgrade "flashinfer-python>=0.7.8" || true
+  uv pip install --python "$SGLANG_VENV/bin/python" --upgrade flashinfer-cubin || true
 fi
 
 "$SGLANG_VENV/bin/python" -c "import sglang, torch; print('sglang:', getattr(sglang,'__version__','?'), 'torch:', torch.__version__, 'cap:', torch.cuda.get_device_capability())" > "$RUN_DIR/sglang_version.txt" 2>&1 || true
