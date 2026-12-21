@@ -77,7 +77,16 @@ chmod +x "$PREBUILT_CAND"
 PREBUILT_DIR="$(dirname "$PREBUILT_CAND")"
 [ -f "$PREBUILT_DIR/executorch_c7.patch" ] && cp -p "$PREBUILT_DIR/executorch_c7.patch" "$RUN_DIR/" || true
 
-"$MUSE_BIN" pull glimmer_1_5
+PULL_OK=0
+for attempt in 1 2 3; do
+  if HF_HUB_DISABLE_XET=1 "$MUSE_BIN" pull glimmer_1_5; then
+    PULL_OK=1
+    break
+  fi
+  echo "[c7_turbo] WARNING: muse-inference pull failed on attempt $attempt; retrying in 10s..." >&2
+  sleep 10
+done
+[ "$PULL_OK" = "1" ] || { echo "[c7_turbo] ERROR: pull failed after 3 attempts" >&2; exit 1; }
 TOK_DIR=$("$MUSE_PY" -c "from muse_inference.resources import resource_path; print(resource_path('tokenizers/glimmer_1_5'))")
 INSTALLED_BIN=$("$MUSE_PY" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')))")
 WORKER_DIR="$(dirname "$INSTALLED_BIN")"

@@ -1,0 +1,46 @@
+# Track C7-v2 (RTX 5080 16 GB, PCIe Gen5 x16, workers/c7-v2 — Breakthroughs 1-3 A/B):
+# Fixes trailing scalar param truncation + post-capture slot_busy reset in libmuse_dma_stage.so,
+# and sets HF_HUB_DISABLE_XET=1 + 3x retry for reliable model downloads.
+[job]
+name = "exp-16gb-c7-v2"
+command = "if [ ! -f \"$RUN_DIR/bench.json\" ]; then bash scripts/run_track_c7_16gb_turbo.sh \"$RUN_DIR\" 16gb-c7-v2; fi && test -f \"$RUN_DIR/bench.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5080"]
+max_price_per_gpu = 0.45
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.25
+download_gb = 25.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "South Korea"]
+min_reliability = 0.97
+min_disk_gb = 80
+min_gpu_ram_gb = 15
+max_gpu_ram_gb = 18
+min_pcie_bw = 45
+min_cpu_cores = 12
+min_ram_gb = 28
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 1.60
+max_hours = 1.5
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 25
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c7-v2"
+local = "worker"
