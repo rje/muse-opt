@@ -2,9 +2,9 @@
 # Wave 2 B2-1: Export native sm_86 Muse Glimmer 1.5 with:
 #   - QAT fractional_q4 target (meta-models/Muse-Glimmer-1.5-30B-INT4 -> 8da4w)
 #   - QAT fractional_q4 DFlash-2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant -> q4_zpf16_a8!)
-#   - --kv-cache-dtype q4_gs32_zpf16 (sequence layout, max-kv-seqs=4)
+#   - --kv-cache-dtype q4_gs32_zpf16 (sequence layout, max-kv-seqs=8)
 #   - Native sm_86 AOTI SASS + Triton autotune (removes compute_80 PTX fallback on RTX 3090!)
-#   - Smoke-tests with prebuilt workers/b2 before uploading to B2 artifacts/glimmer15-b2-sm86/
+#   - Uploads to B2 artifacts/glimmer15-b2-sm86/ BEFORE running smoke test with workers/b2 --dflash
 #
 # Usage:
 #   bash scripts/run_export_b2_sm86.sh <run_dir> <tag>
@@ -179,7 +179,7 @@ if [ ! -f "$EXPORT_DIR/model.pte" ] || [ ! -f "$EXPORT_DIR/aoti_cuda_blob.ptd" ]
       --activation-dtype bfloat16 \
       --use-offgraph-kv-cache \
       --kv-layout sequence \
-      --max-kv-seqs 4 \
+      --max-kv-seqs 8 \
       --kv-cache-dtype q4_gs32_zpf16 \
       --max-step-tokens 4096 \
       --max-draft-owners 2 \
@@ -295,76 +295,9 @@ if ! cat "$RUN_DIR"/export_dflash_ep*.log 2>/dev/null | grep -q "replaced 36 8da
 fi
 
 # ==============================================================================
-# Stage 6: Smoke test exported artifact with prebuilt workers/b2 BEFORE uploading
+# Stage 6: Upload artifact to B2 artifacts/glimmer15-b2-sm86 BEFORE smoke test
 # ==============================================================================
-echo '[bench] {"step": 85, "stage": "smoke_test_export"}'
-PREBUILT_CAND="${DATA:-/workspace/data}/worker/muse_glimmer_batching_worker"
-if [ -f "$PREBUILT_CAND" ]; then
-  chmod +x "$PREBUILT_CAND"
-  INSTALLED_BIN=$("$MUSE_PY" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')))")
-  [ ! -f "${INSTALLED_BIN}.orig" ] && cp -p "$INSTALLED_BIN" "${INSTALLED_BIN}.orig"
-  cp -p "$PREBUILT_CAND" "$INSTALLED_BIN"
-  chmod +x "$INSTALLED_BIN"
-  WORKER_DIR="$(dirname "$INSTALLED_BIN")"
-  PREBUILT_DIR="$(dirname "$PREBUILT_CAND")"
-  for so in libaoti_cuda_shims.so libextension_cuda.so; do
-    if [ -f "$PREBUILT_DIR/$so" ]; then
-      [ -f "$WORKER_DIR/$so" ] && [ ! -f "$WORKER_DIR/${so}.orig" ] && cp -p "$WORKER_DIR/$so" "$WORKER_DIR/${so}.orig" || true
-      cp -p "$PREBUILT_DIR/$so" "$WORKER_DIR/$so"
-    fi
-  done
-  export LD_LIBRARY_PATH="$WORKER_DIR:/usr/local/cuda-13.2/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
-
-"$MUSE_PY" scripts/serve_muse.py --port "$PORT" \
-  --model "$EXPORT_DIR/model.pte" \
-  --context 65536 --concurrency 2 --prefix-cache-entries 2 \
-  > "$RUN_DIR/export_smoke_serve.log" 2>&1 &
-SERVER_PID=$!
-cleanup_server() {
-  if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill -TERM "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
-}
-trap cleanup_server EXIT INT TERM
-
-READY=0
-for i in $(seq 1 120); do
-  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "[export_b2] ERROR: smoke test server exited early:" >&2
-    tail -n 60 "$RUN_DIR/export_smoke_serve.log" >&2 || true
-    exit 1
-  fi
-  if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=2)" >/dev/null 2>&1; then
-    READY=1
-    echo "[export_b2] smoke test server ready after ~$((i * 2))s"
-    break
-  fi
-  sleep 2
-done
-[ "$READY" -eq 1 ] || { echo "[export_b2] ERROR: smoke test timed out" >&2; exit 1; }
-
-"$EVAL_VENV/bin/python" scripts/bench_muse.py \
-  --base-url "http://127.0.0.1:$PORT" \
-  --cases "short_cold" --reps 1 --warmup 1 --max-tokens-override 128 --temperature 0.0 \
-  --tag "${TAG}-smoke" --out "$RUN_DIR/export_smoke.json"
-cleanup_server
-SERVER_PID=""
-
-python - "$RUN_DIR/export_smoke.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-r = d["results"]["short_cold"]["runs"][0]
-assert r["completion_tokens"] >= 16, f"too few tokens: {r}"
-print(f"[export_b2] smoke OK: tok_s={r['decode_tok_s']} steady={r['steady_decode_tok_s']} vstep={r['verify_step_ms_p50']}ms acc={r['est_accepted_per_step']}")
-print(f"[export_b2] preview: {r['output_preview'][:200]!r}")
-PY
-
-# ==============================================================================
-# Stage 7: Upload verified artifact to B2 artifacts/glimmer15-b2-sm86
-# ==============================================================================
-echo '[bench] {"step": 95, "stage": "upload_artifact_b2"}'
+echo '[bench] {"step": 85, "stage": "upload_artifact_b2"}'
 EXPORT_DIR="$EXPORT_DIR" RUN_DIR="$RUN_DIR" TAG="$TAG" PYTHONPATH="/workspace/code/src" python - <<'PY'
 import hashlib, json, os, pathlib, subprocess, time
 from cloudrun import b2
@@ -407,7 +340,7 @@ manifest = {
     "source_draft": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
     "kv_cache_dtype": "q4_gs32_zpf16",
     "kv_layout": "sequence",
-    "max_kv_seqs": 4,
+    "max_kv_seqs": 8,
     "max_step_tokens": 4096,
     "max_draft_owners": 2,
     "forward_sizes": [1, 16, 32],
@@ -416,4 +349,84 @@ manifest = {
 out = run_dir / "export_manifest.json"
 out.write_text(json.dumps(manifest, indent=2) + "\n")
 print("Wrote", out, flush=True)
+PY
+
+# ==============================================================================
+# Stage 7: Smoke test exported artifact with prebuilt workers/b2 (--dflash)
+# ==============================================================================
+echo '[bench] {"step": 95, "stage": "smoke_test_export"}'
+PREBUILT_CAND="${DATA:-/workspace/data}/worker/muse_glimmer_batching_worker"
+if [ -f "$PREBUILT_CAND" ]; then
+  chmod +x "$PREBUILT_CAND"
+  INSTALLED_BIN=$("$MUSE_PY" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')))")
+  [ ! -f "${INSTALLED_BIN}.orig" ] && cp -p "$INSTALLED_BIN" "${INSTALLED_BIN}.orig"
+  cp -p "$PREBUILT_CAND" "$INSTALLED_BIN"
+  chmod +x "$INSTALLED_BIN"
+  WORKER_DIR="$(dirname "$INSTALLED_BIN")"
+  PREBUILT_DIR="$(dirname "$PREBUILT_CAND")"
+  for so in libaoti_cuda_shims.so libextension_cuda.so; do
+    if [ -f "$PREBUILT_DIR/$so" ]; then
+      [ -f "$WORKER_DIR/$so" ] && [ ! -f "$WORKER_DIR/${so}.orig" ] && cp -p "$WORKER_DIR/$so" "$WORKER_DIR/${so}.orig" || true
+      cp -p "$PREBUILT_DIR/$so" "$WORKER_DIR/$so"
+    fi
+  done
+  export LD_LIBRARY_PATH="$WORKER_DIR:/usr/local/cuda-13.2/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+"$MUSE_PY" scripts/serve_muse.py --port "$PORT" \
+  --model "$EXPORT_DIR/model.pte" --dflash \
+  --context 65536 --concurrency 2 --prefix-cache-entries 2 \
+  > "$RUN_DIR/export_smoke_serve.log" 2>&1 &
+SERVER_PID=$!
+cleanup_server() {
+  if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill -TERM "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup_server EXIT INT TERM
+
+READY=0
+for i in $(seq 1 120); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[export_b2] ERROR: smoke test server exited early:" >&2
+    tail -n 60 "$RUN_DIR/export_smoke_serve.log" >&2 || true
+    exit 1
+  fi
+  if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$PORT/health', timeout=2)" >/dev/null 2>&1; then
+    READY=1
+    echo "[export_b2] smoke test server ready after ~$((i * 2))s"
+    break
+  fi
+  sleep 2
+done
+[ "$READY" -eq 1 ] || { echo "[export_b2] ERROR: smoke test timed out" >&2; exit 1; }
+
+"$EVAL_VENV/bin/python" scripts/bench_muse.py \
+  --base-url "http://127.0.0.1:$PORT" \
+  --cases "short_cold" --reps 1 --warmup 1 --max-tokens-override 128 --temperature 0.0 \
+  --tag "${TAG}-smoke" --out "$RUN_DIR/export_smoke.json"
+cleanup_server
+SERVER_PID=""
+
+RUN_DIR="$RUN_DIR" python - <<'PY'
+import json, os, pathlib
+run_dir = pathlib.Path(os.environ["RUN_DIR"])
+d = json.loads((run_dir / "export_smoke.json").read_text())
+r = d["results"]["short_cold"]["runs"][0]
+assert r["completion_tokens"] >= 16, f"too few tokens: {r}"
+print(f"[export_b2] smoke OK: tok_s={r['decode_tok_s']} steady={r['steady_decode_tok_s']} vstep={r['verify_step_ms_p50']}ms acc={r['est_accepted_per_step']}")
+print(f"[export_b2] preview: {r['output_preview'][:200]!r}")
+manifest_path = run_dir / "export_manifest.json"
+if manifest_path.is_file():
+    m = json.loads(manifest_path.read_text())
+    m["smoke"] = {
+        "decode_tok_s": r.get("decode_tok_s"),
+        "steady_decode_tok_s": r.get("steady_decode_tok_s"),
+        "verify_step_ms_p50": r.get("verify_step_ms_p50"),
+        "est_accepted_per_step": r.get("est_accepted_per_step"),
+        "completion_tokens": r.get("completion_tokens"),
+    }
+    manifest_path.write_text(json.dumps(m, indent=2) + "\n")
+    print(f"[export_b2] updated {manifest_path} with smoke metrics")
 PY
