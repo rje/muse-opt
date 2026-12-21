@@ -1,0 +1,43 @@
+# Wave 4 L1 (RTX 4090 24 GB, Ada sm_89):
+# Same-host A/B comparing stock bundled worker vs stacked prebuilt GLIBC_2.34 workers/c3.
+[job]
+name = "exp-4090-l1-ab"
+command = "if [ ! -f \"$RUN_DIR/bench.json\" ]; then bash scripts/run_track_l2_5090.sh \"$RUN_DIR\" rtx4090-l1-ab; fi && test -f \"$RUN_DIR/bench.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 4090"]
+max_price_per_gpu = 0.45
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.85
+download_gb = 25.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta"]
+min_reliability = 0.97
+min_disk_gb = 80
+min_gpu_ram_gb = 23
+min_cpu_cores = 8
+min_ram_gb = 32
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 0.85
+max_hours = 1.3
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 25
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c3"
+local = "worker"

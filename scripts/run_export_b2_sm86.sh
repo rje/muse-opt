@@ -86,9 +86,33 @@ fi
 uv pip install --python "$EXP_PY" \
   torchao safetensors huggingface_hub gguf flatbuffers "numpy>=2.0.0" \
   pyyaml ruamel.yaml sympy tabulate "typing-extensions>=4.10.0" \
-  packaging setuptools "cmake>=3.28" ninja
-"$EXP_PY" -c "import torch, torchao; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'torchao', torchao.__version__, 'cc', torch.cuda.get_device_capability(0))" \
+  packaging setuptools "cmake>=3.28" ninja boto3
+"$EXP_PY" -c "import torch, torchao, boto3; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'torchao', torchao.__version__, 'boto3', boto3.__version__, 'cc', torch.cuda.get_device_capability(0))" \
   | tee "$RUN_DIR/export_torch_info.txt"
+
+# ==============================================================================
+# Stage 1b: B2 upload preflight (prove SDK + write/delete auth BEFORE 58m compile)
+# ==============================================================================
+echo '[bench] {"step": 20, "stage": "b2_upload_preflight"}'
+PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
+import os
+from cloudrun import b2
+from cloudrun.creds import B2Creds
+
+root = os.environ.get("CLOUDRUN_ROOT", "").strip("/")
+prefix = f"{root}/artifacts/glimmer15-b2-sm86" if root else "artifacts/glimmer15-b2-sm86"
+bucket = os.environ["CLOUDRUN_BUCKET"]
+creds = B2Creds(
+    key_id=os.environ["CLOUDRUN_B2_KEY_ID"],
+    app_key=os.environ["CLOUDRUN_B2_APPLICATION_KEY"],
+    endpoint=os.environ["CLOUDRUN_B2_ENDPOINT"],
+)
+s3 = b2.client(creds)
+sentinel = f"{prefix}/.preflight"
+s3.put_object(Bucket=bucket, Key=sentinel, Body=b"ok")
+s3.delete_object(Bucket=bucket, Key=sentinel)
+print(f"B2 upload preflight passed -> s3://{bucket}/{prefix}/", flush=True)
+PY
 
 # ==============================================================================
 # Stage 2: Clone ExecuTorch @ pinned SHA, patch --draft-torchao, build flatc + minimal SDK
@@ -298,7 +322,7 @@ fi
 # Stage 6: Upload artifact to B2 artifacts/glimmer15-b2-sm86 BEFORE smoke test
 # ==============================================================================
 echo '[bench] {"step": 85, "stage": "upload_artifact_b2"}'
-EXPORT_DIR="$EXPORT_DIR" RUN_DIR="$RUN_DIR" TAG="$TAG" PYTHONPATH="/workspace/code/src" python - <<'PY'
+EXPORT_DIR="$EXPORT_DIR" RUN_DIR="$RUN_DIR" TAG="$TAG" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
 import hashlib, json, os, pathlib, subprocess, time
 from cloudrun import b2
 from cloudrun.creds import B2Creds
