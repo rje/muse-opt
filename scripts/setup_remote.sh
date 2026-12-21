@@ -146,7 +146,7 @@ echo "[setup_remote] installing eval packages into $EVAL_VENV (isolated from mus
 # Install core packages one group at a time so one optional failure does not block the rest.
 uv pip install --python "$EVAL_VENV/bin/python" datasets openai || echo "WARNING: datasets/openai install failed"
 uv pip install --python "$EVAL_VENV/bin/python" aiperf || echo "WARNING: aiperf install failed"
-uv pip install --python "$EVAL_VENV/bin/python" "lm-eval[api]" || echo "WARNING: lm-eval[api] install failed"
+uv pip install --python "$EVAL_VENV/bin/python" "lm-eval[api,ruler]" || uv pip install --python "$EVAL_VENV/bin/python" "lm-eval[api]" wonderwords nltk || echo "WARNING: lm-eval[api,ruler] install failed"
 uv pip install --python "$EVAL_VENV/bin/python" evalplus || echo "WARNING: evalplus install failed"
 
 echo "=== [setup_remote] EVAL TOOL CHECK ==="

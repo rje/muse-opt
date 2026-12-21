@@ -725,6 +725,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--max-tokens-override", type=int, default=0, help="If >0, cap max_tokens for every case (useful for nsys profiling)")
     ap.add_argument("--reasoning-effort", default="", help="Optional reasoning_effort passed to server (e.g. low)")
+    ap.add_argument("--no-session-id", action="store_true", help="Do not send Muse-specific session_id or DELETE /v1/sessions (for llama-server/SGLang)")
+    ap.add_argument("--health-path", default="/health", help="Health endpoint path (e.g. /health)")
     ap.add_argument("--send-timings-header", action="store_true", help="Run 1 non-streaming probe with x-muse-inference-timings: 1")
     ap.add_argument("--invariance-out", default="", help="If set, run 5 deterministic greedy prompts (256 tok) and write JSON snapshot")
     ap.add_argument("--prefix-invariance-out", default="", help="If set, compare warm 2-turn cached session vs cold full-history call")
@@ -773,12 +775,13 @@ def main() -> int:
         return 0
 
     model = a.model or discover_model(a.base_url)
-    print(f"[bench] target={a.base_url} model={model} tag={a.tag} source={a.source} gpu={gpu_info}", flush=True)
+    use_sessions = not a.no_session_id
+    print(f"[bench] target={a.base_url} model={model} tag={a.tag} source={a.source} sessions={use_sessions} gpu={gpu_info}", flush=True)
 
     if a.invariance_out:
         inv_records = []
         for idx, p in enumerate(INVARIANCE_PROMPTS, 1):
-            sid = f"inv-{uuid.uuid4().hex[:8]}"
+            sid = f"inv-{uuid.uuid4().hex[:8]}" if use_sessions else None
             m = stream_chat_completion(
                 a.base_url,
                 model,
@@ -789,7 +792,8 @@ def main() -> int:
                 reasoning_effort=effort,
                 keep_full_text=True,
             )
-            close_session(a.base_url, sid)
+            if sid:
+                close_session(a.base_url, sid)
             inv_records.append(
                 {
                     "id": p["id"],
@@ -811,7 +815,7 @@ def main() -> int:
         nonce = uuid.uuid4().hex[:8]
         sys_txt = f"[prefix-inv:{nonce}]\nYou are a precise GPU systems engineer.\n\n```python\n{_make_filler_code(1800, seed_offset=20)}```"
         t1_msgs = [{"role": "system", "content": sys_txt}, {"role": "user", "content": "Briefly explain compute_tile_checksum."}]
-        warm_sid = f"pinv-warm-{nonce}"
+        warm_sid = f"pinv-warm-{nonce}" if use_sessions else None
         t1 = stream_chat_completion(
             a.base_url, model, t1_msgs, max_tokens=128, temperature=0.0, session_id=warm_sid, reasoning_effort=effort, keep_full_text=True
         )
@@ -823,16 +827,18 @@ def main() -> int:
         warm_t2 = stream_chat_completion(
             a.base_url, model, t2_msgs, max_tokens=256, temperature=0.0, session_id=warm_sid, reasoning_effort=effort, keep_full_text=True
         )
-        close_session(a.base_url, warm_sid)
+        if warm_sid:
+            close_session(a.base_url, warm_sid)
 
         # Fresh cold session with unique nonce on the exact same semantic conversation structure.
         cold_msgs = [dict(m) for m in t2_msgs]
         cold_msgs[0] = {"role": "system", "content": sys_txt.replace(f"[prefix-inv:{nonce}]", f"[prefix-inv:cold-{nonce}]")}
-        cold_sid = f"pinv-cold-{nonce}"
+        cold_sid = f"pinv-cold-{nonce}" if use_sessions else None
         cold_t2 = stream_chat_completion(
             a.base_url, model, cold_msgs, max_tokens=256, temperature=0.0, session_id=cold_sid, reasoning_effort=effort, keep_full_text=True
         )
-        close_session(a.base_url, cold_sid)
+        if cold_sid:
+            close_session(a.base_url, cold_sid)
 
         diff = diff_invariance(
             [{"id": "prefix_turn2", "output_text": cold_t2.get("output_text", "")}],
@@ -872,7 +878,7 @@ def main() -> int:
                         wmsgs = build_growing_turn_messages([], turns[0], system_prefix=w.get("system_prefix"))
                     else:
                         wmsgs = inject_cold_nonce(turns[0], f"warmup-{wi}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
-                    wsid = f"warm-{name}-{uuid.uuid4().hex[:8]}"
+                    wsid = f"warm-{name}-{uuid.uuid4().hex[:8]}" if use_sessions else None
                     stream_chat_completion(
                         a.base_url,
                         model,
@@ -884,13 +890,14 @@ def main() -> int:
                         session_id=wsid,
                         reasoning_effort=effort,
                     )
-                    close_session(a.base_url, wsid)
+                    if wsid:
+                        close_session(a.base_url, wsid)
 
                 if not is_growing and len(turns) == 1:
                     runs = []
                     for rep in range(a.reps):
                         msgs = inject_cold_nonce(turns[0], f"{name}-r{rep}-{uuid.uuid4().hex[:8]}") if is_cold else turns[0]
-                        sid = f"bench-{name}-{uuid.uuid4().hex[:8]}"
+                        sid = f"bench-{name}-{uuid.uuid4().hex[:8]}" if use_sessions else None
                         m = stream_chat_completion(
                             a.base_url,
                             model,
@@ -902,7 +909,8 @@ def main() -> int:
                             session_id=sid,
                             reasoning_effort=effort,
                         )
-                        close_session(a.base_url, sid)
+                        if sid:
+                            close_session(a.base_url, sid)
                         m["rep"] = rep + 1
                         runs.append(m)
                         step += 1
@@ -921,7 +929,7 @@ def main() -> int:
                     turn_runs = []
                     history: list[dict] = []
                     prev_reply: str | None = None
-                    sid = f"mt-{name}-{uuid.uuid4().hex[:8]}"
+                    sid = f"mt-{name}-{uuid.uuid4().hex[:8]}" if use_sessions else None
                     try:
                         for t_idx, turn_spec in enumerate(turns):
                             if is_growing:
@@ -960,7 +968,8 @@ def main() -> int:
                                 flush=True,
                             )
                     finally:
-                        close_session(a.base_url, sid)
+                        if sid:
+                            close_session(a.base_url, sid)
                     warm_ratios = [r["cache_hit_ratio"] for r in turn_runs[1:] if r["cache_hit_ratio"] is not None]
                     results[name] = {
                         "turn1_ttft_ms": turn_runs[0]["ttft_ms"],
