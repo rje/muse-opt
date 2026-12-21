@@ -97,6 +97,7 @@ docker run --rm \
     git -C "$ET_DIR" checkout -- backends/cuda/runtime/cuda_delegate_handle.h \
       backends/cuda/runtime/cuda_backend.cpp \
       backends/cuda/runtime/cuda_kv_pool.cpp \
+      backends/cuda/runtime/cuda_weight_cache.cpp \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.h \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
     python "/repo/$PATCHER_REL" "$ET_DIR"
