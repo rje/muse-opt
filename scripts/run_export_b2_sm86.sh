@@ -84,7 +84,9 @@ if ! "$EXP_PY" -c "import torch; assert torch.cuda.is_available(); print(torch._
     || uv pip install --python "$EXP_PY" --pre torch --index-url https://download.pytorch.org/whl/nightly/cu132
 fi
 uv pip install --python "$EXP_PY" \
-  torchao safetensors huggingface_hub gguf pyyaml packaging setuptools "cmake>=3.28" ninja
+  torchao safetensors huggingface_hub gguf flatbuffers "numpy>=2.0.0" \
+  pyyaml ruamel.yaml sympy tabulate "typing-extensions>=4.10.0" \
+  packaging setuptools "cmake>=3.28" ninja
 "$EXP_PY" -c "import torch, torchao; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'torchao', torchao.__version__, 'cc', torch.cuda.get_device_capability(0))" \
   | tee "$RUN_DIR/export_torch_info.txt"
 
