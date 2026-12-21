@@ -13,16 +13,20 @@ date -u +%FT%TZ
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
 nvidia-smi | grep -i "CUDA Version" || true
 
-GLIBC_VER=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+' | tail -n1 || echo "0.0")
-echo "glibc version: $GLIBC_VER"
-python -c "
-import sys
-v = tuple(int(x) for x in '$GLIBC_VER'.split('.')[:2])
-if v < (2, 34):
-    print(f'ERROR: glibc {v} < 2.34 required by muse-inference', file=sys.stderr)
+python - <<'PY'
+import os, re, sys
+s = os.confstr("CS_GNU_LIBC_VERSION")
+print("glibc:", s)
+m = re.search(r"(\d+)\.(\d+)", s or "")
+if not m:
+    print(f"ERROR: could not parse glibc version from {s!r}", file=sys.stderr)
     sys.exit(1)
-print('glibc check OK:', v)
-"
+v = (int(m.group(1)), int(m.group(2)))
+if v < (2, 34):
+    print(f"ERROR: glibc {v} < 2.34 required by muse-inference", file=sys.stderr)
+    sys.exit(1)
+print("glibc check OK:", v)
+PY
 
 python -c "
 p = '/usr/lib/x86_64-linux-gnu/libstdc++.so.6'
