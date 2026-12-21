@@ -1,0 +1,44 @@
+# Wave 4 L2 (RTX 5090 32 GB, Blackwell sm_120, NVFP4):
+# Same-host A/B comparing stock bundled worker vs stacked prebuilt GLIBC_2.34 workers/c3
+# (Ubuntu 24.04 image for native sm_120 NVFP4 AOTI .so compatibility).
+[job]
+name = "exp-5090-l2-ab"
+command = "if [ ! -f \"$RUN_DIR/bench.json\" ]; then bash scripts/run_track_l2_5090.sh \"$RUN_DIR\" rtx5090-l2-ab; fi && test -f \"$RUN_DIR/bench.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.65
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.85
+download_gb = 25.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta"]
+min_reliability = 0.97
+min_disk_gb = 80
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 1.00
+max_hours = 1.25
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 25
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c3"
+local = "worker"
