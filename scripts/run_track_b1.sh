@@ -49,7 +49,8 @@ fi
 PREBUILT_CAND="${PREBUILT_WORKER:-${DATA:-/workspace/data}/worker/muse_glimmer_batching_worker}"
 PATCHED_BIN="$BUILD_DIR/examples/models/muse-glimmer-batching/muse_glimmer_batching_worker"
 
-if [ -x "$PREBUILT_CAND" ]; then
+if [ -f "$PREBUILT_CAND" ]; then
+  chmod +x "$PREBUILT_CAND"
   echo "[track_b1] FAST PATH: using prebuilt worker binary: $PREBUILT_CAND"
   echo '[bench] {"step": 25, "stage": "use_prebuilt_worker"}'
   PATCHED_BIN="$PREBUILT_CAND"
