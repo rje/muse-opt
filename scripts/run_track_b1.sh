@@ -43,7 +43,7 @@ if [ ! -f "$RUN_DIR/env_info.txt" ]; then
 fi
 
 # ==============================================================================
-# Stage 0a: Standalone Triton Drafter Kernel Microbenchmark (uses existing torch/triton!)
+# Stage 0: Clone ExecuTorch & install build deps / CUDA toolkit
 # ==============================================================================
 if [ ! -d "$ET_DIR/.git" ]; then
   echo "[track_b1] cloning pytorch/executorch @ $ET_SHA..."
@@ -52,17 +52,6 @@ if [ ! -d "$ET_DIR/.git" ]; then
   git -C "$ET_DIR" remote add origin https://github.com/pytorch/executorch.git
   git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA"
   git -C "$ET_DIR" checkout FETCH_HEAD
-fi
-
-if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ]; then
-  echo "[track_b1] Stage 0a: running standalone Triton drafter kernel microbenchmark..."
-  echo '[bench] {"step": 10, "stage": "drafter_microbench"}'
-  python scripts/bench_drafter_kernels.py \
-    --executorch-root "$ET_DIR" \
-    --out "$RUN_DIR/drafter_kernel_microbench.json" \
-    > "$RUN_DIR/drafter_kernel_microbench.log" 2>&1 \
-    || echo "[track_b1] WARNING: microbench exited nonzero (see drafter_kernel_microbench.log)"
-  cat "$RUN_DIR/drafter_kernel_microbench.log" | tail -n 30 || true
 fi
 
 # ==============================================================================
@@ -84,6 +73,18 @@ if [ ! -x "$PATCHED_BIN" ]; then
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
     git ninja-build build-essential pkg-config python3-dev
+
+  # Run Triton drafter kernel microbenchmark AFTER build-essential (gcc) is installed!
+  if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ]; then
+    echo "[track_b1] Stage 0a: running standalone Triton drafter kernel microbenchmark..."
+    echo '[bench] {"step": 17, "stage": "drafter_microbench"}'
+    python scripts/bench_drafter_kernels.py \
+      --executorch-root "$ET_DIR" \
+      --out "$RUN_DIR/drafter_kernel_microbench.json" \
+      > "$RUN_DIR/drafter_kernel_microbench.log" 2>&1 \
+      || echo "[track_b1] WARNING: microbench exited nonzero (see drafter_kernel_microbench.log)"
+    cat "$RUN_DIR/drafter_kernel_microbench.log" | tail -n 30 || true
+  fi
 
   # Ubuntu 22.04 apt ships cmake 3.22.1, but muse-inference/packaging/native requires cmake >= 3.26.
   if [ ! -x /opt/venvs/build/bin/cmake ]; then
@@ -109,11 +110,26 @@ if [ ! -x "$PATCHED_BIN" ]; then
   "$NVCC_BIN" --version > "$RUN_DIR/nvcc_version.txt" 2>&1 || true
   cat "$RUN_DIR/nvcc_version.txt"
 
-  echo "[track_b1] initializing required ExecuTorch submodules..."
+  echo "[track_b1] initializing required ExecuTorch submodules (targeted, parallel)..."
   echo '[bench] {"step": 20, "stage": "init_submodules"}'
-  git -C "$ET_DIR" submodule update --init --depth 1 --recursive \
+  REQ_SUBMODULES=(
+    third-party/flatbuffers
+    third-party/flatcc
+    third-party/gflags
+    third-party/json
+    extension/llm/tokenizers
+    kernels/optimized/third-party/eigen
+    backends/xnnpack/third-party/FP16
+    backends/xnnpack/third-party/FXdiv
+    backends/xnnpack/third-party/cpuinfo
+    backends/xnnpack/third-party/pthreadpool
+  )
+  timeout 240 git -C "$ET_DIR" submodule update --init --depth 1 --jobs 8 "${REQ_SUBMODULES[@]}" \
     > "$RUN_DIR/submodule_init.log" 2>&1 \
-    || { echo "[track_b1] WARNING: full recursive submodule init returned nonzero; checking log tail"; tail -n 30 "$RUN_DIR/submodule_init.log"; }
+    || { echo "[track_b1] WARNING: targeted submodule init returned nonzero; tail:"; tail -n 30 "$RUN_DIR/submodule_init.log"; }
+  timeout 240 git -C "$ET_DIR/extension/llm/tokenizers" submodule update --init --depth 1 --recursive --jobs 8 \
+    >> "$RUN_DIR/submodule_init.log" 2>&1 \
+    || { echo "[track_b1] WARNING: tokenizers nested submodule init returned nonzero; tail:"; tail -n 30 "$RUN_DIR/submodule_init.log"; }
 
   echo "[track_b1] applying Track B1-fast patches..."
   python scripts/patch_executorch_b1.py "$ET_DIR"
