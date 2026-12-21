@@ -33,7 +33,7 @@ min_ram_gb = 28
 min_inet_down_mbps = 500
 
 [budget]
-max_spend = 1.00
+max_spend = 1.60
 max_hours = 1.5
 
 [watch]
