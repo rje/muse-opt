@@ -119,6 +119,45 @@ def _sanitize_solution(raw_text: str, entry_point: str) -> str:
         return code
 
 
+def parse_eval_results(results_path: str, task_ids: list[str] | None = None) -> dict:
+    """Parse evalplus `*_eval_results.json` for either full dataset or a strict task_id subset."""
+    with open(results_path, encoding="utf-8") as f:
+        data = json.load(f)
+    eval_map = data.get("eval") or {}
+    allowed = set(task_ids) if task_ids is not None else None
+    total = 0
+    base_passed = 0
+    plus_passed = 0
+    for tid, items in eval_map.items():
+        if allowed is not None and tid not in allowed:
+            continue
+        if not items:
+            continue
+        total += 1
+        item = items[0]
+        if item.get("base_status") == "pass":
+            base_passed += 1
+        if item.get("plus_status") == "pass":
+            plus_passed += 1
+    if total == 0:
+        return {}
+    if allowed is not None:
+        return {
+            "subset_total": total,
+            "subset_base_passed": base_passed,
+            "subset_plus_passed": plus_passed,
+            "subset_base_pass_at_1": round(base_passed / total, 4),
+            "subset_plus_pass_at_1": round(plus_passed / total, 4),
+        }
+    return {
+        "total": total,
+        "base_passed": base_passed,
+        "plus_passed": plus_passed,
+        "base_pass_at_1": round(base_passed / total, 4),
+        "plus_pass_at_1": round(plus_passed / total, 4),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", required=True)
@@ -133,7 +172,8 @@ def main() -> int:
 
     os.makedirs(args.out_dir, exist_ok=True)
     problems = get_human_eval_plus()
-    task_ids = list(problems.keys())[: args.limit]
+    all_task_ids = list(problems.keys())
+    task_ids = all_task_ids[: args.limit]
     samples_path = os.path.join(args.out_dir, "humaneval_samples.jsonl")
     raw_path = os.path.join(args.out_dir, "humaneval_raw.jsonl")
 
@@ -172,16 +212,35 @@ def main() -> int:
                     flush=True,
                 )
 
+    is_subset = len(task_ids) < len(all_task_ids)
+    eval_samples_path = samples_path
+    if is_subset:
+        eval_samples_path = os.path.join(args.out_dir, "humaneval_samples_padded.jsonl")
+        generated_set = set(task_ids)
+        with open(samples_path, encoding="utf-8") as src, open(eval_samples_path, "w", encoding="utf-8") as dst:
+            dst.write(src.read())
+            for tid in all_task_ids:
+                if tid not in generated_set:
+                    dst.write(json.dumps({"task_id": tid, "solution": ""}) + "\n")
+
     eval_cmd = [
         sys.executable, "-m", "evalplus.evaluate",
         "--dataset", "humaneval",
-        "--samples", samples_path,
+        "--samples", eval_samples_path,
     ]
     eval_log = os.path.join(args.out_dir, "evalplus_score.log")
     proc = subprocess.run(eval_cmd, capture_output=True, text=True)
     with open(eval_log, "w", encoding="utf-8") as f:
         f.write(proc.stdout + "\n" + proc.stderr)
     print(proc.stdout[-1500:] if proc.stdout else "")
+
+    parsed_scores: dict = {}
+    results_json = os.path.splitext(eval_samples_path)[0] + "_eval_results.json"
+    if os.path.isfile(results_json):
+        try:
+            parsed_scores = parse_eval_results(results_json, task_ids=task_ids if is_subset else None)
+        except Exception as exc:
+            parsed_scores = {"parse_error": repr(exc)}
 
     summary = {
         "model": args.model,
@@ -191,6 +250,7 @@ def main() -> int:
         "reasoning_effort_low_supported": use_re,
         "elapsed_s": round(time.time() - t0, 2),
         "eval_rc": proc.returncode,
+        **parsed_scores,
         "score_tail": (proc.stdout + "\n" + proc.stderr)[-1200:],
     }
     summary_path = os.path.join(args.out_dir, "humaneval_summary.json")

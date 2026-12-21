@@ -134,7 +134,7 @@ for f in bench_w4a8_greedy.json bench_w4a8_temp07.json aiperf_cold/profile_expor
 done
 
 if [ "$NEED_S2" -eq 1 ]; then
-  start_server "$RUN_DIR/serve_w4a8.log" --model "$B2_MODEL" "${COMMON_SERVE_FLAGS[@]}"
+  start_server "$RUN_DIR/serve_w4a8.log" --model "$B2_MODEL" --dflash "${COMMON_SERVE_FLAGS[@]}"
 
   if [ ! -f "$RUN_DIR/bench_w4a8_greedy.json" ]; then
     echo '[bench] {"step": 30, "stage": "w4a8_greedy"}'
@@ -223,7 +223,7 @@ fi
 # Stage 3: Isolated nsys on glimmer15-b2-sm86 (verify splitk gone & native sm_86 prefill!)
 # ==============================================================================
 echo '[bench] {"step": 120, "stage": "w4a8_nsys"}'
-bash scripts/profile_nsys.sh "$RUN_DIR/profiles" w4a8_on 512 --model "$B2_MODEL" "${COMMON_SERVE_FLAGS[@]}" \
+bash scripts/profile_nsys.sh "$RUN_DIR/profiles" w4a8_on 512 --model "$B2_MODEL" --dflash "${COMMON_SERVE_FLAGS[@]}" \
   || echo "[b2_w4a8] WARNING: nsys w4a8_on failed"
 
 # ==============================================================================
@@ -232,7 +232,7 @@ bash scripts/profile_nsys.sh "$RUN_DIR/profiles" w4a8_on 512 --model "$B2_MODEL"
 if [ ! -f "$RUN_DIR/bench_b2_kv_budget.json" ] && [ -f "${DATA:-/workspace/data}/worker_kv/muse_glimmer_batching_worker" ]; then
   echo '[bench] {"step": 135, "stage": "w4a8_kv_budget"}'
   install_worker "${DATA:-/workspace/data}/worker_kv"
-  MUSE_OPT_KV_VRAM_BUDGET_MB=2048 start_server "$RUN_DIR/serve_b2_kv.log" --model "$B2_MODEL" "${COMMON_SERVE_FLAGS[@]}"
+  MUSE_OPT_KV_VRAM_BUDGET_MB=2048 start_server "$RUN_DIR/serve_b2_kv.log" --model "$B2_MODEL" --dflash "${COMMON_SERVE_FLAGS[@]}"
   "$EVAL_VENV/bin/python" scripts/bench_muse.py \
     --base-url "http://127.0.0.1:$PORT" \
     --cases "long_ctx_32k,agent_multiturn" --reps 2 --warmup 1 --temperature 0.0 \
