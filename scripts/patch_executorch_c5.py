@@ -60,25 +60,27 @@ def patch_cuda_executor_prefill_chunk(src: str) -> str:
             "cuda_executor.include_cstdlib",
         )
 
-    old_anchor = """  const int max_step_tokens = methods.back().max_tokens;"""
+    old_anchor = """  ET_CHECK_OK_OR_RETURN_ERROR(set_backend_options(options, methods));"""
     new_anchor = f"""  {marker}
   if (dynamic != methods.end()) {{
     const char* chunk_env = std::getenv("MUSE_OPT_MAX_PREFILL_CHUNK");
     if (chunk_env != nullptr && chunk_env[0] != '\\0') {{
       const long long req_chunk = std::strtoll(chunk_env, nullptr, 10);
       if (req_chunk > 0 && req_chunk < dynamic->max_tokens) {{
-        const int min_allowed = *static_widths.rbegin() + 1;
+        const int min_allowed = std::max<int>(
+            *static_widths.rbegin() + 1, min_selected_rows);
         const int old_max = dynamic->max_tokens;
         dynamic->max_tokens = std::max<int>(min_allowed, static_cast<int>(req_chunk));
         ET_LOG(
             Error,
-            "[muse-opt C5] clamped prefill chunk %d -> %d",
+            "[muse-opt C5] clamped prefill chunk %d -> %d (kv max_write stays %d)",
             old_max,
-            dynamic->max_tokens);
+            dynamic->max_tokens,
+            max_step_tokens);
       }}
     }}
   }}
-  const int max_step_tokens = methods.back().max_tokens;"""
+  ET_CHECK_OK_OR_RETURN_ERROR(set_backend_options(options, methods));"""
 
     return _replace_exact(src, old_anchor, new_anchor, "cuda_executor.c5_prefill_chunk")
 

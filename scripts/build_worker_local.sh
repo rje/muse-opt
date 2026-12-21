@@ -99,6 +99,7 @@ docker run --rm \
       backends/cuda/runtime/cuda_kv_pool.cpp \
       backends/cuda/runtime/cuda_weight_cache.cpp \
       extension/cuda/cuda_allocator.cpp \
+      backends/cuda/batching/cuda_executor.cpp \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.h \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
     python "/repo/$PATCHER_REL" "$ET_DIR"
