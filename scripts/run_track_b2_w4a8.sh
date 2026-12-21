@@ -20,7 +20,7 @@ MUSE_PY="$MUSE_VENV/bin/python"
 AIPERF_BIN="$EVAL_VENV/bin/aiperf"
 LMEVAL_BIN="$EVAL_VENV/bin/lm-eval"
 
-B2_DIR="${DATA:-/workspace/data}/glimmer15_b2_sm86"
+B2_DIR="${DATA:-/workspace/data}/${B2_LOCAL_NAME:-glimmer15_b2_sm86}"
 B2_MODEL="$B2_DIR/model.pte"
 COMMON_SERVE_FLAGS=(--context 65536 --concurrency 2 --prefix-cache-entries 2)
 
