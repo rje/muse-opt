@@ -1,0 +1,38 @@
+# Track A2-sglang (RTX 5090): SGLang NVFP4 + DFlash-2 only (Part 1 muse-inference already complete in bench-5090-sglang-v3)
+[job]
+name = "bench-5090-sglang-only"
+command = "if [ ! -f \"$RUN_DIR/bench.json\" ]; then SKIP_MUSE_PART1=1 bash scripts/run_sglang_5090.sh \"$RUN_DIR\" rtx5090-sglang; fi && test -f \"$RUN_DIR/bench.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.65
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.75
+download_gb = 30.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta"]
+min_reliability = 0.97
+min_disk_gb = 140
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 1.25
+max_hours = 1.25
+
+[watch]
+boot_min = 18
+setup_grace_min = 35
+stall_min = 25
+poll_s = 60
+max_failures = 2
+min_steps_per_min = 0

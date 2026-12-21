@@ -121,14 +121,16 @@ echo "[sglang_5090] tokenizer dir: $TOK_DIR"
 # Part 1: muse-inference (NVFP4 + DFlash-2 on RTX 5090)
 # ==============================================================================
 NEED_MUSE_PART1=0
-for p in \
-  "$RUN_DIR/muse_dflash_on_greedy.json" \
-  "$RUN_DIR/muse_dflash_on_temp07.json" \
-  "$RUN_DIR/muse_dflash_off_greedy.json" \
-  "$RUN_DIR/profiles/muse_dflash_on_decode_cuda_gpu_kern_sum.csv"; do
-  [ -f "$p" ] || NEED_MUSE_PART1=1
-done
-[ -d "$RUN_DIR/eval/muse/gsm8k" ] || NEED_MUSE_PART1=1
+if [ "${SKIP_MUSE_PART1:-0}" != "1" ]; then
+  for p in \
+    "$RUN_DIR/muse_dflash_on_greedy.json" \
+    "$RUN_DIR/muse_dflash_on_temp07.json" \
+    "$RUN_DIR/muse_dflash_off_greedy.json" \
+    "$RUN_DIR/profiles/muse_dflash_on_decode_cuda_gpu_kern_sum.csv"; do
+    [ -f "$p" ] || NEED_MUSE_PART1=1
+  done
+  [ -d "$RUN_DIR/eval/muse/gsm8k" ] || NEED_MUSE_PART1=1
+fi
 
 if [ "$NEED_MUSE_PART1" -eq 1 ]; then
   echo '[bench] {"step": 5, "stage": "muse_pull"}'
@@ -141,7 +143,7 @@ fi
 MUSE_COMMON=(--context 65536 --concurrency 2 --prefix-cache-entries 2)
 MUSE_COLD=(--context 65536 --concurrency 1 --prefix-cache-entries 0)
 
-if [ ! -f "$RUN_DIR/muse_dflash_on_greedy.json" ] || [ ! -f "$RUN_DIR/muse_dflash_on_temp07.json" ]; then
+if [ "${SKIP_MUSE_PART1:-0}" != "1" ] && { [ ! -f "$RUN_DIR/muse_dflash_on_greedy.json" ] || [ ! -f "$RUN_DIR/muse_dflash_on_temp07.json" ]; }; then
   stop_server
   "$MUSE_PY" scripts/serve_muse.py --port "$PORT" "${MUSE_COMMON[@]}" > "$RUN_DIR/muse_serve_on.log" 2>&1 &
   SERVER_PID=$!
@@ -192,7 +194,7 @@ if [ ! -f "$RUN_DIR/muse_dflash_on_greedy.json" ] || [ ! -f "$RUN_DIR/muse_dflas
   stop_server
 fi
 
-if [ ! -f "$RUN_DIR/muse_dflash_off_greedy.json" ]; then
+if [ "${SKIP_MUSE_PART1:-0}" != "1" ] && [ ! -f "$RUN_DIR/muse_dflash_off_greedy.json" ]; then
   "$MUSE_PY" scripts/serve_muse.py --port "$PORT" "${MUSE_COLD[@]}" --no-dflash > "$RUN_DIR/muse_serve_off.log" 2>&1 &
   SERVER_PID=$!
   wait_ready "$RUN_DIR/muse_serve_off.log" 180
@@ -206,9 +208,11 @@ if [ ! -f "$RUN_DIR/muse_dflash_off_greedy.json" ]; then
   stop_server
 fi
 
-echo '[bench] {"step": 55, "stage": "nsys_muse_dflash_on"}'
-bash scripts/profile_nsys.sh "$RUN_DIR/profiles" muse_dflash_on 512 "${MUSE_COMMON[@]}" \
-  || echo "[sglang_5090] WARNING: nsys muse_dflash_on failed"
+if [ "${SKIP_MUSE_PART1:-0}" != "1" ]; then
+  echo '[bench] {"step": 55, "stage": "nsys_muse_dflash_on"}'
+  bash scripts/profile_nsys.sh "$RUN_DIR/profiles" muse_dflash_on 512 "${MUSE_COMMON[@]}" \
+    || echo "[sglang_5090] WARNING: nsys muse_dflash_on failed"
+fi
 
 # ==============================================================================
 # Part 2: Install SGLang (must include PR #59492 merged 2026-12-19) in /opt/venvs/sglang
@@ -247,6 +251,32 @@ fi
 
 "$SGLANG_VENV/bin/python" -c "import sglang, torch; print('sglang:', getattr(sglang,'__version__','?'), 'torch:', torch.__version__, 'cap:', torch.cuda.get_device_capability())" > "$RUN_DIR/sglang_version.txt" 2>&1 || true
 cat "$RUN_DIR/sglang_version.txt"
+
+export SGLANG_ENABLE_JIT_DEEPGEMM=0
+# Also check for `cuda-nvcc-13-*` so SGLang deep_gemm always has a valid CUDA_HOME even if JIT enabled.
+export CUDA_HOME="${CUDA_HOME:-}"
+export SGLANG_ENABLE_JIT_DEEPGEMM=0
+if [ -z "${CUDA_HOME:-}" ] || [ ! -x "${CUDA_HOME}/bin/nvcc" ]; then
+  CUDA_HOME=""
+  for cand in /usr/local/cuda /usr/local/cuda-13.2 /usr/local/cuda-13.0 /usr/local/cuda-12.8; do
+    if [ -x "$cand/bin/nvcc" ]; then
+      export CUDA_HOME="$cand"
+      break
+    fi
+  done
+  if [ -z "${CUDA_HOME:-}" ] && command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+    NVCC_PKG=$(apt-cache search '^cuda-nvcc-13-' 2>/dev/null | sort -V | tail -n1 | awk '{print $1}' || true)
+    if [ -n "${NVCC_PKG:-}" ]; then
+      CUDART_PKG="${NVCC_PKG/cuda-nvcc-/cuda-cudart-dev-}"
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$NVCC_PKG" "$CUDART_PKG" \
+        || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$NVCC_PKG" || true
+      export CUDA_HOME="$(ls -d /usr/local/cuda-13.* 2>/dev/null | sort -V | tail -n1 || true)"
+    fi
+  fi
+fi
+[ -n "${CUDA_HOME:-}" ] && export PATH="$CUDA_HOME/bin:$PATH"
+echo "[sglang_5090] CUDA_HOME=${CUDA_HOME:-UNSET} SGLANG_ENABLE_JIT_DEEPGEMM=$SGLANG_ENABLE_JIT_DEEPGEMM"
 
 SGL_MODEL="meta-models/Muse-Glimmer-1.5-30B-NVFP4"
 SGL_DRAFT="meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"

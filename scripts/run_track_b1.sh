@@ -43,21 +43,45 @@ if [ ! -f "$RUN_DIR/env_info.txt" ]; then
 fi
 
 # ==============================================================================
-# Stage 0: Clone ExecuTorch & install build deps / CUDA toolkit
+# Stage 0: Use prebuilt worker binary from B2 ($DATA/worker/ or $PREBUILT_WORKER) if supplied;
+#          otherwise fall back to remote build.
 # ==============================================================================
-if [ ! -d "$ET_DIR/.git" ]; then
-  echo "[track_b1] cloning pytorch/executorch @ $ET_SHA..."
-  echo '[bench] {"step": 5, "stage": "clone_executorch"}'
-  git init "$ET_DIR"
-  git -C "$ET_DIR" remote add origin https://github.com/pytorch/executorch.git
-  git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA"
-  git -C "$ET_DIR" checkout FETCH_HEAD
-fi
-
-# ==============================================================================
-# Stage 0b: Build patched muse_glimmer_batching_worker (CUDA 13.2 preferred, fallback 12.8)
-# ==============================================================================
+PREBUILT_CAND="${PREBUILT_WORKER:-${DATA:-/workspace/data}/worker/muse_glimmer_batching_worker}"
 PATCHED_BIN="$BUILD_DIR/examples/models/muse-glimmer-batching/muse_glimmer_batching_worker"
+
+if [ -x "$PREBUILT_CAND" ]; then
+  echo "[track_b1] FAST PATH: using prebuilt worker binary: $PREBUILT_CAND"
+  echo '[bench] {"step": 25, "stage": "use_prebuilt_worker"}'
+  PATCHED_BIN="$PREBUILT_CAND"
+  [ -f "$(dirname "$PREBUILT_CAND")/executorch_b1.patch" ] && cp -p "$(dirname "$PREBUILT_CAND")/executorch_b1.patch" "$RUN_DIR/" || true
+  if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && [ ! -d "$ET_DIR/backends/cuda/triton" ]; then
+    echo "[track_b1] sparse-fetching ExecuTorch Triton kernels for microbenchmark..."
+    git clone --depth 1 --filter=blob:none --sparse https://github.com/pytorch/executorch.git "$ET_DIR"
+    git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA" && git -C "$ET_DIR" checkout FETCH_HEAD
+    git -C "$ET_DIR" sparse-checkout set backends/cuda/autotune backends/cuda/triton
+  fi
+  if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && ! command -v gcc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential
+  fi
+  if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && command -v gcc >/dev/null 2>&1; then
+    echo '[bench] {"step": 17, "stage": "drafter_microbench"}'
+    python scripts/bench_drafter_kernels.py --executorch-root "$ET_DIR" --out "$RUN_DIR/drafter_kernel_microbench.json" \
+      > "$RUN_DIR/drafter_kernel_microbench.log" 2>&1 || true
+  fi
+else
+  if [ ! -d "$ET_DIR/.git" ]; then
+    echo "[track_b1] cloning pytorch/executorch @ $ET_SHA..."
+    echo '[bench] {"step": 5, "stage": "clone_executorch"}'
+    git init "$ET_DIR"
+    git -C "$ET_DIR" remote add origin https://github.com/pytorch/executorch.git
+    git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA"
+    git -C "$ET_DIR" checkout FETCH_HEAD
+  fi
+
+  # ==============================================================================
+  # Stage 0b: Build patched muse_glimmer_batching_worker (CUDA 13.2 preferred, fallback 12.8)
+  # ==============================================================================
+fi
 if [ ! -x "$PATCHED_BIN" ]; then
   echo "[track_b1] Stage 0b: installing build deps & CUDA toolkit..."
   echo '[bench] {"step": 15, "stage": "install_build_deps"}'
@@ -193,7 +217,24 @@ if [ ! -f "${INSTALLED_BIN}.orig" ]; then
 fi
 cp -p "$PATCHED_BIN" "$INSTALLED_BIN"
 chmod +x "$INSTALLED_BIN"
+WORKER_DIR="$(dirname "$INSTALLED_BIN")"
+PREBUILT_DIR="$(dirname "$PATCHED_BIN")"
+for so in libaoti_cuda_shims.so libextension_cuda.so; do
+  if [ -f "$PREBUILT_DIR/$so" ]; then
+    [ -f "$WORKER_DIR/$so" ] && [ ! -f "$WORKER_DIR/${so}.orig" ] && cp -p "$WORKER_DIR/$so" "$WORKER_DIR/${so}.orig" || true
+    cp -p "$PREBUILT_DIR/$so" "$WORKER_DIR/$so"
+  fi
+done
+export LD_LIBRARY_PATH="$WORKER_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+CUDART_DIR=$(find /opt/venvs/muse -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | head -n1 || true)
+[ -n "${CUDART_DIR:-}" ] && export LD_LIBRARY_PATH="$CUDART_DIR:$LD_LIBRARY_PATH"
+if ldd "$INSTALLED_BIN" 2>&1 | grep -q "libcudart.so.13 => not found"; then
+  echo "[track_b1] installing cuda-cudart-13-2 for libcudart.so.13..."
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cuda-cudart-13-2
+  [ -d /usr/local/cuda-13.2/lib64 ] && export LD_LIBRARY_PATH="/usr/local/cuda-13.2/lib64:$LD_LIBRARY_PATH"
+fi
 ldd "$INSTALLED_BIN" > "$RUN_DIR/worker_ldd.txt" 2>&1 || true
+cat "$RUN_DIR/worker_ldd.txt"
 
 # ==============================================================================
 # Stage 1: Benchmark patched worker (DFlash-2 CUDA Graph + Adaptive n_draft)
