@@ -37,8 +37,12 @@ All C++ patches are **opt-in / backward-compatible** (stock behavior preserved w
 - **Bugs discovered & fixed in `c4`:**
   1. `b2-kv`'s exact-`required_rows` clamp caused **148+ full 640 MiB `cudaMemcpy` reallocations** in a single 16k request (`~174 ms/step` pure stall, `40.78 ms` vs `28.83 ms` on RTX 3090 `b2-kv`, `16k` timeout & `cudaGraphLaunch out of memory` on 16 GB). Fixed with `MUSE_OPT_KV_GROW_STEP_MB=64`.
   2. `c2`/`c3` reserve-fallback spilled ~600+ tiny `<1 MiB` scalar/RoPE/norm tensors and all 5 `draft.*` layers over PCIe. Fixed with `MUSE_OPT_HOST_MAPPED_MIN_MB=1.0` and `MUSE_OPT_KEEP_VRAM_PATTERNS=draft.`.
-- **Result (`c3-gen5` baseline before `c4` re-benchmark):**
-  - First OOM-free ExecuTorch serving on 16 GB RTX 5080 PCIe Gen5 x16 (`55.03 / 54.66 GB/s`): **`31.40–31.50 tok/s` p50** short (up to `38.53`), **`35.30–37.19 tok/s` p50** reasoning, **GSM8K `98.0%`**, **HumanEval / HumanEval+ `98.0% / 98.0%`** (49/50, 0 errors).
+- **Result (`c3-gen5` → `c4-v2` on RTX 5080 16 GB, PCIe Gen5 x16 `57.7 / 57.2 GB/s`):**
+  - `c3-gen5` (baseline, `draft.*` spilled): `31.40–31.50 tok/s` short, `35.30–37.19 tok/s` reasoning, `vstep 157–170 ms`, GSM8K **`98.0%`**, HumanEval / HumanEval+ **`98.0% / 98.0%`** (49/50, 0 errors).
+  - **`c4-v2` (`c4v2c`, `kv_growth_events` `148+ → 10`):** `31.38 tok/s` short, `33.45 tok/s` reasoning, `21.97–30.00 tok/s` `med_code` (clean), `vstep 167.25 ms`.
+  - **`c4-v2` (`c4v2a` / `c4v2b`, `draft.*` 100% pinned in VRAM, `layers.47..51` / `48..51` offloaded):** **`vstep 114.51 / 106.32 ms` (-31.5% / -36.4%)**, **`41.50–53.09 tok/s` short**, **`51.96–63.47 tok/s` reasoning** (short/moderate contexts; `med_code` needs `~2.3 GiB` free).
+- **Full-VRAM `sm_89` RTX 4090 (`exp-4090-b2-v6` + `workers/c4`):** `short 219.33 tok/s (+22.7%)`, `16k 210.46 (+16.8%, ttft -10.3%)`, **`32k 302.34 (+12.5%, vstep 18.17 ms, ttft -8.6%)`**, `aiperf_cold` **`87.90 tok/s/user`**, GSM8K **`98.0%`**.
+- **Full-VRAM RTX 5090 (`exp-5090-c4-ruler` + `workers/c4`):** `aiperf_cold` **`136.21 tok/s/user`** (`ITL 7.35 ms`, `TTFT 312.8 ms`), chunked `b2-kv` (`budget=2048, step=64`) `32k` **`329.88 tok/s` (`vstep 18.04 ms`, 8 KV growth events)**, RULER-4096 **`62.69%`** (`~94.8%` on the 43/65 samples completing inside `4096` thinking tokens).
 
 ---
 

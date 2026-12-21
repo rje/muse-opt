@@ -167,7 +167,7 @@ fi
 
 if [ ! -f "$RUN_DIR/eval/humaneval/humaneval_summary.json" ]; then
   mkdir -p "$RUN_DIR/eval/humaneval"
-  "$MUSE_PY" scripts/eval_humaneval.py --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
+  "$EVAL_VENV/bin/python" scripts/eval_humaneval.py --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
     --limit 50 --out-dir "$RUN_DIR/eval/humaneval" > "$RUN_DIR/eval/humaneval.log" 2>&1 \
     || echo "[c4_final] WARNING: humaneval failed"
 fi

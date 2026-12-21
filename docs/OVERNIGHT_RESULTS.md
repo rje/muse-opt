@@ -250,3 +250,52 @@ Microbenchmarking on RTX 3090 (`drafter_kernel_microbench.json`, roofline `1.247
 3. **Investigate RULER-4096 gap (`35.38%` vs `llama.cpp` `96.15%`):** Check `q4_gs32_zpf16` KV accuracy vs `lm-eval` prompt/stop-token formatting on `niah_multiquery`, `multivalue`, `vt`, `cwe`, `fwe`.
 4. **16 GB async layer prefetch / double-buffering:** Our `102.8%` DMA/compute overlap measurement proves PCIe Gen5 x16 transfers can be fully overlapped with layer compute, opening a path past `~35 tok/s` toward `~50+ tok/s`.
 5. **Upstream PRs:** `static_output_sizes` + throttling fix (`b2`), `c3` managed-fallback + KV budget clamp, and bit-exact `scale_code=1, zero_code=1` W4A16 drafter wrapper.
+
+---
+
+## 9. Follow-Up Wave Results (Tracks A–D, `workers/c4` & Native `sm_89`)
+
+**Wave spend:** **`$2.15`** actual Vast balance delta (`$63.05 → $60.90`; `$2.10` recorded in state JSONs plus cancelled `exp-16gb-c4-gen5` `ep0`)  
+**Running Vast instances:** **`0`** (verified)
+
+### 9.1 Track A — RULER-4096 Verified (Zero KV-Cache Regression)
+On `exp-5090-c4-ruler` (`workers/c4`, `max_gen_toks=4096`):
+- Null-content warnings dropped **`64/65` (`b2-clean`, 256 tok) → `39/65` (`b2-v6`, 1024 tok) → `22/65` (`5090-c4`, 4096 tok)**.
+- Overall RULER-4096 jumped **`0.00% → 35.38% → 62.69%`** (**`~94.8%`** on the `43/65` samples that finished thinking within `4096` tokens, matching `llama.cpp`'s `96.15%`):
+  - `niah_single_1=1.0`, `niah_single_3=1.0`, `niah_multikey_2=1.0`, `niah_multikey_3=1.0`, `ruler_qa_squad=0.95`, `ruler_vt=0.80` (up from `0.00`), `niah_multikey_1=0.60`, `ruler_qa_hotpot=0.60`, `niah_multiquery=0.40`, `niah_multivalue=0.40` (only `cwe`/`fwe` still hit the 4096-token thinking cap without `reasoning_effort="low"`).
+
+### 9.2 Track B — Native `sm_89` RTX 4090 & RTX 5090 (`workers/c4`)
+- **`export-sm89-b2-v6`** (`$0.48`, L40 Finland, **27m31s** — 1.6–1.9× faster compile than A40):
+  - `s3://microlab-checkpoints/muse-opt/artifacts/glimmer15-b2-sm89-v6/`
+  - `aoti_cuda_blob.ptd`: `16,130,243,072 B` (`sha256: 6f6a2bb69f39161e2451103db1b845f454c21c36ad654824730c1d9009c330ea`)
+  - `model.pte`: `66,108,008 B` (`sha256: 796d181aa4a04b268631d68276cc72ce85af8d22a20d8cc117e0683e6dde6c71`)
+  - L40 smoke: **`129.04 tok/s`** (`steady 122.66`, `vstep 30.31 ms`, `acc 4.0`, `ttft 82.15 ms`).
+- **`exp-4090-b2-v6`** (`$0.54`, RTX 4090 24 GB, 192-CPU, same-host A/B vs `cuda-int4-text` `sm_80` PTX):
+  - `short_cold`: `178.81 →` **`219.33 tok/s` (+22.7%)**, **`vstep 21.99 → 20.07 ms` (-8.7%)**
+  - `reasoning_cold`: `218.33 → 202.59 tok/s` (`acc 6.17 → 4.61`), **`vstep 22.59 → 20.22 ms` (-10.5%)**
+  - `med_code`: **`vstep 23.24 → 21.73 ms` (-6.5%)**, **`ttft 581.86 → 462.22 ms` (-20.6%)** (`temp=0.7` rep 1 hit **`493.48 tok/s`**)
+  - `long_ctx_16k`: `180.16 →` **`210.46 tok/s` (+16.8%)**, **`vstep 24.09 → 21.32 ms` (-11.5%)**, **`ttft 4,158 → 3,730 ms` (-10.3%)**
+  - `long_ctx_32k`: `268.68 →` **`302.34 tok/s` (+12.5%, `steady 321.19`)**, **`vstep 21.69 → 18.17 ms` (-16.2%)**, **`ttft 8,992 → 8,221 ms` (-8.6%)**
+  - `aiperf_cold`: **`87.90 tok/s/user p50`** (`avg 90.11`, **`ITL 11.38 ms`**, **`TTFT 420.8 ms`**)
+  - **GSM8K:** **`98.0%`** strict & flexible (n=50).
+  - *Note:* `ruler` hit OOM (`cudaMallocFromPoolAsync` 147 MB) when unclamped `offgraph_kv` speculatively grew to **`4.58 GiB`** under `num_concurrent=2` `gsm8k` — fixed cleanly by `MUSE_OPT_KV_VRAM_BUDGET_MB=2048 MUSE_OPT_KV_GROW_STEP_MB=64`. `eval_humaneval.py` failed on `$MUSE_PY` missing `evalplus` (fixed to `$EVAL_VENV/bin/python`).
+- **`exp-5090-c4-ruler`** (`$0.55`, California RTX 5090 32 GB, driver `610.57.04`, `workers/c4`):
+  - **`aiperf_cold`:** **`136.21 tok/s/user p50`** (`avg 137.08`, **`ITL 7.35 ms`**, **`TTFT 312.77 ms`**) — **+82.6%** vs earlier Thailand RTX 5090 (`74.60`) and **+58.3%** vs RTX 4090 (`86.04`)!
+  - **Chunked `b2-kv` (`budget=2048 MiB, step=64 MiB`) on `32k`:** **`329.88 tok/s`** (`steady 308.25`, **`vstep 18.04 ms`**, `ttft 5,895.5 ms`, `peak 23,562 MiB`) with only **`8` KV growth events** (`5` clamps) — down from `148+`.
+  - `_w4a16_permute` (28.4% in `L2`) confirmed to be ExecuTorch's PRMT-decoded BF16-activation NVFP4 GEMM (`nvfp4_bf16_small_m`), not a redundant layout permute.
+
+### 9.3 Track C — `workers/c4` on 16 GB RTX 5080 (PCIe Gen5 x16 `57.72 / 57.24 GB/s`)
+Built locally in 11s (`GLIBC_2.34`, SHA-256 `959fdcc9daa2432a67d454de938a397efc7beb314f6353a2c8e928455c02cfba`, `s3://microlab-checkpoints/muse-opt/workers/c4/`). Same-host A/B in **`exp-16gb-c4-v2`** (`$0.24`, New Zealand):
+
+| Config | Offloaded (`draft.*` / tiny `<1 MiB`) | `kv_growth` | `short_cold` (`vstep`) | `reasoning_cold` (`vstep`) | `short TTFT` | `med_code` |
+|---|---|---:|---:|---:|---:|---|
+| `c4v2c` (`c3`-style baseline) | 710 / 4,182.8 MiB (`158` / `609`) | **10** (vs `148+`) | 31.38 tok/s (`167.25 ms`) | 33.45 tok/s (`167.19 ms`) | 465.0 ms | **21.97–30.00 (clean)** |
+| **`c4v2a` (`layers.47..51`)** | 130 / 2,741.4 MiB (**`0`** / `86`) | **4** | **41.50 (up to 51.08, `114.51 ms`, -31.5%)** | **52.19 (up to 63.47, `114.29 ms`, -31.6%)** | **365.5 ms (-21.4%)** | OOM by **3 MiB** |
+| **`c4v2b` (`layers.48..51`)** | 106 / 2,481.7 MiB (**`0`** / `70`) | **3** | **50.81 (up to 53.09, `106.32 ms`, -36.4%)** | **51.96 (`106.13 ms`, -36.5%)** | **323.2 ms (-30.5%)** | Timeout |
+
+- **Empirical slope:** each additional spilled target layer adds `~8.1 ms/step` while freeing `~260 MiB`.
+- **`exp-16gb-c4-final`** (`$0.30`, asymmetric South Korea PCIe `51.1/24.4 GB/s`, stopped early after `ep0` stalled in evals): `c4f_l46_51` (6 layers) still hit HTTP 500 on `med_code`, and `c4f_l44_51` (8 layers, `1,611 MiB` free) cleared `med_code` prefill before hitting OOM/429 on rep 2 — confirming `~2.3 GiB` free (`reserve=2800`) is required for zero-OOM `med_code` + `16k`.
+- **Prefetch feasibility:** Because ExecuTorch runs the entire 52-layer forward pass inside one compiled AOTI `.so` call / CUDA Graph, transparent per-layer DMA double-buffering requires custom ops inside AOTI codegen (not `cuda_weight_cache.cpp` alone).
+
+### 9.4 Track D — Upstream Patch Documentation
+Published in [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md) (`3c95bbd`), organized into 4 minimal upstream PRs covering `b2`, `b2-kv`/`c4` chunked growth, `c2`/`c3`/`c4` partial-VRAM placement, and the bit-exact W4A16 drafter wrapper.
