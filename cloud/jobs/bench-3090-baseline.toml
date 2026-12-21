@@ -2,7 +2,7 @@
 [job]
 name = "bench-3090-baseline"
 command = "if [ ! -f \"$RUN_DIR/bench.json\" ]; then bash scripts/run_baseline.sh \"$RUN_DIR\" rtx3090-baseline; fi && test -f \"$RUN_DIR/bench.json\""
-setup = ["bash scripts/setup_remote.sh"]
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
 progress_regex = '"step": (\d+)'
 rolling = ""
 keep_rolling = 0
