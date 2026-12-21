@@ -169,7 +169,7 @@ fi
 if [ ! -f "$RUN_DIR/eval/humaneval/humaneval_summary.json" ]; then
   echo '[bench] {"step": 85, "stage": "4090_humaneval"}'
   mkdir -p "$RUN_DIR/eval/humaneval"
-  "$MUSE_PY" scripts/eval_humaneval.py --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
+  "$EVAL_VENV/bin/python" scripts/eval_humaneval.py --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
     --limit 164 --out-dir "$RUN_DIR/eval/humaneval" > "$RUN_DIR/eval/humaneval.log" 2>&1 \
     || echo "[4090_v6] WARNING: humaneval failed"
 fi
