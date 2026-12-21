@@ -11,6 +11,7 @@
 #   rc 90 setup failed, 91 data pull failed, 92 run-dir restore failed, otherwise the command's own exit code.
 
 set -uo pipefail
+export PATH="/opt/conda/bin:/usr/local/bin:$PATH"
 : "${WORK:?}" "${CLOUDRUN_JOB:?}" "${CLOUDRUN_COMMAND_B64:?}" "${CLOUDRUN_PROGRESS_RE_B64:?}" "${CLOUDRUN_BUCKET:?}"
 export RUN_DIR=$WORK/run DATA=$WORK/data LOG=$WORK/job.log
 export PYTHONPATH=$WORK/code/src${PYTHONPATH:+:$PYTHONPATH}
@@ -49,7 +50,7 @@ python -c "import torch, sys; acc = torch.accelerator.current_accelerator().type
 nproc; free -g | head -2; df -h "$WORK" | tail -1; df -h /dev/shm | tail -1
 python -c "import os; print('cpu_count', os.cpu_count())"
 
-python -c "import boto3" 2>/dev/null || pip install -q boto3 || finish 90
+python -c "import boto3" 2>/dev/null || python -m pip install -q --break-system-packages boto3 2>/dev/null || pip install -q boto3 || finish 90
 
 phase restore
 python -m cloudrun.transfer down --prefix "${CLOUDRUN_ROOT:+$CLOUDRUN_ROOT/}runs/$CLOUDRUN_JOB/run" --local "$RUN_DIR" --allow-empty || finish 92
