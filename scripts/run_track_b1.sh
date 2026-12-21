@@ -148,7 +148,7 @@ if [ ! -x "$PATCHED_BIN" ]; then
     -DBUILD_TESTING=OFF \
     -DMUSE_GLIMMER_BUILD_BATCHING=ON \
     -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=OFF \
-    -DPython3_EXECUTABLE="$MUSE_PY" \
+    -DPython3_EXECUTABLE="$(command -v python)" \
     > "$RUN_DIR/cmake_configure.log" 2>&1 \
     || { echo "[track_b1] ERROR: cmake configure failed; tail:"; tail -n 80 "$RUN_DIR/cmake_configure.log"; exit 1; }
 
