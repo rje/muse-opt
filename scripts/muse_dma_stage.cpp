@@ -101,6 +101,11 @@ struct Bundle {
   std::vector<MatchRef> items;
 };
 
+struct FuncParamInfo {
+  size_t num_params = 0;
+  std::vector<int> ptr_idxs;
+};
+
 struct DmaState {
   std::mutex mu;
   bool env_checked = false;
@@ -140,8 +145,8 @@ struct DmaState {
   size_t cached_reg_count = 0;
   std::unordered_map<uint64_t, WeightInfo> weights;
 
-  // Per-CUfunction 8-byte pointer param indices
-  std::unordered_map<CUfunction, std::vector<int>> ptr_params_cache;
+  // Per-CUfunction total param count + 8-byte pointer param indices
+  std::unordered_map<CUfunction, FuncParamInfo> ptr_params_cache;
 
   // Sequence-learned lookahead prefetch table: bundle_key -> next Bundle
   std::unordered_map<uint64_t, Bundle> bundles;
@@ -299,19 +304,21 @@ void refresh_registry_locked(DmaState& s) {
   std::fflush(stderr);
 }
 
-const std::vector<int>& get_ptr_params_locked(DmaState& s, CUfunction f) {
+const FuncParamInfo& get_ptr_params_locked(DmaState& s, CUfunction f) {
   auto it = s.ptr_params_cache.find(f);
   if (it != s.ptr_params_cache.end()) return it->second;
-  std::vector<int> idxs;
-  for (size_t i = 0; i < static_cast<size_t>(kMaxParams); ++i) {
+  FuncParamInfo info;
+  size_t i = 0;
+  for (; i < static_cast<size_t>(kMaxParams); ++i) {
     size_t off = 0, sz = 0;
     const CUresult rc = s.fn_param_info(f, i, &off, &sz);
     if (rc == kCudaErrorInvalidValue || rc != kCudaSuccess) break;
     if (sz == sizeof(uint64_t)) {
-      idxs.push_back(static_cast<int>(i));
+      info.ptr_idxs.push_back(static_cast<int>(i));
     }
   }
-  return s.ptr_params_cache.emplace(f, std::move(idxs)).first->second;
+  info.num_params = i;
+  return s.ptr_params_cache.emplace(f, std::move(info)).first->second;
 }
 
 void copy_bundle_to_slot_locked(DmaState& s, const Bundle& b, int slot) {
@@ -402,6 +409,8 @@ CUresult intercept_end_capture(CUstream hStream, CUgraph* phGraph) {
       s.fn_stream_wait(hStream, s.join_ev, 0);
       s.capture_forked = false;
       s.capture_stream = nullptr;
+      s.slot_busy[0] = false;
+      s.slot_busy[1] = false;
       s.prefetched_key = 0;
       s.prefetched_slot = -1;
       ++s.graph_captures;
@@ -444,11 +453,11 @@ CUresult intercept_launch(
           sharedMemBytes, hStream, kernelParams, extra);
     }
 
-    const auto& ptr_idxs = get_ptr_params_locked(s, f);
+    const auto& pinfo = get_ptr_params_locked(s, f);
     Bundle bundle;
     bundle.key = 0;
     bundle.total_bytes = 0;
-    for (int pi : ptr_idxs) {
+    for (int pi : pinfo.ptr_idxs) {
       if (!kernelParams[pi]) continue;
       uint64_t val = 0;
       std::memcpy(&val, kernelParams[pi], sizeof(val));
@@ -524,14 +533,14 @@ CUresult intercept_launch(
     // Wait on ready_ev[use_slot] before launching kernel on hStream
     s.fn_stream_wait(hStream, s.ready_ev[use_slot], 0);
 
-    // Build patched parameter table on stack
+    // Build patched parameter table on stack (preserve ALL num_params incl. trailing scalars!)
     size_t max_pi = 0;
     for (const auto& m : bundle.items) {
       if (static_cast<size_t>(m.param_idx) > max_pi) max_pi = static_cast<size_t>(m.param_idx);
     }
     void* patched_params[kMaxParams];
     CUdeviceptr staged_ptrs[16];
-    const size_t n_copy = std::max(max_pi + 1, ptr_idxs.empty() ? 0 : static_cast<size_t>(ptr_idxs.back() + 1));
+    const size_t n_copy = std::max(max_pi + 1, pinfo.num_params);
     if (n_copy > kMaxParams || bundle.items.size() > 16) {
       return real_fn(
           f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,

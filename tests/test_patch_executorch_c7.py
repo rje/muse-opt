@@ -114,4 +114,5 @@ def test_patch_dma_registry_and_interposer_file():
     assert "cuGetProcAddress_v2" in dma
     assert "cuStreamEndCapture" in dma
     assert "cuFuncGetParamInfo" in dma
+    assert "num_params" in dma
     assert "muse_opt_dma_get_weights" in dma
