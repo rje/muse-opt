@@ -299,3 +299,45 @@ Built locally in 11s (`GLIBC_2.34`, SHA-256 `959fdcc9daa2432a67d454de938a397efc7
 
 ### 9.4 Track D — Upstream Patch Documentation
 Published in [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md) (`3c95bbd`), organized into 4 minimal upstream PRs covering `b2`, `b2-kv`/`c4` chunked growth, `c2`/`c3`/`c4` partial-VRAM placement, and the bit-exact W4A16 drafter wrapper.
+
+---
+
+## 10. 16 GB Long-Context Validation (`workers/c5-v2`), Flame Graphs & 512K–1M Context Path
+
+**Run metadata:** `exp-16gb-c5-v2` (`$0.27` recorded; actual Vast balance delta `$60.90 → $59.77` including cancelled Ontario `c5-longctx` `ep0`/`ep1`), RTX 5080 16 GB + Ryzen 7 9800X3D (British Columbia, CA), PCIe Gen5 x16 `55.04 / 54.66 GB/s` at 512 MiB, driver `615.71.09`, `workers/c5-v2` (SHA-256 `11d5bb73619deabf0da36ae9f075d04d0d952f7efa78d81a713373fdbb1c36d5`), `--context 32768 --concurrency 1 --prefix-cache-entries 0`, `MUSE_OPT_MAX_PREFILL_CHUNK=512` (confirmed `4096 -> 512` in all logs), `draft_spilled=0`, and `tiny_spilled_lt1mib=0` across all 3 configs.  
+**Running Vast instances:** **`0`** (verified); live Vast credit **`$59.77`**.
+
+### 10.1 Same-Host `workers/c5-v2` Results (RTX 5080 16 GB)
+
+| Config | Offloaded (`hm` / MiB / `reserve`) | `kv_g` / `kv_c` / `c3_fb` / `oom` | `short_cold` (`steady` / `vstep` / `acc` / `ttft`) | `reasoning_cold` (`steady` / `vstep` / `acc` / `ttft`) | `med_code` (2.6K prompt) | `long_ctx_16k` (19,478 prompt) | `long_ctx_32k` (39,300–39,302 prompt) | Peak MiB |
+|---|---|---|---|---|---|---|---|---:|
+| `c5a_l46_51` | `embed,lm_head,layers.46..51` (52 / `2,994.88` / `2400`) | `6` / `1` / `12` / `0` | **40.10** (`36.69` / `120.81 ms` / `4.88` / `398.14 ms`) | **47.26** (`43.96` / `120.55 ms` / `5.69` / `399.95 ms`) | `TimeoutError` | `HTTP 429` | `HTTP 400` (`39302 > 32768`) | 15,932 |
+| `c5b_l44_51` | `embed,lm_head,layers.44..51` (68 / `3,512.22` / `2800`) | `6` / `1` / `2` / `1` | 35.52 (`31.03` / `136.35 ms` / `4.83` / `479.34 ms`) | 36.96 (`30.95` / `136.40 ms` / `5.02` / `480.36 ms`) | `HTTP 429` | `HTTP 429` | `HTTP 400` (`39300 > 32768`) | 15,932 |
+| **`c5c_mlp_40_51` (Winner)** | **`embed,lm_head,layers.40..51.mlp.`** (52 / `4,009.54` / `2800`; all 52 attn + 5 `draft.*` + `<1 MiB` in VRAM) | `29` / `24` / `117` / `2` (C3 recovered) | 30.78 (`29.33` / `151.61 ms` / `4.65` / `580.57 ms`) | 35.30 (`31.56` / `151.64 ms` / `5.33` / `584.60 ms`) | **24.04 tok/s** (`21.14` / `152.50 ms` / `3.68` / `4,998.72 ms`, 3/3 clean) | **41.53 tok/s** (`46.59` / **`154.43 ms`**, only `+2.8 ms` vs short / `6.33` / `110,332.04 ms`, **0 errors**) | `HTTP 400` (`39302 > 32768`) | 15,660 (`short`/`med`) / 15,932 (`16k`) |
+
+- **Capability evals (run on `c5b_l44_51`, fallback selector after `32k` HTTP 400):**
+  - **GSM8K (`n=50`):** **`98.0%`** strict & flexible (`stderr 0.02`).
+  - **HumanEval / HumanEval+ (`n=50`, `$EVAL_VENV/bin/python`):** **`98.0% / 98.0%`** (`49/50`, `0` errors, `0` empty, `315.75s`).
+- **Known tradeoff & next dials:** `MUSE_OPT_MAX_PREFILL_CHUNK=512` drove `110.3 s` TTFT on the 19,478-token `long_ctx_16k` prompt (38 sequential chunks, each re-streaming 12 offloaded MLPs over PCIe). Raising `MUSE_OPT_MAX_PREFILL_CHUNK` to `1024..2048` should cut TTFT `2–4×`, and bumping `--context` from `32768` to `49152`/`65536` unblocks `long_ctx_32k` (`39,302` prompt tokens).
+
+### 10.2 Context Windows & 512K–1M Scaling Path
+- **Used so far:**
+  - **24 GB / 32 GB (RTX 3090, 4090, 5090):** `--context 65536` (`concurrency=2`), tested up to **`39,302` prompt tokens** (`long_ctx_32k`) + `RULER-4096`.
+  - **16 GB (RTX 5080, incl. `exp-16gb-c5-v2`):** `--context 32768` (`concurrency=1`), tested cleanly up to **`19,478` prompt tokens** (`long_ctx_16k`).
+- **Current `.pte` max vs model native max:**
+  - Current `.pte` exports (stock Meta + our `b2-v6` exports) bake `--max-seq-len 131072` (**128K**), and stock Meta's cell layout uses `--max-cells 131072` (`concurrency=2` → `65,535/session`).
+  - Glimmer 1.5 natively declares **`1,048,576` tokens (1M)** in both `/opt/models/glimmer-1.5-8da4w/params.json` and `tokenizers/glimmer_1_5/tokenizer_config.json`, using on-the-fly RoPE (`inv_freq`).
+- **Projected Q4 KV footprint (`columns=2, concurrency=1`):** Most of the 52 target layers and all 5 draft layers are sliding-window, capping at `~512 MiB` target + `242 MiB` draft. Only global layers scale with context (`~7.2 MiB / 1K` tokens, measured from `19.5K → 610.5 MiB` and `39.3K → 753.1 MiB` in our logs):
+  - **128K:** `~1.62 GiB` total KV (fits in VRAM on 16/24/32 GB)
+  - **256K:** `~2.52 GiB` total KV (fits in VRAM on 24/32 GB; fits on 16 GB with modest extra offload or managed KV)
+  - **512K:** `~4.32 GiB` total KV (fits in VRAM on 24 GB `concurrency=1` and 32 GB)
+  - **1,024K (1M):** `~7.92 GiB` total KV (fits **100% in VRAM on 32 GB RTX 5090**; needs ~2–3 GiB offload/managed KV on 24 GB, managed KV on 16 GB)
+- **Next step to unlock 512K / 1M:** Re-export `.pte` with `--max-seq-len 524288` or `1048576` (~27 min / `~$0.48` on L40, verifying no >128K guards/int32 issues in `export_dflash.py` or `forward_others_helion`), bump `--context`, and raise `MUSE_OPT_MAX_PREFILL_CHUNK` on 16 GB.
+
+### 10.3 Request Flame Graphs (`docs/flamegraphs/`)
+Generated from our `nsys` SQLite traces and `c5-v2` runs via `scripts/gen_flamegraphs.py` (pure stdlib + `sqlite3`, covered by `tests/test_gen_flamegraphs.py`):
+- **Interactive offline viewer (all 6 `nsys` traces + single-step timeline):** [flamegraphs/request_flamegraph.html](flamegraphs/request_flamegraph.html)
+- **Verify-step comparison across GPUs & exports:** [flamegraphs/verify_step_comparison.svg](flamegraphs/verify_step_comparison.svg)
+- **16K prefill comparison across GPUs & exports:** [flamegraphs/prefill16k_comparison.svg](flamegraphs/prefill16k_comparison.svg)
+- **Aligned RTX 3090 `sm_80` vs `sm_86 v6` single-step timeline:** [flamegraphs/single_step_3090_ab.svg](flamegraphs/single_step_3090_ab.svg)
+- **16 GB RTX 5080 step-time breakdown (incl. `c5a`/`c5b`/`c5c`):** [flamegraphs/16gb_step_breakdown.svg](flamegraphs/16gb_step_breakdown.svg)

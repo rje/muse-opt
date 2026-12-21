@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="430" viewBox="0 0 960 430" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+<rect width="960" height="430" fill="#0f172a" rx="10"/>
+<text x="24" y="34" fill="#f8fafc" font-size="18" font-weight="700">16k Prefill Breakdown (ms — lower is faster)</text>
+<text x="24" y="56" fill="#94a3b8" font-size="12.5">Full 16k-token prefill trace extracted directly from nsys CUPTI SQLite traces</text>
+<line x1="215.0" y1="72" x2="215.0" y2="354" stroke="#1e293b" stroke-width="1"/>
+<text x="215.0" y="372" fill="#64748b" font-size="11" text-anchor="middle">0 ms</text>
+<line x1="343.0" y1="72" x2="343.0" y2="354" stroke="#1e293b" stroke-width="1"/>
+<text x="343.0" y="372" fill="#64748b" font-size="11" text-anchor="middle">3235 ms</text>
+<line x1="471.0" y1="72" x2="471.0" y2="354" stroke="#1e293b" stroke-width="1"/>
+<text x="471.0" y="372" fill="#64748b" font-size="11" text-anchor="middle">6470 ms</text>
+<line x1="599.0" y1="72" x2="599.0" y2="354" stroke="#1e293b" stroke-width="1"/>
+<text x="599.0" y="372" fill="#64748b" font-size="11" text-anchor="middle">9705 ms</text>
+<line x1="727.0" y1="72" x2="727.0" y2="354" stroke="#1e293b" stroke-width="1"/>
+<text x="727.0" y="372" fill="#64748b" font-size="11" text-anchor="middle">12940 ms</text>
+<line x1="855.0" y1="72" x2="855.0" y2="354" stroke="#1e293b" stroke-width="1"/>
+<text x="855.0" y="372" fill="#64748b" font-size="11" text-anchor="middle">16175 ms</text>
+<text x="203" y="104" fill="#e2e8f0" font-size="13" font-weight="600" text-anchor="end">3090 sm_80</text>
+<rect x="215.0" y="86" width="135.9" height="28" fill="#e05a47" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — Target MLP: 3435.35 ms (41.7%)</title></rect>
+<text x="283.0" y="104" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">3435.3</text>
+<rect x="350.9" y="86" width="98.3" height="28" fill="#f29d38" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — Target Linear / Attn: 2483.62 ms (30.1%)</title></rect>
+<text x="400.1" y="104" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">2483.6</text>
+<rect x="449.2" y="86" width="2.3" height="28" fill="#9b6be8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — Drafter W4A16: 58.24 ms (0.7%)</title></rect>
+<rect x="451.5" y="86" width="51.0" height="28" fill="#3b8eea" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — Attention (SDPA): 1290.06 ms (15.7%)</title></rect>
+<text x="477.0" y="104" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1290.1</text>
+<rect x="502.5" y="86" width="15.1" height="28" fill="#2ab090" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — Act Quant &amp; Norms: 381.09 ms (4.6%)</title></rect>
+<rect x="517.6" y="86" width="22.0" height="28" fill="#d66fa8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — LM Head &amp; Sampling: 556.03 ms (6.7%)</title></rect>
+<rect x="539.6" y="86" width="0.9" height="28" fill="#7a869a" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — Other / Memcpy: 24.01 ms (0.3%)</title></rect>
+<rect x="540.6" y="86" width="0.8" height="28" fill="#2a313d" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_80 — GPU Idle / Host Gap: 13.65 ms (0.2%)</title></rect>
+<text x="549.4" y="104" fill="#f8fafc" font-size="12.5" font-weight="700">8242.0 ms</text>
+<text x="203" y="150" fill="#e2e8f0" font-size="13" font-weight="600" text-anchor="end">3090 sm_86 v6</text>
+<rect x="215.0" y="132" width="105.2" height="28" fill="#e05a47" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — Target MLP: 2658.04 ms (36.7%)</title></rect>
+<text x="267.6" y="150" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">2658.0</text>
+<rect x="320.2" y="132" width="90.6" height="28" fill="#f29d38" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — Target Linear / Attn: 2289.86 ms (31.6%)</title></rect>
+<text x="365.5" y="150" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">2289.9</text>
+<rect x="410.8" y="132" width="1.2" height="28" fill="#9b6be8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — Drafter W4A16: 31.26 ms (0.4%)</title></rect>
+<rect x="412.0" y="132" width="50.2" height="28" fill="#3b8eea" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — Attention (SDPA): 1269.06 ms (17.5%)</title></rect>
+<text x="437.1" y="150" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1269.1</text>
+<rect x="462.2" y="132" width="15.3" height="28" fill="#2ab090" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — Act Quant &amp; Norms: 386.27 ms (5.3%)</title></rect>
+<rect x="477.5" y="132" width="22.1" height="28" fill="#d66fa8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — LM Head &amp; Sampling: 557.70 ms (7.7%)</title></rect>
+<rect x="499.6" y="132" width="1.0" height="28" fill="#7a869a" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — Other / Memcpy: 24.55 ms (0.3%)</title></rect>
+<rect x="500.5" y="132" width="0.9" height="28" fill="#2a313d" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 sm_86 v6 — GPU Idle / Host Gap: 22.48 ms (0.3%)</title></rect>
+<text x="509.4" y="150" fill="#f8fafc" font-size="12.5" font-weight="700">7239.2 ms</text>
+<text x="203" y="196" fill="#e2e8f0" font-size="13" font-weight="600" text-anchor="end">4090 sm_80</text>
+<rect x="215.0" y="178" width="58.8" height="28" fill="#e05a47" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — Target MLP: 1486.37 ms (40.3%)</title></rect>
+<text x="244.4" y="196" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1486.4</text>
+<rect x="273.8" y="178" width="42.0" height="28" fill="#f29d38" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — Target Linear / Attn: 1062.16 ms (28.8%)</title></rect>
+<text x="294.8" y="196" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1062.2</text>
+<rect x="315.8" y="178" width="0.9" height="28" fill="#9b6be8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — Drafter W4A16: 23.20 ms (0.6%)</title></rect>
+<rect x="316.8" y="178" width="22.4" height="28" fill="#3b8eea" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — Attention (SDPA): 567.09 ms (15.4%)</title></rect>
+<rect x="339.2" y="178" width="8.8" height="28" fill="#2ab090" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — Act Quant &amp; Norms: 221.96 ms (6.0%)</title></rect>
+<rect x="348.0" y="178" width="11.7" height="28" fill="#d66fa8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — LM Head &amp; Sampling: 295.03 ms (8.0%)</title></rect>
+<rect x="359.7" y="178" width="0.8" height="28" fill="#7a869a" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — Other / Memcpy: 18.06 ms (0.5%)</title></rect>
+<rect x="360.5" y="178" width="0.8" height="28" fill="#2a313d" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_80 — GPU Idle / Host Gap: 17.18 ms (0.5%)</title></rect>
+<text x="369.3" y="196" fill="#f8fafc" font-size="12.5" font-weight="700">3691.0 ms</text>
+<text x="203" y="242" fill="#e2e8f0" font-size="13" font-weight="600" text-anchor="end">4090 sm_89 v6</text>
+<rect x="215.0" y="224" width="49.9" height="28" fill="#e05a47" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — Target MLP: 1260.21 ms (35.3%)</title></rect>
+<text x="239.9" y="242" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1260.2</text>
+<rect x="264.9" y="224" width="43.7" height="28" fill="#f29d38" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — Target Linear / Attn: 1104.51 ms (31.0%)</title></rect>
+<text x="286.7" y="242" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1104.5</text>
+<rect x="308.6" y="224" width="0.8" height="28" fill="#9b6be8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — Drafter W4A16: 14.93 ms (0.4%)</title></rect>
+<rect x="309.4" y="224" width="25.0" height="28" fill="#3b8eea" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — Attention (SDPA): 630.83 ms (17.7%)</title></rect>
+<rect x="334.3" y="224" width="8.6" height="28" fill="#2ab090" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — Act Quant &amp; Norms: 218.56 ms (6.1%)</title></rect>
+<rect x="343.0" y="224" width="12.0" height="28" fill="#d66fa8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — LM Head &amp; Sampling: 302.17 ms (8.5%)</title></rect>
+<rect x="354.9" y="224" width="0.8" height="28" fill="#7a869a" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — Other / Memcpy: 19.23 ms (0.5%)</title></rect>
+<rect x="355.7" y="224" width="0.8" height="28" fill="#2a313d" stroke="#0f172a" stroke-width="0.6" rx="2"><title>4090 sm_89 v6 — GPU Idle / Host Gap: 15.08 ms (0.4%)</title></rect>
+<text x="364.5" y="242" fill="#f8fafc" font-size="12.5" font-weight="700">3565.5 ms</text>
+<text x="203" y="288" fill="#e2e8f0" font-size="13" font-weight="600" text-anchor="end">5090 NVFP4</text>
+<rect x="215.0" y="270" width="57.8" height="28" fill="#e05a47" stroke="#0f172a" stroke-width="0.6" rx="2"><title>5090 NVFP4 — Target MLP: 1460.40 ms (41.6%)</title></rect>
+<text x="243.9" y="288" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1460.4</text>
+<rect x="272.8" y="270" width="40.5" height="28" fill="#f29d38" stroke="#0f172a" stroke-width="0.6" rx="2"><title>5090 NVFP4 — Target Linear / Attn: 1022.71 ms (29.1%)</title></rect>
+<rect x="313.3" y="270" width="27.5" height="28" fill="#3b8eea" stroke="#0f172a" stroke-width="0.6" rx="2"><title>5090 NVFP4 — Attention (SDPA): 695.53 ms (19.8%)</title></rect>
+<rect x="340.8" y="270" width="8.9" height="28" fill="#2ab090" stroke="#0f172a" stroke-width="0.6" rx="2"><title>5090 NVFP4 — Act Quant &amp; Norms: 224.62 ms (6.4%)</title></rect>
+<rect x="349.7" y="270" width="3.3" height="28" fill="#d66fa8" stroke="#0f172a" stroke-width="0.6" rx="2"><title>5090 NVFP4 — LM Head &amp; Sampling: 82.72 ms (2.4%)</title></rect>
+<rect x="352.9" y="270" width="0.8" height="28" fill="#7a869a" stroke="#0f172a" stroke-width="0.6" rx="2"><title>5090 NVFP4 — Other / Memcpy: 19.40 ms (0.6%)</title></rect>
+<rect x="353.7" y="270" width="0.8" height="28" fill="#2a313d" stroke="#0f172a" stroke-width="0.6" rx="2"><title>5090 NVFP4 — GPU Idle / Host Gap: 5.80 ms (0.2%)</title></rect>
+<text x="362.5" y="288" fill="#f8fafc" font-size="12.5" font-weight="700">3511.2 ms</text>
+<text x="203" y="334" fill="#e2e8f0" font-size="13" font-weight="600" text-anchor="end">3090 llama.cpp</text>
+<rect x="215.0" y="316" width="486.5" height="28" fill="#e05a47" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 llama.cpp — Target MLP: 12296.00 ms (80.6%)</title></rect>
+<text x="458.3" y="334" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">12296.0</text>
+<rect x="701.5" y="316" width="1.8" height="28" fill="#f29d38" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 llama.cpp — Target Linear / Attn: 45.77 ms (0.3%)</title></rect>
+<rect x="703.3" y="316" width="55.7" height="28" fill="#3b8eea" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 llama.cpp — Attention (SDPA): 1408.60 ms (9.2%)</title></rect>
+<text x="731.2" y="334" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">1408.6</text>
+<rect x="759.1" y="316" width="33.9" height="28" fill="#2ab090" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 llama.cpp — Act Quant &amp; Norms: 857.32 ms (5.6%)</title></rect>
+<rect x="793.0" y="316" width="7.3" height="28" fill="#7a869a" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 llama.cpp — Other / Memcpy: 185.59 ms (1.2%)</title></rect>
+<rect x="800.3" y="316" width="18.4" height="28" fill="#2a313d" stroke="#0f172a" stroke-width="0.6" rx="2"><title>3090 llama.cpp — GPU Idle / Host Gap: 466.00 ms (3.1%)</title></rect>
+<text x="826.8" y="334" fill="#f8fafc" font-size="12.5" font-weight="700">15259.3 ms</text>
+<rect x="24" y="396" width="11" height="11" fill="#e05a47" rx="2"/>
+<text x="39" y="406" fill="#cbd5e1" font-size="10.5">Target MLP</text>
+<rect x="114.0" y="396" width="11" height="11" fill="#f29d38" rx="2"/>
+<text x="129.0" y="406" fill="#cbd5e1" font-size="10.5">Target Linear / Attn</text>
+<rect x="264.0" y="396" width="11" height="11" fill="#9b6be8" rx="2"/>
+<text x="279.0" y="406" fill="#cbd5e1" font-size="10.5">Drafter W4A16</text>
+<rect x="372.0" y="396" width="11" height="11" fill="#3b8eea" rx="2"/>
+<text x="387.0" y="406" fill="#cbd5e1" font-size="10.5">Attention (SDPA)</text>
+<rect x="498.0" y="396" width="11" height="11" fill="#2ab090" rx="2"/>
+<text x="513.0" y="406" fill="#cbd5e1" font-size="10.5">Act Quant &amp; Norms</text>
+<rect x="630.0" y="396" width="11" height="11" fill="#d66fa8" rx="2"/>
+<text x="645.0" y="406" fill="#cbd5e1" font-size="10.5">LM Head &amp; Sampling</text>
+<rect x="768.0" y="396" width="11" height="11" fill="#7a869a" rx="2"/>
+<text x="783.0" y="406" fill="#cbd5e1" font-size="10.5">Other / Memcpy</text>
+<rect x="24" y="412" width="11" height="11" fill="#2a313d" rx="2"/>
+<text x="39" y="422" fill="#cbd5e1" font-size="10.5">GPU Idle / Host Gap</text>
+</svg>

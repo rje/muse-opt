@@ -16,6 +16,7 @@ All C++ patches are **opt-in / backward-compatible** (stock behavior preserved w
 | 4 | `scripts/patch_executorch_c3.py` | `extension/cuda/cuda_allocator.cpp` | On OOM in `allocate_async`, trims mempool + retries, then falls back to `cudaMallocManaged` (freed via `cudaFree` instead of `cudaFreeAsync`) | `MUSE_OPT_ALLOC_MANAGED_FALLBACK=1` |
 | 5 | **`scripts/patch_executorch_c4.py`** | `cuda_kv_pool.cpp`, `cuda_weight_cache.cpp` | Fixes B2-kv single-step realloc thrash via chunked growth (`148+` → `~2–6` reallocs on 16k), and skips reserve-fallback for tiny `<min_mb` tensors + pinned patterns (`draft.`) | `MUSE_OPT_KV_GROW_STEP_MB=64`, `MUSE_OPT_HOST_MAPPED_MIN_MB=1.0`, `MUSE_OPT_KEEP_VRAM_PATTERNS=draft.` |
 | 6 | **`scripts/patch_executorch_export_b2.py`** | `examples/models/muse-glimmer/{loaders/dflash_loader.py, source_transformations/cuda.py, export/export_dflash.py}` | Adds `--draft-torchao` with **lossless bit-exact BF16 W4A16 drafter wrapping** (`CudaCoalescedInt4Tensor`, `scale_code=1, zero_code=1`) for native `sm_86`/`sm_89` exports | `MUSE_OPT_DRAFT_QUANT=w4a16` (default) |
+| 7 | **`scripts/patch_executorch_c5.py`** | `backends/cuda/batching/cuda_executor.cpp`, `cuda_weight_cache.cpp`, `cuda_kv_pool.cpp` | Adds `MUSE_OPT_MAX_PREFILL_CHUNK` (clamps `dynamic->max_tokens` after `cfg.max_write`), hoists `MUSE_OPT_HOST_MAPPED_MIN_MB` above explicit host-mapped patterns, and adds pool-trim + `cudaMallocManaged` fallback in `CudaKVPool` | `MUSE_OPT_MAX_PREFILL_CHUNK=512`, `MUSE_OPT_KV_MANAGED_FALLBACK=1` |
 
 ---
 
@@ -32,7 +33,7 @@ All C++ patches are **opt-in / backward-compatible** (stock behavior preserved w
   - `aiperf_cold`: **`67.68 tok/s/user p50`** (`+10.5%` vs B2-clean, `+12.8%` vs Phase-0b).
   - Parity: **GSM8K `98.0%`**, **HumanEval / HumanEval+ `96.95% / 92.07%`** (164, 0 errors).
 
-### Patches 2–5: OOM-Free 16 GB Consumer GPU Support (`workers/c3` → `workers/c4`)
+### Patches 2–5 & 7: OOM-Free 16 GB Consumer GPU Support (`workers/c3` → `workers/c4` → `workers/c5-v2`)
 - **Problem:** Glimmer 1.5 30B INT4 + DFlash-2 requires `~17.6–20.4 GiB` VRAM (`14.61 GiB` target + `1.75 GiB` draft + `1.20 GiB` runtime + KV), causing immediate OOM on 16 GB cards (RTX 4080S / 5080).
 - **Bugs discovered & fixed in `c4`:**
   1. `b2-kv`'s exact-`required_rows` clamp caused **148+ full 640 MiB `cudaMemcpy` reallocations** in a single 16k request (`~174 ms/step` pure stall, `40.78 ms` vs `28.83 ms` on RTX 3090 `b2-kv`, `16k` timeout & `cudaGraphLaunch out of memory` on 16 GB). Fixed with `MUSE_OPT_KV_GROW_STEP_MB=64`.
@@ -41,6 +42,7 @@ All C++ patches are **opt-in / backward-compatible** (stock behavior preserved w
   - `c3-gen5` (baseline, `draft.*` spilled): `31.40–31.50 tok/s` short, `35.30–37.19 tok/s` reasoning, `vstep 157–170 ms`, GSM8K **`98.0%`**, HumanEval / HumanEval+ **`98.0% / 98.0%`** (49/50, 0 errors).
   - **`c4-v2` (`c4v2c`, `kv_growth_events` `148+ → 10`):** `31.38 tok/s` short, `33.45 tok/s` reasoning, `21.97–30.00 tok/s` `med_code` (clean), `vstep 167.25 ms`.
   - **`c4-v2` (`c4v2a` / `c4v2b`, `draft.*` 100% pinned in VRAM, `layers.47..51` / `48..51` offloaded):** **`vstep 114.51 / 106.32 ms` (-31.5% / -36.4%)**, **`41.50–53.09 tok/s` short**, **`51.96–63.47 tok/s` reasoning** (short/moderate contexts; `med_code` needs `~2.3 GiB` free).
+  - **`c5-v2` (`c5c_mlp_40_51`, `embed,lm_head,layers.40..51.mlp.`, `MUSE_OPT_MAX_PREFILL_CHUNK=512`):** Keeps **all 52 attention layers, all 5 `draft.*` layers, and all `<1 MiB` tensors in VRAM** while offloading 12 trailing MLPs (`4,009.54 MiB`). Cleared `short_cold` (`30.78 tok/s`), `reasoning_cold` (`35.30 tok/s`), `med_code` (**`24.04 tok/s`**), and **`long_ctx_16k` (19,478 prompt tokens): `41.53 tok/s` (`steady 46.59`, `vstep 154.43 ms`, only `+2.8 ms` vs short, 0 errors)**. Evals on `c5b_l44_51`: **GSM8K `98.0%`**, **HumanEval / HumanEval+ `98.0% / 98.0%`** (49/50, 0 errors).
 - **Full-VRAM `sm_89` RTX 4090 (`exp-4090-b2-v6` + `workers/c4`):** `short 219.33 tok/s (+22.7%)`, `16k 210.46 (+16.8%, ttft -10.3%)`, **`32k 302.34 (+12.5%, vstep 18.17 ms, ttft -8.6%)`**, `aiperf_cold` **`87.90 tok/s/user`**, GSM8K **`98.0%`**.
 - **Full-VRAM RTX 5090 (`exp-5090-c4-ruler` + `workers/c4`):** `aiperf_cold` **`136.21 tok/s/user`** (`ITL 7.35 ms`, `TTFT 312.8 ms`), chunked `b2-kv` (`budget=2048, step=64`) `32k` **`329.88 tok/s` (`vstep 18.04 ms`, 8 KV growth events)**, RULER-4096 **`62.69%`** (`~94.8%` on the 43/65 samples completing inside `4096` thinking tokens).
 
@@ -64,6 +66,6 @@ B2_ARTIFACT_NAME=glimmer15-b2-sm86-v6 MUSE_OPT_DRAFT_QUANT=w4a16 \
 
 ### Recommended Upstream PR Split
 1. **PR 1 (`pytorch/executorch`):** `cuda_dflash_executor` `static_output_sizes` resize fix + `cuda_kv_pool` optional chunked VRAM budget clamp (`b2` + `b2-kv` + `c4` chunked growth).
-2. **PR 2 (`pytorch/executorch`):** Opt-in zero-copy/managed weight placement & `cuda_allocator` pool-trim/managed fallback (`c2` + `c3` + `c4` min-size/keep-patterns).
+2. **PR 2 (`pytorch/executorch`):** Opt-in zero-copy/managed weight placement, `cuda_allocator` pool-trim/managed fallback, and `c5` prefill-chunk clamp / min-MB hoist / KV managed fallback (`c2` + `c3` + `c4` + `c5`).
 3. **PR 3 (`pytorch/executorch`):** `--draft-torchao` loader with lossless `scale_code=1, zero_code=1` `CudaCoalescedInt4Tensor` wrapper (`export_b2`).
 4. **PR 4 (`muse-inference`):** Remove global `15→7→3` throttling (or expose as configurable CLI flag).
