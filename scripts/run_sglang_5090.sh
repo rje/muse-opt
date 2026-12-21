@@ -120,9 +120,23 @@ echo "[sglang_5090] tokenizer dir: $TOK_DIR"
 # ==============================================================================
 # Part 1: muse-inference (NVFP4 + DFlash-2 on RTX 5090)
 # ==============================================================================
-echo '[bench] {"step": 5, "stage": "muse_pull"}'
-"$MUSE_BIN" pull glimmer_1_5
-"$MUSE_BIN" pull --list > "$RUN_DIR/muse_model_cache.txt" 2>&1 || true
+NEED_MUSE_PART1=0
+for p in \
+  "$RUN_DIR/muse_dflash_on_greedy.json" \
+  "$RUN_DIR/muse_dflash_on_temp07.json" \
+  "$RUN_DIR/muse_dflash_off_greedy.json" \
+  "$RUN_DIR/profiles/muse_dflash_on_decode_cuda_gpu_kern_sum.csv"; do
+  [ -f "$p" ] || NEED_MUSE_PART1=1
+done
+[ -d "$RUN_DIR/eval/muse/gsm8k" ] || NEED_MUSE_PART1=1
+
+if [ "$NEED_MUSE_PART1" -eq 1 ]; then
+  echo '[bench] {"step": 5, "stage": "muse_pull"}'
+  "$MUSE_BIN" pull glimmer_1_5
+  "$MUSE_BIN" pull --list > "$RUN_DIR/muse_model_cache.txt" 2>&1 || true
+else
+  echo "[sglang_5090] Part 1 (muse-inference NVFP4) already complete in $RUN_DIR; skipping pull & Part 1."
+fi
 
 MUSE_COMMON=(--context 65536 --concurrency 2 --prefix-cache-entries 2)
 MUSE_COLD=(--context 65536 --concurrency 1 --prefix-cache-entries 0)
@@ -224,10 +238,10 @@ if [ "$HAS_MUSE_GLIMMER" != "YES" ]; then
   if ! command -v git >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git
   fi
-  echo "[sglang_5090] installing sglang from git main (PR #59492)..."
-  uv pip install --python "$SGLANG_VENV/bin/python" --no-deps --force-reinstall \
+  echo "[sglang_5090] installing sglang from git main (PR #59492) with SGLANG_BUILD_RUST_EXTS=none..."
+  SGLANG_BUILD_RUST_EXTS=none uv pip install --python "$SGLANG_VENV/bin/python" --no-deps --force-reinstall \
     "git+https://github.com/sgl-project/sglang.git@main#subdirectory=python" \
-    || uv pip install --python "$SGLANG_VENV/bin/python" \
+    || SGLANG_BUILD_RUST_EXTS=none uv pip install --python "$SGLANG_VENV/bin/python" \
       "git+https://github.com/sgl-project/sglang.git@main#subdirectory=python"
 fi
 
