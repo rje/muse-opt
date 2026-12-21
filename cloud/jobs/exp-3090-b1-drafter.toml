@@ -10,7 +10,7 @@ keep_rolling = 0
 
 [machine]
 gpus = ["RTX 3090"]
-max_price_per_gpu = 0.25
+max_price_per_gpu = 0.28
 bid_multiplier = 1.25
 image = "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime"
 min_cuda = 13.2
@@ -20,10 +20,10 @@ upload_gb = 0.5
 interruptible = false
 exclude_geo = ["CN", "China", "Alberta"]
 min_reliability = 0.97
-min_disk_gb = 150
+min_disk_gb = 120
 min_gpu_ram_gb = 23
-min_cpu_cores = 12
-min_ram_gb = 64
+min_cpu_cores = 8
+min_ram_gb = 48
 min_inet_down_mbps = 500
 
 [budget]
