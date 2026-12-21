@@ -1,0 +1,44 @@
+# Wave 2 B2-1: Export native sm_86 Muse Glimmer 1.5 with QAT q4_zpf16_a8 DFlash-2 drafter
+# + q4_gs32_zpf16 KV cache on a 48 GB Ampere host (RTX A6000 / A40).
+# Smoke-tests with workers/b2 before uploading to B2 artifacts/glimmer15-b2-sm86.
+[job]
+name = "export-sm86-b2"
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then bash scripts/run_export_b2_sm86.sh \"$RUN_DIR\" export-sm86-b2; fi && test -f \"$RUN_DIR/export_manifest.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX A6000", "A40"]
+max_price_per_gpu = 0.75
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.5
+download_gb = 40.0
+upload_gb = 20.0
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta"]
+min_reliability = 0.97
+min_disk_gb = 160
+min_gpu_ram_gb = 44
+min_cpu_cores = 12
+min_ram_gb = 64
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 2.00
+max_hours = 2.0
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 45
+poll_s = 60
+max_failures = 2
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/b2"
+local = "worker"
