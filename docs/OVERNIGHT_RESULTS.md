@@ -324,15 +324,18 @@ Published in [UPSTREAM_PATCHES.md](UPSTREAM_PATCHES.md) (`3c95bbd`), organized i
 - **Used so far:**
   - **24 GB / 32 GB (RTX 3090, 4090, 5090):** `--context 65536` (`concurrency=2`), tested up to **`39,302` prompt tokens** (`long_ctx_32k`) + `RULER-4096`.
   - **16 GB (RTX 5080, incl. `exp-16gb-c5-v2`):** `--context 32768` (`concurrency=1`), tested cleanly up to **`19,478` prompt tokens** (`long_ctx_16k`).
-- **Current `.pte` max vs model native max:**
-  - Current `.pte` exports (stock Meta + our `b2-v6` exports) bake `--max-seq-len 131072` (**128K**), and stock Meta's cell layout uses `--max-cells 131072` (`concurrency=2` → `65,535/session`).
-  - Glimmer 1.5 natively declares **`1,048,576` tokens (1M)** in both `/opt/models/glimmer-1.5-8da4w/params.json` and `tokenizers/glimmer_1_5/tokenizer_config.json`, using on-the-fly RoPE (`inv_freq`).
+- **Published Meta `.pte` max vs our `b2-v6` exports:**
+  - Meta's published **`cuda-nvfp4-text`** (native `sm_120`, RTX 5080/5090) is **already exported with `--max-seq-len 876544` (~856K tokens)** (`--kv-layout sequence --kv-cache-dtype nvfp4 --nvfp4-attn-act mxfp8_prefill --max-kv-seqs 16 --helion-attention`; `876,544` is the exact Helion `int32` indexing ceiling for 16 seqs: `max_seq_len × 17 × 144 ≤ 2^31 − 1`).
+  - Meta's published **`cuda-int4-text`** is **already exported with `--max-seq-len 1048576` (1M)** (`--kv-layout sequence --kv-cache-dtype q4_gs32_zpf16 --max-kv-seqs 16`).
+  - Only `muse-inference`'s `default_config.toml` (`context = 131072`) and our custom `glimmer15-b2-sm86-v6` / `sm89-v6` exports (which omitted `--max-seq-len`, falling back to `export_dflash.py`'s `131072` default) were capped at 128K.
 - **Projected Q4 KV footprint (`columns=2, concurrency=1`):** Most of the 52 target layers and all 5 draft layers are sliding-window, capping at `~512 MiB` target + `242 MiB` draft. Only global layers scale with context (`~7.2 MiB / 1K` tokens, measured from `19.5K → 610.5 MiB` and `39.3K → 753.1 MiB` in our logs):
   - **128K:** `~1.62 GiB` total KV (fits in VRAM on 16/24/32 GB)
   - **256K:** `~2.52 GiB` total KV (fits in VRAM on 24/32 GB; fits on 16 GB with modest extra offload or managed KV)
   - **512K:** `~4.32 GiB` total KV (fits in VRAM on 24 GB `concurrency=1` and 32 GB)
   - **1,024K (1M):** `~7.92 GiB` total KV (fits **100% in VRAM on 32 GB RTX 5090**; needs ~2–3 GiB offload/managed KV on 24 GB, managed KV on 16 GB)
-- **Next step to unlock 512K / 1M:** Re-export `.pte` with `--max-seq-len 524288` or `1048576` (~27 min / `~$0.48` on L40, verifying no >128K guards/int32 issues in `export_dflash.py` or `forward_others_helion`), bump `--context`, and raise `MUSE_OPT_MAX_PREFILL_CHUNK` on 16 GB.
+- **Next step for 256K–856K (5080/5090) and 1M (3090/4090):**
+  - **RTX 5080 / 5090:** **No re-export needed up to ~856K (`876,544`)** — simply pass `--context 262144` or `524288` with `workers/c5-v2`, `--prefix-cache-entries 1`, `MUSE_OPT_MAX_PREFILL_CHUNK=1024..2048`, and `MUSE_OPT_KV_MANAGED_FALLBACK=1` (only a full 1M NVFP4 export requires re-exporting with `--max-kv-seqs 13` or without `--helion-attention`).
+  - **RTX 3090 / 4090:** Re-export `glimmer15-b2-sm86` / `sm89` passing `--max-seq-len 1048576` (`~$0.48` on L40) if 24 GB users need >128K with native `sm_86`/`sm_89` kernels.
 
 ### 10.3 Request Flame Graphs (`docs/flamegraphs/`)
 Generated from our `nsys` SQLite traces and `c5-v2` runs via `scripts/gen_flamegraphs.py` (pure stdlib + `sqlite3`, covered by `tests/test_gen_flamegraphs.py`):
