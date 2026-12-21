@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Turnkey local RTX 5080 (16 GB) launcher for Muse Glimmer 1.5 using workers/c6.
 #
-# Profiles:
-#   balanced-256k (default) -- 256K+ coding-agent window (--context 327680, layers.40..51.mlp.)
-#   fast-128k               -- fastest short/128K decode (--context 131072, layers.44..51.mlp.)
-#   deep-512k               -- 512K max headroom (--context 524288, layers.36..51.mlp.)
+# Profiles (tuned from exp-16gb-c6-256k on PCIe Gen5 x16 RTX 5080):
+#   balanced-256k (default) -- 256K+ coding-agent window (--context 327680, layers.36..51.mlp., columns=2)
+#   fast-128k               -- fastest short/128K decode (--context 131072, layers.40..51.mlp., columns=2)
+#   deep-512k               -- 512K max headroom (--context 524288, layers.34..51.mlp., columns=2)
 #
 # Usage:
 #   bash scripts/serve_local_5080.sh [--profile balanced-256k|fast-128k|deep-512k]
 #                                    [--port 8000]
 #                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
 #                                    [--venv /opt/venvs/muse]
+#                                    [--prefix-cache-entries 0]
 #                                    [--check-pcie]
 #                                    [--skip-deploy]
 set -euo pipefail
@@ -20,6 +21,7 @@ PROFILE="balanced-256k"
 PORT=8000
 WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
 MUSE_VENV="/opt/venvs/muse"
+PREFIX_CACHE_ENTRIES=0
 CHECK_PCIE=0
 SKIP_DEPLOY=0
 
@@ -39,6 +41,10 @@ while [ $# -gt 0 ]; do
       ;;
     --venv)
       MUSE_VENV="${2:?--venv requires a path}"
+      shift 2
+      ;;
+    --prefix-cache-entries)
+      PREFIX_CACHE_ENTRIES="${2:?--prefix-cache-entries requires an integer}"
       shift 2
       ;;
     --check-pcie)
@@ -107,23 +113,26 @@ fi
 case "$PROFILE" in
   balanced-256k)
     CONTEXT=327680
-    HM_PATTERNS="embed_tokens,lm_head,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
+    HM_PATTERNS="embed_tokens,lm_head,layers.36.mlp.,layers.37.mlp.,layers.38.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
     PREFILL_CHUNK=512
     DRAFT_CHUNK=512
+    KV_GROW_STEP_MB=256
     RESERVE_MB=2800
     ;;
   fast-128k)
     CONTEXT=131072
-    HM_PATTERNS="embed_tokens,lm_head,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
-    PREFILL_CHUNK=1024
+    HM_PATTERNS="embed_tokens,lm_head,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
+    PREFILL_CHUNK=512
     DRAFT_CHUNK=512
-    RESERVE_MB=2400
+    KV_GROW_STEP_MB=256
+    RESERVE_MB=2800
     ;;
   deep-512k)
     CONTEXT=524288
-    HM_PATTERNS="embed_tokens,lm_head,layers.36.mlp.,layers.37.mlp.,layers.38.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
-    PREFILL_CHUNK=1024
+    HM_PATTERNS="embed_tokens,lm_head,layers.34.mlp.,layers.35.mlp.,layers.36.mlp.,layers.37.mlp.,layers.38.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
+    PREFILL_CHUNK=512
     DRAFT_CHUNK=512
+    KV_GROW_STEP_MB=256
     RESERVE_MB=2800
     ;;
   *)
@@ -152,7 +161,7 @@ export LD_LIBRARY_PATH="$INSTALLED_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | head -n1 || true)
 [ -n "${CUDART_DIR:-}" ] && export LD_LIBRARY_PATH="$CUDART_DIR:$LD_LIBRARY_PATH"
 
-echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefill_chunk=$PREFILL_CHUNK draft_chunk=$DRAFT_CHUNK reserve=${RESERVE_MB}MiB"
+echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES prefill_chunk=$PREFILL_CHUNK draft_chunk=$DRAFT_CHUNK kv_step=${KV_GROW_STEP_MB}MiB reserve=${RESERVE_MB}MiB"
 exec env \
   MUSE_OPT_MAX_PREFILL_CHUNK="$PREFILL_CHUNK" \
   MUSE_OPT_MAX_DRAFT_CHUNK="$DRAFT_CHUNK" \
@@ -161,7 +170,7 @@ exec env \
   MUSE_OPT_KEEP_VRAM_PATTERNS="draft." \
   MUSE_OPT_VRAM_RESERVE_MB="$RESERVE_MB" \
   MUSE_OPT_KV_VRAM_BUDGET_MB=256 \
-  MUSE_OPT_KV_GROW_STEP_MB=64 \
+  MUSE_OPT_KV_GROW_STEP_MB="$KV_GROW_STEP_MB" \
   MUSE_OPT_ALLOC_MANAGED_FALLBACK=1 \
   MUSE_OPT_KV_MANAGED_FALLBACK=1 \
   "$MUSE_PY" "$REPO_ROOT/scripts/serve_muse.py" \
@@ -169,4 +178,4 @@ exec env \
     --dflash \
     --context "$CONTEXT" \
     --concurrency 1 \
-    --prefix-cache-entries 1
+    --prefix-cache-entries "$PREFIX_CACHE_ENTRIES"

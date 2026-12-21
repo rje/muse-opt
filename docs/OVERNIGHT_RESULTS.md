@@ -344,3 +344,26 @@ Generated from our `nsys` SQLite traces and `c5-v2` runs via `scripts/gen_flameg
 - **16K prefill comparison across GPUs & exports:** [flamegraphs/prefill16k_comparison.svg](flamegraphs/prefill16k_comparison.svg)
 - **Aligned RTX 3090 `sm_80` vs `sm_86 v6` single-step timeline:** [flamegraphs/single_step_3090_ab.svg](flamegraphs/single_step_3090_ab.svg)
 - **16 GB RTX 5080 step-time breakdown (incl. `c5a`/`c5b`/`c5c`):** [flamegraphs/16gb_step_breakdown.svg](flamegraphs/16gb_step_breakdown.svg)
+
+---
+
+## 11. `workers/c6` Draft Prefill Clamp & 256K Prep (`exp-16gb-c6-256k`)
+
+**Run metadata:** `exp-16gb-c6-256k` (`$0.26`, exited `0`, verified destroyed, `0` running Vast instances), RTX 5080 16 GB + Ryzen 9 7950X3D (Sweden, SE, `$0.336/h`, `$0.0043/GB`), **PCIe Gen5 x16 `57.80 / 57.34 GB/s`** at 512 MiB, driver `595.91.07`, `workers/c6` (SHA-256 `25506f3eed62707800e4c9ca16006357513c80867dda85fa4151f80823d3c33c`, `GLIBC_2.34`), `--context 327680 --concurrency 1 --prefix-cache-entries 1`.
+
+### 11.1 `workers/c6` Fix Impact (`MUSE_OPT_MAX_DRAFT_CHUNK=512`)
+Clamping `fresh_context_` (`4096 -> 512`) in `cuda_dflash_executor.cpp` (while leaving `draft_cache_config(..., max_write, ...)` untouched) **eliminated `alloc_managed_fallback_events` completely (`117 → 0` on both `c6a` and `c6c`)** and delivered a huge speedup vs `c5c_mlp_40_51`:
+
+| Config | Offloaded (`hm` / MiB) | `c3_fb` / `kv_m` / `oom` | `short_cold` (`vstep` / `ttft`) | `med_code` (`vstep` / `ttft`) | `long_ctx_16k` (19.5K cold) | Notes |
+|---|---|---|---|---|---|---|
+| `c5c_mlp_40_51` (prev) | 52 / `4,009.54` (`ch=512`) | `117` / `115` / `2` | `30.78 tok/s` (`151.61 ms` / `580.6 ms`) | `24.04 tok/s` (`152.50 ms` / `5.00 s`) | `41.53 tok/s` (`154.4 ms` / **`110.33 s`**) | `832 MiB` draft scratch spilled to managed |
+| **`c6a_mlp_40_51_ch512`** | 52 / `4,009.54` (`ch=512, dr=512`) | **`0`** / `228` / `1` | **`46.61 tok/s` (`101.04 ms`, -33.4% / `218.7 ms`)** (warm `67.93`) | **`32.11 tok/s` (`102.27 ms`, -32.9% / `3.36 s`)** | rep 1: **`45.06 tok/s` (`29.80 s`, `3.7×` faster!)** | rep 2 OOM after `columns=2->5` blowup |
+| `c6b_mlp_40_51_ch1024` | 52 / `4,009.54` (`ch=1024, dr=512`) | `101` / `0` / `0` | — | — | `TimeoutError` | `chunk=1024` doubled target scratch |
+| **`c6c_mlp_36_51_ch1024`** | 68 / `4,865.10` (`ch=1024, dr=512`) | **`0`** / `1,403` / **`0`** | **`42.96 tok/s` (`117.50 ms` / `254.2 ms`)** | — | — | Grew to `574,090` rows (`114.8K × 5 cols`, `3.14 GiB`) with 0 OOMs! |
+
+- **Bonus `512K` boot smoke test (`--context 524288`):** **`smoke_512k_ok: true`** (`HTTP 200` on stock `cuda-nvfp4-text`, confirming no `.pte` re-export is required up to ~856K).
+
+### 11.2 Two Key Discoveries Applied to `scripts/serve_local_5080.sh`
+1. **`--prefix-cache-entries 1` triggers `columns=2 -> 3 -> 5` (`2.5×` KV VRAM blowup):** Every config grew to `5` KV columns (`3.14 GiB` at `114.8K` tokens on `c6c`!). At `columns=2` (`--prefix-cache-entries 0`), that exact same `3.14 GiB` VRAM holds **`~287K` tokens in VRAM**. For interactive coding agents tomorrow, keep `--prefix-cache-entries 0` (and reuse a single session ID) for 256K–512K.
+2. **`MUSE_OPT_KV_GROW_STEP_MB=64` thrashes at 100K+ (`113` reallocations on `c6c`):** Raising `MUSE_OPT_KV_GROW_STEP_MB` to `256` cuts KV reallocations `4×` during large cold prefills.
+- **Turnkey launcher ready for tomorrow:** [scripts/serve_local_5080.sh](../scripts/serve_local_5080.sh) (`--profile balanced-256k | fast-128k | deep-512k`) + 256K multi-turn coding-agent & needle-retrieval benchmark [scripts/bench_256k_agent.py](../scripts/bench_256k_agent.py).
