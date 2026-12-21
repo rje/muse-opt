@@ -219,3 +219,67 @@ def test_per_case_error_continues_remaining_cases(tmp_path, monkeypatch):
     assert "error" in report["results"]["short_cold"]
     assert "simulated OOM" in report["results"]["short_cold"]["error"]
     assert report["results"]["reasoning_cold"]["n_runs"] == 1
+
+
+def test_model_override_and_no_session_id(tmp_path, monkeypatch):
+    mod = _load_bench()
+    seen_models = []
+    seen_sids = []
+    closed_sids = []
+
+    def fake_stream(base_url, model, messages, max_tokens, **kwargs):
+        seen_models.append(model)
+        seen_sids.append(kwargs.get("session_id"))
+        return {
+            "n_chunks": 2,
+            "n_reasoning_chunks": 0,
+            "n_content_chunks": 2,
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "cache_hit_ratio": 0.0,
+            "ttft_ms": 50.0,
+            "itl_p50_ms": 10.0,
+            "itl_p95_ms": 10.0,
+            "itl_mean_ms": 10.0,
+            "chunk_tok_s": 100.0,
+            "decode_tok_s": 100.0,
+            "steady_decode_tok_s": None,
+            "n_verify_steps": 2,
+            "verify_step_ms_p50": 10.0,
+            "verify_step_ms_p95": 10.0,
+            "est_accepted_per_step": 1.0,
+            "e2e_ms": 60.0,
+            "output_preview": "ok",
+        }
+
+    monkeypatch.setattr(mod, "discover_model", lambda url: (_ for _ in ()).throw(AssertionError("should not call discover_model")))
+    monkeypatch.setattr(mod, "stream_chat_completion", fake_stream)
+    monkeypatch.setattr(mod, "close_session", lambda url, sid: closed_sids.append(sid))
+    monkeypatch.setattr(mod, "query_gpu_info", lambda: {"gpu_name": "mock"})
+
+    out_json = tmp_path / "nosid.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bench_muse.py",
+            "--model",
+            "custom-llama-model",
+            "--no-session-id",
+            "--cases",
+            "short_cold",
+            "--reps",
+            "1",
+            "--warmup",
+            "0",
+            "--out",
+            str(out_json),
+        ],
+    )
+    assert mod.main() == 0
+    assert seen_models == ["custom-llama-model"]
+    assert seen_sids == [None]
+    assert closed_sids == []
+    report = json.loads(out_json.read_text())
+    assert report["model"] == "custom-llama-model"
