@@ -24,8 +24,11 @@ EVAL_VENV="/opt/venvs/eval"
 FLATC_BUILD="/opt/flatc-build"
 SRC_TARGET="/opt/models/Muse-Glimmer-1.5-30B-INT4"
 SRC_DRAFT="/opt/models/Muse-Glimmer-1.5-30B-INT4-assistant"
+ARTIFACT_NAME="${B2_ARTIFACT_NAME:-glimmer15-b2-sm86-v6}"
+DRAFT_QUANT="${MUSE_OPT_DRAFT_QUANT:-w4a16}"
+export MUSE_OPT_DRAFT_QUANT="$DRAFT_QUANT"
 CONVERTED_TARGET="/opt/models/glimmer-1.5-8da4w"
-EXPORT_DIR="/opt/export/glimmer15-b2-sm86"
+EXPORT_DIR="/opt/export/$ARTIFACT_NAME"
 
 mkdir -p "$RUN_DIR" /opt/models /opt/export
 
@@ -94,13 +97,13 @@ uv pip install --python "$EXP_PY" \
 # Stage 1b: B2 upload preflight (prove SDK + write/delete auth BEFORE 58m compile)
 # ==============================================================================
 echo '[bench] {"step": 20, "stage": "b2_upload_preflight"}'
-PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
+ARTIFACT_NAME="$ARTIFACT_NAME" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
 import os
 from cloudrun import b2
 from cloudrun.creds import B2Creds
 
 root = os.environ.get("CLOUDRUN_ROOT", "").strip("/")
-prefix = f"{root}/artifacts/glimmer15-b2-sm86" if root else "artifacts/glimmer15-b2-sm86"
+prefix = f"{root}/artifacts/{os.environ['ARTIFACT_NAME']}" if root else f"artifacts/{os.environ['ARTIFACT_NAME']}"
 bucket = os.environ["CLOUDRUN_BUCKET"]
 creds = B2Creds(
     key_id=os.environ["CLOUDRUN_B2_KEY_ID"],
@@ -311,18 +314,18 @@ PY
   ls -lh "$EXPORT_DIR"
 fi
 
-# Verify all 36 drafter linears were replaced with q4_zpf16_a8
-if ! cat "$RUN_DIR"/export_dflash_ep*.log 2>/dev/null | grep -q "replaced 36 8da4w draft linears with q4_zpf16_a8"; then
-  echo "[export_b2] ERROR: expected 'replaced 36 8da4w draft linears with q4_zpf16_a8' in export_dflash_ep*.log!" >&2
+# Verify all 36 drafter linears were replaced with the requested mode
+if ! cat "$RUN_DIR"/export_dflash_ep*.log 2>/dev/null | grep -qE "replaced 36 8da4w draft linears with (${DRAFT_QUANT}|q4_zpf16_a8)"; then
+  echo "[export_b2] ERROR: expected 'replaced 36 8da4w draft linears with ${DRAFT_QUANT}' in export_dflash_ep*.log!" >&2
   grep -i "replaced\|draft linear" "$RUN_DIR"/export_dflash_ep*.log 2>/dev/null | tail -n 20 || true
   exit 1
 fi
 
 # ==============================================================================
-# Stage 6: Upload artifact to B2 artifacts/glimmer15-b2-sm86 BEFORE smoke test
+# Stage 6: Upload artifact to B2 artifacts/${ARTIFACT_NAME} BEFORE smoke test
 # ==============================================================================
 echo '[bench] {"step": 85, "stage": "upload_artifact_b2"}'
-EXPORT_DIR="$EXPORT_DIR" RUN_DIR="$RUN_DIR" TAG="$TAG" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
+EXPORT_DIR="$EXPORT_DIR" RUN_DIR="$RUN_DIR" TAG="$TAG" ARTIFACT_NAME="$ARTIFACT_NAME" DRAFT_QUANT="$DRAFT_QUANT" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
 import hashlib, json, os, pathlib, subprocess, time
 from cloudrun import b2
 from cloudrun.creds import B2Creds
@@ -330,7 +333,7 @@ from cloudrun.creds import B2Creds
 export_dir = pathlib.Path(os.environ["EXPORT_DIR"])
 run_dir = pathlib.Path(os.environ["RUN_DIR"])
 root = os.environ.get("CLOUDRUN_ROOT", "").strip("/")
-prefix = f"{root}/artifacts/glimmer15-b2-sm86" if root else "artifacts/glimmer15-b2-sm86"
+prefix = f"{root}/artifacts/{os.environ['ARTIFACT_NAME']}" if root else f"artifacts/{os.environ['ARTIFACT_NAME']}"
 bucket = os.environ["CLOUDRUN_BUCKET"]
 creds = B2Creds(
     key_id=os.environ["CLOUDRUN_B2_KEY_ID"],
@@ -362,6 +365,7 @@ manifest = {
     "gpu": gpu_info,
     "source_target": "meta-models/Muse-Glimmer-1.5-30B-INT4",
     "source_draft": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+    "draft_quant": os.environ["DRAFT_QUANT"],
     "kv_cache_dtype": "q4_gs32_zpf16",
     "kv_layout": "sequence",
     "max_kv_seqs": 8,
