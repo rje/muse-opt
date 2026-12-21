@@ -164,6 +164,8 @@ fi
 # ==============================================================================
 # Stage 5: Run export_dflash (target 8da4w + draft q4_zpf16_a8 + q4_gs32_zpf16 KV, native sm_86)
 # ==============================================================================
+EP_NUM="${CLOUDRUN_EPISODE:-0}"
+EXP_LOG="$RUN_DIR/export_dflash_ep${EP_NUM}.log"
 if [ ! -f "$EXPORT_DIR/model.pte" ] || [ ! -f "$EXPORT_DIR/aoti_cuda_blob.ptd" ]; then
   echo '[bench] {"step": 60, "stage": "export_dflash_sm86"}'
   rm -rf "$EXPORT_DIR" && mkdir -p "$EXPORT_DIR"
@@ -181,20 +183,114 @@ if [ ! -f "$EXPORT_DIR/model.pte" ] || [ ! -f "$EXPORT_DIR/aoti_cuda_blob.ptd" ]
       --kv-cache-dtype q4_gs32_zpf16 \
       --max-step-tokens 4096 \
       --max-draft-owners 2 \
-      --forward-sizes 1,2,4,8,16,32 \
+      --forward-sizes 1,16,32 \
       --output-dir "$EXPORT_DIR"
-  ) > "$RUN_DIR/export_dflash.log" 2>&1 \
-    || { echo "[export_b2] ERROR: export_dflash failed; tail:"; tail -n 120 "$RUN_DIR/export_dflash.log"; exit 1; }
+  ) > "$EXP_LOG" 2>&1 &
+  EXP_PID=$!
+
+  PREV_BYTES=-1
+  PREV_CPU=-1
+  STALL_COUNT=0
+  HB_STEP=60
+  while kill -0 "$EXP_PID" 2>/dev/null; do
+    sleep 120
+    if ! kill -0 "$EXP_PID" 2>/dev/null; then
+      break
+    fi
+    NOW=$(date +%s)
+    ELAPSED=$(( NOW - T0 ))
+    CUR_BYTES=$(wc -c < "$EXP_LOG" 2>/dev/null || echo 0)
+    CUR_CPU=$(python - "$EXP_PID" <<'PY'
+import os, sys
+root_pid = int(sys.argv[1])
+children = {}
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    try:
+        with open(f"/proc/{pid}/stat", "r") as f:
+            raw = f.read()
+        rp = raw.rfind(")")
+        parts = raw[rp + 2:].split()
+        ppid = int(parts[1])
+        ticks = int(parts[11]) + int(parts[12])
+        children.setdefault(ppid, []).append((pid, ticks))
+    except OSError:
+        continue
+ticks_by_pid = {}
+for ppid, items in children.items():
+    for pid, ticks in items:
+        ticks_by_pid[pid] = ticks
+stack = [root_pid]
+seen = set()
+total = 0
+while stack:
+    p = stack.pop()
+    if p in seen:
+        continue
+    seen.add(p)
+    total += ticks_by_pid.get(p, 0)
+    for cpid, _ in children.get(p, []):
+        stack.append(cpid)
+print(total)
+PY
+)
+    GPU_LINE=$(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | head -n1 || echo "0, 0")
+    GPU_UTIL=$(echo "$GPU_LINE" | cut -d',' -f1 | tr -d ' ')
+    GPU_MEM=$(echo "$GPU_LINE" | cut -d',' -f2 | tr -d ' ')
+    CLK_TCK=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    CPU_S=$(( CUR_CPU / CLK_TCK ))
+
+    PROGRESS=0
+    if [ "$CUR_BYTES" != "$PREV_BYTES" ] || [ "$CUR_CPU" != "$PREV_CPU" ]; then
+      PROGRESS=1
+    elif [ "${GPU_UTIL:-0}" -gt 0 ] 2>/dev/null; then
+      PROGRESS=1
+    fi
+    PREV_BYTES="$CUR_BYTES"
+    PREV_CPU="$CUR_CPU"
+
+    if [ "$PROGRESS" -eq 1 ]; then
+      STALL_COUNT=0
+      HB_STEP=$(( 60 + ELAPSED / 180 ))
+      [ "$HB_STEP" -gt 83 ] && HB_STEP=83
+      echo "[bench] {\"step\": $HB_STEP, \"stage\": \"export_dflash_alive\", \"elapsed_s\": $ELAPSED, \"log_bytes\": $CUR_BYTES, \"cpu_s\": $CPU_S, \"gpu_util\": ${GPU_UTIL:-0}, \"gpu_mem_mb\": ${GPU_MEM:-0}}"
+      tail -n 3 "$EXP_LOG" | sed 's/^/[export_tail] /' || true
+    else
+      STALL_COUNT=$(( STALL_COUNT + 1 ))
+      echo "[export_b2] WARNING: no progress detected (${STALL_COUNT}/8 x 120s); log_bytes=$CUR_BYTES cpu_s=$CPU_S gpu_util=${GPU_UTIL:-0}"
+      if [ "$STALL_COUNT" -ge 8 ]; then
+        echo "[export_b2] ERROR: export_dflash genuinely stalled for 16 min; killing PID $EXP_PID" >&2
+        kill -TERM "$EXP_PID" 2>/dev/null || true
+        sleep 5
+        kill -KILL "$EXP_PID" 2>/dev/null || true
+        wait "$EXP_PID" 2>/dev/null || true
+        tail -n 120 "$EXP_LOG" >&2 || true
+        exit 1
+      fi
+    fi
+  done
+
+  set +e
+  wait "$EXP_PID"
+  EXP_RC=$?
+  set -e
+  if [ "$EXP_RC" -ne 0 ]; then
+    echo "[export_b2] ERROR: export_dflash failed (rc=$EXP_RC); tail:"
+    tail -n 120 "$EXP_LOG" || true
+    exit "$EXP_RC"
+  fi
   EXPORT_SEC=$(( $(date +%s) - T0 ))
   echo "[export_b2] export_dflash completed in ${EXPORT_SEC}s"
-  grep -E "replaced .* 8da4w draft linears|Exported|Saved|q4_gs32" "$RUN_DIR/export_dflash.log" | tail -n 20 || true
+  grep -E "replaced .* 8da4w draft linears|Exported|Saved|q4_gs32" "$EXP_LOG" | tail -n 20 || true
   ls -lh "$EXPORT_DIR"
 fi
 
 # Verify all 36 drafter linears were replaced with q4_zpf16_a8
-if ! grep -q "replaced 36 8da4w draft linears with q4_zpf16_a8" "$RUN_DIR/export_dflash.log"; then
-  echo "[export_b2] ERROR: expected 'replaced 36 8da4w draft linears with q4_zpf16_a8' in export_dflash.log!" >&2
-  grep -i "replaced\|draft linear" "$RUN_DIR/export_dflash.log" | tail -n 20 || true
+if ! cat "$RUN_DIR"/export_dflash_ep*.log 2>/dev/null | grep -q "replaced 36 8da4w draft linears with q4_zpf16_a8"; then
+  echo "[export_b2] ERROR: expected 'replaced 36 8da4w draft linears with q4_zpf16_a8' in export_dflash_ep*.log!" >&2
+  grep -i "replaced\|draft linear" "$RUN_DIR"/export_dflash_ep*.log 2>/dev/null | tail -n 20 || true
   exit 1
 fi
 
@@ -314,7 +410,7 @@ manifest = {
     "max_kv_seqs": 4,
     "max_step_tokens": 4096,
     "max_draft_owners": 2,
-    "forward_sizes": [1, 2, 4, 8, 16, 32],
+    "forward_sizes": [1, 16, 32],
     "artifacts": artifacts,
 }
 out = run_dir / "export_manifest.json"
