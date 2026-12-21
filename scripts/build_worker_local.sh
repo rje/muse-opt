@@ -97,7 +97,9 @@ docker run --rm \
     git -C "$ET_DIR" checkout -- backends/cuda/runtime/cuda_delegate_handle.h \
       backends/cuda/runtime/cuda_backend.cpp \
       backends/cuda/runtime/cuda_kv_pool.cpp \
+      backends/cuda/runtime/cuda_kv_cache.cpp \
       backends/cuda/runtime/cuda_weight_cache.cpp \
+      backends/cuda/runtime/shims/memory.cpp \
       extension/cuda/cuda_allocator.cpp \
       backends/cuda/batching/cuda_executor.cpp \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.h \
@@ -137,6 +139,14 @@ docker run --rm \
     cp -p "$BIN" /out/muse_glimmer_batching_worker
     cp -p "$BUILD_DIR/executorch/backends/cuda/libaoti_cuda_shims.so" /out/libaoti_cuda_shims.so
     cp -p "$BUILD_DIR/executorch/extension/cuda/libextension_cuda.so" /out/libextension_cuda.so
+    if [ -f /repo/scripts/muse_dma_stage.cpp ]; then
+      echo "[docker] compiling libmuse_dma_stage.so (pure Driver API interposer)..."
+      g++ -O3 -std=c++17 -shared -fPIC -I/usr/local/cuda-13.2/include \
+        /repo/scripts/muse_dma_stage.cpp -o /out/libmuse_dma_stage.so -ldl
+      ls -lh /out/libmuse_dma_stage.so
+      sha256sum /out/libmuse_dma_stage.so
+      readelf -V /out/libmuse_dma_stage.so | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -uV | tail -n 5
+    fi
     chown -R "$HOST_UID:$HOST_GID" /out
 
     echo "=== ARTIFACT INFO ==="
