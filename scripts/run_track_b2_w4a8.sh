@@ -197,7 +197,7 @@ if [ "$NEED_S2" -eq 1 ]; then
         --model local-chat-completions --tasks ruler --limit 5 \
         --model_args "model=glimmer_1_5,base_url=http://127.0.0.1:$PORT/v1/chat/completions,tokenizer=$TOK_DIR,max_length=20480,num_concurrent=1,max_retries=2" \
         --apply_chat_template --metadata '{"max_seq_lengths":[4096]}' \
-        --gen_kwargs "max_gen_toks=1024,temperature=0.0" \
+        --gen_kwargs "max_gen_toks=4096,temperature=0.0" \
         --output_path "$RUN_DIR/eval/ruler" \
         > "$RUN_DIR/eval/ruler.log" 2>&1 \
         && touch "$RUN_DIR/eval/ruler_done" \
