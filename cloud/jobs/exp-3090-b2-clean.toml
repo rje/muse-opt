@@ -1,0 +1,44 @@
+# Track B2-clean (RTX 3090): Deploys prebuilt local GLIBC_2.34 workers/b2
+# (static_output_sizes resize fix, no 15->7->3 throttling, per-session bypass default OFF, ET_MIN_LOG_LEVEL=Error).
+# Runs fixed drafter kernel microbench, full Phase-0b suite, aiperf_cold, gsm8k/ruler/humaneval, same-host A/B, and nsys.
+[job]
+name = "exp-3090-b2-clean"
+command = "if [ ! -f \"$RUN_DIR/bench.json\" ]; then bash scripts/run_track_b2.sh \"$RUN_DIR\" rtx3090-b2-clean; fi && test -f \"$RUN_DIR/bench.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 3090"]
+max_price_per_gpu = 0.28
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.75
+download_gb = 25.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta"]
+min_reliability = 0.97
+min_disk_gb = 80
+min_gpu_ram_gb = 23
+min_cpu_cores = 8
+min_ram_gb = 32
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 0.70
+max_hours = 1.15
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 25
+poll_s = 60
+max_failures = 2
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/b2"
+local = "worker"

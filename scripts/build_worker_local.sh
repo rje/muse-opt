@@ -3,7 +3,7 @@
 # STRICTLY NEVER passes --gpus to Docker (local RTX 6000 Ada stays 100% untouched).
 #
 # Usage:
-#   bash scripts/build_worker_local.sh [--push <b2-subdir>] [--reconfigure]
+#   bash scripts/build_worker_local.sh [--push <b2-subdir>] [--patcher <rel-path>] [--reconfigure]
 set -euo pipefail
 
 IMAGE="muse-opt-worker-builder:cu132"
@@ -11,12 +11,17 @@ ET_SHA="3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574"
 CACHE_DIR="${CACHE_DIR:-/mnt/data/muse-opt/build-cache}"
 OUT_DIR="${OUT_DIR:-/mnt/data/muse-opt/artifacts/workers}"
 PUSH_SUBDIR=""
+PATCHER_REL="scripts/patch_executorch_b2.py"
 RECONFIGURE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --push)
       PUSH_SUBDIR="${2:?--push requires a b2 subdir}"
+      shift 2
+      ;;
+    --patcher)
+      PATCHER_REL="${2:?--patcher requires a repo-relative path}"
       shift 2
       ;;
     --reconfigure)
@@ -30,6 +35,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+PATCH_NAME="executorch_$(basename "$PATCHER_REL" .py | sed 's/^patch_executorch_//').patch"
+
 mkdir -p "$CACHE_DIR" "$OUT_DIR"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -41,6 +48,8 @@ docker run --rm \
   -e CUDA_VISIBLE_DEVICES="" \
   -e TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 12.0" \
   -e ET_SHA="$ET_SHA" \
+  -e PATCHER_REL="$PATCHER_REL" \
+  -e PATCH_NAME="$PATCH_NAME" \
   -e RECONFIGURE="$RECONFIGURE" \
   -e HOST_UID="$(id -u)" \
   -e HOST_GID="$(id -g)" \
@@ -84,12 +93,13 @@ docker run --rm \
       git clone --depth 1 https://github.com/meta-models/muse-inference.git "$MUSE_SRC"
     fi
 
-    # Reset tracked files cleanly & apply latest B1 patch from /repo.
-    git -C "$ET_DIR" checkout -- backends/cuda/runtime/cuda_backend.cpp \
+    # Reset tracked files cleanly & apply latest patch from /repo.
+    git -C "$ET_DIR" checkout -- backends/cuda/runtime/cuda_delegate_handle.h \
+      backends/cuda/runtime/cuda_backend.cpp \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.h \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
-    python /repo/scripts/patch_executorch_b1.py "$ET_DIR"
-    git -C "$ET_DIR" diff > /out/executorch_b1.patch
+    python "/repo/$PATCHER_REL" "$ET_DIR"
+    git -C "$ET_DIR" diff > "/out/$PATCH_NAME"
 
     if [ "$RECONFIGURE" = "1" ] || [ ! -f "$BUILD_DIR/build.ninja" ]; then
       echo "[docker] configuring CMake (Ninja, CUDA 13.2)..."
@@ -109,7 +119,7 @@ docker run --rm \
         -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON \
         -DEXECUTORCH_ENABLE_LOGGING=ON \
         -DET_MLX_ENABLE_OP_LOGGING=OFF \
-        -DET_MIN_LOG_LEVEL=Info \
+        -DET_MIN_LOG_LEVEL=Error \
         -DBUILD_TESTING=OFF \
         -DMUSE_GLIMMER_BUILD_BATCHING=ON \
         -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=OFF \
