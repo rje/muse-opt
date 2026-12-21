@@ -105,7 +105,11 @@ export WORK=/workspace
 mkdir -p $WORK && cd $WORK
 exec >> $WORK/job.log 2>&1
 echo "CLOUDRUN_PHASE fetch  $(date -u +%FT%TZ)"
-for i in 1 2 3 4 5; do pip install -q boto3 && break; sleep 10; done
+export PATH="/opt/conda/bin:/usr/local/bin:$PATH"
+if ! command -v python >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  ln -sf "$(command -v python3)" /usr/local/bin/python
+fi
+for i in 1 2 3 4 5; do (python -m pip install -q --break-system-packages boto3 2>/dev/null || python -m pip install -q boto3 || pip install -q --break-system-packages boto3 2>/dev/null || pip install -q boto3) && break; sleep 10; done
 ok=0
 for i in 1 2 3 4 5 6 7 8 9 10; do
   python - <<'PY' && { ok=1; break; }
