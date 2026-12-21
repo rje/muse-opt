@@ -150,6 +150,7 @@ launch_c7() {
   local use_lookup="$5"
   local prefill_chunk="${6:-512}"
   local ctx="${7:-327680}"
+  local pc_entries="${8:-1}"
 
   if [ "$use_dma" = "1" ] && [ -f "$DMA_SO" ]; then
     LD_PRELOAD="$DMA_SO" \
@@ -168,7 +169,7 @@ launch_c7() {
     MUSE_OPT_KV_VRAM_BUDGET_MB=256 \
     MUSE_OPT_ALLOC_MANAGED_FALLBACK=1 \
     MUSE_OPT_KV_MANAGED_FALLBACK=1 \
-      start_server "$log_file" --dflash --context "$ctx" --concurrency 1 --prefix-cache-entries 1
+      start_server "$log_file" --dflash --context "$ctx" --concurrency 1 --prefix-cache-entries "$pc_entries"
   else
     MUSE_OPT_DMA_STAGE=0 \
     MUSE_OPT_PROMPT_LOOKUP="$use_lookup" \
@@ -183,16 +184,17 @@ launch_c7() {
     MUSE_OPT_KV_VRAM_BUDGET_MB=256 \
     MUSE_OPT_ALLOC_MANAGED_FALLBACK=1 \
     MUSE_OPT_KV_MANAGED_FALLBACK=1 \
-      start_server "$log_file" --dflash --context "$ctx" --concurrency 1 --prefix-cache-entries 1
+      start_server "$log_file" --dflash --context "$ctx" --concurrency 1 --prefix-cache-entries "$pc_entries"
   fi
 }
 
 PAT_TRAILING="embed_tokens,lm_head,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
 PAT_INTERLEAVED="embed_tokens,lm_head,layers.3.mlp.,layers.7.mlp.,layers.11.mlp.,layers.15.mlp.,layers.19.mlp.,layers.23.mlp.,layers.27.mlp.,layers.31.mlp.,layers.35.mlp.,layers.39.mlp.,layers.43.mlp.,layers.47.mlp."
+PAT_INTERLEAVED_16="embed_tokens,lm_head,layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp."
 
-# --- Config A: c7a_col3_zerocopy (KV_MAX_COLUMNS=3 baseline, no DMA, no lookup) ---
+# --- Config A: c7a_col3_zerocopy (fast ~3 min A/B baseline: short/med/16k + code_edit) ---
 echo '[bench] {"step": 15, "stage": "c7a_col3_zerocopy_start"}'
-if launch_c7 "$RUN_DIR/serve_c7a_col3_zerocopy.log" "$PAT_TRAILING" 0 0 0 512; then
+if launch_c7 "$RUN_DIR/serve_c7a_col3_zerocopy.log" "$PAT_TRAILING" 0 0 0 512 327680 1; then
   "$MUSE_PY" scripts/bench_muse.py --tag "${TAG}-c7a-warm" --model glimmer_1_5 \
     --base-url "http://127.0.0.1:$PORT" --source builtin --cases "short_cold" \
     --reps 1 --max-tokens 64 --temperature 0.0 --out "$RUN_DIR/profiles/c7a_warm.json" || true
@@ -208,22 +210,16 @@ if launch_c7 "$RUN_DIR/serve_c7a_col3_zerocopy.log" "$PAT_TRAILING" 0 0 0 512; t
     --base-url "http://127.0.0.1:$PORT" --source real \
     --cases "long_ctx_16k" --reps 2 --max-tokens 256 --temperature 0.0 \
     --out "$RUN_DIR/bench_c7a_16k.json" || true
-  echo '[bench] {"step": 35, "stage": "c7a_agent_256k"}'
-  "$MUSE_PY" scripts/bench_256k_agent.py \
-    --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
-    --tiers "32k,64k,128k,240k" --tokenizer "$TOK_DIR" \
-    --max-tokens 256 --reasoning-effort low --timeout 600 \
-    --out "$RUN_DIR/agent/c7a_col3_zerocopy.json" || true
   stop_server
 fi
 
-# --- Config B: c7b_dma_interleaved_lookup (Breakthroughs 1+2+3 combined!) ---
-echo '[bench] {"step": 55, "stage": "c7b_dma_interleaved_lookup_start"}'
+# --- Config B: c7b_dma_interleaved_lookup (12 interleaved MLPs + DMA + Prompt-Lookup) ---
+echo '[bench] {"step": 35, "stage": "c7b_dma_interleaved_lookup_start"}'
 C7B_GRAPH_MODE=1
-if ! launch_c7 "$RUN_DIR/serve_c7b_dma_interleaved_lookup.log" "$PAT_INTERLEAVED" 1 1 1 512; then
+if ! launch_c7 "$RUN_DIR/serve_c7b_dma_interleaved_lookup.log" "$PAT_INTERLEAVED" 1 1 1 512 327680 1; then
   echo "[c7_turbo] WARNING: c7b graph=1 failed startup, retrying graph=0"
   C7B_GRAPH_MODE=0
-  launch_c7 "$RUN_DIR/serve_c7b_dma_interleaved_lookup.log" "$PAT_INTERLEAVED" 1 0 1 512 || true
+  launch_c7 "$RUN_DIR/serve_c7b_dma_interleaved_lookup.log" "$PAT_INTERLEAVED" 1 0 1 512 327680 1 || true
 fi
 
 # Probe one short request; if graph=1 fails at capture time, fall back to graph=0 cleanly.
@@ -238,7 +234,7 @@ if [ "$C7B_GRAPH_MODE" = "1" ]; then
     stop_server
     C7B_GRAPH_MODE=0
     mv "$RUN_DIR/serve_c7b_dma_interleaved_lookup.log" "$RUN_DIR/serve_c7b_graph1_failed.log" || true
-    launch_c7 "$RUN_DIR/serve_c7b_dma_interleaved_lookup.log" "$PAT_INTERLEAVED" 1 0 1 512 || true
+    launch_c7 "$RUN_DIR/serve_c7b_dma_interleaved_lookup.log" "$PAT_INTERLEAVED" 1 0 1 512 327680 1 || true
   fi
 fi
 
@@ -254,15 +250,9 @@ fi
   --base-url "http://127.0.0.1:$PORT" --source real \
   --cases "long_ctx_16k" --reps 2 --max-tokens 256 --temperature 0.0 \
   --out "$RUN_DIR/bench_c7b_16k.json" || true
-echo '[bench] {"step": 72, "stage": "c7b_agent_256k"}'
-"$MUSE_PY" scripts/bench_256k_agent.py \
-  --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
-  --tiers "32k,64k,128k,240k" --tokenizer "$TOK_DIR" \
-  --max-tokens 256 --reasoning-effort low --timeout 600 \
-  --out "$RUN_DIR/agent/c7b_dma_interleaved_lookup.json" || true
 
 # Quick GSM8K parity sanity (limit=25) on c7b
-echo '[bench] {"step": 88, "stage": "c7b_gsm8k_sanity"}'
+echo '[bench] {"step": 55, "stage": "c7b_gsm8k_sanity"}'
 "$LMEVAL_BIN" \
   --model local-chat-completions --tasks gsm8k --limit 25 \
   --model_args "model=glimmer_1_5,base_url=http://127.0.0.1:$PORT/v1/chat/completions,tokenizer=$TOK_DIR,num_concurrent=1,max_retries=2" \
@@ -270,6 +260,22 @@ echo '[bench] {"step": 88, "stage": "c7b_gsm8k_sanity"}'
   --output_path "$RUN_DIR/eval/gsm8k" > "$RUN_DIR/eval/gsm8k.log" 2>&1 \
   || echo "[c7_turbo] WARNING: gsm8k failed"
 stop_server
+
+# --- Config C: c7c_dma_16mlp_256k (16 interleaved MLPs + DMA + Lookup, prefix_cache=0 -> columns=2!) ---
+echo '[bench] {"step": 70, "stage": "c7c_dma_16mlp_256k_start"}'
+if launch_c7 "$RUN_DIR/serve_c7c_dma_16mlp_256k.log" "$PAT_INTERLEAVED_16" 1 "$C7B_GRAPH_MODE" 1 512 327680 0; then
+  "$MUSE_PY" scripts/bench_muse.py --tag "${TAG}-c7c-short" --model glimmer_1_5 \
+    --base-url "http://127.0.0.1:$PORT" --source real \
+    --cases "short_cold" --reps 2 --max-tokens 512 --temperature 0.0 \
+    --out "$RUN_DIR/bench_c7c_short.json" || true
+  echo '[bench] {"step": 78, "stage": "c7c_agent_256k"}'
+  "$MUSE_PY" scripts/bench_256k_agent.py \
+    --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
+    --tiers "32k,64k,128k,240k" --tokenizer "$TOK_DIR" \
+    --max-tokens 256 --reasoning-effort low --timeout 600 \
+    --out "$RUN_DIR/agent/c7c_dma_16mlp_256k.json" || true
+  stop_server
+fi
 
 echo '[bench] {"step": 95, "stage": "c7_summarize"}'
 RUN_DIR="$RUN_DIR" TAG="$TAG" C7B_GRAPH_MODE="$C7B_GRAPH_MODE" python - <<'PY'
@@ -285,6 +291,7 @@ out = {
 for cfg, bk_list, ce_name in [
     ("c7a_col3_zerocopy", ["c7a_greedy", "c7a_16k"], "code_edit_c7a.json"),
     ("c7b_dma_interleaved_lookup", ["c7b_greedy", "c7b_16k"], "code_edit_c7b.json"),
+    ("c7c_dma_16mlp_256k", ["c7c_short"], None),
 ]:
     entry = {"workloads": {}}
     for bk in bk_list:
@@ -304,8 +311,8 @@ for cfg, bk_list, ce_name in [
                         "ttft_ms": r.get("ttft_p50_ms"),
                         "peak_vram_mib": pk,
                     }
-    cep = rd / ce_name
-    if cep.exists():
+    cep = (rd / ce_name) if ce_name else None
+    if cep and cep.exists():
         entry["code_edit"] = json.loads(cep.read_text())
     ap = rd / "agent" / f"{cfg}.json"
     if ap.exists():
