@@ -262,10 +262,12 @@ fi
 # Stage 3: Nsight Systems traces + Nsight Compute permission probe
 # ==============================================================================
 echo "[run_baseline] Stage 3a: nsys trace (dflash_on)..."
+echo '[bench] {"step": 901, "stage": "nsys_dflash_on"}'
 bash scripts/profile_nsys.sh "$RUN_DIR/profiles" dflash_on \
   || echo "[run_baseline] WARNING: nsys dflash_on failed"
 
 echo "[run_baseline] Stage 3b: nsys trace (dflash_off)..."
+echo '[bench] {"step": 902, "stage": "nsys_dflash_off"}'
 bash scripts/profile_nsys.sh "$RUN_DIR/profiles" dflash_off --no-dflash \
   || echo "[run_baseline] WARNING: nsys dflash_off failed"
 
@@ -286,6 +288,7 @@ if [ "$NEED_EVAL" -eq 1 ]; then
     if [ -x "$LMEVAL_BIN" ]; then
       if [ ! -d "$RUN_DIR/eval/gsm8k" ]; then
         echo "[run_baseline] Stage 4a: lm-eval gsm8k (--limit 50)..."
+        echo '[bench] {"step": 903, "stage": "eval_gsm8k"}'
         mkdir -p "$RUN_DIR/eval/gsm8k"
         timeout 600 "$LMEVAL_BIN" \
           --model local-chat-completions \
@@ -301,6 +304,7 @@ if [ "$NEED_EVAL" -eq 1 ]; then
 
       if [ ! -d "$RUN_DIR/eval/ruler" ]; then
         echo "[run_baseline] Stage 4b: lm-eval ruler (4k,16k --limit 5)..."
+        echo '[bench] {"step": 904, "stage": "eval_ruler"}'
         mkdir -p "$RUN_DIR/eval/ruler"
         timeout 600 "$LMEVAL_BIN" \
           --model local-chat-completions \
@@ -320,6 +324,7 @@ if [ "$NEED_EVAL" -eq 1 ]; then
 
     if [ -x "$EVALPLUS_BIN" ] && [ ! -d "$RUN_DIR/eval/evalplus" ]; then
       echo "[run_baseline] Stage 4c: evalplus humaneval (timeout 900s)..."
+      echo '[bench] {"step": 905, "stage": "eval_evalplus"}'
       mkdir -p "$RUN_DIR/eval/evalplus"
       OPENAI_API_KEY="local" timeout 900 "$EVALPLUS_BIN" \
         --model glimmer_1_5 \

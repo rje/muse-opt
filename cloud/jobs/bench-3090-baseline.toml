@@ -11,7 +11,7 @@ keep_rolling = 0
 gpus = ["RTX 3090"]
 max_price_per_gpu = 0.25
 bid_multiplier = 1.25
-image = "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
+image = "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime"
 min_cuda = 13.2
 episode_hours = 1.0
 upload_gb = 0.5
@@ -29,6 +29,7 @@ max_spend = 0.75
 max_hours = 1.5
 
 [watch]
+boot_min = 18
 setup_grace_min = 35
 stall_min = 25
 poll_s = 60
