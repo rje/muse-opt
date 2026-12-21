@@ -1,4 +1,4 @@
-"""Unit tests for scripts/bench_muse.py (SSE parsing, workload specs, dry-run JSON output)."""
+"""Unit tests for scripts/bench_muse.py (SSE/usage parsing, cold nonces, growing multi-turn, invariance diff, dry-run)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def _load_bench():
     return mod
 
 
-def test_parse_sse_delta():
+def test_parse_sse_delta_and_event_usage():
     mod = _load_bench()
     assert mod.parse_sse_delta(b'data: {"choices":[{"delta":{"content":"hello"}}]}\n') == ("hello", False)
     assert mod.parse_sse_delta(b'data: {"choices":[{"delta":{"reasoning_content":"step"}}]}\n') == ("step", False)
@@ -27,12 +27,102 @@ def test_parse_sse_delta():
     assert mod.parse_sse_delta(b"data: [DONE]\n") == (None, True)
     assert mod.parse_sse_delta(b": keepalive\n") == (None, False)
 
+    delta, done, usage = mod.parse_sse_event(
+        b'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":750}}}\n'
+    )
+    assert delta is None and done is False
+    assert usage is not None
+    um = mod.extract_usage_metrics(usage)
+    assert um == {
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "cached_tokens": 750,
+        "cache_hit_ratio": 0.75,
+    }
+
+
+def test_stream_true_vs_chunk_tok_s(monkeypatch):
+    mod = _load_bench()
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self):
+            self._lines = [
+                b'data: {"choices":[{"delta":{"content":"a b "}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"c d"}}]}\n',
+                b'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":11,"prompt_tokens_details":{"cached_tokens":0}}}\n',
+                b"data: [DONE]\n",
+            ]
+
+        def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+    class _FakeConn:
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self):
+            pass
+
+    ticks = iter([0.0, 0.2, 1.2, 1.2])
+    monkeypatch.setattr(mod, "_open_conn", lambda url, timeout: _FakeConn())
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: next(ticks))
+
+    out = mod.stream_chat_completion("http://127.0.0.1:8000", "glimmer_1_5", [{"role": "user", "content": "hi"}], 32)
+    assert out["n_chunks"] == 2
+    assert out["completion_tokens"] == 11
+    assert out["ttft_ms"] == 200.0
+    # 2 chunks across 1.0s => 1.0 chunk/s; 11 true tokens across 1.0s => 10.0 tok/s.
+    assert out["chunk_tok_s"] == 1.0
+    assert out["decode_tok_s"] == 10.0
+
+
+def test_cold_nonce_uniqueness_and_growing_multiturn():
+    mod = _load_bench()
+    base = [{"role": "user", "content": "hello world"}]
+    m1 = mod.inject_cold_nonce(base, "r0-aaa")
+    m2 = mod.inject_cold_nonce(base, "r1-bbb")
+    assert m1[0]["content"] != m2[0]["content"]
+    assert base[0]["content"] == "hello world"
+
+    w = mod.build_workloads(["agent_multiturn"])[0]
+    assert w["growing"] is True
+    h1 = mod.build_growing_turn_messages([], w["turns"][0], system_prefix=w["system_prefix"])
+    assert [m["role"] for m in h1] == ["system", "user"]
+    h2 = mod.build_growing_turn_messages(h1, w["turns"][1], prev_assistant_text="Reply 1")
+    assert [m["role"] for m in h2] == ["system", "user", "assistant", "user"]
+    assert "Reply 1" == h2[2]["content"]
+    assert "tool_output" in h2[3]["content"]
+
+
+def test_diff_invariance():
+    mod = _load_bench()
+    ref = [
+        {"id": "p1", "output_text": "exact match"},
+        {"id": "p2", "output_text": "abcdef"},
+    ]
+    cand = [
+        {"id": "p1", "output_text": "exact match"},
+        {"id": "p2", "output_text": "abcXYZ"},
+    ]
+    res = mod.diff_invariance(ref, cand)
+    assert res["n_prompts"] == 2
+    assert res["n_exact_match"] == 1
+    assert res["exact_match_rate"] == 0.5
+    p2 = next(d for d in res["details"] if d["id"] == "p2")
+    assert p2["exact_match"] is False
+    assert p2["common_prefix_chars"] == 3
+
 
 def test_build_workloads_and_dry_run(tmp_path, monkeypatch, capsys):
     mod = _load_bench()
     wl = mod.build_workloads()
     names = [w["name"] for w in wl]
-    assert names == ["short_cold", "med_code", "long_ctx_16k", "agent_multiturn"]
+    assert names == ["short_cold", "reasoning_cold", "med_code", "long_ctx_16k", "agent_multiturn"]
 
     out_json = tmp_path / "dry.json"
     monkeypatch.setattr(sys, "argv", ["bench_muse.py", "--dry-run", "--out", str(out_json)])
@@ -41,4 +131,4 @@ def test_build_workloads_and_dry_run(tmp_path, monkeypatch, capsys):
     data = json.loads(out_json.read_text())
     assert data["dry_run"] is True
     assert set(data["cases"].keys()) == set(names)
-    assert '"step": 4' in capsys.readouterr().out
+    assert '"step": 5' in capsys.readouterr().out

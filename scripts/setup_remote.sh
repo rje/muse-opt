@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Idempotent remote setup for muse-opt Phase-0 baseline on Vast.ai CUDA hosts.
+#
+# Creates two isolated virtual environments to avoid transformers/huggingface-hub version clashes:
+#   /opt/venvs/muse  - muse-inference (pins transformers<5.19,>=5.18, huggingface-hub<3,>=1.32)
+#   /opt/venvs/eval  - aiperf, lm-eval[api], datasets, openai, evalplus
+#
+# Also checks glibc >= 2.34, GLIBCXX_3.4.30, CUDA driver, and ensures nsys (Nsight Systems) is usable.
+set -euo pipefail
+
+echo "=== [setup_remote] SYSTEM CHECK ==="
+date -u +%FT%TZ
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
+nvidia-smi | grep -i "CUDA Version" || true
+
+GLIBC_VER=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+' | tail -n1 || echo "0.0")
+echo "glibc version: $GLIBC_VER"
+python -c "
+import sys
+v = tuple(int(x) for x in '$GLIBC_VER'.split('.')[:2])
+if v < (2, 34):
+    print(f'ERROR: glibc {v} < 2.34 required by muse-inference', file=sys.stderr)
+    sys.exit(1)
+print('glibc check OK:', v)
+"
+
+GLIBCXX_OK=$(strings /usr/lib/x86_64-linux-gnu/libstdc++.so.6 2>/dev/null | grep -c '^GLIBCXX_3.4.30$' || true)
+echo "GLIBCXX_3.4.30 symbols found: $GLIBCXX_OK"
+if [ "$GLIBCXX_OK" -eq 0 ]; then
+  echo "WARNING: GLIBCXX_3.4.30 not found in /usr/lib/x86_64-linux-gnu/libstdc++.so.6; muse-inference wheel may fail to load"
+fi
+
+echo "=== [setup_remote] NSIGHT TOOLS ==="
+find_nsys() {
+  if command -v nsys >/dev/null 2>&1; then
+    command -v nsys
+    return 0
+  fi
+  for cand in /usr/local/cuda*/bin/nsys /opt/nvidia/nsight-systems*/*/nsys /opt/nvidia/nsight-systems*/bin/nsys; do
+    if [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_ncu() {
+  if command -v ncu >/dev/null 2>&1; then
+    command -v ncu
+    return 0
+  fi
+  for cand in /usr/local/cuda*/bin/ncu /opt/nvidia/nsight-compute*/*/ncu /opt/nvidia/nsight-compute*/bin/ncu; do
+    if [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! NSYS_BIN=$(find_nsys); then
+  echo "nsys not found; attempting apt-get install..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq || true
+    apt-get install -y -qq --no-install-recommends nsight-systems-cli 2>/dev/null \
+      || apt-get install -y -qq --no-install-recommends cuda-nsight-systems-12-8 2>/dev/null \
+      || echo "WARNING: could not install nsight-systems via apt"
+  fi
+  NSYS_BIN=$(find_nsys || true)
+fi
+
+if [ -n "${NSYS_BIN:-}" ]; then
+  echo "nsys found: $NSYS_BIN ($("$NSYS_BIN" --version 2>/dev/null | head -n1 || true))"
+else
+  echo "WARNING: nsys unavailable; nsys profiling stage will be skipped"
+fi
+
+if NCU_BIN=$(find_ncu); then
+  echo "ncu found: $NCU_BIN ($("$NCU_BIN" --version 2>/dev/null | head -n1 || true))"
+else
+  echo "ncu not found (optional for Phase 0)"
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq --no-install-recommends curl || true
+fi
+
+echo "=== [setup_remote] UV & VENVS ==="
+if ! command -v uv >/dev/null 2>&1; then
+  pip install -q uv
+fi
+echo "uv: $(uv --version)"
+
+MUSE_VENV="/opt/venvs/muse"
+EVAL_VENV="/opt/venvs/eval"
+mkdir -p /opt/venvs
+
+if [ ! -x "$MUSE_VENV/bin/muse-inference" ]; then
+  echo "[setup_remote] creating $MUSE_VENV and installing muse-inference..."
+  uv venv --python ">=3.11" "$MUSE_VENV"
+  uv pip install --python "$MUSE_VENV/bin/python" muse-inference
+else
+  echo "[setup_remote] $MUSE_VENV already has muse-inference; skipping install"
+fi
+
+echo "=== [setup_remote] MUSE-INFERENCE INFO ==="
+"$MUSE_VENV/bin/python" - <<'PY'
+import importlib.metadata, muse_inference
+from muse_inference.resources import resource_path
+print("muse-inference version:", importlib.metadata.version("muse-inference"))
+print("muse_inference path:", muse_inference.__file__)
+tok = resource_path("tokenizers/glimmer_1_5")
+print("bundled glimmer_1_5 tokenizer:", tok, "exists:", (tok / "tokenizer.json").is_file())
+PY
+
+if [ ! -x "$EVAL_VENV/bin/python" ]; then
+  echo "[setup_remote] creating $EVAL_VENV..."
+  uv venv --python ">=3.11" "$EVAL_VENV"
+fi
+
+echo "[setup_remote] installing eval packages into $EVAL_VENV (isolated from muse-inference)..."
+# Install core packages one group at a time so one optional failure does not block the rest.
+uv pip install --python "$EVAL_VENV/bin/python" datasets openai || echo "WARNING: datasets/openai install failed"
+uv pip install --python "$EVAL_VENV/bin/python" aiperf || echo "WARNING: aiperf install failed"
+uv pip install --python "$EVAL_VENV/bin/python" "lm-eval[api]" || echo "WARNING: lm-eval[api] install failed"
+uv pip install --python "$EVAL_VENV/bin/python" evalplus || echo "WARNING: evalplus install failed"
+
+echo "=== [setup_remote] EVAL TOOL CHECK ==="
+for tool in aiperf lm-eval evalplus.evaluate; do
+  if [ -x "$EVAL_VENV/bin/$tool" ]; then
+    echo "  OK: $EVAL_VENV/bin/$tool"
+  else
+    echo "  MISSING: $EVAL_VENV/bin/$tool"
+  fi
+done
+
+echo "=== [setup_remote] DONE ==="
