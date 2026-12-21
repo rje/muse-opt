@@ -367,3 +367,38 @@ Clamping `fresh_context_` (`4096 -> 512`) in `cuda_dflash_executor.cpp` (while l
 1. **`--prefix-cache-entries 1` triggers `columns=2 -> 3 -> 5` (`2.5×` KV VRAM blowup):** Every config grew to `5` KV columns (`3.14 GiB` at `114.8K` tokens on `c6c`!). At `columns=2` (`--prefix-cache-entries 0`), that exact same `3.14 GiB` VRAM holds **`~287K` tokens in VRAM**. For interactive coding agents tomorrow, keep `--prefix-cache-entries 0` (and reuse a single session ID) for 256K–512K.
 2. **`MUSE_OPT_KV_GROW_STEP_MB=64` thrashes at 100K+ (`113` reallocations on `c6c`):** Raising `MUSE_OPT_KV_GROW_STEP_MB` to `256` cuts KV reallocations `4×` during large cold prefills.
 - **Turnkey launcher ready for tomorrow:** [scripts/serve_local_5080.sh](../scripts/serve_local_5080.sh) (`--profile balanced-256k | fast-128k | deep-512k`) + 256K multi-turn coding-agent & needle-retrieval benchmark [scripts/bench_256k_agent.py](../scripts/bench_256k_agent.py).
+
+---
+
+## 12. `workers/c7-v3` + `libmuse_dma_stage.so` — Interleaved Async DMA Staging, Prompt-Lookup & `240K` Verified (`exp-16gb-c7-v3`)
+
+**Run metadata:** `exp-16gb-c7-v3` (`$1.02`, exited `0`, verified destroyed, `0` running Vast instances), RTX 5080 16 GB + Ryzen 5 7500F (Ontario, CA, `$0.310/h`), **PCIe Gen5 x16 `52.76 / 55.19 GB/s`**, driver `595.71.05`, CUDA `13.2`, **`workers/c7-v3`** (`muse_glimmer_batching_worker` SHA-256 `43b78c0a...`, `libmuse_dma_stage.so` SHA-256 `5e8814bb...`, `GLIBC_2.34`), unmodified stock `cuda-nvfp4-text` `.pte` (`zero re-export`, `zero quantization loss`).  
+*(Earlier attempts: `exp-16gb-c7-turbo` failed on HF Xet CAS flake; `exp-16gb-c7-v2` (`$0.87`) fixed Xet with `HF_HUB_DISABLE_XET=1` and proved `MUSE_OPT_KV_MAX_COLUMNS=3`, `32,166`-tok cold ingest in `65.9 s` with `3/3` needles, and uncovered `dlopen("libcuda.so.1")` + `draft.layers.3.mlp.` substring match — both fixed cleanly in `c7-v3`!)*
+
+### 12.1 Same-Host A/B: `c7a` (Zero-Copy Trailing) vs `c7b` (`libmuse_dma_stage.so` Interleaved + Prompt-Lookup)
+
+| Workload | `c7a_col3_zerocopy` (`layers.40..51.mlp.`) | **`c7b_dma_interleaved_lookup` (`3,7,...,47.mlp.`, `graph=1`)** | Speedup / Delta |
+|---|---|---|---|
+| `draft_spilled` / `alloc_fb` | `0` / `0` | **`0` / `0`** | Verified clean |
+| `short_cold` (`vstep` / `tok/s` / `ttft`) | `153.50 ms` / `35.00` / `410.03 ms` | **`103.38 ms` / `53.28` / `195.57 ms`** | **`-32.7%` vstep, `+52.2%` tok/s, `2.10×` TTFT** |
+| `reasoning_cold` (`vstep` / `tok/s` / `ttft`) | `152.91 ms` / `37.91` / `405.37 ms` | **`103.09 ms` / `50.84` / `191.76 ms`** | **`-32.6%` vstep, `+34.1%` tok/s, `2.11×` TTFT** |
+| `med_code` 2.6K (`vstep` / `tok/s` / `ttft`) | `154.55 ms` / `24.55` / `4,774.01 ms` | **`103.84 ms` / `30.76` / `792.37 ms`** | **`-32.8%` vstep, `6.02×` faster TTFT!** |
+| **`code_edit` 1.2K refactor (`tok/s` / `ttft`)** | `75.82 tok/s` / `1,906.4 ms` | **`112.83 tok/s` / `360.0 ms`** *(exact SHA-256 match!)* | **`+48.8%` tok/s, `5.30×` faster TTFT!** |
+| **`long_ctx_16k` 19.5K cold (`ttft` / `tok/s` / `steady`)** | `39,462.74 ms` / `38.34` / `42.77` | **`9,750.87 ms` / `45.77` / `60.22`** (rep 2 **`74.07`**!) | **`4.05×` vs `c7a` (`11.34×` vs `c5c` `110.3 s`!)** |
+| **GSM8K (`n=25`) parity on `c7b`** | — | **`96.0%`** strict & flexible (`24/25`) | Parity verified |
+
+*(Note: `c7b` logged `prompt_lookup_hits=1` under the `hits <= 3 || hits % 50 == 0` log guard — most of `code_edit`'s `+48.8%` jump came from `libmuse_dma_stage.so`'s `153.5 → 103.4 ms` step speedup, with Prompt-Lookup shaving additional `draft_forward` rounds on verbatim spans.)*
+
+### 12.2 `c7c_dma_16mlp_256k` — Full `32K → 64K → 128K → 241K` Coding-Agent & Needle Retrieval (`24/24` = **`100%`**!)
+Config: **16 interleaved MLPs** (`layers.2,5,8,11,14,17,20,23,26,29,32,35,38,41,44,47.mlp.`, `4,865.1 MiB`, `draft_spilled=0`), `libmuse_dma_stage.so` (`prefetch=1, graph=1`, `2 × 192 MiB` ring), `MUSE_OPT_PROMPT_LOOKUP=1`, `--prefix-cache-entries 0` (`columns=2`), `kv_step=256`.  
+**Reliability:** **`0` OOM events**, **`0` `C3` managed-allocator fallbacks**, `prompt_lookup_hits ≥ 3`. `short_cold`: **`38.13 tok/s` (`vstep 121.35 ms`, `ttft 229.74 ms`, `peak 13,764 MiB`)**.
+
+| Tier | Prompt Tokens (Turns 1 / 2 / 3) | **Cold TTFT** (s) | **Prefill** (tok/s) | **Decode** (tok/s, T1 / T2 / T3) | **Needle Retrieval** (T1 / T2 / T3) | Peak MiB |
+|---|---|---|---|---|---|---:|
+| **`32K`** | `32,166` / `32,769` / `33,464` | **`10.20`** / `10.60` / `10.78` | **`3,153.3`** | **`102.33`** / `40.01` / `46.78` | **`3/3` · `2/2` · `1/1`** | `15,012` |
+| **`64K`** | `64,086` / `64,690` / `65,399` | **`22.56`** / `22.88` / `23.14` | **`2,841.2`** | `44.95` / `48.62` / `45.97` | **`3/3` · `2/2` · `1/1`** | `15,428` |
+| **`128K`** | `128,153` / `128,757` / `129,453` | **`63.62`** / `54.71` / `55.20` | **`2,014–2,353`** | **`78.10`** / `50.57` / `43.56` | **`3/3` · `2/2` · `1/1`** | `15,840` |
+| **`240K`** | **`240,164` / `240,767` / `241,475`** | **`185.68`** / `192.49` / `194.51` | **`1,241–1,293`** | **`30.27`** / `27.52` / `22.65` | **`3/3` · `2/2` · `1/1`** | `15,840` |
+
+**Total across entire `32K → 241K` ladder: `24/24` (`100.0%`) exact needle hits, zero errors, zero OOMs.**  
+Full architectural replacement roadmap documented in [PIPELINE_ANALYSIS.md](PIPELINE_ANALYSIS.md).
