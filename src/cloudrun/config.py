@@ -46,6 +46,8 @@ class Machine:
     min_reliability: float = 0.98
     min_disk_gb: int = 60
     min_gpu_ram_gb: float = 20
+    max_gpu_ram_gb: float = 0.0         # 0 = no upper cap (avoids modded 32 GB consumer cards)
+    min_pcie_bw: float = 0.0            # 0 = no minimum (GB/s reported by Vast `pcie_bw`)
     min_cpu_cores: int = 8
     min_ram_gb: float = 32
     min_inet_down_mbps: float = 300

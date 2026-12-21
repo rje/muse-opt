@@ -133,6 +133,10 @@ def eligible(offers: list[dict], m: Machine) -> list[dict]:
             continue
         if (o.get("gpu_ram") or 0) / 1024 < m.min_gpu_ram_gb:
             continue
+        if m.max_gpu_ram_gb > 0 and (o.get("gpu_ram") or 0) / 1024 > m.max_gpu_ram_gb:
+            continue
+        if m.min_pcie_bw > 0 and (o.get("pcie_bw") or 0) < m.min_pcie_bw:
+            continue
         if (o.get("cpu_cores_effective") or 0) < m.min_cpu_cores:
             continue
         if (o.get("cpu_ram") or 0) / 1024 < m.min_ram_gb:

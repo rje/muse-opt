@@ -120,6 +120,19 @@ def test_bid_is_floor_times_multiplier():
     assert planned_rate(offer(), M) == (0.25, False)
 
 
+def test_eligible_filters_pcie_bw_and_max_gpu_ram_gb():
+    base = [
+        offer(id=1, gpu_ram=16 * 1024, pcie_bw=13.7),
+        offer(id=2, gpu_ram=16 * 1024, pcie_bw=24.0),
+        offer(id=3, gpu_ram=32 * 1024, pcie_bw=28.0),
+        offer(id=4, gpu_ram=16 * 1024),
+    ]
+    # Defaults (0.0) are no-ops.
+    assert [o["id"] for o in eligible(base, dc.replace(M, min_gpu_ram_gb=15))] == [1, 2, 3, 4]
+    strict = dc.replace(M, min_gpu_ram_gb=15, max_gpu_ram_gb=17.0, min_pcie_bw=22.0)
+    assert [o["id"] for o in eligible(base, strict)] == [2]
+
+
 def test_bid_is_capped_at_the_ceiling():
     assert planned_rate(offer(min_bid=0.39, dph_total=0.9), M) == (0.40, False)
 
