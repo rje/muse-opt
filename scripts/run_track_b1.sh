@@ -55,19 +55,23 @@ if [ -f "$PREBUILT_CAND" ]; then
   echo '[bench] {"step": 25, "stage": "use_prebuilt_worker"}'
   PATCHED_BIN="$PREBUILT_CAND"
   [ -f "$(dirname "$PREBUILT_CAND")/executorch_b1.patch" ] && cp -p "$(dirname "$PREBUILT_CAND")/executorch_b1.patch" "$RUN_DIR/" || true
-  if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && [ ! -d "$ET_DIR/backends/cuda/triton" ]; then
-    echo "[track_b1] sparse-fetching ExecuTorch Triton kernels for microbenchmark..."
-    git clone --depth 1 --filter=blob:none --sparse https://github.com/pytorch/executorch.git "$ET_DIR"
-    git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA" && git -C "$ET_DIR" checkout FETCH_HEAD
-    git -C "$ET_DIR" sparse-checkout set backends/cuda/autotune backends/cuda/triton
-  fi
-  if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && ! command -v gcc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential
-  fi
-  if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && command -v gcc >/dev/null 2>&1; then
-    echo '[bench] {"step": 17, "stage": "drafter_microbench"}'
-    python scripts/bench_drafter_kernels.py --executorch-root "$ET_DIR" --out "$RUN_DIR/drafter_kernel_microbench.json" \
-      > "$RUN_DIR/drafter_kernel_microbench.log" 2>&1 || true
+  if [ "${SKIP_MICROBENCH:-0}" != "1" ]; then
+    if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && [ ! -d "$ET_DIR/backends/cuda/triton" ]; then
+      echo "[track_b1] sparse-fetching ExecuTorch Triton kernels for microbenchmark..."
+      git clone --depth 1 --filter=blob:none --sparse https://github.com/pytorch/executorch.git "$ET_DIR"
+      git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA" && git -C "$ET_DIR" checkout FETCH_HEAD
+      git -C "$ET_DIR" sparse-checkout set backends/cuda/autotune backends/cuda/triton
+    fi
+    if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && ! command -v gcc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential
+    fi
+    if [ ! -f "$RUN_DIR/drafter_kernel_microbench.json" ] && command -v gcc >/dev/null 2>&1; then
+      echo '[bench] {"step": 17, "stage": "drafter_microbench"}'
+      python scripts/bench_drafter_kernels.py --executorch-root "$ET_DIR" --out "$RUN_DIR/drafter_kernel_microbench.json" \
+        > "$RUN_DIR/drafter_kernel_microbench.log" 2>&1 || true
+    fi
+  else
+    echo "[track_b1] SKIP_MICROBENCH=1; going straight to prebuilt worker benchmark."
   fi
 else
   if [ ! -d "$ET_DIR/.git" ]; then
