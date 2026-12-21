@@ -1,0 +1,36 @@
+# Tier 2 Target: RTX 4090 (24 GB, Ada sm_89) — Muse Glimmer 1.5 baseline TTFT/ITL benchmark
+[job]
+name = "bench-4090-baseline"
+command = "if [ ! -f \"$RUN_DIR/bench.json\" ]; then bash scripts/run_baseline.sh \"$RUN_DIR/bench.json\" rtx4090-baseline; fi && test -f \"$RUN_DIR/bench.json\""
+setup = ["pip install -q muse-inference"]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 4090"]
+max_price_per_gpu = 0.45
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime"
+min_cuda = 12.4
+episode_hours = 1.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta"]
+min_reliability = 0.97
+min_disk_gb = 80
+min_gpu_ram_gb = 23
+min_cpu_cores = 8
+min_ram_gb = 32
+min_inet_down_mbps = 1000
+
+[budget]
+max_spend = 1.00
+max_hours = 1.5
+
+[watch]
+setup_grace_min = 35
+stall_min = 25
+poll_s = 60
+max_failures = 2
+min_steps_per_min = 0
