@@ -69,3 +69,28 @@ Systematic **thesis → measure → keep/reject** campaign optimizing the DFlash
 | Wave 4B | `exp-wave4-conv-4090` | 4090 (WA+BG) | `$0.402` | `3m16s` | **$0.04** | `$0.01` pip fix + `$0.03` cold-L2 + 10-layer real-weight gate (`INT8 kp_w` PASS `cos=0.99994`, `-174 µs/step`; `INT4` FAIL) |
 | Wave 4A | `exp-wave4-r2-4090` | 4090 (IT) | `$0.416` | `14m24s` | **$0.20** | **KEEP R2**: bit-exact SHA-256, gap **`-21.5%`**, GPU-busy `91.7→93.4%`, `reasoning +7.6%` (`17.72 ms`) |
 | Wave 3A | `exp-3090-d1-v7` | 3090 (FR) | `$0.231` | `21m31s` | **$0.29** | **KEEP**: **`-2.43 to -3.16 ms/step (-6.8% to -11.4%)`**, 5/5 faster decode (`reasoning +21.2%`, `med_code +33.3%`, `16k +13.3%`, `32k +9.9%`), GSM8K **`98.0%`** |
+| Wave 3B | `export-sm120-d2-v1` | 5090 (TX) | `$0.670` | `21m28s` | **$0.39** | Blackwell `d2` w/ **`--kv-cache-dtype nvfp4`** + K1a/K1b (`72.3 MB` `.pte`) |
+| Wave 4 | `exp-4090-agent-ab` | 4090 (NJ) | `$0.442` | `7m18s` | **$0.08** | 6-turn coding-agent A/B (stock vs `v7+c9`): **16k wall `-14.1%`, decode `+22.7%`, edit `+23.4%`, TTIT `-18.5%`**; **32k wall `-4.8%`, decode `+9.0%`, TTIT `-8.2%`** |
+| Wave 3B | `exp-5090-d2-v1` | 5090 (MI) | `$0.621` | `15m25s` | **$0.28** | **KEEP `d2+c9`**: `allocated_bytes=44728320` exact KV match, **GPU-busy `93.0→96.0%`**, gap **`-48%` (`67.3 ms`)**, agent wall **`-5.1%`**, decode **`+5.6%`**, edit **`+35.9%`**, TTFT **`-5.2%` to `-6.1%`**, GSM8K **`98.0%`** |
+| Wave 3B | `exp-5080-d2-v1` | 5080 (ES, x16) | `$0.259` | `~27m` *(stopped early)* | **`~$0.14`** | **REJECT `d2` on 16 GB 5080**: `d2` hit `vstep 194 vs 166 ms` and `16k` TTFT `56–127 s` vs stock `11.8–14.8 s` (`code_edit 37 vs 51 tok/s`). Keep stock `cuda-nvfp4-text` + `workers/c9` (`ASYNC=1`) + opt-in `K=31` on 5080! |
+
+**Total campaign spend:** **`~$4.10`** of `$12.00` cap (well above `$20.00` Vast credit floor; local GPU untouched).
+
+---
+
+## 4. End-to-End Multi-Turn Coding-Agent Summary (`scripts/bench_coding_agent.py`)
+
+6-turn growing repository sessions with prefix caching ON (`80–82%` overall cache hit ratio, `87–97%` on turns 2–6):
+
+| GPU / Session | Total Wall Time | Turn-1 Cold TTFT | Overall Decode | Edit-Turn Decode | Overall TTIT | Verify Step (p50) | GSM8K (`n=50`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **RTX 4090 (16k→23k)** stock → **`v7+c9`** | `33.25 →` **`28.56 s (-14.1%)`** | `2.97 →` **`2.78 s (-6.3%)`** | `142.7 →` **`175.1 tok/s (+22.7%)`** | `136.8 →` **`168.8 tok/s (+23.4%)`** | `7.02 →` **`5.72 ms (-18.5%)`** | `24.48 →` **`21.98 ms (-10.2%)`** | **`98.0%`** |
+| **RTX 4090 (32k→40k)** stock → **`v7+c9`** | `33.85 →` **`32.21 s (-4.8%)`** | `6.71 →` **`6.47 s (-3.5%)`** | `163.3 →` **`177.9 tok/s (+9.0%)`** | `143.9 →` **`152.9 tok/s (+6.2%)`** | `6.13 →` **`5.63 ms (-8.2%)`** | `25.52 →` **`23.38 ms (-8.4%)`** | **`98.0%`** |
+| **RTX 5090 (16k→23k)** stock → **`d2+c9`** | `18.70 →` **`17.75 s (-5.1%)`** | `1.69 →` **`1.59 s (-6.1%)`** | `258.0 →` **`272.4 tok/s (+5.6%)`** | `228.4 →` **`310.4 tok/s (+35.9%)`** | `3.88 →` **`3.68 ms (-5.2%)`** | `15.79 →` **`15.34 ms (-2.8%)`** | **`98.0%`** |
+| **RTX 5080 (16k→23k)** `stock` baseline (`c9`) | `214.81 s` | `10.24 s` *(cached `1.84 s`)* | `20.27 tok/s` | `23.09 tok/s` | `49.42 ms` | `237.93 ms` | *(keep stock model)* |
+
+### Recommended Production Stacks
+- **RTX 3090 (`sm_86`):** `glimmer15-d1-sm86-v7` + `workers/c9` (`MUSE_OPT_ASYNC_GRAPH_EXEC=1`) — Draft `-32.5%`, decode `+9.9% to +33.3%`, GSM8K `98.0%`.
+- **RTX 4090 (`sm_89`):** `glimmer15-d1-sm89-v7` + `workers/c9` (`MUSE_OPT_ASYNC_GRAPH_EXEC=1`) — Draft `-28.3%`, gap `-21.5%`, 16k agent wall `-14.1%`, GSM8K `98.0%`, bit-exact `c9`.
+- **RTX 5090 (`sm_120`):** `glimmer15-d2-sm120-v1` (`nvfp4` KV) + `workers/c9` (`MUSE_OPT_ASYNC_GRAPH_EXEC=1`) — GPU-busy `93.0→96.0%`, gap `-48%`, agent wall `-5.1%`, edit `+35.9%`, GSM8K `98.0%`.
+- **RTX 5080 (16 GB, `sm_120`):** stock `cuda-nvfp4-text` + `workers/c9` (`MUSE_OPT_ASYNC_GRAPH_EXEC=1`) + `libmuse_dma_stage.so` (`scripts/serve_local_5080.sh`, opt-in `--lookup-proposals 31` for `code_edit`: `+10.6%` decode, `-20%` TTFT).

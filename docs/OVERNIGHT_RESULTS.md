@@ -402,3 +402,13 @@ Config: **16 interleaved MLPs** (`layers.2,5,8,11,14,17,20,23,26,29,32,35,38,41,
 
 **Total across entire `32K → 241K` ladder: `24/24` (`100.0%`) exact needle hits, zero errors, zero OOMs.**  
 Full architectural replacement roadmap documented in [PIPELINE_ANALYSIS.md](PIPELINE_ANALYSIS.md).
+
+---
+
+## Drafter & Async Runtime Optimization Campaign (`docs/DRAFTER_OPT_LOG.md`, ~$4.10 total)
+
+- **RTX 3090 (`glimmer15-d1-sm86-v7`, GSM8K `98.0%`):** Draft `7.48 → 5.05 ms/step (-32.5%)`, `vstep -6.8% to -11.4%`, decode **`+9.9% to +33.3%`** (`reasoning 172.5→209.0`, `med_code 108.3→144.4`, `16k 143.5→162.6`, `32k 124.0→136.2 tok/s`).
+- **RTX 4090 (`glimmer15-d1-sm89-v7` + `workers/c9`, GSM8K `98.0%`, bit-exact `c9`):** Draft `5.15 → 3.69 ms/step (-28.3%)`, inter-graph gap `-21.5%`, **6-turn 16k→23k coding-agent wall `-14.1%` (`33.25→28.56 s`), decode `+22.7%`, edit `+23.4%`, TTIT `-18.5%`**; 32k→40k wall `-4.8%`, decode `+9.0%`.
+- **RTX 5090 (`glimmer15-d2-sm120-v1` w/ `--kv-cache-dtype nvfp4` + `workers/c9`, GSM8K `98.0%`):** Exact `44,728,320` B KV match, GPU-busy `93.0→96.0%`, gap `-48%`, **6-turn 16k→23k coding-agent wall `-5.1%` (`18.70→17.75 s`), decode `+5.6%`, edit `+35.9%`, TTIT `-5.2%`, cold TTFT `-4.6% to -6.1%`**.
+- **RTX 5080 (16 GB):** Keep stock `cuda-nvfp4-text` + `workers/c9` (`MUSE_OPT_ASYNC_GRAPH_EXEC=1`) + `libmuse_dma_stage.so` in `scripts/serve_local_5080.sh` (custom `d2` spilled VRAM on 16k); opt-in `--lookup-proposals 31` boosted `code_edit` **`+10.6%` (`32.2→35.6 tok/s`, TTFT `-20%`)**.
+- **New reusable benchmark:** `scripts/bench_coding_agent.py` (6-turn prefix-cached repo replay, `--compare` markdown tables, offline pytest covered).
