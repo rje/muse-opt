@@ -57,6 +57,14 @@ def patch_cuda_backend_c8(src: str) -> str:
     if marker in src:
         return src
 
+    if "#include <cstdlib>" not in src:
+        src = _replace_exact(
+            src,
+            "#include <cstdio>\n",
+            "#include <cstdio>\n#include <cstdlib>\n",
+            "cuda_backend.c8_include_cstdlib",
+        )
+
     old_inst = """      gerr = cudaGraphInstantiate(
           &handle->cuda_graph_state.graph_exec,
           handle->cuda_graph_state.graph,
