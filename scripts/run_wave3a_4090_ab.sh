@@ -71,7 +71,7 @@ start_server() {
   return 1
 }
 
-EXTRA_ENV="${MUSE_OPT_EXTRA_ENV:-MUSE_OPT_SKIP_PTR_ATTR_CHECK=1 MUSE_OPT_NO_PER_STEP_SHRINK=1 MUSE_OPT_PINNED_IO=1}"
+EXTRA_ENV="${MUSE_OPT_EXTRA_ENV:-}"
 
 echo '[bench] {"step": 15, "stage": "v6_control"}'
 start_server v6 "$V6_PTE" $EXTRA_ENV
