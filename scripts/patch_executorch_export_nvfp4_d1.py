@@ -224,7 +224,7 @@ def patch_export_dflash_nvfp4_fuse(src: str) -> str:
     new_pack = f"""    convert_quantized_tensors_for_cuda(draft_model)
     draft_model.to(torch.bfloat16)
     {marker}
-    if backend == "cuda" and os.environ.get("MUSE_OPT_FUSE_DRAFT_MLP", "1") == "1":
+    if os.environ.get("MUSE_OPT_FUSE_DRAFT_MLP", "1") == "1":
         from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
         from executorch.backends.cuda.triton.kernels.nvfp4_bf16_gated_gemm import (
             nvfp4_bf16_gate_up,
