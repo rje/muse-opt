@@ -19,9 +19,16 @@ PREBUILT_DIR="$(dirname "$PREBUILT_CAND")"
 CAND_PTE=$(ls "${DATA:-/workspace/data}/cand"/*.pte | head -n1)
 [ -f "$CAND_PTE" ] || { echo "ERROR: missing cand .pte" >&2; exit 1; }
 
-# Install datasets in muse venv if missing
-"$MUSE_PY" -c "import datasets" >/dev/null 2>&1 || \
-  "$MUSE_PY" -m pip install -q datasets
+# Use /opt/venvs/eval/bin/python (already has datasets via lm-eval) for the collector,
+# falling back to system python3 if needed (/opt/venvs/muse uses uv without pip).
+COL_PY="/opt/venvs/eval/bin/python"
+if [ ! -x "$COL_PY" ] || ! "$COL_PY" -c "import datasets" >/dev/null 2>&1; then
+  COL_PY="python3"
+  "$COL_PY" -c "import datasets" >/dev/null 2>&1 \
+    || "$COL_PY" -m pip install -q --break-system-packages datasets 2>/dev/null \
+    || "$COL_PY" -m pip install -q datasets
+fi
+echo "[6c-collect] using COL_PY=$COL_PY"
 
 # Ensure tokenizer present (bundled in muse_inference wheel)
 TOK_DIR=$("$MUSE_PY" -c "from muse_inference.resources import resource_path; print(resource_path('tokenizers/glimmer_1_5'))" 2>/dev/null || true)
@@ -75,7 +82,7 @@ for i in $(seq 1 180); do
 done
 [ "$READY" -eq 1 ] || { echo "ERROR: server did not start" >&2; tail -n 40 "$RUN_DIR/serve_collect.log" >&2 || true; exit 1; }
 
-"$MUSE_PY" scripts/collect_onpolicy_trajectories.py \
+"$COL_PY" scripts/collect_onpolicy_trajectories.py \
   --base-url "http://127.0.0.1:${PORT}" \
   --out-dir "$RUN_DIR" \
   --concurrency 2 \
