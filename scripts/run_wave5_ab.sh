@@ -23,11 +23,15 @@ CTRL_PTE=$(ls "${DATA:-/workspace/data}/ctrl"/*.pte | head -n1)
 CAND_PTE=$(ls "${DATA:-/workspace/data}/cand"/*.pte | head -n1)
 [ -f "$CTRL_PTE" ] && [ -f "$CAND_PTE" ] || { echo "ERROR: missing ctrl/cand .pte" >&2; exit 1; }
 
-for attempt in 1 2 3; do
-  HF_HUB_DISABLE_XET=1 "$MUSE_BIN" pull glimmer_1_5 && break
-  sleep 10
-done
-TOK_DIR=$("$MUSE_PY" -c "from muse_inference.resources import resource_path; print(resource_path('tokenizers/glimmer_1_5'))")
+TOK_DIR=$("$MUSE_PY" -c "from muse_inference.resources import resource_path; print(resource_path('tokenizers/glimmer_1_5'))" 2>/dev/null || true)
+if [ -z "${TOK_DIR:-}" ] || [ ! -d "${TOK_DIR:-}" ]; then
+  for attempt in 1 2 3; do
+    HF_HUB_DISABLE_XET=1 "$MUSE_BIN" pull glimmer_1_5 && break
+    sleep 10
+  done
+  TOK_DIR=$("$MUSE_PY" -c "from muse_inference.resources import resource_path; print(resource_path('tokenizers/glimmer_1_5'))")
+fi
+echo "[w5] using TOK_DIR=$TOK_DIR"
 INSTALLED_BIN=$("$MUSE_PY" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')))")
 WORKER_DIR="$(dirname "$INSTALLED_BIN")"
 cp -p "$PREBUILT_CAND" "$INSTALLED_BIN" && chmod +x "$INSTALLED_BIN"
