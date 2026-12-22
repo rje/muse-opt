@@ -572,7 +572,14 @@ LORA_SUFFIXES = (
 )
 
 
-def apply_lora(model: TrainableDFlash2, r: int = 64, alpha: float = 128.0, dropout: float = 0.0) -> int:
+def apply_lora(
+    model: TrainableDFlash2,
+    r: int = 64,
+    alpha: float = 128.0,
+    dropout: float = 0.0,
+    train_conv: bool = True,
+    train_selector: bool = True,
+) -> int:
     for p in model.parameters():
         p.requires_grad_(False)
     wrapped = 0
@@ -581,7 +588,9 @@ def apply_lora(model: TrainableDFlash2, r: int = 64, alpha: float = 128.0, dropo
             model.set_submodule(name, LoRALinear(mod, r=r, alpha=alpha, dropout=dropout))
             wrapped += 1
     for name, p in model.named_parameters():
-        if "attention_conv." in name or "mlp_conv." in name or "candidate_selector." in name:
+        if train_conv and ("attention_conv." in name or "mlp_conv." in name):
+            p.requires_grad_(True)
+        elif train_selector and "candidate_selector." in name:
             p.requires_grad_(True)
     return wrapped
 
@@ -970,53 +979,87 @@ def compute_dflash2_distill_loss(
     gamma: float = 0.92,
     lambda_pair: float = 0.5,
     top_k_kl: int = 64,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """On-policy soft-KL distillation over target top-K + teacher-forced selector pairwise CE.
+    loss_mode: str = "softcap_kl",
+    train_selector: bool = True,
+) -> tuple[torch.Tensor, dict]:
+    """On-policy DFlash-2 distillation loss with configurable unary objective & selector freeze.
 
     Args:
         h_prop: [M, L, D] normalized draft hidden states for slots 1..15
         target_logits: [M, L, V] soft-capped quantized target logits predicting slots 1..15
         prev_tokens: [M, L] predecessor token IDs at slots 0..14
+        loss_mode: "softcap_kl" (legacy), "hard_ce" (CE on target argmax), or "scaled_kl" (softcap-matched KL)
+        train_selector: if False, CandidateSelector receives zero gradient (l_pair logged under no_grad)
     """
     draft_logits = F.linear(h_prop.to(lm_head_w.dtype), lm_head_w).float()  # raw, no softcap/mult
     m, l, v = draft_logits.shape
     weights = torch.tensor([gamma ** i for i in range(l)], device=draft_logits.device, dtype=torch.float32)
     weights = weights / weights.sum()
 
-    k_kl = min(top_k_kl, v)
-    t_vals, t_ids = torch.topk(target_logits.float(), k=k_kl, dim=-1)
-    p_t = F.softmax(t_vals, dim=-1)
-    log_p_d_all = F.log_softmax(draft_logits, dim=-1)
-    log_p_d = log_p_d_all.gather(-1, t_ids)
-    kl_per_pos = (p_t * (p_t.clamp_min(1e-12).log() - log_p_d)).sum(dim=-1)  # [M, L]
-    l_unary = (kl_per_pos * weights[None, :]).mean(dim=0).sum()
-
     y_star = target_logits.argmax(dim=-1)  # [M, L]
+    if loss_mode == "hard_ce":
+        ce_per_pos = F.cross_entropy(
+            draft_logits.reshape(-1, v), y_star.reshape(-1), reduction="none"
+        ).reshape(m, l)
+        l_unary = (ce_per_pos * weights[None, :]).mean(dim=0).sum()
+    elif loss_mode in ("softcap_kl", "scaled_kl"):
+        k_kl = min(top_k_kl, v)
+        t_vals, t_ids = torch.topk(target_logits.float(), k=k_kl, dim=-1)
+        p_t = F.softmax(t_vals, dim=-1)
+        d_for_kl = (
+            LOGIT_SOFTCAP * torch.tanh(draft_logits * (OUTPUT_MULTIPLIER / LOGIT_SOFTCAP))
+            if loss_mode == "scaled_kl"
+            else draft_logits
+        )
+        log_p_d_all = F.log_softmax(d_for_kl, dim=-1)
+        log_p_d = log_p_d_all.gather(-1, t_ids)
+        kl_per_pos = (p_t * (p_t.clamp_min(1e-12).log() - log_p_d)).sum(dim=-1)  # [M, L]
+        l_unary = (kl_per_pos * weights[None, :]).mean(dim=0).sum()
+    else:
+        raise ValueError(f"Unknown loss_mode: {loss_mode!r}")
+
     k_sel = min(model.cfg.selector_top_k, v)
-    unary_vals, cand_ids = torch.topk(draft_logits.detach(), k=k_sel, dim=-1)
-    in_topk = (cand_ids == y_star.unsqueeze(-1)).any(dim=-1)
-    cand_ids = cand_ids.clone()
-    unary_vals = unary_vals.clone()
-    miss_mask = ~in_topk
-    if miss_mask.any():
-        cand_ids[miss_mask, -1] = y_star[miss_mask]
-        unary_vals[miss_mask, -1] = draft_logits.detach().gather(-1, y_star.unsqueeze(-1)).squeeze(-1)[miss_mask]
-    target_idx = (cand_ids == y_star.unsqueeze(-1)).float().argmax(dim=-1)
+    raw_unary_vals, raw_cand_ids = torch.topk(draft_logits.detach(), k=k_sel, dim=-1)
 
-    pair_logits = model.candidate_selector.score_teacher_forced(cand_ids, unary_vals, h_prop, prev_tokens)
-    pair_ce = F.cross_entropy(pair_logits.reshape(-1, k_sel), target_idx.reshape(-1), reduction="none").reshape(m, l)
-    l_pair = (pair_ce * weights[None, :]).mean(dim=0).sum()
-
-    total = l_unary + lambda_pair * l_pair
+    if train_selector and lambda_pair > 0.0:
+        cand_ids = raw_cand_ids.clone()
+        unary_vals = raw_unary_vals.clone()
+        in_topk = (cand_ids == y_star.unsqueeze(-1)).any(dim=-1)
+        miss_mask = ~in_topk
+        if miss_mask.any():
+            cand_ids[miss_mask, -1] = y_star[miss_mask]
+            unary_vals[miss_mask, -1] = draft_logits.detach().gather(-1, y_star.unsqueeze(-1)).squeeze(-1)[miss_mask]
+        target_idx = (cand_ids == y_star.unsqueeze(-1)).float().argmax(dim=-1)
+        pair_logits = model.candidate_selector.score_teacher_forced(cand_ids, unary_vals, h_prop, prev_tokens)
+        pair_ce = F.cross_entropy(pair_logits.reshape(-1, k_sel), target_idx.reshape(-1), reduction="none").reshape(m, l)
+        l_pair = (pair_ce * weights[None, :]).mean(dim=0).sum()
+        total = l_unary + lambda_pair * l_pair
+    else:
+        with torch.no_grad():
+            cand_ids = raw_cand_ids.clone()
+            unary_vals = raw_unary_vals.clone()
+            in_topk = (cand_ids == y_star.unsqueeze(-1)).any(dim=-1)
+            miss_mask = ~in_topk
+            if miss_mask.any():
+                cand_ids[miss_mask, -1] = y_star[miss_mask]
+                unary_vals[miss_mask, -1] = draft_logits.detach().gather(-1, y_star.unsqueeze(-1)).squeeze(-1)[miss_mask]
+            target_idx = (cand_ids == y_star.unsqueeze(-1)).float().argmax(dim=-1)
+            pair_logits = model.candidate_selector.score_teacher_forced(cand_ids, unary_vals, h_prop, prev_tokens)
+            pair_ce = F.cross_entropy(pair_logits.reshape(-1, k_sel), target_idx.reshape(-1), reduction="none").reshape(m, l)
+            l_pair = (pair_ce * weights[None, :]).mean(dim=0).sum()
+        total = l_unary
 
     with torch.no_grad():
         top1_hit = (draft_logits.argmax(dim=-1) == y_star).float()
         unary_prefix_acc = torch.cumprod(top1_hit, dim=-1).sum(dim=-1).mean()
-        # Deployed sequential greedy selector accuracy against y_star
-        full_pair = model.candidate_selector.score(cand_ids, unary_vals, h_prop, prev_tokens[:, 0])
-        sel_ids = decode_selector_greedy(cand_ids, full_pair)
+        # Deployed sequential greedy selector accuracy on UNMODIFIED top-K candidates (no y_star injection)
+        full_pair = model.candidate_selector.score(raw_cand_ids, raw_unary_vals, h_prop, prev_tokens[:, 0])
+        sel_ids = decode_selector_greedy(raw_cand_ids, full_pair)
         sel_hit = (sel_ids == y_star).float()
         sel_prefix_acc = torch.cumprod(sel_hit, dim=-1).sum(dim=-1).mean()
+        draft_logit_std = float(draft_logits.std().item())
+        slot_unary_acc = [round(float(x), 4) for x in top1_hit.mean(dim=0).tolist()]
+        slot_selector_acc = [round(float(x), 4) for x in sel_hit.mean(dim=0).tolist()]
 
     return total, {
         "loss": float(total.detach().item()),
@@ -1025,6 +1068,9 @@ def compute_dflash2_distill_loss(
         "unary_top1_acc": float(top1_hit.mean().item()),
         "unary_prefix_acc": float(unary_prefix_acc.item()),
         "selector_prefix_acc": float(sel_prefix_acc.item()),
+        "draft_logit_std": round(draft_logit_std, 4),
+        "slot_unary_acc": slot_unary_acc,
+        "slot_selector_acc": slot_selector_acc,
     }
 
 
@@ -1203,8 +1249,10 @@ def load_onpolicy_datasets(
     tokenizer,
     template_path: str | pathlib.Path,
     max_seq_len: int = 1280,
+    min_resp_tokens: int = 0,
+    seed: int = 42,
 ) -> dict:
-    """Load Phase 6C on-policy JSONL trajectories with exact chat_template.jinja formatting."""
+    """Load Phase 6C/6D on-policy JSONL trajectories with exact chat_template.jinja formatting."""
     template_text = pathlib.Path(template_path).read_text(encoding="utf-8")
     swe_train: list[dict] = []
     gsm_train: list[dict] = []
@@ -1243,12 +1291,14 @@ def load_onpolicy_datasets(
                     heldout_repos.add(normalize_repo(repo))
                 swe_eval.append({
                     "repo": repo,
+                    "reasoning_effort": effort,
                     "prompt_ids": p_ids[: max_seq_len - 192],
                     "full_ids": f_ids[:max_seq_len],
                     "resp_start": min(len(p_ids), max_seq_len - 192),
                 })
             elif split == "eval_gsm":
                 gsm_eval.append({
+                    "reasoning_effort": effort,
                     "prompt_ids": p_ids[: max_seq_len - 192],
                     "full_ids": f_ids[:max_seq_len],
                     "resp_start": min(len(p_ids), max_seq_len - 192),
@@ -1256,10 +1306,11 @@ def load_onpolicy_datasets(
             elif split == "train":
                 if len(f_ids) > max_seq_len:
                     f_ids = f_ids[:max_seq_len]
-                if len(p_ids) >= len(f_ids) - 24:
+                if len(f_ids) - len(p_ids) < max(24, min_resp_tokens):
                     continue
                 item = {
                     "repo": repo,
+                    "reasoning_effort": effort,
                     "full_ids": f_ids,
                     "resp_start": len(p_ids),
                     "source": rec.get("source") or "swe_smith",
@@ -1272,8 +1323,12 @@ def load_onpolicy_datasets(
                     gsm_train.append(item)
 
     check_no_leakage(train_repos, heldout_repos)
+    rng = random.Random(seed)
+    rng.shuffle(swe_train)
+    rng.shuffle(gsm_train)
     print(
-        f"[data:onpolicy] swe_train={len(swe_train)} ({len(train_repos)} repos), "
+        f"[data:onpolicy] min_resp_tokens={min_resp_tokens} | "
+        f"swe_train={len(swe_train)} ({len(train_repos)} repos), "
         f"gsm_train={len(gsm_train)}, swe_eval={len(swe_eval)} ({len(heldout_repos)} repos), "
         f"gsm_eval={len(gsm_eval)}",
         flush=True,
@@ -1296,18 +1351,37 @@ def sample_block_starts(
     block_size: int,
     rng: random.Random,
     resp_frac: float = 0.8,
+    resp_only: bool = False,
 ) -> list[int]:
-    """Sample up to M disjoint 16-token block starts (resp_frac in assistant span, rest anywhere >= 32)."""
+    """Sample up to M disjoint 16-token block starts.
+
+    When resp_only=True, strictly sample within [resp_start, seq_len - block_size]
+    with no fallback into prompt tokens.
+    """
     max_start = seq_len - block_size
     if max_start < 16:
         return []
     min_any = min(32, max_start)
+    if resp_only:
+        candidates_resp = list(range(max(min_any, resp_start), max_start + 1, block_size))
+        rng.shuffle(candidates_resp)
+        chosen: list[int] = []
+        used: set[int] = set()
+        for s in candidates_resp:
+            if len(chosen) >= m_blocks:
+                break
+            if all(abs(s - u) >= block_size for u in used):
+                chosen.append(s)
+                used.add(s)
+        chosen.sort()
+        return chosen
+
     candidates_resp = list(range(max(min_any, resp_start), max_start + 1, block_size))
     candidates_all = list(range(min_any, max_start + 1, block_size))
     rng.shuffle(candidates_resp)
     rng.shuffle(candidates_all)
-    chosen: list[int] = []
-    used: set[int] = set()
+    chosen = []
+    used = set()
     n_resp_target = max(1, int(round(m_blocks * resp_frac)))
     for s in candidates_resp:
         if len(chosen) >= n_resp_target:
@@ -1325,6 +1399,32 @@ def sample_block_starts(
     return chosen
 
 
+def _select_stratified(examples: list[dict], max_examples: int) -> list[dict]:
+    """Interleave examples round-robin across reasoning_effort values if multiple exist."""
+    buckets: dict[str, list[dict]] = {}
+    for ex in examples:
+        eff = ex.get("reasoning_effort")
+        if eff:
+            buckets.setdefault(eff, []).append(ex)
+    if len(buckets) <= 1:
+        return examples[:max_examples]
+    keys = sorted(buckets.keys())
+    selected: list[dict] = []
+    idx = 0
+    while len(selected) < max_examples:
+        added = False
+        for k in keys:
+            if idx < len(buckets[k]):
+                selected.append(buckets[k][idx])
+                added = True
+                if len(selected) >= max_examples:
+                    break
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
 # ---------------------------------------------------------------------------
 # Teacher-Forced & Real Greedy Speculative Rollout Evaluation
 # ---------------------------------------------------------------------------
@@ -1338,17 +1438,31 @@ def eval_teacher_forced(
     device: torch.device,
     m_blocks: int = 8,
     seed: int = 123,
-) -> dict[str, float]:
+    gamma: float = 0.92,
+    loss_mode: str = "softcap_kl",
+    train_selector: bool = True,
+    resp_only: bool = False,
+) -> dict:
     model.eval()
     rng = random.Random(seed)
-    sums = {"loss": 0.0, "l_unary": 0.0, "l_pair": 0.0, "unary_top1_acc": 0.0, "unary_prefix_acc": 0.0, "selector_prefix_acc": 0.0}
-    n_ok = 0
+    sums = {
+        "loss": 0.0,
+        "l_unary": 0.0,
+        "l_pair": 0.0,
+        "unary_top1_acc": 0.0,
+        "unary_prefix_acc": 0.0,
+        "selector_prefix_acc": 0.0,
+        "draft_logit_std": 0.0,
+    }
     blk = model.cfg.block_size
-    offs_prop = torch.arange(1, blk, device=device, dtype=torch.long)
-    offs_pred = torch.arange(0, blk - 1, device=device, dtype=torch.long)
+    n_prop = blk - 1
+    slot_u_sums = [0.0] * n_prop
+    slot_s_sums = [0.0] * n_prop
+    n_ok = 0
+    offs_pred = torch.arange(0, n_prop, device=device, dtype=torch.long)
     for ex in examples:
         seq_list = ex["full_ids"]
-        starts = sample_block_starts(len(seq_list), ex["resp_start"], m_blocks, blk, rng)
+        starts = sample_block_starts(len(seq_list), ex["resp_start"], m_blocks, blk, rng, resp_only=resp_only)
         if not starts:
             continue
         seq = torch.tensor(seq_list, dtype=torch.long, device=device)
@@ -1362,13 +1476,32 @@ def eval_teacher_forced(
         pred_pos = blk_starts[:, None] + offs_pred[None, :]  # [M, 15]
         t_logits = target.softcap_logits(h_last[0, pred_pos])  # [M, 15, V]
         prev_toks = seq[pred_pos]
-        _, met = compute_dflash2_distill_loss(model, target.lm_head_w, h_prop, t_logits, prev_toks)
+        _, met = compute_dflash2_distill_loss(
+            model,
+            target.lm_head_w,
+            h_prop,
+            t_logits,
+            prev_toks,
+            gamma=gamma,
+            loss_mode=loss_mode,
+            train_selector=train_selector,
+        )
         for k in sums:
             sums[k] += met[k]
+        for i in range(n_prop):
+            slot_u_sums[i] += met["slot_unary_acc"][i]
+            slot_s_sums[i] += met["slot_selector_acc"][i]
         n_ok += 1
     if n_ok == 0:
-        return {k: 0.0 for k in sums}
-    return {k: round(v / n_ok, 4) for k, v in sums.items()} | {"n_examples": n_ok}
+        return {k: 0.0 for k in sums} | {"slot_unary_acc": [0.0] * n_prop, "slot_selector_acc": [0.0] * n_prop, "n_examples": 0}
+    return (
+        {k: round(v / n_ok, 4) for k, v in sums.items()}
+        | {
+            "slot_unary_acc": [round(x / n_ok, 4) for x in slot_u_sums],
+            "slot_selector_acc": [round(x / n_ok, 4) for x in slot_s_sums],
+            "n_examples": n_ok,
+        }
+    )
 
 
 @torch.no_grad()
@@ -1379,7 +1512,8 @@ def eval_greedy_rollouts(
     device: torch.device,
     max_new_tokens: int = 96,
     max_examples: int = 12,
-) -> dict[str, float]:
+    use_selector: bool = True,
+) -> dict:
     """Exact greedy speculative decoding rollout against the frozen INT4 target."""
     model.eval()
     blk = model.cfg.block_size
@@ -1388,7 +1522,9 @@ def eval_greedy_rollouts(
     total_steps = 0
     total_matches = 0
     n_ok = 0
-    for ex in examples[:max_examples]:
+    by_effort: dict[str, dict[str, int]] = {}
+    chosen = _select_stratified(examples, max_examples)
+    for ex in chosen:
         p_ids = ex["prompt_ids"]
         max_len = len(p_ids) + max_new_tokens + blk + 4
         kv = target.alloc_kv_cache(max_len, device)
@@ -1411,9 +1547,12 @@ def eval_greedy_rollouts(
             blk_starts = torch.tensor([ctx_len], dtype=torch.long, device=device)
             h_prop = model.forward_multiblock(noise_emb, ctx_hidden[:, :ctx_len, :], ctx_pos, blk_starts)[:, 1:]
             unary = F.linear(h_prop.to(target.lm_head_w.dtype), target.lm_head_w).float()
-            u_vals, cand_ids = torch.topk(unary, k=model.cfg.selector_top_k, dim=-1)
-            pair_scores = model.candidate_selector.score(cand_ids, u_vals, h_prop, anchor.unsqueeze(0))
-            proposals = decode_selector_greedy(cand_ids, pair_scores)[0]  # [15]
+            if use_selector:
+                u_vals, cand_ids = torch.topk(unary, k=model.cfg.selector_top_k, dim=-1)
+                pair_scores = model.candidate_selector.score(cand_ids, u_vals, h_prop, anchor.unsqueeze(0))
+                proposals = decode_selector_greedy(cand_ids, pair_scores)[0]  # [15]
+            else:
+                proposals = unary.argmax(dim=-1)[0]  # [15]
 
             rem = max_new_tokens - gen_count
             n_check = min(n_prop, rem - 1) if rem > 1 else 0
@@ -1442,16 +1581,29 @@ def eval_greedy_rollouts(
         total_steps += steps
         total_matches += matches
         n_ok += 1
+        eff = ex.get("reasoning_effort")
+        if eff:
+            b = by_effort.setdefault(eff, {"n": 0, "tokens": 0, "steps": 0})
+            b["n"] += 1
+            b["tokens"] += gen_count
+            b["steps"] += steps
 
     mean_acc = total_tokens / max(total_steps, 1)
     mean_match = total_matches / max(total_steps, 1)
-    return {
+    res: dict = {
         "n_examples": n_ok,
+        "use_selector": use_selector,
         "total_tokens": total_tokens,
         "total_steps": total_steps,
         "mean_accepted_per_step": round(mean_acc, 4),
         "mean_prefix_match": round(mean_match, 4),
     }
+    if by_effort:
+        res["by_effort"] = {
+            k: {"n": v["n"], "mean_accepted_per_step": round(v["tokens"] / max(v["steps"], 1), 4)}
+            for k, v in sorted(by_effort.items())
+        }
+    return res
 
 
 def run_full_eval(
@@ -1461,12 +1613,23 @@ def run_full_eval(
     device: torch.device,
     tag: str,
     rollout_max_new_tokens: int = 96,
+    gamma: float = 0.92,
+    loss_mode: str = "softcap_kl",
+    train_selector: bool = True,
+    resp_only: bool = False,
 ) -> dict:
     t0 = time.time()
-    swe_eval = eval_teacher_forced(model, target, data["swe_eval"], device, m_blocks=8)
-    gsm_eval = eval_teacher_forced(model, target, data["gsm_eval"], device, m_blocks=8)
-    swe_roll = eval_greedy_rollouts(model, target, data["swe_eval"], device, max_new_tokens=rollout_max_new_tokens, max_examples=12)
-    gsm_roll = eval_greedy_rollouts(model, target, data["gsm_eval"], device, max_new_tokens=rollout_max_new_tokens, max_examples=8)
+    swe_eval = eval_teacher_forced(
+        model, target, data["swe_eval"], device, m_blocks=8,
+        gamma=gamma, loss_mode=loss_mode, train_selector=train_selector, resp_only=resp_only,
+    )
+    gsm_eval = eval_teacher_forced(
+        model, target, data["gsm_eval"], device, m_blocks=8,
+        gamma=gamma, loss_mode=loss_mode, train_selector=train_selector, resp_only=resp_only,
+    )
+    swe_roll = eval_greedy_rollouts(model, target, data["swe_eval"], device, max_new_tokens=rollout_max_new_tokens, max_examples=12, use_selector=True)
+    swe_roll_unary = eval_greedy_rollouts(model, target, data["swe_eval"], device, max_new_tokens=rollout_max_new_tokens, max_examples=6, use_selector=False)
+    gsm_roll = eval_greedy_rollouts(model, target, data["gsm_eval"], device, max_new_tokens=rollout_max_new_tokens, max_examples=8, use_selector=True)
     elapsed = round(time.time() - t0, 1)
     res = {
         "tag": tag,
@@ -1474,14 +1637,15 @@ def run_full_eval(
         "swe_eval": swe_eval,
         "gsm_eval": gsm_eval,
         "swe_rollout": swe_roll,
+        "swe_rollout_unary": swe_roll_unary,
         "gsm_rollout": gsm_roll,
     }
     print(
         f"[eval:{tag}] ({elapsed}s) "
-        f"SWE tf(top1={swe_eval['unary_top1_acc']:.3f}, u_pref={swe_eval['unary_prefix_acc']:.3f}, s_pref={swe_eval['selector_prefix_acc']:.3f}) "
-        f"roll(alpha={swe_roll['mean_accepted_per_step']:.3f}) | "
+        f"SWE tf(top1={swe_eval['unary_top1_acc']:.3f}, u_pref={swe_eval['unary_prefix_acc']:.3f}, s_pref={swe_eval['selector_prefix_acc']:.3f}, lstd={swe_eval['draft_logit_std']:.2f}) "
+        f"roll(sel={swe_roll['mean_accepted_per_step']:.3f}, un={swe_roll_unary['mean_accepted_per_step']:.3f}) | "
         f"GSM tf(top1={gsm_eval['unary_top1_acc']:.3f}, s_pref={gsm_eval['selector_prefix_acc']:.3f}) "
-        f"roll(alpha={gsm_roll['mean_accepted_per_step']:.3f})",
+        f"roll(sel={gsm_roll['mean_accepted_per_step']:.3f})",
         flush=True,
     )
     return res
@@ -1514,17 +1678,39 @@ def run_pilot(args: argparse.Namespace) -> dict:
 
     model = TrainableDFlash2(cfg).to(dtype=torch.bfloat16)
     n_loaded = load_assistant_weights(model, pathlib.Path(args.assistant_dir) / "model.safetensors")
-    wrapped = apply_lora(model, r=args.lora_r, alpha=args.lora_alpha, dropout=0.0)
+    train_conv = not args.freeze_conv
+    train_selector = not args.freeze_selector
+    eff_lambda_pair = 0.0 if args.freeze_selector else args.lambda_pair
+    wrapped = apply_lora(
+        model,
+        r=args.lora_r,
+        alpha=args.lora_alpha,
+        dropout=0.0,
+        train_conv=train_conv,
+        train_selector=train_selector,
+    )
     model = model.to(device)
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     vram_both = torch.cuda.memory_allocated() / 1e9 if device.type == "cuda" else 0.0
-    print(f"[pilot] Draft loaded ({n_loaded} tensors, wrapped={wrapped} linears, trainable={n_train/1e6:.2f}M, total_vram={vram_both:.2f} GB)", flush=True)
+    print(
+        f"[pilot] Draft loaded ({n_loaded} tensors, wrapped={wrapped} linears, "
+        f"train_conv={train_conv}, train_selector={train_selector}, "
+        f"loss_mode={args.loss_mode}, trainable={n_train/1e6:.2f}M, total_vram={vram_both:.2f} GB)",
+        flush=True,
+    )
 
     print('[bench] {"step": 10, "stage": "load_data"}', flush=True)
     onpolicy_mode = bool(args.onpolicy_jsonl)
     if onpolicy_mode:
         tmpl_path = pathlib.Path(args.target_dir) / "chat_template.jinja"
-        data = load_onpolicy_datasets(args.onpolicy_jsonl, tokenizer, tmpl_path, max_seq_len=args.seq_len)
+        data = load_onpolicy_datasets(
+            args.onpolicy_jsonl,
+            tokenizer,
+            tmpl_path,
+            max_seq_len=args.seq_len,
+            min_resp_tokens=args.min_resp_tokens,
+            seed=args.seed,
+        )
         resp_frac = 0.9
     else:
         data = load_pilot_datasets(
@@ -1538,14 +1724,31 @@ def run_pilot(args: argparse.Namespace) -> dict:
         resp_frac = 0.8
 
     print('[bench] {"step": 15, "stage": "step0_eval"}', flush=True)
-    step0 = run_full_eval(model, target, data, device, tag="step0", rollout_max_new_tokens=args.rollout_max_new_tokens)
+    step0 = run_full_eval(
+        model, target, data, device, tag="step0",
+        rollout_max_new_tokens=args.rollout_max_new_tokens,
+        gamma=args.gamma,
+        loss_mode=args.loss_mode,
+        train_selector=train_selector,
+        resp_only=args.resp_only,
+    )
+    run_mode = (
+        f"onpolicy_6d_{args.loss_mode}"
+        if onpolicy_mode and (args.loss_mode != "softcap_kl" or args.freeze_selector or args.resp_only)
+        else ("onpolicy_6c" if onpolicy_mode else "pilot")
+    )
     summary: dict = {
-        "mode": "onpolicy_6c" if onpolicy_mode else "pilot",
+        "mode": run_mode,
         "config": {
             "lora_r": args.lora_r,
             "lora_alpha": args.lora_alpha,
             "lr_lora": args.lr_lora,
             "lr_conv_sel": args.lr_conv_sel,
+            "loss_mode": args.loss_mode,
+            "freeze_selector": args.freeze_selector,
+            "freeze_conv": args.freeze_conv,
+            "resp_only": args.resp_only,
+            "min_resp_tokens": args.min_resp_tokens,
             "seq_len": args.seq_len,
             "m_blocks": args.m_blocks,
             "grad_accum": args.grad_accum,
@@ -1553,7 +1756,7 @@ def run_pilot(args: argparse.Namespace) -> dict:
             "max_train_minutes": args.max_train_minutes,
             "eval_every": args.eval_every,
             "gamma": args.gamma,
-            "lambda_pair": args.lambda_pair,
+            "lambda_pair": eff_lambda_pair,
             "top_k_kl": args.top_k_kl,
             "rollout_max_new_tokens": args.rollout_max_new_tokens,
             "resp_frac": resp_frac,
@@ -1587,13 +1790,10 @@ def run_pilot(args: argparse.Namespace) -> dict:
 
     lora_params = [p for n, p in model.named_parameters() if p.requires_grad and ("lora_a" in n or "lora_b" in n)]
     other_params = [p for n, p in model.named_parameters() if p.requires_grad and not ("lora_a" in n or "lora_b" in n)]
-    opt = torch.optim.AdamW(
-        [
-            {"params": lora_params, "lr": args.lr_lora, "weight_decay": 0.01},
-            {"params": other_params, "lr": args.lr_conv_sel, "weight_decay": 0.01},
-        ],
-        betas=(0.9, 0.95),
-    )
+    param_groups = [{"params": lora_params, "lr": args.lr_lora, "weight_decay": 0.01}]
+    if other_params:
+        param_groups.append({"params": other_params, "lr": args.lr_conv_sel, "weight_decay": 0.01})
+    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
 
     warmup_steps = max(5, int(0.05 * args.max_steps))
 
@@ -1626,10 +1826,18 @@ def run_pilot(args: argparse.Namespace) -> dict:
         model.train()
         lr_mult = get_lr_mult(step - 1)
         opt.param_groups[0]["lr"] = args.lr_lora * lr_mult
-        opt.param_groups[1]["lr"] = args.lr_conv_sel * lr_mult
+        if len(opt.param_groups) > 1:
+            opt.param_groups[1]["lr"] = args.lr_conv_sel * lr_mult
         opt.zero_grad(set_to_none=True)
 
-        step_met = {"loss": 0.0, "l_unary": 0.0, "l_pair": 0.0, "unary_top1_acc": 0.0, "selector_prefix_acc": 0.0}
+        step_met = {
+            "loss": 0.0,
+            "l_unary": 0.0,
+            "l_pair": 0.0,
+            "unary_top1_acc": 0.0,
+            "selector_prefix_acc": 0.0,
+            "draft_logit_std": 0.0,
+        }
         micro_ok = 0
         for _ in range(args.grad_accum):
             if gsm_pool and rng.random() < 0.15:
@@ -1639,7 +1847,10 @@ def run_pilot(args: argparse.Namespace) -> dict:
                 ex = swe_pool[swe_idx % len(swe_pool)]
                 swe_idx += 1
             seq_list = ex["full_ids"]
-            starts = sample_block_starts(len(seq_list), ex["resp_start"], args.m_blocks, blk, rng, resp_frac=resp_frac)
+            starts = sample_block_starts(
+                len(seq_list), ex["resp_start"], args.m_blocks, blk, rng,
+                resp_frac=resp_frac, resp_only=args.resp_only,
+            )
             if not starts:
                 continue
             seq = torch.tensor(seq_list, dtype=torch.long, device=device)
@@ -1662,8 +1873,10 @@ def run_pilot(args: argparse.Namespace) -> dict:
                 t_logits,
                 prev_toks,
                 gamma=args.gamma,
-                lambda_pair=args.lambda_pair,
+                lambda_pair=eff_lambda_pair,
                 top_k_kl=args.top_k_kl,
+                loss_mode=args.loss_mode,
+                train_selector=train_selector,
             )
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at step {step}: {met}")
@@ -1693,8 +1906,14 @@ def run_pilot(args: argparse.Namespace) -> dict:
 
         if step % args.eval_every == 0:
             t_ev = time.time()
-            swe_ev = eval_teacher_forced(model, target, data["swe_eval"], device, m_blocks=8)
-            gsm_ev = eval_teacher_forced(model, target, data["gsm_eval"], device, m_blocks=8)
+            swe_ev = eval_teacher_forced(
+                model, target, data["swe_eval"], device, m_blocks=8,
+                gamma=args.gamma, loss_mode=args.loss_mode, train_selector=train_selector, resp_only=args.resp_only,
+            )
+            gsm_ev = eval_teacher_forced(
+                model, target, data["gsm_eval"], device, m_blocks=8,
+                gamma=args.gamma, loss_mode=args.loss_mode, train_selector=train_selector, resp_only=args.resp_only,
+            )
             ev = {
                 "tag": f"step{step}",
                 "elapsed_s": round(time.time() - t_ev, 1),
@@ -1703,7 +1922,7 @@ def run_pilot(args: argparse.Namespace) -> dict:
             }
             print(
                 f"[eval:step{step}] ({ev['elapsed_s']}s) "
-                f"SWE tf(top1={swe_ev['unary_top1_acc']:.3f}, u_pref={swe_ev['unary_prefix_acc']:.3f}, s_pref={swe_ev['selector_prefix_acc']:.3f}) | "
+                f"SWE tf(top1={swe_ev['unary_top1_acc']:.3f}, u_pref={swe_ev['unary_prefix_acc']:.3f}, s_pref={swe_ev['selector_prefix_acc']:.3f}, lstd={swe_ev['draft_logit_std']:.2f}) | "
                 f"GSM tf(top1={gsm_ev['unary_top1_acc']:.3f}, s_pref={gsm_ev['selector_prefix_acc']:.3f})",
                 flush=True,
             )
@@ -1721,7 +1940,14 @@ def run_pilot(args: argparse.Namespace) -> dict:
     # Restore best BF16 snapshot for final BF16 eval & compact save
     restore_trainable_cpu(model, best_snap)
     print('[bench] {"step": 82, "stage": "final_bf16_eval"}', flush=True)
-    best_bf16 = run_full_eval(model, target, data, device, tag=f"best_bf16_step{best_step}", rollout_max_new_tokens=args.rollout_max_new_tokens)
+    best_bf16 = run_full_eval(
+        model, target, data, device, tag=f"best_bf16_step{best_step}",
+        rollout_max_new_tokens=args.rollout_max_new_tokens,
+        gamma=args.gamma,
+        loss_mode=args.loss_mode,
+        train_selector=train_selector,
+        resp_only=args.resp_only,
+    )
     adapter_path = out_dir / "best_adapter_bf16.pt"
     save_trainable_adapter(model, adapter_path, meta={"best_step": best_step, "lora_r": args.lora_r, "lora_alpha": args.lora_alpha, "mode": summary["mode"]})
     print(f"[pilot] Saved compact trainable adapter: {adapter_path} ({adapter_path.stat().st_size / 1e6:.1f} MB)", flush=True)
@@ -1729,10 +1955,19 @@ def run_pilot(args: argparse.Namespace) -> dict:
     # In-place fq4_w4a16 PTQ delta evaluation
     print('[bench] {"step": 90, "stage": "fq4_ptq_eval"}', flush=True)
     n_q = apply_fq4_ptq_inplace(model, group_size=256)
-    best_fq4 = run_full_eval(model, target, data, device, tag=f"best_fq4_ptq_step{best_step}", rollout_max_new_tokens=args.rollout_max_new_tokens)
+    best_fq4 = run_full_eval(
+        model, target, data, device, tag=f"best_fq4_ptq_step{best_step}",
+        rollout_max_new_tokens=args.rollout_max_new_tokens,
+        gamma=args.gamma,
+        loss_mode=args.loss_mode,
+        train_selector=train_selector,
+        resp_only=args.resp_only,
+    )
 
     d_bf16_swe_alpha = round(best_bf16["swe_rollout"]["mean_accepted_per_step"] - step0["swe_rollout"]["mean_accepted_per_step"], 4)
     d_fq4_swe_alpha = round(best_fq4["swe_rollout"]["mean_accepted_per_step"] - step0["swe_rollout"]["mean_accepted_per_step"], 4)
+    d_bf16_swe_unary_alpha = round(best_bf16["swe_rollout_unary"]["mean_accepted_per_step"] - step0["swe_rollout_unary"]["mean_accepted_per_step"], 4)
+    d_fq4_swe_unary_alpha = round(best_fq4["swe_rollout_unary"]["mean_accepted_per_step"] - step0["swe_rollout_unary"]["mean_accepted_per_step"], 4)
     d_ptq_loss_swe = round(best_fq4["swe_rollout"]["mean_accepted_per_step"] - best_bf16["swe_rollout"]["mean_accepted_per_step"], 4)
     gsm_bf16_rel = (
         (best_bf16["gsm_rollout"]["mean_accepted_per_step"] - step0["gsm_rollout"]["mean_accepted_per_step"])
@@ -1755,6 +1990,8 @@ def run_pilot(args: argparse.Namespace) -> dict:
         "deltas": {
             "bf16_swe_rollout_alpha": d_bf16_swe_alpha,
             "fq4_swe_rollout_alpha": d_fq4_swe_alpha,
+            "bf16_swe_unary_rollout_alpha": d_bf16_swe_unary_alpha,
+            "fq4_swe_unary_rollout_alpha": d_fq4_swe_unary_alpha,
             "ptq_vs_bf16_swe_alpha": d_ptq_loss_swe,
             "bf16_swe_selector_prefix": round(best_bf16["swe_eval"]["selector_prefix_acc"] - step0["swe_eval"]["selector_prefix_acc"], 4),
             "fq4_swe_selector_prefix": round(best_fq4["swe_eval"]["selector_prefix_acc"] - step0["swe_eval"]["selector_prefix_acc"], 4),
@@ -1852,6 +2089,11 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--onpolicy-jsonl", default="")
     ap.add_argument("--rollout-max-new-tokens", type=int, default=96)
+    ap.add_argument("--loss-mode", choices=["softcap_kl", "hard_ce", "scaled_kl"], default="softcap_kl")
+    ap.add_argument("--freeze-selector", action="store_true")
+    ap.add_argument("--freeze-conv", action="store_true")
+    ap.add_argument("--resp-only", action="store_true")
+    ap.add_argument("--min-resp-tokens", type=int, default=0)
     args = ap.parse_args()
     if args.dry_run:
         res = run_dry_run(pathlib.Path(args.out_dir))

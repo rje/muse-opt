@@ -204,3 +204,109 @@ def test_collect_onpolicy_sse_parser():
     assert r == "" and c == "def f():" and u["completion_tokens"] == 5 and not d
     assert col.parse_sse_line(b"data: [DONE]")[3] is True
     assert col.normalize_repo("swesmith/django__django.1234abcd") == "django/django"
+
+
+def test_freeze_selector_conv_and_hard_ce_loss():
+    mod = _load()
+    torch.manual_seed(11)
+    cfg = mod.DraftCfg(
+        dim=32, n_layers=2, n_heads=4, n_kv_heads=2, head_dim=8, ffn_dim=64,
+        vocab_size=128, block_size=16, n_target_layers=5, sliding_window=32,
+        conv_kernel_size=2, conv_group_size=16, selector_rank=16, selector_top_k=8,
+        mask_token_id=127,
+    )
+    model = mod.TrainableDFlash2(cfg)
+    mod.apply_lora(model, r=4, alpha=8.0, train_conv=False, train_selector=False)
+    for name, p in model.named_parameters():
+        if "candidate_selector." in name or "attention_conv." in name or "mlp_conv." in name:
+            assert not p.requires_grad, f"{name} should be frozen"
+        elif "lora_a" in name or "lora_b" in name:
+            assert p.requires_grad, f"{name} should be trainable"
+
+    lm_head_w = torch.randn(cfg.vocab_size, cfg.dim) * 0.02
+    noise_emb = torch.randn(2, cfg.block_size, cfg.dim)
+    target_hidden = torch.randn(1, 48, cfg.n_target_layers * cfg.dim)
+    ctx_pos = torch.arange(48)
+    blk_starts = torch.tensor([16, 32])
+    h_prop = model.forward_multiblock(noise_emb, target_hidden, ctx_pos, blk_starts)[:, 1:]
+    t_logits = torch.randn(2, cfg.block_size - 1, cfg.vocab_size)
+    prev_toks = torch.randint(0, 120, (2, cfg.block_size - 1))
+
+    loss, met = mod.compute_dflash2_distill_loss(
+        model, lm_head_w, h_prop, t_logits, prev_toks,
+        gamma=0.80, lambda_pair=0.0, loss_mode="hard_ce", train_selector=False,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert all(p.grad is None for n, p in model.named_parameters() if "candidate_selector." in n)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for n, p in model.named_parameters() if "lora_b" in n)
+    assert met["draft_logit_std"] > 0.0
+    assert len(met["slot_unary_acc"]) == 15
+    assert len(met["slot_selector_acc"]) == 15
+
+    # scaled_kl should also work cleanly and produce finite loss
+    model.zero_grad(set_to_none=True)
+    h_prop2 = model.forward_multiblock(noise_emb, target_hidden, ctx_pos, blk_starts)[:, 1:]
+    loss2, met2 = mod.compute_dflash2_distill_loss(
+        model, lm_head_w, h_prop2, t_logits, prev_toks,
+        gamma=0.80, lambda_pair=0.0, loss_mode="scaled_kl", train_selector=False,
+    )
+    assert torch.isfinite(loss2)
+    assert met2["l_unary"] >= 0.0
+
+    with pytest.raises(ValueError, match="Unknown loss_mode"):
+        mod.compute_dflash2_distill_loss(model, lm_head_w, h_prop2, t_logits, prev_toks, loss_mode="bogus")
+
+
+def test_resp_only_block_sampling_and_stratified_select(tmp_path: pathlib.Path):
+    import json
+    import random
+
+    mod = _load()
+    rng = random.Random(42)
+    # Response starts at 200 and only has 36 tokens -> at most 2 blocks, NEVER < 200
+    starts = mod.sample_block_starts(seq_len=240, resp_start=200, m_blocks=24, block_size=16, rng=rng, resp_only=True)
+    assert len(starts) > 0
+    assert all(s >= 200 for s in starts), f"prompt leak in starts: {starts}"
+
+    # Stratified interleaving on [low*11, med, low, med*11] -> 6 low + 6 med
+    eval_items = (
+        [{"id": f"l{i}", "reasoning_effort": "low"} for i in range(11)]
+        + [{"id": "m0", "reasoning_effort": "medium"}]
+        + [{"id": "l11", "reasoning_effort": "low"}]
+        + [{"id": f"m{i}", "reasoning_effort": "medium"} for i in range(1, 12)]
+    )
+    picked = mod._select_stratified(eval_items, 12)
+    assert len(picked) == 12
+    assert sum(1 for x in picked if x["reasoning_effort"] == "low") == 6
+    assert sum(1 for x in picked if x["reasoning_effort"] == "medium") == 6
+
+    # Check min_resp_tokens filtering and reasoning_effort preservation in load_onpolicy_datasets
+    mini_tmpl = (
+        "{{- bos_token -}}"
+        "{%- for m in messages -%}"
+        "{%- if m['role'] == 'user' -%}{{- 'U:' ~ m['content'] ~ '|' -}}"
+        "{%- else -%}{{- 'A:' ~ (m.get('content') or '') -}}{%- endif -%}"
+        "{%- endfor -%}"
+    )
+    tmpl_path = tmp_path / "chat_template.jinja"
+    tmpl_path.write_text(mini_tmpl)
+
+    class _DummyEnc:
+        def __init__(self, ids):
+            self.ids = ids
+
+    class _DummyTok:
+        def encode(self, text, add_special_tokens=False):
+            return _DummyEnc([ord(c) % 200 for c in text])
+
+    jpath = tmp_path / "onpolicy_6d.jsonl"
+    rows = [
+        {"split": "eval_swe", "source": "swe_lite", "repo": "astropy/astropy", "prompt": "p1", "reasoning": "", "content": "x" * 40, "reasoning_effort": "medium"},
+        {"split": "train", "source": "swe_smith", "repo": "swesmith/a__b.1", "prompt": "p2", "reasoning": "", "content": "y" * 30, "reasoning_effort": "low"},
+        {"split": "train", "source": "swe_smith", "repo": "swesmith/a__b.1", "prompt": "p3", "reasoning": "", "content": "z" * 80, "reasoning_effort": "medium"},
+    ]
+    jpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    ds = mod.load_onpolicy_datasets(jpath, _DummyTok(), tmpl_path, max_seq_len=1024, min_resp_tokens=64, seed=42)
+    assert len(ds["swe_train"]) == 1
+    assert ds["swe_eval"][0]["reasoning_effort"] == "medium"
