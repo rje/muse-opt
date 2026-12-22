@@ -155,14 +155,12 @@ run_one_variant "c8_control" 0
 
 echo '[bench] {"step": 35, "stage": "c8_r1_handoff"}'
 run_one_variant "c8_r1" 0 \
-  MUSE_OPT_NO_GRAPH_AUTOFREE=1 \
   MUSE_OPT_SKIP_PTR_ATTR_CHECK=1 \
   MUSE_OPT_NO_PER_STEP_SHRINK=1 \
   MUSE_OPT_PINNED_IO=1
 
 echo '[bench] {"step": 60, "stage": "c8_s1_lookup15"}'
 run_one_variant "c8_s1_p15" 0 \
-  MUSE_OPT_NO_GRAPH_AUTOFREE=1 \
   MUSE_OPT_SKIP_PTR_ATTR_CHECK=1 \
   MUSE_OPT_NO_PER_STEP_SHRINK=1 \
   MUSE_OPT_PINNED_IO=1 \
@@ -170,7 +168,6 @@ run_one_variant "c8_s1_p15" 0 \
 
 echo '[bench] {"step": 80, "stage": "c8_s1_lookup31"}'
 run_one_variant "c8_s1_p31" 0 \
-  MUSE_OPT_NO_GRAPH_AUTOFREE=1 \
   MUSE_OPT_SKIP_PTR_ATTR_CHECK=1 \
   MUSE_OPT_NO_PER_STEP_SHRINK=1 \
   MUSE_OPT_PINNED_IO=1 \

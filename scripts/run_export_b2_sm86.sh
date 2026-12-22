@@ -131,12 +131,15 @@ if [ ! -f "$ET_DIR/third-party/flatbuffers/CMakeLists.txt" ]; then
   git -C "$ET_DIR" submodule update --init --depth 1 third-party/flatbuffers
 fi
 
-# Reset and apply Wave 2 export patch
+# Reset and apply export patch (default: Wave 2 b2; override via MUSE_OPT_EXPORT_PATCHER)
+EXPORT_PATCHER="${MUSE_OPT_EXPORT_PATCHER:-scripts/patch_executorch_export_b2.py}"
 git -C "$ET_DIR" checkout -- \
   examples/models/muse-glimmer/loaders/dflash_loader.py \
   examples/models/muse-glimmer/source_transformations/cuda.py \
   examples/models/muse-glimmer/export/export_dflash.py
-python scripts/patch_executorch_export_b2.py "$ET_DIR"
+rm -f "$ET_DIR/backends/cuda/triton/kernels/fq4_w4a16_gemm.py"
+echo "[export] applying patcher: $EXPORT_PATCHER (MUSE_OPT_DRAFT_QUANT=$DRAFT_QUANT)"
+python "$EXPORT_PATCHER" "$ET_DIR"
 git -C "$ET_DIR" diff > "$RUN_DIR/executorch_export_b2.patch"
 
 export PATH="$EXP_VENV/bin:$PATH"
