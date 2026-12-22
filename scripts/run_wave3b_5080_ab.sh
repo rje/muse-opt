@@ -65,6 +65,7 @@ launch_5080() {
   MUSE_OPT_DMA_STAGE_PREFETCH=1 \
   MUSE_OPT_DMA_STAGE_GRAPH=1 \
   MUSE_OPT_PROMPT_LOOKUP=1 \
+  MUSE_OPT_LOOKUP_PROPOSALS="${MUSE_OPT_LOOKUP_PROPOSALS:-15}" \
   MUSE_OPT_KV_MAX_COLUMNS=3 \
   MUSE_OPT_KV_GROW_STEP_MB=256 \
   MUSE_OPT_MAX_PREFILL_CHUNK=512 \
@@ -118,6 +119,15 @@ if [ -x "$LMEVAL_BIN" ]; then
     --output_path "$RUN_DIR/eval/gsm8k_d1" > "$RUN_DIR/eval/gsm8k.log" 2>&1 || true
 fi
 stop_server
+
+echo '[bench] {"step": 88, "stage": "5080_d1_lookup_p31"}'
+MUSE_OPT_LOOKUP_PROPOSALS=31 launch_5080 d1_p31 --model "$D1_PTE" || true
+if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+  "$MUSE_PY" scripts/bench_code_edit_lookup.py \
+    --base-url "http://127.0.0.1:${PORT}" --model glimmer_1_5 --reps 2 \
+    --out "$RUN_DIR/code_edit_d1_p31.json" || true
+  stop_server
+fi
 
 echo '[bench] {"step": 95, "stage": "summarize"}'
 python3 - <<PY > "$RUN_DIR/summary.json"
