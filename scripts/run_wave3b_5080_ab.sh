@@ -99,6 +99,9 @@ launch_5080 stock
 "$MUSE_PY" scripts/bench_code_edit_lookup.py \
   --base-url "http://127.0.0.1:${PORT}" --model glimmer_1_5 --reps 2 \
   --out "$RUN_DIR/code_edit_stock.json" || true
+"$MUSE_PY" scripts/bench_coding_agent.py --tag stock-5080 --model glimmer_1_5 \
+  --base-url "http://127.0.0.1:${PORT}" --repo-dir "$PWD" --initial-tokens 16000 \
+  --out "$RUN_DIR/agent_stock.json" || true
 stop_server
 
 echo '[bench] {"step": 50, "stage": "5080_d1_c7b"}'
@@ -110,6 +113,12 @@ MUSE_OPT_ASYNC_GRAPH_EXEC="${MUSE_OPT_CAND_ASYNC:-0}" launch_5080 d1 --model "$D
 "$MUSE_PY" scripts/bench_code_edit_lookup.py \
   --base-url "http://127.0.0.1:${PORT}" --model glimmer_1_5 --reps 2 \
   --out "$RUN_DIR/code_edit_d1.json" || true
+"$MUSE_PY" scripts/bench_coding_agent.py --tag d2-c9-5080 --model glimmer_1_5 \
+  --base-url "http://127.0.0.1:${PORT}" --repo-dir "$PWD" --initial-tokens 16000 \
+  --out "$RUN_DIR/agent_d1.json" || true
+if [ -f "$RUN_DIR/agent_stock.json" ] && [ -f "$RUN_DIR/agent_d1.json" ]; then
+  "$MUSE_PY" scripts/bench_coding_agent.py --compare "$RUN_DIR/agent_stock.json" "$RUN_DIR/agent_d1.json" --out "$RUN_DIR/agent_compare.md" || true
+fi
 
 echo '[bench] {"step": 80, "stage": "5080_d1_gsm8k"}'
 if [ -x "$LMEVAL_BIN" ]; then

@@ -59,7 +59,7 @@ start_server() {
   stop_server
   local log="$RUN_DIR/serve_${label}.log"
   "$MUSE_PY" scripts/serve_muse.py "$@" --dflash --port "$PORT" \
-    --context 65536 --concurrency 1 --prefix-cache-entries 0 \
+    --context 65536 --concurrency 1 --prefix-cache-entries 1 \
     > "$log" 2>&1 &
   SERVER_PID=$!
   for i in $(seq 1 180); do
@@ -76,6 +76,9 @@ start_server stock
   --base-url "http://127.0.0.1:${PORT}" --source real \
   --cases "short_cold,reasoning_cold,med_code,long_ctx_16k,long_ctx_32k" \
   --reps 3 --max-tokens-override 512 --temperature 0.0 --out "$RUN_DIR/bench_stock.json"
+"$MUSE_PY" scripts/bench_coding_agent.py --tag stock-5090 --model glimmer_1_5 \
+  --base-url "http://127.0.0.1:${PORT}" --repo-dir "$PWD" --initial-tokens 16000 \
+  --out "$RUN_DIR/agent_stock.json" || true
 stop_server
 
 echo '[bench] {"step": 45, "stage": "d1_sm120_nsys_and_bench"}'
@@ -88,7 +91,7 @@ if [ -f "$RUN_DIR/profiles/d1_sm120_decode.nsys-rep" ] && command -v nsys >/dev/
 fi
 
 env $CAND_ENV "$MUSE_PY" scripts/serve_muse.py --model "$D1_PTE" --dflash --port "$PORT" \
-  --context 65536 --concurrency 1 --prefix-cache-entries 0 \
+  --context 65536 --concurrency 1 --prefix-cache-entries 1 \
   > "$RUN_DIR/serve_d1.log" 2>&1 &
 SERVER_PID=$!
 for i in $(seq 1 180); do
@@ -100,6 +103,12 @@ done
   --base-url "http://127.0.0.1:${PORT}" --source real \
   --cases "short_cold,reasoning_cold,med_code,long_ctx_16k,long_ctx_32k" \
   --reps 3 --max-tokens-override 512 --temperature 0.0 --out "$RUN_DIR/bench_d1.json"
+"$MUSE_PY" scripts/bench_coding_agent.py --tag d2-c9-5090 --model glimmer_1_5 \
+  --base-url "http://127.0.0.1:${PORT}" --repo-dir "$PWD" --initial-tokens 16000 \
+  --out "$RUN_DIR/agent_d1.json" || true
+if [ -f "$RUN_DIR/agent_stock.json" ] && [ -f "$RUN_DIR/agent_d1.json" ]; then
+  "$MUSE_PY" scripts/bench_coding_agent.py --compare "$RUN_DIR/agent_stock.json" "$RUN_DIR/agent_d1.json" --out "$RUN_DIR/agent_compare.md" || true
+fi
 
 echo '[bench] {"step": 75, "stage": "d1_gsm8k"}'
 if [ -x "$LMEVAL_BIN" ]; then
