@@ -1,0 +1,38 @@
+# Phase 6B (DRAFT — do NOT launch until planner approves H100 run after Phase 6A review)
+[job]
+name = "train-dflash-pilot-h100"
+command = "if [ ! -f \"$RUN_DIR/dry_check/pilot_summary.json\" ]; then bash scripts/run_dflash_pilot.sh \"$RUN_DIR\"; fi && test -f \"$RUN_DIR/dry_check/pilot_summary.json\""
+setup = ["bash -c 'echo ok'"]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["H100 SXM", "H100 PCIe"]
+max_price_per_gpu = 2.60
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 12.8
+episode_hours = 1.0
+download_gb = 30.0
+upload_gb = 2.0
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming"]
+min_reliability = 0.97
+min_disk_gb = 120
+min_gpu_ram_gb = 75
+min_cpu_cores = 12
+min_ram_gb = 64
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 3.00
+max_hours = 1.2
+
+[watch]
+boot_min = 18
+setup_grace_min = 15
+stall_min = 25
+poll_s = 60
+max_failures = 0
+min_steps_per_min = 0
