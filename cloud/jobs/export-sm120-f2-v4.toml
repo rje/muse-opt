@@ -24,11 +24,11 @@ min_disk_gb = 160
 min_gpu_ram_gb = 30
 min_cpu_cores = 12
 min_ram_gb = 48
-min_inet_down_mbps = 500
+min_inet_down_mbps = 700
 
 [budget]
-max_spend = 1.15
-max_hours = 1.4
+max_spend = 1.35
+max_hours = 1.8
 
 [watch]
 boot_min = 18
