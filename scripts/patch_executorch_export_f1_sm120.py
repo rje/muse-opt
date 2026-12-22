@@ -221,9 +221,11 @@ def _res_rmsnorm_nvfp4_quant_fake(x, residual, weight, eps, static_scale=None):
 
 
 def _launch_w4a4_gate_up_prequant_impl(
-    a, sa, g, m, k, qdata, scale, pts, max_rows, *, split_k, output_dtype=None
+    a, sa, g, qdata, scale, pts, max_rows, *, split_k, output_dtype=None
 ):
+    m = a.shape[0]
     n = qdata.shape[0]
+    k = qdata.shape[1] * 2
     if n % 2:
         raise ValueError("NVFP4 gate/up requires an even output dimension")
     _check_split(k, split_k, m=max_rows, n=n)
@@ -272,10 +274,9 @@ def nvfp4_nvfp4_gate_up_prequant(
     output_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     m = a.shape[0]
-    k = int(qdata.shape[1]) * 2
     kwargs = {} if output_dtype is None else {"output_dtype": output_dtype}
     return _launch_w4a4_gate_up_prequant(
-        a, sa, g, m, k, qdata, scale, per_tensor_scale, _max_rows(m), **kwargs
+        a, sa, g, qdata, scale, per_tensor_scale, _max_rows(m), **kwargs
     )
 
 
@@ -330,7 +331,11 @@ def _res_rmsnorm_gated_linear(func, types, args, kwargs):
     r_flat = residual.reshape(-1, k).contiguous()
     output_dtype = nvfp4_prefill_output_dtype(x_flat, policy.fp32_prefill_output)
     out_shape = (*orig_shape[:-1], weight.shape[0] // 2)
-    if can_launch_triton(x_flat) and _fused_gate_up(x_flat, weight, output_dtype):
+    if (
+        can_launch_triton(x_flat)
+        and _fused_gate_up(x_flat, weight, output_dtype)
+        and statically_known_true(x_flat.shape[0] <= 64)
+    ):
         from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
             nvfp4_nvfp4_gate_up_prequant,
             res_rmsnorm_nvfp4_quant,

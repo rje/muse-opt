@@ -105,9 +105,11 @@ def test_patch_f1_sm120_idempotent_and_compiles(tmp_path: pathlib.Path):
     assert "_nvfp4_block_scale_values" not in gated_src
     assert "_nvfp4_e2m1_round" not in gated_src
     assert "cvt.rn.satfinite.e2m1x2.f32" in gated_src
+    assert "def _launch_w4a4_gate_up_prequant_impl(\n    a, sa, g, qdata, scale, pts, max_rows," in gated_src
 
     disp_src = (root / "backends/cuda/quantize_op_dispatch/nvfp4_dispatch.py").read_text()
     assert 'triton::nvfp4_res_rmsnorm_gated_linear' in disp_src
+    assert "statically_known_true(x_flat.shape[0] <= 64)" in disp_src
 
     exp_src = (root / "examples/models/muse-glimmer/export/export_dflash.py").read_text()
     assert "w8a16_conv_proj" in exp_src
