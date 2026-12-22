@@ -59,4 +59,5 @@ Systematic **thesis → measure → keep/reject** campaign optimizing the DFlash
 | Wave 2 | `exp-wave2-4090` (v1+v2) | 4090 | — | — | **$0.25** | R1/S1 runtime & lookup tests (incl. killed TH host) |
 | Wave 3A | `export-sm89-d1-v7` | L40S (SI) | `$0.802` | `26m32s` | **$0.44** | Native `sm_89` `fq4_w4a16` export (`glimmer15-d1-sm89-v7`) |
 | Wave 3B | `export-sm120-d1-v1` | 5090 | — | — | **$0.38** | Failed `backend` NameError (fixed in `2ad8a88`) |
+| Wave 3B | `export-sm120-d1-v2` | 5090 (KR) | `$0.687` | `27m33s` | **$0.38** | Failed `helion` `CuteBackendUnavailable` (compiled `fwd_1/16/32/others` w/ K1a+K1b cleanly) |
 | Wave 3A | `exp-4090-d1-v7` | 4090 (WA) | `$0.378` | `12m22s` | **$0.35** | **KEEP**: `-1.18 to -2.10 ms/step`, **`+6.4% to +9.4%` decode**, GSM8K **`98.0%`** |
