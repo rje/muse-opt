@@ -1,0 +1,45 @@
+# Wave 5C (sm_120 Blackwell export): Muse Glimmer 1.5 f1-v3 = d2 (K1a+K1b + --kv-cache-dtype nvfp4)
+# + W4-conv (INT8 W8A16 sk4 kernel_projection)
+# + F2 (fuse qko_proj + v_proj -> qkv_proj N=8704 across 52 layers, -104 launches/step)
+# + F1b (100% bit-exact single-pass res_rmsnorm_nvfp4_quant + gate_up_prequant across 52 MLP layers).
+[job]
+name = "export-sm120-f1-v3"
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then B2_ARTIFACT_NAME=glimmer15-f1-sm120-v3 MUSE_OPT_KV_CACHE_DTYPE=nvfp4 MUSE_OPT_INT8_CONV=1 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_f1_sm120.py bash scripts/run_export_nvfp4_d1_sm120.sh \"$RUN_DIR\" export-sm120-f1-v3; fi && test -f \"$RUN_DIR/export_manifest.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.70
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.2
+download_gb = 50.0
+upload_gb = 22.0
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming"]
+min_reliability = 0.97
+min_disk_gb = 160
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 1.25
+max_hours = 1.5
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 45
+poll_s = 60
+max_failures = 0
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c9"
+local = "worker"
