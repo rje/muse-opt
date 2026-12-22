@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Wave 3B: Native sm_120 Blackwell NVFP4 export with D1 kernels (K1a + K1b):
+#   - meta-models/Muse-Glimmer-1.5-30B-NVFP4 target + Muse-Glimmer-1.5-30B-NVFP4-assistant draft
+#   - K1a: hardware cvt.rn.f16x2.e2m1x2 in _w4a16_permute (1.10-2.01x across ALL 12 shapes!)
+#   - K1b: fused nvfp4_bf16_gate_up + FP32 SwiGLU for DFlashMLP (112.7 us = 1,327 GB/s!)
+#   - --nvfp4-attn-act mxfp8_prefill --kv-layout sequence --max-kv-seqs 8 --forward-sizes 1,16,32
+#   - Uploads to B2 artifacts/glimmer15-d1-sm120-v1/
+set -euo pipefail
+
+RUN_DIR="${1:-${RUN_DIR:?RUN_DIR must be set}}"
+TAG="${2:-export-sm120-d1-v1}"
+
+ET_SHA="3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574"
+ET_DIR="/opt/executorch"
+EXP_VENV="/opt/venvs/export"
+EXP_PY="$EXP_VENV/bin/python"
+FLATC_BUILD="/opt/flatc-build"
+SRC_TARGET="/opt/models/Muse-Glimmer-1.5-30B-NVFP4"
+SRC_DRAFT="/opt/models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+CONVERTED_TARGET="/opt/models/glimmer-1.5-nvfp4"
+ARTIFACT_NAME="${B2_ARTIFACT_NAME:-glimmer15-d1-sm120-v1}"
+EXPORT_DIR="/opt/export/$ARTIFACT_NAME"
+
+mkdir -p "$RUN_DIR" /opt/models /opt/export
+
+{
+  echo "=== TIMESTAMP ==="
+  date -u +%FT%TZ
+  echo "=== GPU ==="
+  nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version --format=csv,noheader || true
+  nproc
+  free -h | head -n 2
+  df -h / /opt /workspace 2>/dev/null || true
+} > "$RUN_DIR/env_info.txt" 2>&1
+cat "$RUN_DIR/env_info.txt"
+
+echo '[bench] {"step": 5, "stage": "install_cuda132"}'
+export DEBIAN_FRONTEND=noninteractive
+UBU_VER=$(. /etc/os-release && echo "${VERSION_ID:-24.04}" | tr -d '.')
+if ! dpkg -s cuda-keyring >/dev/null 2>&1; then
+  python -c "import urllib.request; urllib.request.urlretrieve('https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${UBU_VER}/x86_64/cuda-keyring_1.1-1_all.deb', '/tmp/cuda-keyring.deb')" \
+    && dpkg -i /tmp/cuda-keyring.deb >/dev/null 2>&1 && rm -f /tmp/cuda-keyring.deb
+fi
+if [ ! -x /usr/local/cuda-13.2/bin/nvcc ]; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends \
+    git cmake ninja-build build-essential pkg-config \
+    cuda-nvcc-13-2 cuda-cudart-dev-13-2 libcublas-dev-13-2 cuda-cccl-13-2 cuda-nvml-dev-13-2
+fi
+export CUDA_HOME="/usr/local/cuda-13.2"
+export PATH="$CUDA_HOME/bin:$PATH"
+
+echo '[bench] {"step": 15, "stage": "setup_export_venv"}'
+command -v uv >/dev/null 2>&1 || python -m pip install -q --break-system-packages uv || python -m pip install -q uv
+[ -x "$EXP_PY" ] || uv venv --python 3.12 "$EXP_VENV" || uv venv --python ">=3.11" "$EXP_VENV"
+if ! "$EXP_PY" -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+  uv pip install --python "$EXP_PY" "torch==2.15.0" --index-url https://download.pytorch.org/whl/cu132 \
+    || uv pip install --python "$EXP_PY" --pre "torch==2.15.0.dev20261129" --index-url https://download.pytorch.org/whl/nightly/cu132 \
+    || uv pip install --python "$EXP_PY" --pre torch --index-url https://download.pytorch.org/whl/nightly/cu132
+fi
+uv pip install --python "$EXP_PY" \
+  torchao safetensors huggingface_hub gguf flatbuffers "numpy>=2.0.0" \
+  pyyaml ruamel.yaml sympy tabulate "typing-extensions>=4.10.0" \
+  packaging setuptools "cmake>=3.28" ninja boto3
+"$EXP_PY" -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__, 'cc', torch.cuda.get_device_capability(0))" | tee "$RUN_DIR/export_torch_info.txt"
+
+echo '[bench] {"step": 20, "stage": "b2_preflight"}'
+ARTIFACT_NAME="$ARTIFACT_NAME" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
+import os
+from cloudrun import b2
+from cloudrun.creds import B2Creds
+root = os.environ.get("CLOUDRUN_ROOT", "").strip("/")
+prefix = f"{root}/artifacts/{os.environ['ARTIFACT_NAME']}" if root else f"artifacts/{os.environ['ARTIFACT_NAME']}"
+bucket = os.environ["CLOUDRUN_BUCKET"]
+creds = B2Creds(
+    key_id=os.environ["CLOUDRUN_B2_KEY_ID"],
+    app_key=os.environ["CLOUDRUN_B2_APPLICATION_KEY"],
+    endpoint=os.environ["CLOUDRUN_B2_ENDPOINT"],
+)
+s3 = b2.client(creds)
+s3.put_object(Bucket=bucket, Key=f"{prefix}/.preflight", Body=b"ok")
+s3.delete_object(Bucket=bucket, Key=f"{prefix}/.preflight")
+print(f"B2 preflight OK -> s3://{bucket}/{prefix}/", flush=True)
+PY
+
+echo '[bench] {"step": 25, "stage": "prepare_executorch"}'
+if [ ! -d "$ET_DIR/.git" ]; then
+  git init "$ET_DIR"
+  git -C "$ET_DIR" remote add origin https://github.com/pytorch/executorch.git
+  git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA"
+  git -C "$ET_DIR" checkout FETCH_HEAD
+fi
+if [ ! -f "$ET_DIR/third-party/flatbuffers/CMakeLists.txt" ]; then
+  git -C "$ET_DIR" submodule update --init --depth 1 third-party/flatbuffers
+fi
+
+git -C "$ET_DIR" checkout -- \
+  backends/cuda/triton/kernels/nvfp4_small_m_gemm.py \
+  examples/models/muse-glimmer/export/export_dflash.py
+rm -f "$ET_DIR/backends/cuda/triton/kernels/nvfp4_bf16_gated_gemm.py"
+python "$PWD/scripts/patch_executorch_export_nvfp4_d1.py" "$ET_DIR"
+git -C "$ET_DIR" diff > "$RUN_DIR/executorch_export_nvfp4_d1.patch"
+
+export PATH="$EXP_VENV/bin:$PATH"
+if [ ! -x "$FLATC_BUILD/flatc" ]; then
+  cmake -S "$ET_DIR/third-party/flatbuffers" -B "$FLATC_BUILD" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATC=ON
+  cmake --build "$FLATC_BUILD" --target flatc --parallel "$(nproc)"
+fi
+export FLATC_EXECUTABLE="$FLATC_BUILD/flatc"
+
+SDK_PY="/opt/export-python"
+SDK_EGG="/opt/export-egg"
+mkdir -p "$SDK_PY" "$SDK_EGG"
+(
+  cd "$ET_DIR"
+  EXECUTORCH_BUILD_MINIMAL=ON "$EXP_PY" setup.py egg_info --egg-base "$SDK_EGG" build_py --build-lib "$SDK_PY" \
+    > "$RUN_DIR/sdk_build.log" 2>&1
+)
+export PYTHONPATH="$SDK_PY:$ET_DIR/src"
+
+# Optional helion (if unavailable, skip --helion-attention cleanly)
+HELION_FLAG=""
+if uv pip install --python "$EXP_PY" helion >/dev/null 2>&1 && "$EXP_PY" -c "import helion" >/dev/null 2>&1; then
+  echo "[export_nvfp4] helion available — enabling --helion-attention"
+  HELION_FLAG="--helion-attention"
+else
+  echo "[export_nvfp4] helion unavailable — proceeding without --helion-attention"
+fi
+
+echo '[bench] {"step": 35, "stage": "download_hf_nvfp4"}'
+HF_HUB_DISABLE_XET=1 "$EXP_PY" - <<PY
+from huggingface_hub import snapshot_download
+for repo, dst in [
+    ("meta-models/Muse-Glimmer-1.5-30B-NVFP4", "${SRC_TARGET}"),
+    ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "${SRC_DRAFT}"),
+]:
+    print(f"Downloading {repo} -> {dst} ...", flush=True)
+    snapshot_download(repo_id=repo, local_dir=dst)
+print("Downloads complete.", flush=True)
+PY
+
+if [ ! -f "$CONVERTED_TARGET/model.pt" ]; then
+  echo '[bench] {"step": 45, "stage": "convert_nvfp4_target"}'
+  (
+    cd "$ET_DIR"
+    "$EXP_PY" -u -m executorch.examples.models.muse_glimmer.loaders.convert_hf_checkpoint \
+      --checkpoint-dir "$SRC_TARGET" \
+      --output-dir "$CONVERTED_TARGET" \
+      > "$RUN_DIR/convert_target.log" 2>&1
+  ) || { echo "[export_nvfp4] ERROR: convert_hf_checkpoint failed:"; tail -n 60 "$RUN_DIR/convert_target.log"; exit 1; }
+  tail -n 15 "$RUN_DIR/convert_target.log"
+fi
+
+echo '[bench] {"step": 60, "stage": "export_dflash_sm120"}'
+rm -rf "$EXPORT_DIR" && mkdir -p "$EXPORT_DIR"
+(
+  cd "$ET_DIR"
+  PYTHONUNBUFFERED=1 "$EXP_PY" -u -m executorch.examples.models.muse_glimmer.export.export_dflash \
+    --target-torchao "$CONVERTED_TARGET" \
+    --draft-modelopt "$SRC_DRAFT" \
+    --backend cuda \
+    --activation-dtype bfloat16 \
+    --use-offgraph-kv-cache \
+    --kv-layout sequence \
+    --max-kv-seqs 8 \
+    --max-step-tokens 4096 \
+    --max-draft-owners 2 \
+    --nvfp4-attn-act mxfp8_prefill \
+    ${HELION_FLAG} \
+    --forward-sizes 1,16,32 \
+    --max-seq-len 876544 \
+    --output-dir "$EXPORT_DIR"
+) > "$RUN_DIR/export_dflash_sm120.log" 2>&1 || {
+  echo "[export_nvfp4] ERROR: export_dflash failed; tail:" >&2
+  tail -n 80 "$RUN_DIR/export_dflash_sm120.log" >&2 || true
+  exit 1
+}
+
+[ -f "$EXPORT_DIR/model.pte" ] && [ -f "$EXPORT_DIR/aoti_cuda_blob.ptd" ] || {
+  echo "[export_nvfp4] ERROR: missing model.pte / aoti_cuda_blob.ptd" >&2; exit 1;
+}
+
+echo '[bench] {"step": 88, "stage": "upload_b2"}'
+EXPORT_DIR="$EXPORT_DIR" ARTIFACT_NAME="$ARTIFACT_NAME" RUN_DIR="$RUN_DIR" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
+import hashlib, json, os, pathlib
+from cloudrun import b2
+from cloudrun.creds import B2Creds
+
+exp_dir = pathlib.Path(os.environ["EXPORT_DIR"])
+run_dir = pathlib.Path(os.environ["RUN_DIR"])
+root = os.environ.get("CLOUDRUN_ROOT", "").strip("/")
+prefix = f"{root}/artifacts/{os.environ['ARTIFACT_NAME']}" if root else f"artifacts/{os.environ['ARTIFACT_NAME']}"
+bucket = os.environ["CLOUDRUN_BUCKET"]
+creds = B2Creds(
+    key_id=os.environ["CLOUDRUN_B2_KEY_ID"],
+    app_key=os.environ["CLOUDRUN_B2_APPLICATION_KEY"],
+    endpoint=os.environ["CLOUDRUN_B2_ENDPOINT"],
+)
+s3 = b2.client(creds)
+manifest = {"artifact": os.environ["ARTIFACT_NAME"], "b2_prefix": f"s3://{bucket}/{prefix}/", "files": {}}
+for f in sorted(exp_dir.iterdir()):
+    if f.is_file():
+        h = hashlib.sha256()
+        with open(f, "rb") as fp:
+            for chunk in iter(lambda: fp.read(8 * 1024 * 1024), b""):
+                h.update(chunk)
+        key = f"{prefix}/{f.name}"
+        print(f"Uploading {f.name} ({f.stat().st_size / 1e9:.2f} GB) -> {key}", flush=True)
+        s3.upload_file(str(f), bucket, key)
+        manifest["files"][f.name] = {"bytes": f.stat().st_size, "sha256": h.hexdigest()}
+(run_dir / "export_manifest.json").write_text(json.dumps(manifest, indent=2))
+print(json.dumps(manifest, indent=2), flush=True)
+PY
+
+echo '[bench] {"step": 100, "stage": "done"}'
