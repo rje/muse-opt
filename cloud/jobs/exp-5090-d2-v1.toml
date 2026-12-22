@@ -1,0 +1,46 @@
+# Blackwell d2 + workers/c9 (ASYNC_GRAPH_EXEC=1) same-host A/B on RTX 5090
+[job]
+name = "exp-5090-d2-v1"
+command = "if [ ! -f \"$RUN_DIR/summary.json\" ]; then MUSE_OPT_CAND_EXTRA_ENV=MUSE_OPT_ASYNC_GRAPH_EXEC=1 bash scripts/run_wave3b_5090_ab.sh \"$RUN_DIR\"; fi && test -f \"$RUN_DIR/summary.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.70
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.8
+download_gb = 45.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming"]
+min_reliability = 0.97
+min_disk_gb = 100
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 0.95
+max_hours = 1.0
+
+[watch]
+boot_min = 18
+setup_grace_min = 25
+stall_min = 25
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c9"
+local = "worker"
+
+[[data]]
+remote = "artifacts/glimmer15-d2-sm120-v1"
+local = "d1"
