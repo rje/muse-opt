@@ -3,22 +3,26 @@
 # (stock Meta cuda-nvfp4-text model + libmuse_dma_stage.so interleaved async double-buffered
 # DMA staging + async CUDA graph replay + Hybrid Prompt-Lookup + DFlash-2 + KV_MAX_COLUMNS=3).
 #
-# Profiles (verified in exp-16gb-c7-v3 on PCIe Gen5 x16 RTX 5080):
-#   balanced-256k (default) -- 24/24 needles up to 241K tokens, 0 OOM, 3,153 tok/s 32K prefill
-#                              (--context 327680, 16 interleaved MLPs, prefix_cache=0)
-#   fast-128k               -- fastest short/16K/code-edit: 53.3 tok/s short, 112.8 tok/s edit,
-#                              9.75s 16K prefill, 96.0% GSM8K (--context 131072, 12 interleaved MLPs)
+# Profiles (verified on local PCIe Gen5 x16 RTX 5080, 57.74 GB/s H2D, 0 OOM):
+#   balanced-256k (default) -- 14 interleaved MLPs, ~86.8 ms/step, 15.4 GiB peak @ 32K,
+#                              256K headroom (--context 327680, prefix_cache=0)
+#   fast-128k               -- 12 interleaved MLPs, ~79.8-82.7 ms/step, 120-131 tok/s code_edit,
+#                              32K + 16K agent clean (--context 131072, prefix_cache=0)
+#   agent-cached            -- 18 interleaved MLPs, prefix_cache=1, 6/6 agent turns @ 15.5 GiB,
+#                              689 ms cached Turn-2+ TTFT (8.3x faster vs uncached!)
 #   deep-512k               -- 512K headroom (--context 524288, 18 interleaved MLPs, prefix_cache=0)
 #
 # Usage:
-#   bash scripts/serve_local_5080.sh [--profile balanced-256k|fast-128k|deep-512k]
+#   bash scripts/serve_local_5080.sh [--profile balanced-256k|fast-128k|agent-cached|deep-512k]
 #                                    [--port 8000]
+#                                    [--model /path/to/model.pte]
 #                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
-#                                    [--venv /opt/venvs/muse]
+#                                    [--venv /mnt/data/muse-opt/venvs/muse]
 #                                    [--prefix-cache-entries N]
-#                                    [--lookup-proposals N]  # default 15; try 31 for code edits
+#                                    [--lookup-proposals N]  # default 15; opt-in 31 (may OOM on long agents)
 #                                    [--no-async]
 #                                    [--no-dma]
+#                                    [--no-graph-prefetch]
 #                                    [--no-lookup]
 #                                    [--check-pcie]
 #                                    [--skip-deploy]
@@ -27,10 +31,22 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="balanced-256k"
 PORT=8000
+MODEL_PATH=""
 WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
-MUSE_VENV="/opt/venvs/muse"
+MUSE_VENV=""
+for _cand_venv in /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
+  if [ -x "$_cand_venv/bin/python" ]; then
+    MUSE_VENV="$_cand_venv"
+    break
+  fi
+done
+[ -z "$MUSE_VENV" ] && MUSE_VENV="/mnt/data/muse-opt/venvs/muse"
+if [ -z "${HF_HOME:-}" ] && [ -d /mnt/data/muse-opt/cache/hf ]; then
+  export HF_HOME="/mnt/data/muse-opt/cache/hf"
+fi
 PREFIX_CACHE_OVERRIDE=""
 USE_DMA=1
+USE_GRAPH_PF=1
 USE_LOOKUP=1
 USE_ASYNC=1
 LOOKUP_PROPOSALS=15
@@ -45,6 +61,10 @@ while [ $# -gt 0 ]; do
       ;;
     --port)
       PORT="${2:?--port requires a value}"
+      shift 2
+      ;;
+    --model)
+      MODEL_PATH="${2:?--model requires a path}"
       shift 2
       ;;
     --worker-dir)
@@ -71,6 +91,10 @@ while [ $# -gt 0 ]; do
       USE_DMA=0
       shift
       ;;
+    --no-graph-prefetch)
+      USE_GRAPH_PF=0
+      shift
+      ;;
     --no-lookup)
       USE_LOOKUP=0
       shift
@@ -84,7 +108,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -140,20 +164,29 @@ case "$PROFILE" in
   balanced-256k)
     CONTEXT=327680
     PREFIX_CACHE_ENTRIES=0
-    HM_PATTERNS="embed_tokens,lm_head,layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp."
+    VRAM_RESERVE_MB=2000
+    HM_PATTERNS="embed_tokens,lm_head,layers.2.mlp.,layers.6.mlp.,layers.9.mlp.,layers.13.mlp.,layers.16.mlp.,layers.20.mlp.,layers.23.mlp.,layers.27.mlp.,layers.30.mlp.,layers.34.mlp.,layers.37.mlp.,layers.41.mlp.,layers.44.mlp.,layers.48.mlp."
     ;;
   fast-128k)
     CONTEXT=131072
-    PREFIX_CACHE_ENTRIES=1
+    PREFIX_CACHE_ENTRIES=0
+    VRAM_RESERVE_MB=2000
     HM_PATTERNS="embed_tokens,lm_head,layers.3.mlp.,layers.7.mlp.,layers.11.mlp.,layers.15.mlp.,layers.19.mlp.,layers.23.mlp.,layers.27.mlp.,layers.31.mlp.,layers.35.mlp.,layers.39.mlp.,layers.43.mlp.,layers.47.mlp."
+    ;;
+  agent-cached)
+    CONTEXT=262144
+    PREFIX_CACHE_ENTRIES=1
+    VRAM_RESERVE_MB=2000
+    HM_PATTERNS="embed_tokens,lm_head,layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp.,layers.49.mlp.,layers.51.mlp."
     ;;
   deep-512k)
     CONTEXT=524288
     PREFIX_CACHE_ENTRIES=0
+    VRAM_RESERVE_MB=2400
     HM_PATTERNS="embed_tokens,lm_head,layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp.,layers.49.mlp.,layers.51.mlp."
     ;;
   *)
-    echo "[serve_local_5080] ERROR: unknown profile '$PROFILE' (expected balanced-256k|fast-128k|deep-512k)" >&2
+    echo "[serve_local_5080] ERROR: unknown profile '$PROFILE' (expected balanced-256k|fast-128k|agent-cached|deep-512k)" >&2
     exit 2
     ;;
 esac
@@ -183,12 +216,18 @@ CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/nu
 
 PRELOAD_ENV=()
 if [ "$USE_DMA" = "1" ] && [ -f "$DMA_SO" ]; then
-  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1)
+  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1 MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH="$USE_GRAPH_PF")
 else
   PRELOAD_ENV=(MUSE_OPT_DMA_STAGE=0)
 fi
 
-echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES dma=$USE_DMA async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS)"
+MODEL_ARGS=()
+[ -n "$MODEL_PATH" ] && MODEL_ARGS=(--model "$MODEL_PATH")
+
+if [ -z "${GLIBC_TUNABLES:-}" ]; then
+  export GLIBC_TUNABLES="glibc.rtld.execstack=2"
+fi
+echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES dma=$USE_DMA(gpf=$USE_GRAPH_PF) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
 exec env \
   "${PRELOAD_ENV[@]}" \
   MUSE_OPT_ASYNC_GRAPH_EXEC="$USE_ASYNC" \
@@ -199,13 +238,14 @@ exec env \
   MUSE_OPT_HOST_MAPPED_PATTERNS="$HM_PATTERNS" \
   MUSE_OPT_HOST_MAPPED_MIN_MB="1.0" \
   MUSE_OPT_KEEP_VRAM_PATTERNS="draft." \
-  MUSE_OPT_VRAM_RESERVE_MB=2800 \
-  MUSE_OPT_KV_MAX_COLUMNS=3 \
+  MUSE_OPT_VRAM_RESERVE_MB="$VRAM_RESERVE_MB" \
+  MUSE_OPT_KV_MAX_COLUMNS=2 \
   MUSE_OPT_KV_VRAM_BUDGET_MB=256 \
   MUSE_OPT_KV_GROW_STEP_MB=256 \
   MUSE_OPT_ALLOC_MANAGED_FALLBACK=1 \
   MUSE_OPT_KV_MANAGED_FALLBACK=1 \
   "$MUSE_PY" "$REPO_ROOT/scripts/serve_muse.py" \
+    "${MODEL_ARGS[@]}" \
     --port "$PORT" \
     --dflash \
     --context "$CONTEXT" \

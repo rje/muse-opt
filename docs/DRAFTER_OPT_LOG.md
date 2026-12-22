@@ -132,4 +132,28 @@ Systematic **thesis → measure → keep/reject** campaign optimizing the DFlash
 
 ### Next Steps
 - **Track 2 (`DFlash-2` drafter fine-tuning) concluded cleanly after Phases 6B–6D (`$3.76` total):** Fixing loss scale (`hard_ce`, `γ=0.80`), freezing `CandidateSelector`/`GroupedConv`, removing prompt pollution, and stratifying rollouts completely eliminated regression (`GSM +0.6%`, `SWE low +5.7%`, net `SWE -0.029 BF16 / -0.009 fq4`), showing Meta's pretrained 5-layer DFlash-2 drafter is already near-optimal for small-scale (`~300–600` trajectory) LoRA adaptation. Re-open only with a much larger (`5k–20k+`) same-quantization trajectory corpus + near-slot-heavy weighting (`γ <= 0.6`).
-- **Ready to ship verified, lossless kernel/runtime champions:** **`glimmer15-f2-sm120-v4` + `workers/c9`** (RTX 5090), **`glimmer15-d1-sm89-v7` + `workers/c9`** (RTX 4090), **`glimmer15-d1-sm86-v7` + `workers/c9`** (RTX 3090), and stock `cuda-nvfp4-text` + `workers/c9` + `libmuse_dma_stage.so` (RTX 5080).
+- **Ready to ship verified, lossless kernel/runtime champions:** **`glimmer15-f2-sm120-v4` + `workers/c9`** (RTX 5090), **`glimmer15-d1-sm89-v7` + `workers/c9`** (RTX 4090), **`glimmer15-d1-sm86-v7` + `workers/c9`** (RTX 3090), and stock `cuda-nvfp4-text` + `workers/c9` + `libmuse_dma_stage.so` v2 (RTX 5080).
+
+---
+
+## 5. Local PCIe Gen5 x16 RTX 5080 Bring-Up & Tuning (`$0.00` cloud cost)
+
+- **Hardware:** `NVIDIA GeForce RTX 5080` (`16,303 MiB`), AMD Ryzen Threadripper 7960X (24C/48T), `123 GiB` RAM, Ubuntu glibc `2.43` (requires `GLIBC_TUNABLES=glibc.rtld.execstack=2` for ExecuTorch's AOTI `.so`).
+- **Measured PCIe Gen5 x16 bandwidth:** **`57.74 GB/s` H2D / `57.29 GB/s` D2H** (`91.6%` of theoretical peak).
+- **DMA Interposer v2 (`scripts/muse_dma_stage.cpp`):**
+  - Shrunk staging ring `192 → 144 MiB × 2` (**`-96 MiB` VRAM**; max MLP bundle `142.59 MiB`).
+  - Added `cudaStreamBeginCapture` / `cudaStreamEndCapture` Runtime API hooks + `_ptsz` hooks + `MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH=1` + destructor flush.
+  - Verified **`100.0%` in-graph lookahead prefetch hit rate** (`23/23` for `12` MLPs, `35/35` for `18` MLPs) and **100% bit-exact SHA-256** (`99b6584299aafe12` / `88134b02598e2e78`).
+  - Eliminated the `v1` `32k` error at `12` MLPs (`stock_m12_v1`: `32k ERR` @ `15,884 MiB` vs `v2`: `0 ERR` @ `15,852 MiB`).
+
+| Config (`cuda-nvfp4-text`, `KV_MAX_COLUMNS=2`) | Offloaded MLPs | Peak VRAM | `vstep` (`short` / `16k` / `32k`) | Notes |
+|---|---:|---:|---:|---|
+| `base_bal256k_v1` (Vast-era default, `pcache=0`) | `16` | `15,180 MiB` | `95.40 / 94.88 / 94.62 ms` | `code_edit` `103.3–109.4 tok/s`, agent `123.98 s` (`2.5×` faster `vstep` than Vast 5080) |
+| **`balanced-256k` (`m14_v2_gpf1`, new default)** | `14` | `15,388 MiB` | **`87.75 / 86.81 / 87.19 ms`** | **`-8.5% vstep`**, `+515 MiB` headroom @ `32k`, `256k` ctx |
+| **`fast-128k` (`stock_m12_v2_gpf1`)** | `12` | `15,852 MiB` | **`82.56 / 82.69 / 83.37 ms`** | **`-13.0% vstep`**, `code_edit` `119.5–130.7 tok/s`, `16k` agent `79.75 ms` (`118.12 s`) |
+| **`agent-cached` (`m18_pc1_c2_k15`)** | `18` | `15,454 MiB` | `103.53 ms` (6/6 turns clean) | **`prefix_cache=1`**: `80.1%` hit, **Turn 2–6 TTFT `5,711 → 689 ms` (`-87.9%`, `8.3×` faster!)**, wall **`114.28 s` (`-7.8%`)** |
+| `f2_m12_v2_gpf1` (`glimmer15-f2-sm120-v4`) | `12` | `15,872 MiB` | `83.74 / 84.39 / 85.52 ms` | Slower than stock on PCIe-bound 5080 (`+1.8 ms/s`, `32k` TTFT `+5.6%`); keep `f2-v4` for 5090 |
+| `m10_pc0` (`10` MLPs) | `10` | *(spill)* | `72.66 / 71.85 / thrash` | **REJECT**: `16k` prefill spilled (`TTFT 8.5s`), thrashed on `32k` |
+| `m12_pc0_c2_k31` (`K=31` lookup) | `12` | — | HTTP 500 Turn 2 | **REJECT as default**: keep `K=15` default |
+
+Launch locally: `bash scripts/serve_local_5080.sh --profile balanced-256k` (or `fast-128k` / `agent-cached` / `deep-512k`).
