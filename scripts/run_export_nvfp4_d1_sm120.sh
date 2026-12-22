@@ -94,11 +94,19 @@ if [ ! -f "$ET_DIR/third-party/flatbuffers/CMakeLists.txt" ]; then
   git -C "$ET_DIR" submodule update --init --depth 1 third-party/flatbuffers
 fi
 
+EXPORT_PATCHER="${MUSE_OPT_EXPORT_PATCHER:-scripts/patch_executorch_export_nvfp4_d1.py}"
 git -C "$ET_DIR" checkout -- \
   backends/cuda/triton/kernels/nvfp4_small_m_gemm.py \
+  backends/cuda/triton/kernels/nvfp4_gated_gemm.py \
+  backends/cuda/quantize_op_dispatch/nvfp4_dispatch.py \
+  examples/models/muse-glimmer/source_transformations/nvfp4.py \
+  examples/models/muse-glimmer/loaders/checkpoint_loader.py \
+  examples/models/muse-glimmer/model/model.py \
   examples/models/muse-glimmer/export/export_dflash.py
-rm -f "$ET_DIR/backends/cuda/triton/kernels/nvfp4_bf16_gated_gemm.py"
-python "$PWD/scripts/patch_executorch_export_nvfp4_d1.py" "$ET_DIR"
+rm -f "$ET_DIR/backends/cuda/triton/kernels/nvfp4_bf16_gated_gemm.py" \
+  "$ET_DIR/backends/cuda/triton/kernels/w8a16_conv_proj.py"
+echo "[export_nvfp4] applying patcher: $EXPORT_PATCHER"
+python "$PWD/$EXPORT_PATCHER" "$ET_DIR"
 git -C "$ET_DIR" diff > "$RUN_DIR/executorch_export_nvfp4_d1.patch"
 
 export PATH="$EXP_VENV/bin:$PATH"
