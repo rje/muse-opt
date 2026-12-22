@@ -26,6 +26,7 @@ import json
 import math
 import pathlib
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -1168,8 +1169,135 @@ def load_pilot_datasets(
     }
 
 
-def sample_block_starts(seq_len: int, resp_start: int, m_blocks: int, block_size: int, rng: random.Random) -> list[int]:
-    """Sample up to M disjoint 16-token block starts (80% in assistant span, 20% anywhere >= 32)."""
+def render_glimmer_chat(
+    template_text: str,
+    messages: list[dict],
+    reasoning_effort: str = "low",
+    add_generation_prompt: bool = False,
+    cutoff_date: str = "2026-02-28",
+) -> str:
+    """Render Muse-Glimmer chat_template.jinja exactly (stripping HF generation tags)."""
+    from jinja2 import Environment
+
+    cleaned = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", template_text)
+
+    def _raise(msg: str):
+        raise ValueError(msg)
+
+    env = Environment(trim_blocks=False, lstrip_blocks=False)
+    env.globals["raise_exception"] = _raise
+    tmpl = env.from_string(cleaned)
+    return tmpl.render(
+        messages=messages,
+        bos_token="<|begin_of_text|>",
+        current_date=None,
+        cutoff_date=cutoff_date,
+        reasoning_effort=reasoning_effort,
+        add_generation_prompt=add_generation_prompt,
+        tools=None,
+    )
+
+
+def load_onpolicy_datasets(
+    jsonl_path: str | pathlib.Path,
+    tokenizer,
+    template_path: str | pathlib.Path,
+    max_seq_len: int = 1280,
+) -> dict:
+    """Load Phase 6C on-policy JSONL trajectories with exact chat_template.jinja formatting."""
+    template_text = pathlib.Path(template_path).read_text(encoding="utf-8")
+    swe_train: list[dict] = []
+    gsm_train: list[dict] = []
+    swe_eval: list[dict] = []
+    gsm_eval: list[dict] = []
+    train_repos: set[str] = set()
+    heldout_repos: set[str] = set()
+
+    with pathlib.Path(jsonl_path).open("r", encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            effort = rec.get("reasoning_effort") or "low"
+            user_msg = {"role": "user", "content": rec["prompt"]}
+            asst_msg: dict = {"role": "assistant", "content": rec.get("content") or ""}
+            if rec.get("reasoning"):
+                asst_msg["reasoning_content"] = rec["reasoning"]
+
+            prompt_txt = render_glimmer_chat(
+                template_text, [user_msg], reasoning_effort=effort, add_generation_prompt=True
+            )
+            full_txt = render_glimmer_chat(
+                template_text, [user_msg, asst_msg], reasoning_effort=effort, add_generation_prompt=False
+            )
+            p_ids = _encode(tokenizer, prompt_txt)
+            f_ids = _encode(tokenizer, full_txt)
+            if len(f_ids) < len(p_ids) + 16:
+                continue
+
+            split = rec["split"]
+            repo = rec.get("repo") or ""
+            if split == "eval_swe":
+                if repo:
+                    heldout_repos.add(normalize_repo(repo))
+                swe_eval.append({
+                    "repo": repo,
+                    "prompt_ids": p_ids[: max_seq_len - 192],
+                    "full_ids": f_ids[:max_seq_len],
+                    "resp_start": min(len(p_ids), max_seq_len - 192),
+                })
+            elif split == "eval_gsm":
+                gsm_eval.append({
+                    "prompt_ids": p_ids[: max_seq_len - 192],
+                    "full_ids": f_ids[:max_seq_len],
+                    "resp_start": min(len(p_ids), max_seq_len - 192),
+                })
+            elif split == "train":
+                if len(f_ids) > max_seq_len:
+                    f_ids = f_ids[:max_seq_len]
+                if len(p_ids) >= len(f_ids) - 24:
+                    continue
+                item = {
+                    "repo": repo,
+                    "full_ids": f_ids,
+                    "resp_start": len(p_ids),
+                    "source": rec.get("source") or "swe_smith",
+                }
+                if item["source"] == "swe_smith":
+                    if repo:
+                        train_repos.add(normalize_repo(repo))
+                    swe_train.append(item)
+                else:
+                    gsm_train.append(item)
+
+    check_no_leakage(train_repos, heldout_repos)
+    print(
+        f"[data:onpolicy] swe_train={len(swe_train)} ({len(train_repos)} repos), "
+        f"gsm_train={len(gsm_train)}, swe_eval={len(swe_eval)} ({len(heldout_repos)} repos), "
+        f"gsm_eval={len(gsm_eval)}",
+        flush=True,
+    )
+    return {
+        "swe_train": swe_train,
+        "gsm_train": gsm_train,
+        "swe_eval": swe_eval,
+        "gsm_eval": gsm_eval,
+        "heldout_repos": sorted(heldout_repos),
+        "train_repos": sorted(train_repos),
+        "skipped_leak": 0,
+    }
+
+
+def sample_block_starts(
+    seq_len: int,
+    resp_start: int,
+    m_blocks: int,
+    block_size: int,
+    rng: random.Random,
+    resp_frac: float = 0.8,
+) -> list[int]:
+    """Sample up to M disjoint 16-token block starts (resp_frac in assistant span, rest anywhere >= 32)."""
     max_start = seq_len - block_size
     if max_start < 16:
         return []
@@ -1180,7 +1308,7 @@ def sample_block_starts(seq_len: int, resp_start: int, m_blocks: int, block_size
     rng.shuffle(candidates_all)
     chosen: list[int] = []
     used: set[int] = set()
-    n_resp_target = max(1, int(round(m_blocks * 0.8)))
+    n_resp_target = max(1, int(round(m_blocks * resp_frac)))
     for s in candidates_resp:
         if len(chosen) >= n_resp_target:
             break
@@ -1332,12 +1460,13 @@ def run_full_eval(
     data: dict,
     device: torch.device,
     tag: str,
+    rollout_max_new_tokens: int = 96,
 ) -> dict:
     t0 = time.time()
     swe_eval = eval_teacher_forced(model, target, data["swe_eval"], device, m_blocks=8)
     gsm_eval = eval_teacher_forced(model, target, data["gsm_eval"], device, m_blocks=8)
-    swe_roll = eval_greedy_rollouts(model, target, data["swe_eval"], device, max_new_tokens=96, max_examples=12)
-    gsm_roll = eval_greedy_rollouts(model, target, data["gsm_eval"], device, max_new_tokens=96, max_examples=8)
+    swe_roll = eval_greedy_rollouts(model, target, data["swe_eval"], device, max_new_tokens=rollout_max_new_tokens, max_examples=12)
+    gsm_roll = eval_greedy_rollouts(model, target, data["gsm_eval"], device, max_new_tokens=rollout_max_new_tokens, max_examples=8)
     elapsed = round(time.time() - t0, 1)
     res = {
         "tag": tag,
@@ -1392,19 +1521,26 @@ def run_pilot(args: argparse.Namespace) -> dict:
     print(f"[pilot] Draft loaded ({n_loaded} tensors, wrapped={wrapped} linears, trainable={n_train/1e6:.2f}M, total_vram={vram_both:.2f} GB)", flush=True)
 
     print('[bench] {"step": 10, "stage": "load_data"}', flush=True)
-    data = load_pilot_datasets(
-        tokenizer,
-        max_seq_len=args.seq_len,
-        max_swe_train=args.max_swe_train,
-        n_swe_eval=args.n_swe_eval,
-        n_gsm_eval=args.n_gsm_eval,
-        seed=args.seed,
-    )
+    onpolicy_mode = bool(args.onpolicy_jsonl)
+    if onpolicy_mode:
+        tmpl_path = pathlib.Path(args.target_dir) / "chat_template.jinja"
+        data = load_onpolicy_datasets(args.onpolicy_jsonl, tokenizer, tmpl_path, max_seq_len=args.seq_len)
+        resp_frac = 0.9
+    else:
+        data = load_pilot_datasets(
+            tokenizer,
+            max_seq_len=args.seq_len,
+            max_swe_train=args.max_swe_train,
+            n_swe_eval=args.n_swe_eval,
+            n_gsm_eval=args.n_gsm_eval,
+            seed=args.seed,
+        )
+        resp_frac = 0.8
 
     print('[bench] {"step": 15, "stage": "step0_eval"}', flush=True)
-    step0 = run_full_eval(model, target, data, device, tag="step0")
+    step0 = run_full_eval(model, target, data, device, tag="step0", rollout_max_new_tokens=args.rollout_max_new_tokens)
     summary: dict = {
-        "mode": "pilot",
+        "mode": "onpolicy_6c" if onpolicy_mode else "pilot",
         "config": {
             "lora_r": args.lora_r,
             "lora_alpha": args.lora_alpha,
@@ -1419,6 +1555,9 @@ def run_pilot(args: argparse.Namespace) -> dict:
             "gamma": args.gamma,
             "lambda_pair": args.lambda_pair,
             "top_k_kl": args.top_k_kl,
+            "rollout_max_new_tokens": args.rollout_max_new_tokens,
+            "resp_frac": resp_frac,
+            "onpolicy_jsonl": args.onpolicy_jsonl or "",
             "trainable_params": n_train,
             "wrapped_linears": wrapped,
             "loaded_tensors": n_loaded,
@@ -1500,7 +1639,7 @@ def run_pilot(args: argparse.Namespace) -> dict:
                 ex = swe_pool[swe_idx % len(swe_pool)]
                 swe_idx += 1
             seq_list = ex["full_ids"]
-            starts = sample_block_starts(len(seq_list), ex["resp_start"], args.m_blocks, blk, rng)
+            starts = sample_block_starts(len(seq_list), ex["resp_start"], args.m_blocks, blk, rng, resp_frac=resp_frac)
             if not starts:
                 continue
             seq = torch.tensor(seq_list, dtype=torch.long, device=device)
@@ -1570,24 +1709,27 @@ def run_pilot(args: argparse.Namespace) -> dict:
             )
             summary["eval_history"].append(ev)
             score = ev["swe_eval"]["selector_prefix_acc"]
-            if score > best_score:
+            gsm_ok = ev["gsm_eval"]["selector_prefix_acc"] >= 0.97 * step0["gsm_eval"]["selector_prefix_acc"]
+            if score > best_score and (not onpolicy_mode or gsm_ok):
                 best_score = score
                 best_step = step
                 best_snap = snapshot_trainable_cpu(model)
-                print(f"[pilot] New best checkpoint at step {step}: swe selector_prefix_acc={score:.4f}", flush=True)
+                print(f"[pilot] New best checkpoint at step {step}: swe selector_prefix_acc={score:.4f} (gsm_ok={gsm_ok})", flush=True)
+            elif score > best_score and onpolicy_mode and not gsm_ok:
+                print(f"[pilot] Skipped step {step} (swe={score:.4f}, gsm={ev['gsm_eval']['selector_prefix_acc']:.4f} < 0.97*step0)", flush=True)
 
     # Restore best BF16 snapshot for final BF16 eval & compact save
     restore_trainable_cpu(model, best_snap)
     print('[bench] {"step": 82, "stage": "final_bf16_eval"}', flush=True)
-    best_bf16 = run_full_eval(model, target, data, device, tag=f"best_bf16_step{best_step}")
+    best_bf16 = run_full_eval(model, target, data, device, tag=f"best_bf16_step{best_step}", rollout_max_new_tokens=args.rollout_max_new_tokens)
     adapter_path = out_dir / "best_adapter_bf16.pt"
-    save_trainable_adapter(model, adapter_path, meta={"best_step": best_step, "lora_r": args.lora_r, "lora_alpha": args.lora_alpha})
+    save_trainable_adapter(model, adapter_path, meta={"best_step": best_step, "lora_r": args.lora_r, "lora_alpha": args.lora_alpha, "mode": summary["mode"]})
     print(f"[pilot] Saved compact trainable adapter: {adapter_path} ({adapter_path.stat().st_size / 1e6:.1f} MB)", flush=True)
 
     # In-place fq4_w4a16 PTQ delta evaluation
     print('[bench] {"step": 90, "stage": "fq4_ptq_eval"}', flush=True)
     n_q = apply_fq4_ptq_inplace(model, group_size=256)
-    best_fq4 = run_full_eval(model, target, data, device, tag=f"best_fq4_ptq_step{best_step}")
+    best_fq4 = run_full_eval(model, target, data, device, tag=f"best_fq4_ptq_step{best_step}", rollout_max_new_tokens=args.rollout_max_new_tokens)
 
     d_bf16_swe_alpha = round(best_bf16["swe_rollout"]["mean_accepted_per_step"] - step0["swe_rollout"]["mean_accepted_per_step"], 4)
     d_fq4_swe_alpha = round(best_fq4["swe_rollout"]["mean_accepted_per_step"] - step0["swe_rollout"]["mean_accepted_per_step"], 4)
@@ -1619,8 +1761,8 @@ def run_pilot(args: argparse.Namespace) -> dict:
             "bf16_gsm_rollout_rel": round(gsm_bf16_rel, 4),
             "fq4_gsm_rollout_rel": round(gsm_fq4_rel, 4),
         },
-        "gate_passed": bool(d_bf16_swe_alpha >= 0.5 and gsm_bf16_rel >= -0.03),
-        "gate_passed_fq4": bool(d_fq4_swe_alpha >= 0.5 and gsm_fq4_rel >= -0.03),
+        "gate_passed": bool(d_bf16_swe_alpha >= (0.35 if onpolicy_mode else 0.5) and gsm_bf16_rel >= -0.03),
+        "gate_passed_fq4": bool(d_fq4_swe_alpha >= (0.35 if onpolicy_mode else 0.5) and gsm_fq4_rel >= -0.03),
         "total_elapsed_s": round(time.time() - t_start, 1),
     })
     (out_dir / "pilot_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -1708,6 +1850,8 @@ def main() -> int:
     ap.add_argument("--n-swe-eval", type=int, default=24)
     ap.add_argument("--n-gsm-eval", type=int, default=12)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--onpolicy-jsonl", default="")
+    ap.add_argument("--rollout-max-new-tokens", type=int, default=96)
     args = ap.parse_args()
     if args.dry_run:
         res = run_dry_run(pathlib.Path(args.out_dir))

@@ -128,3 +128,79 @@ def test_dry_run_and_adapter_snapshot(tmp_path: pathlib.Path):
     assert all(torch.isfinite(torch.tensor(s["loss"])) for s in res["steps"])
     assert (tmp_path / "pilot" / "lora_adapter.pt").is_file()
     assert (tmp_path / "pilot" / "merged_draft_bf16.pt").is_file()
+
+
+def test_render_glimmer_chat_and_onpolicy_loader(tmp_path: pathlib.Path):
+    import json
+
+    mod = _load()
+    mini_tmpl = (
+        "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+        "{{- bos_token -}}"
+        "{{- '<|start|>system<|message|>Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.<|eot|>' -}}"
+        "{%- for m in messages -%}"
+        "{%- if m['role'] == 'user' -%}"
+        "{{- '<|start|>user<|message|>' ~ m['content'] ~ '<|eot|>' -}}"
+        "{%- elif m['role'] == 'assistant' -%}"
+        "{%- generation -%}"
+        "{%- if m.get('reasoning_content') -%}{{- '<|start|>assistant to=self<|message|>' ~ m['reasoning_content'] ~ '<|eom|>' -}}{%- endif -%}"
+        "{%- if m.get('content') -%}{{- '<|start|>assistant to=user<|message|>' ~ m['content'] ~ '<|eot|>' -}}{%- endif -%}"
+        "{%- endgeneration -%}"
+        "{%- endif -%}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}"
+    )
+    prompt_txt = mod.render_glimmer_chat(
+        mini_tmpl, [{"role": "user", "content": "fix bug"}], reasoning_effort="low", add_generation_prompt=True
+    )
+    full_txt = mod.render_glimmer_chat(
+        mini_tmpl,
+        [{"role": "user", "content": "fix bug"}, {"role": "assistant", "reasoning_content": "hmm", "content": "patch"}],
+        reasoning_effort="low",
+        add_generation_prompt=False,
+    )
+    assert prompt_txt == "<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.<|eot|><|start|>user<|message|>fix bug<|eot|><|start|>assistant"
+    assert full_txt == "<|begin_of_text|><|start|>system<|message|>Reasoning strength: 8.<|eot|><|start|>user<|message|>fix bug<|eot|><|start|>assistant to=self<|message|>hmm<|eom|><|start|>assistant to=user<|message|>patch<|eot|>"
+
+    # Test load_onpolicy_datasets with tiny dummy tokenizer + leakage check
+    tmpl_path = tmp_path / "chat_template.jinja"
+    tmpl_path.write_text(mini_tmpl)
+
+    class _DummyEnc:
+        def __init__(self, ids):
+            self.ids = ids
+
+    class _DummyTok:
+        def encode(self, text, add_special_tokens=False):
+            assert add_special_tokens is False
+            return _DummyEnc([ord(c) % 200 for c in text])
+
+    jpath = tmp_path / "onpolicy.jsonl"
+    rows = [
+        {"split": "eval_swe", "source": "swe_lite", "repo": "astropy/astropy", "prompt": "p1", "reasoning": "think", "content": "diff", "reasoning_effort": "low"},
+        {"split": "eval_gsm", "source": "gsm8k", "repo": "", "prompt": "2+2?", "reasoning": "calc", "content": "4", "reasoning_effort": "low"},
+        {"split": "train", "source": "swe_smith", "repo": "swesmith/foo__bar.deadbeef", "prompt": "p2", "reasoning": "plan", "content": "patch_body_here", "reasoning_effort": "medium"},
+        {"split": "train", "source": "gsm8k", "repo": "", "prompt": "3+3?", "reasoning": "think3", "content": "6_answer_here", "reasoning_effort": "low"},
+    ]
+    jpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    ds = mod.load_onpolicy_datasets(jpath, _DummyTok(), tmpl_path, max_seq_len=1024)
+    assert len(ds["swe_train"]) == 1 and len(ds["gsm_train"]) == 1
+    assert len(ds["swe_eval"]) == 1 and len(ds["gsm_eval"]) == 1
+
+    rows.append({"split": "train", "source": "swe_smith", "repo": "swesmith/astropy__astropy.abc", "prompt": "p3", "reasoning": "r", "content": "c_long_enough_body", "reasoning_effort": "low"})
+    jpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    with pytest.raises(ValueError, match="leakage"):
+        mod.load_onpolicy_datasets(jpath, _DummyTok(), tmpl_path, max_seq_len=1024)
+
+
+def test_collect_onpolicy_sse_parser():
+    col_path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "collect_onpolicy_trajectories.py"
+    spec = importlib.util.spec_from_file_location("collect_onpolicy_trajectories", col_path)
+    col = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(col)
+    r, c, u, d = col.parse_sse_line(b'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}')
+    assert r == "step 1" and c == "" and not d
+    r, c, u, d = col.parse_sse_line(b'data: {"choices":[{"delta":{"content":"def f():"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}')
+    assert r == "" and c == "def f():" and u["completion_tokens"] == 5 and not d
+    assert col.parse_sse_line(b"data: [DONE]")[3] is True
+    assert col.normalize_repo("swesmith/django__django.1234abcd") == "django/django"
