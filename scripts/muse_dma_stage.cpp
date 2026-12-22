@@ -12,9 +12,10 @@
 // simultaneously while on-GPU layers compute between bundle[k] and bundle[k+1].
 //
 // Env vars:
-//   MUSE_OPT_DMA_STAGE=1          enable interposer (default OFF)
-//   MUSE_OPT_DMA_STAGE_PREFETCH=1 enable lookahead prefetch on DMA stream (default 1)
-//   MUSE_OPT_DMA_STAGE_GRAPH=1    stage inside CUDA Graph capture via fork/join (default 1)
+//   MUSE_OPT_DMA_STAGE=1                enable interposer (default OFF)
+//   MUSE_OPT_DMA_STAGE_PREFETCH=1       enable lookahead prefetch on DMA stream (default 1)
+//   MUSE_OPT_DMA_STAGE_GRAPH=1          stage inside CUDA Graph capture via fork/join (default 1)
+//   MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH=1 enable lookahead prefetch inside CUDA Graph capture (default 1)
 //
 // Build (inside Docker builder):
 //   g++ -O3 -std=c++17 -shared -fPIC scripts/muse_dma_stage.cpp -o libmuse_dma_stage.so -ldl
@@ -29,7 +30,9 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -64,6 +67,8 @@ using FnCuLaunchKernel = CUresult (*)(
     void**,
     void**);
 using FnCuStreamEndCapture = CUresult (*)(CUstream, CUgraph*);
+using FnCudaStreamBeginCapture = int (*)(CUstream, int);
+using FnCudaStreamEndCapture = int (*)(CUstream, CUgraph*);
 using FnCuGetProcAddress = CUresult (*)(const char*, void**, int, uint64_t, int*);
 using FnCuFuncGetParamInfo = CUresult (*)(CUfunction, size_t, size_t*, size_t*);
 using FnCuMemAllocV2 = CUresult (*)(CUdeviceptr*, size_t);
@@ -74,7 +79,7 @@ using FnCuStreamWaitEvent = CUresult (*)(CUstream, CUevent, unsigned int);
 using FnCuMemcpyHtoDAsyncV2 = CUresult (*)(CUdeviceptr, const void*, size_t, CUstream);
 using FnCuStreamIsCapturing = CUresult (*)(CUstream, int*);
 
-constexpr size_t kSlotBytes = 192ULL * 1024ULL * 1024ULL;
+constexpr size_t kSlotBytes = 144ULL * 1024ULL * 1024ULL;
 constexpr size_t kAlign = 256ULL;
 constexpr int kMaxParams = 64;
 
@@ -112,11 +117,14 @@ struct DmaState {
   bool enabled = false;
   bool prefetch_enabled = true;
   bool graph_enabled = true;
+  bool graph_prefetch_enabled = true;
   bool init_attempted = false;
   bool init_ok = false;
 
   FnCuLaunchKernel real_launch = nullptr;
   FnCuStreamEndCapture real_end_capture = nullptr;
+  FnCudaStreamBeginCapture real_cuda_begin_capture = nullptr;
+  FnCudaStreamEndCapture real_cuda_end_capture = nullptr;
   FnCuGetProcAddress real_get_proc_v2 = nullptr;
   FnCuFuncGetParamInfo fn_param_info = nullptr;
   FnCuMemAllocV2 fn_mem_alloc = nullptr;
@@ -140,6 +148,7 @@ struct DmaState {
   // Capture tracking (ensures dma_stream is ALWAYS joined before cuStreamEndCapture)
   CUstream capture_stream = nullptr;
   bool capture_forked = false;
+  std::unordered_set<uint64_t> capture_seen;
 
   // Registry snapshot
   size_t cached_reg_count = 0;
@@ -159,10 +168,17 @@ struct DmaState {
   uint64_t launches = 0;
   uint64_t hits = 0;
   uint64_t prefetch_hits = 0;
+  uint64_t graph_prefetch_hits = 0;
+  uint64_t graph_prefetch_queued = 0;
   uint64_t graph_captures = 0;
   uint64_t graph_skips = 0;
+  uint64_t oversized_skips = 0;
+  size_t oversized_max_bytes = 0;
   uint64_t bytes_staged = 0;
+  uint64_t cap_hits_logged = 0;
+  std::unordered_set<std::string> logged_proc_syms;
   bool atexit_registered = false;
+  bool stats_dumped = false;
 };
 
 DmaState& state() {
@@ -172,14 +188,20 @@ DmaState& state() {
 
 void dump_stats() {
   DmaState& s = state();
-  if (!s.enabled) return;
+  if (!s.enabled || s.stats_dumped) return;
+  s.stats_dumped = true;
   std::fprintf(
       stderr,
       "[muse-opt DMA] summary launches=%llu hits=%llu prefetch_hits=%llu "
+      "graph_pf_hits=%llu graph_pf_queued=%llu oversized_skips=%llu oversized_max_mb=%.1f "
       "bytes_staged_gb=%.2f graph_captures=%llu graph_skips=%llu\n",
       static_cast<unsigned long long>(s.launches),
       static_cast<unsigned long long>(s.hits),
       static_cast<unsigned long long>(s.prefetch_hits),
+      static_cast<unsigned long long>(s.graph_prefetch_hits),
+      static_cast<unsigned long long>(s.graph_prefetch_queued),
+      static_cast<unsigned long long>(s.oversized_skips),
+      static_cast<double>(s.oversized_max_bytes) / (1024.0 * 1024.0),
       static_cast<double>(s.bytes_staged) / 1e9,
       static_cast<unsigned long long>(s.graph_captures),
       static_cast<unsigned long long>(s.graph_skips));
@@ -195,14 +217,17 @@ void check_env_locked(DmaState& s) {
   s.prefetch_enabled = !(pf != nullptr && pf[0] == '0');
   const char* gr = std::getenv("MUSE_OPT_DMA_STAGE_GRAPH");
   s.graph_enabled = !(gr != nullptr && gr[0] == '0');
+  const char* gpf = std::getenv("MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH");
+  s.graph_prefetch_enabled = !(gpf != nullptr && gpf[0] == '0');
   if (s.enabled && !s.atexit_registered) {
     s.atexit_registered = true;
     std::atexit(dump_stats);
     std::fprintf(
         stderr,
-        "[muse-opt DMA] enabled (prefetch=%d graph=%d slot_mb=%zu x2)\n",
+        "[muse-opt DMA] enabled (prefetch=%d graph=%d graph_pf=%d slot_mb=%zu x2)\n",
         s.prefetch_enabled ? 1 : 0,
         s.graph_enabled ? 1 : 0,
+        s.graph_prefetch_enabled ? 1 : 0,
         kSlotBytes / (1024 * 1024));
     std::fflush(stderr);
   }
@@ -217,8 +242,20 @@ CUresult cuLaunchKernel(
     CUfunction, unsigned int, unsigned int, unsigned int,
     unsigned int, unsigned int, unsigned int, unsigned int,
     CUstream, void**, void**);
+CUresult cuLaunchKernel_ptsz(
+    CUfunction, unsigned int, unsigned int, unsigned int,
+    unsigned int, unsigned int, unsigned int, unsigned int,
+    CUstream, void**, void**);
 CUresult cuStreamEndCapture(CUstream, CUgraph*);
+CUresult cuStreamEndCapture_ptsz(CUstream, CUgraph*);
 CUresult cuGetProcAddress_v2(const char*, void**, int, uint64_t, int*);
+int cudaStreamBeginCapture(CUstream, int);
+int cudaStreamEndCapture(CUstream, CUgraph*);
+}
+
+__attribute__((destructor))
+static void muse_dma_stage_fini() {
+  dump_stats();
 }
 
 namespace {
@@ -232,9 +269,13 @@ void ensure_symbols_locked(DmaState& s) {
     return (p == self_fn) ? nullptr : p;
   };
   static void* libcuda = nullptr;
+  static void* libcudart = nullptr;
   static bool logged_resolve = false;
   if (!libcuda) {
     libcuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  }
+  if (!libcudart) {
+    libcudart = dlopen("libcudart.so.13", RTLD_NOW | RTLD_NOLOAD);
   }
   if (!s.real_launch) {
     s.real_launch = reinterpret_cast<FnCuLaunchKernel>(
@@ -248,14 +289,24 @@ void ensure_symbols_locked(DmaState& s) {
     s.real_get_proc_v2 = reinterpret_cast<FnCuGetProcAddress>(
         resolve_sym(libcuda, "cuGetProcAddress_v2", reinterpret_cast<void*>(&cuGetProcAddress_v2)));
   }
+  if (!s.real_cuda_begin_capture) {
+    s.real_cuda_begin_capture = reinterpret_cast<FnCudaStreamBeginCapture>(
+        resolve_sym(libcudart, "cudaStreamBeginCapture", reinterpret_cast<void*>(&cudaStreamBeginCapture)));
+  }
+  if (!s.real_cuda_end_capture) {
+    s.real_cuda_end_capture = reinterpret_cast<FnCudaStreamEndCapture>(
+        resolve_sym(libcudart, "cudaStreamEndCapture", reinterpret_cast<void*>(&cudaStreamEndCapture)));
+  }
   if (!logged_resolve) {
     logged_resolve = true;
     std::fprintf(
         stderr,
-        "[muse-opt DMA] resolved real cuLaunchKernel=%p endCapture=%p getProcV2=%p\n",
+        "[muse-opt DMA] resolved real cuLaunchKernel=%p endCapture=%p getProcV2=%p cudaBeginCap=%p cudaEndCap=%p\n",
         reinterpret_cast<void*>(s.real_launch),
         reinterpret_cast<void*>(s.real_end_capture),
-        reinterpret_cast<void*>(s.real_get_proc_v2));
+        reinterpret_cast<void*>(s.real_get_proc_v2),
+        reinterpret_cast<void*>(s.real_cuda_begin_capture),
+        reinterpret_cast<void*>(s.real_cuda_end_capture));
     std::fflush(stderr);
   }
 }
@@ -383,6 +434,8 @@ CUresult intercept_launch(
     void** kernelParams,
     void** extra);
 
+void reset_capture_state_locked(DmaState& s);
+void finish_capture_join_locked(DmaState& s, CUstream hStream, const char* via);
 CUresult intercept_end_capture(CUstream hStream, CUgraph* phGraph);
 
 }  // namespace
@@ -404,7 +457,26 @@ CUresult cuLaunchKernel(
 }
 
 __attribute__((visibility("default")))
+CUresult cuLaunchKernel_ptsz(
+    CUfunction f,
+    unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
+    unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
+    unsigned int sharedMemBytes,
+    CUstream hStream,
+    void** kernelParams,
+    void** extra) {
+  return intercept_launch(
+      f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
+      sharedMemBytes, hStream, kernelParams, extra);
+}
+
+__attribute__((visibility("default")))
 CUresult cuStreamEndCapture(CUstream hStream, CUgraph* phGraph) {
+  return intercept_end_capture(hStream, phGraph);
+}
+
+__attribute__((visibility("default")))
+CUresult cuStreamEndCapture_ptsz(CUstream hStream, CUgraph* phGraph) {
   return intercept_end_capture(hStream, phGraph);
 }
 
@@ -420,22 +492,98 @@ CUresult cuGetProcAddress_v2(
     std::lock_guard<std::mutex> lock(s.mu);
     check_env_locked(s);
     ensure_symbols_locked(s);
+    if (s.enabled && symbol && s.logged_proc_syms.size() < 20 &&
+        (std::strstr(symbol, "LaunchKernel") != nullptr ||
+         std::strstr(symbol, "EndCapture") != nullptr)) {
+      if (s.logged_proc_syms.emplace(symbol).second) {
+        std::fprintf(stderr, "[muse-opt DMA] procaddr sym=%s cudaVer=%d flags=%llu\n",
+                     symbol, cudaVersion, static_cast<unsigned long long>(flags));
+        std::fflush(stderr);
+      }
+    }
   }
   if (!s.real_get_proc_v2) return kCudaErrorInvalidValue;
   const CUresult rc = s.real_get_proc_v2(symbol, pfn, cudaVersion, flags, symbolStatus);
   if (rc == kCudaSuccess && symbol && pfn && *pfn && s.enabled) {
     if (std::strcmp(symbol, "cuLaunchKernel") == 0) {
       *pfn = reinterpret_cast<void*>(&cuLaunchKernel);
+    } else if (std::strcmp(symbol, "cuLaunchKernel_ptsz") == 0) {
+      *pfn = reinterpret_cast<void*>(&cuLaunchKernel_ptsz);
     } else if (std::strcmp(symbol, "cuStreamEndCapture") == 0) {
       *pfn = reinterpret_cast<void*>(&cuStreamEndCapture);
+    } else if (std::strcmp(symbol, "cuStreamEndCapture_ptsz") == 0) {
+      *pfn = reinterpret_cast<void*>(&cuStreamEndCapture_ptsz);
     }
   }
   return rc;
 }
 
+__attribute__((visibility("default")))
+int cudaStreamBeginCapture(CUstream stream, int mode) {
+  DmaState& s = state();
+  FnCudaStreamBeginCapture real_fn = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    check_env_locked(s);
+    ensure_symbols_locked(s);
+    real_fn = s.real_cuda_begin_capture;
+    if (s.enabled && s.capture_forked) {
+      reset_capture_state_locked(s);
+    }
+  }
+  return real_fn ? real_fn(stream, mode) : kCudaErrorInvalidValue;
+}
+
+__attribute__((visibility("default")))
+int cudaStreamEndCapture(CUstream stream, CUgraph* pGraph) {
+  DmaState& s = state();
+  FnCudaStreamEndCapture real_fn = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    check_env_locked(s);
+    ensure_symbols_locked(s);
+    real_fn = s.real_cuda_end_capture;
+    if (s.enabled && s.init_ok && s.capture_forked) {
+      finish_capture_join_locked(s, stream, "cudart");
+    }
+  }
+  return real_fn ? real_fn(stream, pGraph) : kCudaErrorInvalidValue;
+}
+
 }  // extern "C"
 
 namespace {
+
+void reset_capture_state_locked(DmaState& s) {
+  s.capture_forked = false;
+  s.capture_stream = nullptr;
+  s.capture_seen.clear();
+  s.slot_busy[0] = false;
+  s.slot_busy[1] = false;
+  s.prefetched_key = 0;
+  s.prefetched_slot = -1;
+}
+
+void finish_capture_join_locked(DmaState& s, CUstream hStream, const char* via) {
+  if (!(s.enabled && s.init_ok && s.capture_forked)) return;
+  CUstream target = hStream ? hStream : s.capture_stream;
+  s.fn_event_record(s.join_ev, s.dma_stream);
+  s.fn_stream_wait(target, s.join_ev, 0);
+  const size_t seen_n = s.capture_seen.size();
+  reset_capture_state_locked(s);
+  ++s.graph_captures;
+  if (s.graph_captures <= 6) {
+    std::fprintf(
+        stderr,
+        "[muse-opt DMA] graph capture #%llu done via=%s (bundles=%zu graph_pf_hits=%llu graph_pf_queued=%llu)\n",
+        static_cast<unsigned long long>(s.graph_captures),
+        via,
+        seen_n,
+        static_cast<unsigned long long>(s.graph_prefetch_hits),
+        static_cast<unsigned long long>(s.graph_prefetch_queued));
+    std::fflush(stderr);
+  }
+}
 
 CUresult intercept_end_capture(CUstream hStream, CUgraph* phGraph) {
   DmaState& s = state();
@@ -445,15 +593,7 @@ CUresult intercept_end_capture(CUstream hStream, CUgraph* phGraph) {
     ensure_symbols_locked(s);
     real_end = s.real_end_capture;
     if (s.enabled && s.init_ok && s.capture_forked && s.capture_stream == hStream) {
-      s.fn_event_record(s.join_ev, s.dma_stream);
-      s.fn_stream_wait(hStream, s.join_ev, 0);
-      s.capture_forked = false;
-      s.capture_stream = nullptr;
-      s.slot_busy[0] = false;
-      s.slot_busy[1] = false;
-      s.prefetched_key = 0;
-      s.prefetched_slot = -1;
-      ++s.graph_captures;
+      finish_capture_join_locked(s, hStream, "cu");
     }
   }
   return real_end ? real_end(hStream, phGraph) : kCudaErrorInvalidValue;
@@ -514,7 +654,16 @@ CUresult intercept_launch(
       }
     }
 
-    if (bundle.items.empty() || bundle.total_bytes > kSlotBytes) {
+    if (bundle.items.empty()) {
+      return real_fn(
+          f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
+          sharedMemBytes, hStream, kernelParams, extra);
+    }
+    if (bundle.total_bytes > kSlotBytes) {
+      ++s.oversized_skips;
+      if (bundle.total_bytes > s.oversized_max_bytes) {
+        s.oversized_max_bytes = bundle.total_bytes;
+      }
       return real_fn(
           f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
           sharedMemBytes, hStream, kernelParams, extra);
@@ -544,15 +693,22 @@ CUresult intercept_launch(
           sharedMemBytes, hStream, kernelParams, extra);
     }
 
+    if (!capturing && s.capture_forked) {
+      reset_capture_state_locked(s);
+    }
     if (capturing && !s.capture_forked) {
       s.fn_event_record(s.fork_ev, hStream);
       s.fn_stream_wait(s.dma_stream, s.fork_ev, 0);
       s.capture_stream = hStream;
       s.capture_forked = true;
+      s.capture_seen.clear();
       s.slot_busy[0] = false;
       s.slot_busy[1] = false;
       s.prefetched_key = 0;
       s.prefetched_slot = -1;
+    }
+    if (capturing) {
+      s.capture_seen.insert(bundle.key);
     }
 
     // Record deterministic bundle sequence for lookahead prefetching
@@ -562,12 +718,14 @@ CUresult intercept_launch(
     s.bundles[bundle.key] = bundle;
     s.last_bundle_key = bundle.key;
 
+    const bool allow_pf = s.prefetch_enabled && (!capturing || s.graph_prefetch_enabled);
     int use_slot = s.cur_slot;
     bool hit_prefetch = false;
-    if (!capturing && s.prefetched_key == bundle.key && s.prefetched_slot >= 0) {
+    if (allow_pf && s.prefetched_key == bundle.key && s.prefetched_slot >= 0) {
       use_slot = s.prefetched_slot;
       hit_prefetch = true;
       ++s.prefetch_hits;
+      if (capturing) ++s.graph_prefetch_hits;
     } else {
       copy_bundle_to_slot_locked(s, bundle, use_slot);
     }
@@ -607,7 +765,8 @@ CUresult intercept_launch(
     s.cur_slot = 1 - use_slot;
     ++s.hits;
 
-    if (s.hits <= 3) {
+    if (s.hits <= 3 || (capturing && s.cap_hits_logged < 3)) {
+      if (capturing) ++s.cap_hits_logged;
       std::fprintf(
           stderr,
           "[muse-opt DMA] hit #%llu key=0x%llx items=%zu bytes=%.2f MiB slot=%d cap=%d pf=%d\n",
@@ -622,15 +781,20 @@ CUresult intercept_launch(
     }
 
     // Schedule lookahead prefetch of next predicted bundle into alternate slot
-    if (s.prefetch_enabled && !capturing) {
+    if (allow_pf) {
       auto nit = s.next_bundle.find(bundle.key);
       if (nit != s.next_bundle.end()) {
-        auto bit = s.bundles.find(nit->second);
-        if (bit != s.bundles.end() && bit->second.total_bytes <= kSlotBytes) {
-          const int pf_slot = s.cur_slot;
-          copy_bundle_to_slot_locked(s, bit->second, pf_slot);
-          s.prefetched_key = bit->first;
-          s.prefetched_slot = pf_slot;
+        const uint64_t next_key = nit->second;
+        const bool skip_wrap = capturing && (s.capture_seen.find(next_key) != s.capture_seen.end());
+        if (!skip_wrap) {
+          auto bit = s.bundles.find(next_key);
+          if (bit != s.bundles.end() && bit->second.total_bytes <= kSlotBytes) {
+            const int pf_slot = s.cur_slot;
+            copy_bundle_to_slot_locked(s, bit->second, pf_slot);
+            s.prefetched_key = bit->first;
+            s.prefetched_slot = pf_slot;
+            if (capturing) ++s.graph_prefetch_queued;
+          }
         }
       }
     }
