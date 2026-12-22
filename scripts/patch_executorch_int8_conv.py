@@ -144,9 +144,8 @@ def patch_export_dflash_int8_conv(src: str) -> str:
     if "import os\n" not in src:
         src = _replace_exact(src, "import json\n", "import json\nimport os\n", "export_dflash.os_import")
 
-    anchor = "    materialize_dflash_runtime_buffers(draft_model, dtype=activation_dtype)\n"
-    replacement = f"""    materialize_dflash_runtime_buffers(draft_model, dtype=activation_dtype)
-    {marker}
+    anchor = "    single_manifest = enable_dflash_offgraph_kv_cache(draft_model, max_write)\n"
+    replacement = f"""    {marker}
     if os.environ.get("MUSE_OPT_INT8_CONV", "1") == "1":
         from executorch.backends.cuda.triton.kernels.w8a16_conv_proj import (
             w8a16_conv_proj,
@@ -176,6 +175,7 @@ def patch_export_dflash_int8_conv(src: str) -> str:
                 _n_conv += 1
         if _n_conv:
             print(f"[muse-opt W4-conv] quantized {{_n_conv}} DFlashGroupedConv.kernel_projection linears to INT8 W8A16 sk4")
+    single_manifest = enable_dflash_offgraph_kv_cache(draft_model, max_write)
 """
     return _replace_exact(src, anchor, replacement, "export_dflash.int8_conv")
 

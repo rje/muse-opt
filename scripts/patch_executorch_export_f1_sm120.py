@@ -105,9 +105,6 @@ F1B_NVFP4_GATED_APPENDIX = '''
 
 # [muse-opt F1b-SM120] Single-pass residual-add + RMSNorm + native NVFP4 act quant.
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-    _block_scale_values as _nvfp4_block_scale_values,
-    _e2m1_round as _nvfp4_e2m1_round,
-    _e4m3_to_f32 as _nvfp4_e4m3_to_f32,
     nvfp4_training_scale_convention as _nvfp4_training_scale_convention,
 )
 from torch.fx.experimental.symbolic_shapes import statically_known_true as _statically_known_true
@@ -127,8 +124,6 @@ def _fused_res_rmsnorm_nvfp4_quant_1pass(
     K: tl.constexpr,
     BK: tl.constexpr,
     HAS_STATIC: tl.constexpr,
-    NATIVE_FP4: tl.constexpr,
-    NATIVE_E4M3: tl.constexpr,
     TRAINING: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -150,8 +145,25 @@ def _fused_res_rmsnorm_nvfp4_quant_1pass(
     else:
         amax = tl.minimum(tl.max(bmax, 0), 3.4028234663852886e38)
         gs = tl.div_rn(1.0, tl.maximum(amax, 1e-12)) * 2688.0
-    sf, v = _nvfp4_block_scale_values(y, bmax, gs, NATIVE_E4M3, TRAINING)
-    packed = _nvfp4_e2m1_round(v, NATIVE_FP4)
+    if TRAINING:
+        raw = tl.maximum((bmax * gs) * 0.1666666716337204, 0.001953125)
+    else:
+        raw = tl.maximum((bmax * 0.1666666716337204) * gs, 0.0)
+    sf = tl.minimum(raw, 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    sff = sf.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    safe = tl.where(sff != 0, sff, 1.0)
+    v = tl.where(sff[:, None] != 0, y * tl.div_rn(gs, safe)[:, None], 0.0)
+    lo, hi = tl.split(tl.reshape(v, (v.shape[0], v.shape[1] // 2, 2)))
+    lo = tl.where(lo == lo, lo, 0.0)
+    hi = tl.where(hi == hi, hi, 0.0)
+    packed = tl.inline_asm_elementwise(
+        "{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp,0,0,0}; }",
+        constraints="=r,f,f",
+        args=[lo, hi],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    ).to(tl.uint8)
     tl.store(
         Q + row * (K // 2) + group[:, None] * 8 + tl.arange(0, 8)[None, :],
         packed,
@@ -172,7 +184,12 @@ def res_rmsnorm_nvfp4_quant(
     m, k = x.shape
     x_c = x.contiguous()
     r_c = residual.contiguous()
-    if k <= 8192 and _statically_known_true(m <= 64) and x.dtype == torch.bfloat16:
+    if (
+        k <= 8192
+        and _statically_known_true(m <= 64)
+        and x.dtype == torch.bfloat16
+        and _has_native_fp4_conversion()
+    ):
         bk = triton.next_power_of_2(k)
         h = torch.empty((m, k), device=x.device, dtype=torch.bfloat16)
         q = torch.empty((m, k // 2), device=x.device, dtype=torch.uint8)
@@ -182,7 +199,7 @@ def res_rmsnorm_nvfp4_quant(
         wrap_triton(_fused_res_rmsnorm_nvfp4_quant_1pass)[(m,)](
             x_c, r_c, weight, h, q, s, g, dummy, eps,
             k, bk, static_scale is not None,
-            _has_native_fp4_conversion(), True, _nvfp4_training_scale_convention(),
+            _nvfp4_training_scale_convention(),
             num_warps=8,
         )
         return h, q, s, g
