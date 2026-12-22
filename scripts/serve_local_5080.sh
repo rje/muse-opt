@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Turnkey local RTX 5080 (16 GB) launcher for Muse Glimmer 1.5 using workers/c7-v3
-# + libmuse_dma_stage.so (interleaved async double-buffered DMA staging +
-# Hybrid Prompt-Lookup + DFlash-2 + KV_MAX_COLUMNS=3).
+# Turnkey local RTX 5080 (16 GB) launcher for Muse Glimmer 1.5 using workers/c9
+# (stock Meta cuda-nvfp4-text model + libmuse_dma_stage.so interleaved async double-buffered
+# DMA staging + async CUDA graph replay + Hybrid Prompt-Lookup + DFlash-2 + KV_MAX_COLUMNS=3).
 #
 # Profiles (verified in exp-16gb-c7-v3 on PCIe Gen5 x16 RTX 5080):
 #   balanced-256k (default) -- 24/24 needles up to 241K tokens, 0 OOM, 3,153 tok/s 32K prefill
@@ -16,6 +16,8 @@
 #                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
 #                                    [--venv /opt/venvs/muse]
 #                                    [--prefix-cache-entries N]
+#                                    [--lookup-proposals N]  # default 15; try 31 for code edits
+#                                    [--no-async]
 #                                    [--no-dma]
 #                                    [--no-lookup]
 #                                    [--check-pcie]
@@ -30,6 +32,8 @@ MUSE_VENV="/opt/venvs/muse"
 PREFIX_CACHE_OVERRIDE=""
 USE_DMA=1
 USE_LOOKUP=1
+USE_ASYNC=1
+LOOKUP_PROPOSALS=15
 CHECK_PCIE=0
 SKIP_DEPLOY=0
 
@@ -54,6 +58,14 @@ while [ $# -gt 0 ]; do
     --prefix-cache-entries)
       PREFIX_CACHE_OVERRIDE="${2:?--prefix-cache-entries requires an integer}"
       shift 2
+      ;;
+    --lookup-proposals)
+      LOOKUP_PROPOSALS="${2:?--lookup-proposals requires an integer}"
+      shift 2
+      ;;
+    --no-async)
+      USE_ASYNC=0
+      shift
       ;;
     --no-dma)
       USE_DMA=0
@@ -156,7 +168,7 @@ if [ "$SKIP_DEPLOY" != "1" ]; then
     echo "[serve_local_5080] ERROR: worker binary not found in $WORKER_DIR" >&2
     exit 1
   fi
-  echo "[serve_local_5080] Deploying workers/c7-v3 from $WORKER_DIR -> $INSTALLED_DIR"
+  echo "[serve_local_5080] Deploying workers/c9 from $WORKER_DIR -> $INSTALLED_DIR"
   cp -p "$WORKER_DIR/muse_glimmer_batching_worker" "$INSTALLED_BIN"
   chmod +x "$INSTALLED_BIN"
   for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
@@ -176,10 +188,12 @@ else
   PRELOAD_ENV=(MUSE_OPT_DMA_STAGE=0)
 fi
 
-echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES dma=$USE_DMA lookup=$USE_LOOKUP"
+echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES dma=$USE_DMA async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS)"
 exec env \
   "${PRELOAD_ENV[@]}" \
+  MUSE_OPT_ASYNC_GRAPH_EXEC="$USE_ASYNC" \
   MUSE_OPT_PROMPT_LOOKUP="$USE_LOOKUP" \
+  MUSE_OPT_LOOKUP_PROPOSALS="$LOOKUP_PROPOSALS" \
   MUSE_OPT_MAX_PREFILL_CHUNK=512 \
   MUSE_OPT_MAX_DRAFT_CHUNK=512 \
   MUSE_OPT_HOST_MAPPED_PATTERNS="$HM_PATTERNS" \
