@@ -77,6 +77,7 @@ def test_patch_f1_sm89_idempotent_and_compiles(tmp_path: pathlib.Path):
 
     exp_src = (root / "examples/models/muse-glimmer/export/export_dflash.py").read_text()
     assert "w8a16_conv_proj" in exp_src
+    assert exp_src.index("w8a16_conv_proj") < exp_src.index("single_manifest = enable_dflash_offgraph_kv_cache")
 
 
 def test_patch_f1_sm120_idempotent_and_compiles(tmp_path: pathlib.Path):
@@ -101,10 +102,14 @@ def test_patch_f1_sm120_idempotent_and_compiles(tmp_path: pathlib.Path):
     gated_src = (root / "backends/cuda/triton/kernels/nvfp4_gated_gemm.py").read_text()
     assert 'triton::res_rmsnorm_nvfp4_quant' in gated_src
     assert 'triton::nvfp4_nvfp4_gate_up_prequant' in gated_src
+    assert "_nvfp4_block_scale_values" not in gated_src
+    assert "_nvfp4_e2m1_round" not in gated_src
+    assert "cvt.rn.satfinite.e2m1x2.f32" in gated_src
 
     disp_src = (root / "backends/cuda/quantize_op_dispatch/nvfp4_dispatch.py").read_text()
     assert 'triton::nvfp4_res_rmsnorm_gated_linear' in disp_src
 
     exp_src = (root / "examples/models/muse-glimmer/export/export_dflash.py").read_text()
     assert "w8a16_conv_proj" in exp_src
+    assert exp_src.index("w8a16_conv_proj") < exp_src.index("single_manifest = enable_dflash_offgraph_kv_cache")
     assert "nvfp4_bf16_gate_up" in exp_src
