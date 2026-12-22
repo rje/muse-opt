@@ -68,3 +68,4 @@ Systematic **thesis → measure → keep/reject** campaign optimizing the DFlash
 | Wave 3A | `export-sm86-d1-v7` | A40 (BE) | `$0.536` | `46m45s` | **$0.59** | Native `sm_86` `fq4_w4a16` export (`glimmer15-d1-sm86-v7`, A40 smoke `208.5 tok/s`) |
 | Wave 4B | `exp-wave4-conv-4090` | 4090 (WA+BG) | `$0.402` | `3m16s` | **$0.04** | `$0.01` pip fix + `$0.03` cold-L2 + 10-layer real-weight gate (`INT8 kp_w` PASS `cos=0.99994`, `-174 µs/step`; `INT4` FAIL) |
 | Wave 4A | `exp-wave4-r2-4090` | 4090 (IT) | `$0.416` | `14m24s` | **$0.20** | **KEEP R2**: bit-exact SHA-256, gap **`-21.5%`**, GPU-busy `91.7→93.4%`, `reasoning +7.6%` (`17.72 ms`) |
+| Wave 3A | `exp-3090-d1-v7` | 3090 (FR) | `$0.231` | `21m31s` | **$0.29** | **KEEP**: **`-2.43 to -3.16 ms/step (-6.8% to -11.4%)`**, 5/5 faster decode (`reasoning +21.2%`, `med_code +33.3%`, `16k +13.3%`, `32k +9.9%`), GSM8K **`98.0%`** |
