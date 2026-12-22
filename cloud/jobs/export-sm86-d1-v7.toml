@@ -1,0 +1,45 @@
+# Wave 3A (sm_86 Ampere export): Native sm_86 Muse Glimmer 1.5 v7 with D1 drafter kernels:
+#   - QAT 8da4w target (q4_zpf16_a8 native sm_86 for RTX 3090)
+#   - Dedicated fractional_q4 gs=256 W4A16 DFlash-2 drafter (MUSE_OPT_DRAFT_QUANT=fq4_w4a16)
+#   - --kv-cache-dtype q4_gs32_zpf16 (sequence layout, max_kv_seqs=8)
+[job]
+name = "export-sm86-d1-v7"
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then B2_ARTIFACT_NAME=glimmer15-d1-sm86-v7 MUSE_OPT_DRAFT_QUANT=fq4_w4a16 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_d1.py bash scripts/run_export_b2_sm86.sh \"$RUN_DIR\" export-sm86-d1-v7; fi && test -f \"$RUN_DIR/export_manifest.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX A6000", "A40"]
+max_price_per_gpu = 0.75
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.5
+download_gb = 40.0
+upload_gb = 20.0
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand"]
+min_reliability = 0.97
+min_disk_gb = 160
+min_gpu_ram_gb = 44
+min_cpu_cores = 12
+min_ram_gb = 64
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 1.50
+max_hours = 2.0
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 45
+poll_s = 60
+max_failures = 0
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c8"
+local = "worker"

@@ -83,16 +83,10 @@ start_server v6 "$V6_PTE" $EXTRA_ENV
 stop_server
 
 echo '[bench] {"step": 45, "stage": "v7_d1_candidate"}'
-if command -v nsys >/dev/null 2>&1; then
-  nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none -o "$RUN_DIR/profiles/v7_decode" \
-    bash -c "
-      source <(echo '')
-      env $EXTRA_ENV '$MUSE_PY' scripts/serve_muse.py --model '$V7_PTE' --dflash --port '$PORT' --context 65536 --concurrency 1 --prefix-cache-entries 0 > '$RUN_DIR/serve_v7_nsys.log' 2>&1 &
-      SP=\$!
-      trap 'kill -TERM \$SP 2>/dev/null || true; wait \$SP 2>/dev/null || true' EXIT
-      for i in \$(seq 1 180); do curl -fsS 'http://127.0.0.1:${PORT}/v1/models' >/dev/null 2>&1 && break; sleep 1; done
-      '$MUSE_PY' scripts/bench_muse.py --tag w3a-v7-nsys --model glimmer_1_5 --base-url 'http://127.0.0.1:${PORT}' --source real --cases 'short_cold' --reps 1 --max-tokens-override 256 --temperature 0.0 --out '$RUN_DIR/profiles/v7_nsys_bench.json'
-    " || true
+bash scripts/profile_nsys.sh "$RUN_DIR/profiles" v7 512 \
+  --model "$V7_PTE" --dflash --context 65536 --concurrency 1 --prefix-cache-entries 0 \
+  > "$RUN_DIR/profiles/nsys_v7.log" 2>&1 || echo "[w3a] WARNING: nsys failed"
+if [ -f "$RUN_DIR/profiles/v7_decode.nsys-rep" ] && command -v nsys >/dev/null 2>&1; then
   nsys export --type sqlite --force-overwrite true -o "$RUN_DIR/profiles/v7_decode.sqlite" "$RUN_DIR/profiles/v7_decode.nsys-rep" 2>/dev/null || true
 fi
 
