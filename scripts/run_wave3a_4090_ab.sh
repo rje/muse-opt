@@ -27,6 +27,7 @@ for attempt in 1 2 3; do
   HF_HUB_DISABLE_XET=1 "$MUSE_BIN" pull glimmer_1_5 && break
   sleep 10
 done
+TOK_DIR=$("$MUSE_PY" -c "from muse_inference.resources import resource_path; print(resource_path('tokenizers/glimmer_1_5'))")
 INSTALLED_BIN=$("$MUSE_PY" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')))")
 WORKER_DIR="$(dirname "$INSTALLED_BIN")"
 cp -p "$PREBUILT_CAND" "$INSTALLED_BIN" && chmod +x "$INSTALLED_BIN"
@@ -103,10 +104,11 @@ start_server v7 "$V7_PTE" $EXTRA_ENV
 
 echo '[bench] {"step": 75, "stage": "v7_gsm8k"}'
 if [ -x "$LMEVAL_BIN" ]; then
-  "$LMEVAL_BIN" --model local-chat-completions \
-    --model_args "model=glimmer_1_5,base_url=http://127.0.0.1:${PORT}/v1/chat/completions,num_concurrent=1,max_retries=2,tokenized_requests=False" \
-    --tasks gsm8k --limit 50 --apply_chat_template \
-    --output_path "$RUN_DIR/eval/gsm8k_v7.json" || true
+  mkdir -p "$RUN_DIR/eval/gsm8k_v7"
+  "$LMEVAL_BIN" --model local-chat-completions --tasks gsm8k --limit 50 \
+    --model_args "model=glimmer_1_5,base_url=http://127.0.0.1:${PORT}/v1/chat/completions,tokenizer=$TOK_DIR,num_concurrent=2,max_retries=2" \
+    --apply_chat_template --gen_kwargs "max_gen_toks=2048,temperature=0.0" \
+    --output_path "$RUN_DIR/eval/gsm8k_v7" > "$RUN_DIR/eval/gsm8k_v7.log" 2>&1 || true
 fi
 stop_server
 
@@ -119,7 +121,7 @@ for lbl in ("v6", "v7"):
     out[lbl] = {}
     for c, info in d.get("results", {}).items():
         s = info.get("summary", info)
-        out[lbl][c] = {k: s.get(k) for k in ("tok_s_p50", "decode_tok_s_p50", "verify_step_ms_p50", "accepted_per_step_p50", "ttft_ms_p50")}
+        out[lbl][c] = {k: s.get(k) for k in ("decode_tok_s_p50", "steady_decode_tok_s_p50", "chunk_tok_s_p50", "verify_step_ms_p50", "est_accepted_per_step_p50", "ttft_p50_ms", "itl_p50_ms")}
 print(json.dumps(out, indent=2))
 PY
 cat "$RUN_DIR/summary.json"

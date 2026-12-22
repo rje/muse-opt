@@ -111,10 +111,11 @@ launch_5080 d1 --model "$D1_PTE"
 
 echo '[bench] {"step": 80, "stage": "5080_d1_gsm8k"}'
 if [ -x "$LMEVAL_BIN" ]; then
+  mkdir -p "$RUN_DIR/eval/gsm8k_d1"
   "$LMEVAL_BIN" --model local-chat-completions --tasks gsm8k --limit 25 \
     --model_args "model=glimmer_1_5,base_url=http://127.0.0.1:${PORT}/v1/chat/completions,tokenizer=$TOK_DIR,num_concurrent=1,max_retries=2" \
     --apply_chat_template --gen_kwargs "max_gen_toks=2048,temperature=0.0" \
-    --output_path "$RUN_DIR/eval/gsm8k_d1.json" > "$RUN_DIR/eval/gsm8k.log" 2>&1 || true
+    --output_path "$RUN_DIR/eval/gsm8k_d1" > "$RUN_DIR/eval/gsm8k.log" 2>&1 || true
 fi
 stop_server
 
@@ -126,7 +127,7 @@ for lbl in ("stock", "d1"):
     p = f"$RUN_DIR/bench_{lbl}.json"
     if os.path.exists(p):
         d = json.load(open(p))
-        out[lbl] = {c: {k: info.get("summary", info).get(k) for k in ("tok_s_p50", "decode_tok_s_p50", "verify_step_ms_p50", "accepted_per_step_p50", "ttft_ms_p50")} for c, info in d.get("results", {}).items()}
+        out[lbl] = {c: {k: info.get("summary", info).get(k) for k in ("decode_tok_s_p50", "steady_decode_tok_s_p50", "chunk_tok_s_p50", "verify_step_ms_p50", "est_accepted_per_step_p50", "ttft_p50_ms", "itl_p50_ms")} for c, info in d.get("results", {}).items()}
 print(json.dumps(out, indent=2))
 PY
 cat "$RUN_DIR/summary.json"
