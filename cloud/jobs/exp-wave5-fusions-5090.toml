@@ -1,0 +1,38 @@
+# Wave 5B: Cold-L2 microbench for generalized decode fusions on RTX 5090 (sm_120)
+[job]
+name = "exp-wave5-fusions-5090"
+command = "if [ ! -f \"$RUN_DIR/bench_wave5_fusions_sm120.json\" ]; then nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader > \"$RUN_DIR/env_info.txt\" && python3 scripts/bench_wave5_fusions_sm120.py --out \"$RUN_DIR/bench_wave5_fusions_sm120.json\" && echo '[bench] {\"step\": 100}'; fi && test -f \"$RUN_DIR/bench_wave5_fusions_sm120.json\""
+setup = ["bash -c 'echo ok'"]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.70
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.25
+download_gb = 1.0
+upload_gb = 0.2
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming"]
+min_reliability = 0.97
+min_disk_gb = 40
+min_gpu_ram_gb = 30
+min_cpu_cores = 8
+min_ram_gb = 32
+min_inet_down_mbps = 300
+
+[budget]
+max_spend = 0.25
+max_hours = 0.35
+
+[watch]
+boot_min = 12
+setup_grace_min = 10
+stall_min = 12
+poll_s = 30
+max_failures = 1
+min_steps_per_min = 0
