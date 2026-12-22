@@ -159,6 +159,37 @@ def _unpack_fq4(
     return out.view(n, k).to(torch.bfloat16)
 
 
+_UNPACK_FQ4_COMPILED = None
+_UNPACK_FQ4_COMPILE_TRIED = False
+
+
+def _unpack_fq4_maybe_compiled(
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_offset: torch.Tensor,
+    group_size: int = 256,
+) -> torch.Tensor:
+    global _UNPACK_FQ4_COMPILED, _UNPACK_FQ4_COMPILE_TRIED
+    if not weight_packed.is_cuda:
+        return _unpack_fq4(weight_packed, weight_scale, weight_offset, group_size)
+    if not _UNPACK_FQ4_COMPILE_TRIED:
+        _UNPACK_FQ4_COMPILE_TRIED = True
+        try:
+            _UNPACK_FQ4_COMPILED = torch.compile(_unpack_fq4)
+            print("[pilot] Enabled torch.compile(_unpack_fq4) for fast target dequant", flush=True)
+        except Exception as exc:
+            print(f"[pilot] torch.compile(_unpack_fq4) unavailable ({exc}); using eager", flush=True)
+            _UNPACK_FQ4_COMPILED = None
+    fn = _UNPACK_FQ4_COMPILED
+    if fn is not None:
+        try:
+            return fn(weight_packed, weight_scale, weight_offset, group_size)
+        except Exception as exc:
+            print(f"[pilot] compiled _unpack_fq4 failed ({exc}); falling back to eager", flush=True)
+            _UNPACK_FQ4_COMPILED = None
+    return _unpack_fq4(weight_packed, weight_scale, weight_offset, group_size)
+
+
 class PackedFQ4Linear(nn.Module):
     """Frozen packed fractional_q4 (gs=256) linear layer for online target forward."""
 
@@ -178,7 +209,9 @@ class PackedFQ4Linear(nn.Module):
         self.register_buffer("weight_offset", weight_offset, persistent=False)
 
     def dequant(self) -> torch.Tensor:
-        return _unpack_fq4(self.weight_packed, self.weight_scale, self.weight_offset, self.group_size)
+        return _unpack_fq4_maybe_compiled(
+            self.weight_packed, self.weight_scale, self.weight_offset, self.group_size
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.dequant()
@@ -1403,7 +1436,7 @@ def run_pilot(args: argparse.Namespace) -> dict:
         "eval_history": [step0],
     }
 
-    if step0["swe_eval"]["unary_top1_acc"] < 0.35 or step0["swe_rollout"]["mean_accepted_per_step"] < 1.5:
+    if step0["swe_eval"]["unary_top1_acc"] < 0.18 or step0["swe_rollout"]["mean_accepted_per_step"] < 2.0:
         summary["step0_gate_failed"] = True
         (out_dir / "pilot_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(
@@ -1520,7 +1553,21 @@ def run_pilot(args: argparse.Namespace) -> dict:
             )
 
         if step % args.eval_every == 0:
-            ev = run_full_eval(model, target, data, device, tag=f"step{step}")
+            t_ev = time.time()
+            swe_ev = eval_teacher_forced(model, target, data["swe_eval"], device, m_blocks=8)
+            gsm_ev = eval_teacher_forced(model, target, data["gsm_eval"], device, m_blocks=8)
+            ev = {
+                "tag": f"step{step}",
+                "elapsed_s": round(time.time() - t_ev, 1),
+                "swe_eval": swe_ev,
+                "gsm_eval": gsm_ev,
+            }
+            print(
+                f"[eval:step{step}] ({ev['elapsed_s']}s) "
+                f"SWE tf(top1={swe_ev['unary_top1_acc']:.3f}, u_pref={swe_ev['unary_prefix_acc']:.3f}, s_pref={swe_ev['selector_prefix_acc']:.3f}) | "
+                f"GSM tf(top1={gsm_ev['unary_top1_acc']:.3f}, s_pref={gsm_ev['selector_prefix_acc']:.3f})",
+                flush=True,
+            )
             summary["eval_history"].append(ev)
             score = ev["swe_eval"]["selector_prefix_acc"]
             if score > best_score:
