@@ -66,6 +66,7 @@ launch_5080() {
   MUSE_OPT_DMA_STAGE_GRAPH=1 \
   MUSE_OPT_PROMPT_LOOKUP=1 \
   MUSE_OPT_LOOKUP_PROPOSALS="${MUSE_OPT_LOOKUP_PROPOSALS:-15}" \
+  MUSE_OPT_ASYNC_GRAPH_EXEC="${MUSE_OPT_ASYNC_GRAPH_EXEC:-0}" \
   MUSE_OPT_KV_MAX_COLUMNS=3 \
   MUSE_OPT_KV_GROW_STEP_MB=256 \
   MUSE_OPT_MAX_PREFILL_CHUNK=512 \
@@ -101,7 +102,7 @@ launch_5080 stock
 stop_server
 
 echo '[bench] {"step": 50, "stage": "5080_d1_c7b"}'
-launch_5080 d1 --model "$D1_PTE"
+MUSE_OPT_ASYNC_GRAPH_EXEC="${MUSE_OPT_CAND_ASYNC:-0}" launch_5080 d1 --model "$D1_PTE"
 "$MUSE_PY" scripts/bench_muse.py --tag 5080-d1 --model glimmer_1_5 \
   --base-url "http://127.0.0.1:${PORT}" --source real \
   --cases "short_cold,reasoning_cold,med_code,long_ctx_16k" \
@@ -121,7 +122,7 @@ fi
 stop_server
 
 echo '[bench] {"step": 88, "stage": "5080_d1_lookup_p31"}'
-MUSE_OPT_LOOKUP_PROPOSALS=31 launch_5080 d1_p31 --model "$D1_PTE" || true
+MUSE_OPT_ASYNC_GRAPH_EXEC="${MUSE_OPT_CAND_ASYNC:-0}" MUSE_OPT_LOOKUP_PROPOSALS=31 launch_5080 d1_p31 --model "$D1_PTE" || true
 if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
   "$MUSE_PY" scripts/bench_code_edit_lookup.py \
     --base-url "http://127.0.0.1:${PORT}" --model glimmer_1_5 --reps 2 \

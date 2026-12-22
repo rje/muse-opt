@@ -79,14 +79,23 @@ start_server stock
 stop_server
 
 echo '[bench] {"step": 45, "stage": "d1_sm120_nsys_and_bench"}'
-bash scripts/profile_nsys.sh "$RUN_DIR/profiles" d1_sm120 512 \
+CAND_ENV="${MUSE_OPT_CAND_EXTRA_ENV:-}"
+env $CAND_ENV bash scripts/profile_nsys.sh "$RUN_DIR/profiles" d1_sm120 512 \
   --model "$D1_PTE" --dflash --context 65536 --concurrency 1 --prefix-cache-entries 0 \
   > "$RUN_DIR/profiles/nsys_d1_sm120.log" 2>&1 || echo "[w3b] WARNING: nsys failed"
 if [ -f "$RUN_DIR/profiles/d1_sm120_decode.nsys-rep" ] && command -v nsys >/dev/null 2>&1; then
   nsys export --type sqlite --force-overwrite true -o "$RUN_DIR/profiles/d1_sm120_decode.sqlite" "$RUN_DIR/profiles/d1_sm120_decode.nsys-rep" 2>/dev/null || true
 fi
 
-start_server d1 --model "$D1_PTE"
+env $CAND_ENV "$MUSE_PY" scripts/serve_muse.py --model "$D1_PTE" --dflash --port "$PORT" \
+  --context 65536 --concurrency 1 --prefix-cache-entries 0 \
+  > "$RUN_DIR/serve_d1.log" 2>&1 &
+SERVER_PID=$!
+for i in $(seq 1 180); do
+  curl -fsS "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1 && { echo "[w3b] d1 ready (${i}s)"; break; }
+  kill -0 "$SERVER_PID" 2>/dev/null || { tail -n 40 "$RUN_DIR/serve_d1.log" >&2 || true; exit 1; }
+  sleep 1
+done
 "$MUSE_PY" scripts/bench_muse.py --tag w3b-d1 --model glimmer_1_5 \
   --base-url "http://127.0.0.1:${PORT}" --source real \
   --cases "short_cold,reasoning_cold,med_code,long_ctx_16k,long_ctx_32k" \

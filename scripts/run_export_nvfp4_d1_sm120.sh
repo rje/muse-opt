@@ -156,6 +156,8 @@ if [ ! -f "$CONVERTED_TARGET/model.pt" ]; then
   tail -n 15 "$RUN_DIR/convert_target.log"
 fi
 
+KV_CACHE_DTYPE="${MUSE_OPT_KV_CACHE_DTYPE:-nvfp4}"
+echo "[export_nvfp4] kv_cache_dtype=${KV_CACHE_DTYPE}"
 echo '[bench] {"step": 60, "stage": "export_dflash_sm120"}'
 rm -rf "$EXPORT_DIR" && mkdir -p "$EXPORT_DIR"
 (
@@ -167,6 +169,7 @@ rm -rf "$EXPORT_DIR" && mkdir -p "$EXPORT_DIR"
     --activation-dtype bfloat16 \
     --use-offgraph-kv-cache \
     --kv-layout sequence \
+    --kv-cache-dtype "$KV_CACHE_DTYPE" \
     --max-kv-seqs 8 \
     --max-step-tokens 4096 \
     --max-draft-owners 2 \
