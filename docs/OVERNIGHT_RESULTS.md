@@ -405,7 +405,7 @@ Full architectural replacement roadmap documented in [PIPELINE_ANALYSIS.md](PIPE
 
 ---
 
-## Drafter & Async Runtime Optimization Campaign (`docs/DRAFTER_OPT_LOG.md`, $10.19 reconciled total incl. Wave 6A)
+## Drafter & Async Runtime Optimization Campaign (`docs/DRAFTER_OPT_LOG.md`, $11.39 reconciled total incl. Wave 6B)
 
 - **RTX 3090 (`glimmer15-d1-sm86-v7`, GSM8K `98.0%`):** Draft `7.48 → 5.05 ms/step (-32.5%)`, `vstep -6.8% to -11.4%`, decode **`+9.9% to +33.3%`** (`reasoning 172.5→209.0`, `med_code 108.3→144.4`, `16k 143.5→162.6`, `32k 124.0→136.2 tok/s`).
 - **RTX 4090 (`glimmer15-d1-sm89-v7` + `workers/c9`, GSM8K `98.0%`, bit-exact `c9`):** Conservative default — Draft `5.15 → 3.69 ms/step (-28.3%)`, inter-graph gap `-21.5%`, **6-turn 16k→23k coding-agent wall `-14.1%` (`33.25→28.56 s`), decode `+22.7%`, edit `+23.4%`, TTIT `-18.5%`**; 32k→40k wall `-4.8%`, decode `+9.0%`.
@@ -416,5 +416,5 @@ Full architectural replacement roadmap documented in [PIPELINE_ANALYSIS.md](PIPE
   - Same-host 6-turn 16k→23k coding-agent (`f1-v3+c9 → f2-v4+c9`): **`vstep p50 15.82 → 15.60 ms (-1.4%)`**, wall **`17.50 → 14.27 s (-18.5%)`** *(caveat: T3 `acc=12.8` vs `3.29`, T2 `acc=4.97` vs `10.45`)*, cached Turn-2+ TTFT **`-4.2%`**, zero cold prefill regression (`short -1.2%`, `reasoning -1.0%`, `16k +0.9%`, `32k +0.6%`).
 - **RTX 5080 (16 GB):** Keep stock `cuda-nvfp4-text` + `workers/c9` (`MUSE_OPT_ASYNC_GRAPH_EXEC=1`) + `libmuse_dma_stage.so` in `scripts/serve_local_5080.sh` (custom `d2` spilled VRAM on 16k); opt-in `--lookup-proposals 31` boosted `code_edit` **`+10.6%` (`32.2→35.6 tok/s`, TTFT `-20%`)**.
 - **F3 vocab shortlist (`scripts/analyze_vocab_shortlist.py`):** Rejected as default — BPE ID `<65,536` only reached `92.9%`/`96.8%` (multilingual-interleaved 200k vocab); pure ASCII-first `123,065` reached `99.87%`/`99.99%` and `91–94%` seq BW (`exact=1.0`), logged as opt-in English/code thesis.
-- **Track 2 drafter fine-tuning pilot (Phase 6B ready):** [DRAFTER_FINETUNE_DESIGN.md](DRAFTER_FINETUNE_DESIGN.md) (`2.772B` params, storage trap warning, VRAM/FLOPs/cost estimates, INT4/NVFP4 export schemas); scaffolding in `scripts/train_dflash_lora_pilot.py` & `cloud/jobs/train-dflash-pilot-h100.toml`.
+- **Track 2 drafter fine-tuning pilot (Phase 6B DONE, `$1.20`, `gate_passed=False` — critical finding):** Exact PyTorch target+draft+selector pipeline verified on A100 80 GB (`24.07 GB` VRAM, `skipped_leak=440`, `2.88 s/step`, compiled `_unpack_fq4`). Off-policy `SWE-smith` + `GSM8K` LoRA `r=64` + full Conv/Selector (`256.1M` trainable, 500 steps) boosted **teacher-forced** metrics (`SWE s_pref 3.479→4.031 (+0.552)`, `loss 7.53→4.22`; `GSM s_pref 3.264→4.089`), **but regressed real ON-POLICY greedy rollouts** (`SWE α: 8.348→6.898 (-1.450)`, `GSM α: 7.178→6.144 (-1.034)`). Naive `fq4_w4a16` PTQ delta was tiny (`-0.041` SWE `α`). **Rejected off-policy adapter; Phase 6C requires on-policy target rollouts (`to=self` CoT included).**
 - **New reusable benchmark:** `scripts/bench_coding_agent.py` (6-turn prefix-cached repo replay, `--compare` markdown tables, offline pytest covered).
