@@ -405,10 +405,16 @@ Full architectural replacement roadmap documented in [PIPELINE_ANALYSIS.md](PIPE
 
 ---
 
-## Drafter & Async Runtime Optimization Campaign (`docs/DRAFTER_OPT_LOG.md`, ~$4.10 total)
+## Drafter & Async Runtime Optimization Campaign (`docs/DRAFTER_OPT_LOG.md`, $7.43 reconciled total incl. Wave 5)
 
 - **RTX 3090 (`glimmer15-d1-sm86-v7`, GSM8K `98.0%`):** Draft `7.48 → 5.05 ms/step (-32.5%)`, `vstep -6.8% to -11.4%`, decode **`+9.9% to +33.3%`** (`reasoning 172.5→209.0`, `med_code 108.3→144.4`, `16k 143.5→162.6`, `32k 124.0→136.2 tok/s`).
 - **RTX 4090 (`glimmer15-d1-sm89-v7` + `workers/c9`, GSM8K `98.0%`, bit-exact `c9`):** Draft `5.15 → 3.69 ms/step (-28.3%)`, inter-graph gap `-21.5%`, **6-turn 16k→23k coding-agent wall `-14.1%` (`33.25→28.56 s`), decode `+22.7%`, edit `+23.4%`, TTIT `-18.5%`**; 32k→40k wall `-4.8%`, decode `+9.0%`.
-- **RTX 5090 (`glimmer15-d2-sm120-v1` w/ `--kv-cache-dtype nvfp4` + `workers/c9`, GSM8K `98.0%`):** Exact `44,728,320` B KV match, GPU-busy `93.0→96.0%`, gap `-48%`, **6-turn 16k→23k coding-agent wall `-5.1%` (`18.70→17.75 s`), decode `+5.6%`, edit `+35.9%`, TTIT `-5.2%`, cold TTFT `-4.6% to -6.1%`**.
+  - Wave 5C (`glimmer15-f1-sm89-v8`, isolated `F1+F1b`): **5/5 faster same-host greedy** (`vstep -0.1% to -4.1%`, decode `+0.3% to +46.4%`, GSM8K `98.0%`); `nsys` caught `post_attn_norm` outside custom op (follow-up `f2`).
+- **RTX 5090 (`glimmer15-f1-sm120-v3` + `workers/c9`, new champion, GSM8K `98.0%`):** Combines `d2` (`nvfp4` KV, exact `44,728,320` B) + **F2 (`qko+v → qkv_proj` `52/52`)** + **F1b (`res_rmsnorm_nvfp4_quant` bit-exact, `463.1 → 224.6 µs/step`)** + **W4-conv (`INT8 W8A16 sk4`, `185.9 → 102.7 µs/step`, `-110 MB` `.ptd`)**.
+  - Total kernel launches/step: **`1,276.4 → 1,078.6 (-197.8, -15.5%)`**, `v_proj` 100% eliminated.
+  - Same-host 6-turn 16k→23k coding-agent (`d2+c9 → f1-v3+c9`): **wall `-15.3%` (`19.99→16.93 s`), decode `+21.9%` (`236.9→288.7 tok/s`), edit `+72.5%` (`206.3→355.9 tok/s`), TTIT `-18.0%`, `vstep -5.9%` (`17.40→16.38 ms`)**; greedy `4/5` `vstep` faster, `5/5` cold TTFT faster.
+  - *Follow-up `f2`:* pin `split_k=2/4, BN=64` on `sm_120` `qkv_proj`/`o_proj` (export autotuner picked `sk=1, BN=32`, leaving `~0.75 ms/step` on the table).
 - **RTX 5080 (16 GB):** Keep stock `cuda-nvfp4-text` + `workers/c9` (`MUSE_OPT_ASYNC_GRAPH_EXEC=1`) + `libmuse_dma_stage.so` in `scripts/serve_local_5080.sh` (custom `d2` spilled VRAM on 16k); opt-in `--lookup-proposals 31` boosted `code_edit` **`+10.6%` (`32.2→35.6 tok/s`, TTFT `-20%`)**.
+- **F3 vocab shortlist (`scripts/analyze_vocab_shortlist.py`):** Rejected as default — BPE ID `<65,536` only reached `92.9%`/`96.8%` (multilingual-interleaved 200k vocab); pure ASCII-first `123,065` reached `99.87%`/`99.99%` and `91–94%` seq BW (`exact=1.0`), logged as opt-in English/code thesis.
+- **Track 2 drafter fine-tuning design:** [DRAFTER_FINETUNE_DESIGN.md](DRAFTER_FINETUNE_DESIGN.md) (`2.772B` params, storage trap warning, VRAM/FLOPs/cost estimates, INT4/NVFP4 export schemas).
 - **New reusable benchmark:** `scripts/bench_coding_agent.py` (6-turn prefix-cached repo replay, `--compare` markdown tables, offline pytest covered).
