@@ -1006,7 +1006,7 @@ def format_chat_example(prompt: str, response: str) -> tuple[str, str]:
 
 
 def _encode(tokenizer, text: str) -> list[int]:
-    return tokenizer.encode(text).ids
+    return tokenizer.encode(text, add_special_tokens=False).ids
 
 
 def load_pilot_datasets(
