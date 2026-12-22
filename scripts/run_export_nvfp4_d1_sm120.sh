@@ -222,7 +222,7 @@ for f in sorted(exp_dir.iterdir()):
                 h.update(chunk)
         key = f"{prefix}/{f.name}"
         print(f"Uploading {f.name} ({f.stat().st_size / 1e9:.2f} GB) -> {key}", flush=True)
-        s3.upload_file(str(f), bucket, key)
+        s3.upload_file(str(f), bucket, key, Config=b2._transfer_config())
         manifest["files"][f.name] = {"bytes": f.stat().st_size, "sha256": h.hexdigest()}
 (run_dir / "export_manifest.json").write_text(json.dumps(manifest, indent=2))
 print(json.dumps(manifest, indent=2), flush=True)
