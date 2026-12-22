@@ -119,13 +119,17 @@ mkdir -p "$SDK_PY" "$SDK_EGG"
 )
 export PYTHONPATH="$SDK_PY:$ET_DIR/src"
 
-# Optional helion (if unavailable, skip --helion-attention cleanly)
+# Disable --helion-attention by default (requires nvidia-cutlass-dsl >= 4.8.1 + apache-tvm-ffi).
 HELION_FLAG=""
-if uv pip install --python "$EXP_PY" helion >/dev/null 2>&1 && "$EXP_PY" -c "import helion" >/dev/null 2>&1; then
-  echo "[export_nvfp4] helion available — enabling --helion-attention"
-  HELION_FLAG="--helion-attention"
+if [ "${MUSE_OPT_USE_HELION:-0}" = "1" ]; then
+  if uv pip install --python "$EXP_PY" helion >/dev/null 2>&1 && "$EXP_PY" -c "import helion" >/dev/null 2>&1; then
+    echo "[export_nvfp4] MUSE_OPT_USE_HELION=1 — enabling --helion-attention"
+    HELION_FLAG="--helion-attention"
+  else
+    echo "[export_nvfp4] helion unavailable — proceeding without --helion-attention"
+  fi
 else
-  echo "[export_nvfp4] helion unavailable — proceeding without --helion-attention"
+  echo "[export_nvfp4] proceeding without --helion-attention (SDPA varlen path)"
 fi
 
 echo '[bench] {"step": 35, "stage": "download_hf_nvfp4"}'
