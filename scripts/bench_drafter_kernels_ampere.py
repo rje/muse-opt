@@ -37,18 +37,29 @@ DRAFTER_SHAPES = [
 ]
 
 
-def bench_ms(fn, warmup: int = 8, iters: int = 30) -> float:
+def bench_ms(fn, warmup: int = 6, iters: int = 20, flush_buf: torch.Tensor | None = None) -> float:
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    s = torch.cuda.Event(enable_timing=True)
-    e = torch.cuda.Event(enable_timing=True)
-    s.record()
-    for _ in range(iters):
+    if flush_buf is None:
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        for _ in range(iters):
+            fn()
+        e.record()
+        torch.cuda.synchronize()
+        return s.elapsed_time(e) / iters
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    for i in range(iters):
+        flush_buf.zero_()
+        starts[i].record()
         fn()
-    e.record()
+        ends[i].record()
     torch.cuda.synchronize()
-    return s.elapsed_time(e) / iters
+    times = sorted(starts[i].elapsed_time(ends[i]) for i in range(iters))
+    return times[len(times) // 2]
 
 
 def _install_et_ns(et_root: str) -> None:
@@ -111,6 +122,7 @@ def _fq4_w4a16_kernel(
     SPLIT_K: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     FUSED_GATE_UP: tl.constexpr,
+    FP32_DEQ: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -132,12 +144,18 @@ def _fq4_w4a16_kernel(
         s = tl.load(S + n[:, None] * (K // 256) + g[None, :], (n[:, None] < n_out) & (g[None, :] < K // 256), 0).to(tl.float32)
         o = tl.load(O + n[:, None] * (K // 256) + g[None, :], (n[:, None] < n_out) & (g[None, :] < K // 256), 0).to(tl.float32)
         # Dequant: (q + o) * s = q * s + (o * s) — single FMA in bf16 using trick? No, use fp32 -> bf16 or bf16 FMA!
-        lo = (q & 0x0F).to(tl.bfloat16)
-        hi = (q >> 4).to(tl.bfloat16)
-        sb = tl.reshape(tl.broadcast_to(s.to(tl.bfloat16)[:, :, None], (BN, G, 128)), (BN, BK // 2))
-        ob = tl.reshape(tl.broadcast_to((o * s).to(tl.bfloat16)[:, :, None], (BN, G, 128)), (BN, BK // 2))
-        lo = lo * sb + ob
-        hi = hi * sb + ob
+        if FP32_DEQ:
+            sb = tl.reshape(tl.broadcast_to(s[:, :, None], (BN, G, 128)), (BN, BK // 2))
+            ob = tl.reshape(tl.broadcast_to(o[:, :, None], (BN, G, 128)), (BN, BK // 2))
+            lo = (((q & 0x0F).to(tl.float32) + ob) * sb).to(tl.bfloat16)
+            hi = (((q >> 4).to(tl.float32) + ob) * sb).to(tl.bfloat16)
+        else:
+            lo = (q & 0x0F).to(tl.bfloat16)
+            hi = (q >> 4).to(tl.bfloat16)
+            sb = tl.reshape(tl.broadcast_to(s.to(tl.bfloat16)[:, :, None], (BN, G, 128)), (BN, BK // 2))
+            ob = tl.reshape(tl.broadcast_to((o * s).to(tl.bfloat16)[:, :, None], (BN, G, 128)), (BN, BK // 2))
+            lo = lo * sb + ob
+            hi = hi * sb + ob
         acc = tl.dot(a, tl.trans(tl.join(lo, hi).reshape((BN, BK))), acc)
         if FUSED_GATE_UP:
             nu = n + n_out
@@ -410,6 +428,10 @@ def main() -> int:
             name="muse_fq4_ampere_bench",
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
+            functions=[
+                "launch_fq4_cuda",
+                "launch_fq4_cuda_gate_up",
+            ],
             extra_cuda_cflags=["-O3", f"-arch=sm_{props.major}{props.minor}", "--use_fast_math", "-lineinfo"],
             verbose=False,
         )
@@ -442,6 +464,8 @@ def main() -> int:
         "k3_gate_up": {},
     }
 
+    flush_buf = torch.empty((192 * 1024 * 1024) // 4, dtype=torch.int32, device="cuda")
+
     for name, M, N, K, cnt in DRAFTER_SHAPES:
         print(f"\n=== {name} (M={M}, N={N}, K={K}, {cnt}x/step) ===")
         x, q, scale, offset, s_code, z_code, z_step = make_fq4_inputs(M, N, K)
@@ -450,9 +474,10 @@ def main() -> int:
         ref_n = min(N, 512)
         y_ref = F.linear(x, ref_dequant_fq4(q[:ref_n], scale[:ref_n], offset[:ref_n]))
 
-        def record(label: str, fn, y_c=None):
+        def record(label: str, fn, y_c_fn=None):
             try:
-                us = bench_ms(fn, 6, 25) * 1000.0
+                y_c = y_c_fn() if callable(y_c_fn) else y_c_fn
+                us = bench_ms(fn, 5, 15, flush_buf=flush_buf) * 1000.0
                 gbps = (fq4_bytes / (us * 1e-6)) / 1e9
                 acc = rel_l2_and_cos(y_ref, y_c[:, :ref_n]) if y_c is not None else None
                 entry["results"][label] = {"us": round(us, 2), "gbps": round(gbps, 1), "pct_peak": round(100 * gbps / peak_gbps, 1), "acc": acc}
@@ -460,15 +485,15 @@ def main() -> int:
                 print(f"  {label:32s}: {us:7.2f} us | {gbps:6.1f} GB/s ({100*gbps/peak_gbps:4.1f}%) {acc_s}")
             except Exception as e:
                 entry["results"][label] = {"error": str(e)}
-                print(f"  {label:32s}: ERR {e}")
+                print(f"  {label:32s}: ERR {str(e)[:120]}")
 
         # Baseline draft.fc dequant + F.linear fallback
         if name == "draft_fc":
             record("baseline_dequant_matmul", lambda: F.linear(x, ref_dequant_fq4(q, scale, offset)))
 
-        # Baseline ET _int4_w4a16_splitk_kernel (redundant uint8 metadata)
+        # Baseline ET _int4_w4a16_splitk_kernel (exact signature with redundant uint8 metadata)
         if et_splitk is not None:
-            for sk in (1, 2):
+            for sk in (1, 2, 4):
                 out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16) if sk == 1 else torch.empty((sk, M, N), device="cuda", dtype=torch.float32)
                 def run_et(out=out, sk=sk):
                     grid = (triton.cdiv(N, 64), sk)
@@ -482,31 +507,35 @@ def main() -> int:
                         scale.stride(0), scale.stride(1),
                         z_code.stride(0), z_code.stride(1),
                         z_step.stride(0), z_step.stride(1),
-                        BLOCK_M=16, BLOCK_N=64, BLOCK_K=256, SPLIT_K=sk,
+                        out.stride(0) if sk > 1 else 0,
+                        out.stride(-2), out.stride(-1),
+                        STATIC_M=True, BUCKET=16,
+                        BLOCK_M=16, BLOCK_N=64, SPLIT_K=sk,
+                        PIPELINE_STAGES=2,
                         num_warps=4, num_stages=2,
                     )
                     return out
                 record(f"et_int4_w4a16_sk{sk}", run_et)
 
-        # K3-Triton: dedicated gs=256 fq4
-        for bn, bk, sk, w, st in [(64, 256, 1, 4, 2), (64, 256, 2, 4, 2), (64, 256, 4, 4, 2), (128, 256, 1, 8, 2), (32, 256, 4, 4, 2)]:
-            if K % (bk * sk) != 0 and sk > 1:
-                continue
-            out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16) if sk == 1 else torch.empty((sk, M, N), device="cuda", dtype=torch.float32)
-            def run_tr(out=out, bn=bn, bk=bk, sk=sk, w=w, st=st):
-                grid = (triton.cdiv(M, 16) * triton.cdiv(N, bn), sk)
-                _fq4_w4a16_kernel[grid](x, q, scale, offset, out, M, N, K, sk, BM=16, BN=bn, BK=bk, FUSED_GATE_UP=False, num_warps=w, num_stages=st)
-                return out
-            yc = run_tr()
-            if sk > 1:
-                yc = yc.sum(0).to(torch.bfloat16)
-            record(f"tr_fq4_bn{bn}_bk{bk}_sk{sk}", run_tr, yc)
+        # K3-Triton: dedicated gs=256 fq4 (compare fast BF16 vs exact FP32 dequant)
+        for fp32_deq, tag in [(False, "bf16"), (True, "fp32")]:
+            for bn, bk, sk, w, st in [(64, 256, 1, 4, 2), (64, 256, 2, 4, 2), (64, 256, 4, 4, 2), (64, 256, 8, 4, 2)]:
+                if K % (bk * sk) != 0 and sk > 1:
+                    continue
+                if fp32_deq and sk == 4:
+                    continue
+                out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16) if sk == 1 else torch.empty((sk, M, N), device="cuda", dtype=torch.float32)
+                def run_tr(out=out, bn=bn, bk=bk, sk=sk, w=w, st=st, fp32_deq=fp32_deq):
+                    grid = (triton.cdiv(M, 16) * triton.cdiv(N, bn), sk)
+                    _fq4_w4a16_kernel[grid](x, q, scale, offset, out, M, N, K, sk, BM=16, BN=bn, BK=bk, FUSED_GATE_UP=False, FP32_DEQ=fp32_deq, num_warps=w, num_stages=st)
+                    return out
+                record(f"tr_fq4_{tag}_bn{bn}_sk{sk}", run_tr, lambda r=run_tr, sk=sk: r() if sk == 1 else r().sum(0).to(torch.bfloat16))
 
         # K3-CUDA: deferred-scale+offset gs=256 uint4 kernel
         if ext is not None:
             for rpw in (1, 2, 4):
                 for sk in (1, 2, 4):
-                    record(f"cuda_fq4_rpw{rpw}_sk{sk}", lambda rpw=rpw, sk=sk: ext.launch_fq4_cuda(x, q, scale, offset, sk, rpw), ext.launch_fq4_cuda(x, q, scale, offset, sk, rpw))
+                    record(f"cuda_fq4_rpw{rpw}_sk{sk}", lambda rpw=rpw, sk=sk: ext.launch_fq4_cuda(x, q, scale, offset, sk, rpw), lambda rpw=rpw, sk=sk: ext.launch_fq4_cuda(x, q, scale, offset, sk, rpw))
 
         report["shapes"][name] = entry
 
@@ -519,7 +548,7 @@ def main() -> int:
     ref_gu = F.silu(ref_g) * ref_u
     if ext is not None:
         yc = ext.launch_fq4_cuda_gate_up(x, q, scale, offset)
-        us = bench_ms(lambda: ext.launch_fq4_cuda_gate_up(x, q, scale, offset), 6, 25) * 1000.0
+        us = bench_ms(lambda: ext.launch_fq4_cuda_gate_up(x, q, scale, offset), 5, 15, flush_buf=flush_buf) * 1000.0
         gbps = (gu_bytes / (us * 1e-6)) / 1e9
         report["k3_gate_up"]["cuda_fq4_fused"] = {"us": round(us, 2), "gbps": round(gbps, 1), "pct_peak": round(100 * gbps / peak_gbps, 1), "acc": rel_l2_and_cos(ref_gu, yc[:, :256])}
         print(f"  cuda_fq4_fused                  : {us:7.2f} us | {gbps:6.1f} GB/s ({100*gbps/peak_gbps:4.1f}%) acc={report['k3_gate_up']['cuda_fq4_fused']['acc']}")
@@ -530,7 +559,7 @@ def main() -> int:
             _fq4_w4a16_kernel[grid](x, q, scale, offset, out, 16, 39936, 6656, 1, BM=16, BN=bn, BK=bk, FUSED_GATE_UP=True, num_warps=w, num_stages=st)
             return out
         yc = run_gu()
-        us = bench_ms(run_gu, 6, 25) * 1000.0
+        us = bench_ms(run_gu, 5, 15, flush_buf=flush_buf) * 1000.0
         gbps = (gu_bytes / (us * 1e-6)) / 1e9
         report["k3_gate_up"][f"tr_fq4_fused_bn{bn}_bk{bk}"] = {"us": round(us, 2), "gbps": round(gbps, 1), "pct_peak": round(100 * gbps / peak_gbps, 1), "acc": rel_l2_and_cos(ref_gu, yc[:, :256])}
         print(f"  tr_fq4_fused_bn{bn}_bk{bk}          : {us:7.2f} us | {gbps:6.1f} GB/s ({100*gbps/peak_gbps:4.1f}%) acc={report['k3_gate_up'][f'tr_fq4_fused_bn{bn}_bk{bk}']['acc']}")

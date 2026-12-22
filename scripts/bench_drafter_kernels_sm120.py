@@ -46,18 +46,29 @@ BLACKWELL_SHAPES = [
 ]
 
 
-def bench_ms(fn, warmup: int = 8, iters: int = 30) -> float:
+def bench_ms(fn, warmup: int = 6, iters: int = 20, flush_buf: torch.Tensor | None = None) -> float:
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    s = torch.cuda.Event(enable_timing=True)
-    e = torch.cuda.Event(enable_timing=True)
-    s.record()
-    for _ in range(iters):
+    if flush_buf is None:
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        for _ in range(iters):
+            fn()
+        e.record()
+        torch.cuda.synchronize()
+        return s.elapsed_time(e) / iters
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    for i in range(iters):
+        flush_buf.zero_()
+        starts[i].record()
         fn()
-    e.record()
+        ends[i].record()
     torch.cuda.synchronize()
-    return s.elapsed_time(e) / iters
+    times = sorted(starts[i].elapsed_time(ends[i]) for i in range(iters))
+    return times[len(times) // 2]
 
 
 def _install_et_ns(et_root: str) -> None:
@@ -1087,7 +1098,20 @@ def main() -> int:
             name="muse_nvfp4_sm120_bench",
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
-            extra_cuda_cflags=["-O3", f"-arch=sm_{props.major}{props.minor}", "--use_fast_math", "-lineinfo"],
+            functions=[
+                "launch_v1_smem",
+                "launch_v2_nosmem",
+                "launch_v3_rpw",
+                "launch_v4_tc",
+                "launch_v4_tc_gate_up",
+                "launch_v5_tc_vec",
+            ],
+            extra_cuda_cflags=[
+                "-O3",
+                f"-arch=sm_{props.major}{props.minor}{'a' if props.major >= 10 else ''}",
+                "--use_fast_math",
+                "-lineinfo",
+            ],
             verbose=False,
         )
         print("[wave1a] Compiled CUDA C++ sm_120 extension OK")
@@ -1124,6 +1148,8 @@ def main() -> int:
         "k1c_sim_accuracy": {},
     }
 
+    flush_buf = torch.empty((256 * 1024 * 1024) // 4, dtype=torch.int32, device="cuda")
+
     for name, M, N, K, cnt, role, unit_scale in BLACKWELL_SHAPES:
         print(f"\n=== {name} (M={M}, N={N}, K={K}, {cnt}x/step, {role}) ===")
         x, q, s, pts = make_nvfp4_inputs(M, N, K, pts_val=0.25 if not unit_scale else 1.0)
@@ -1140,9 +1166,10 @@ def main() -> int:
         w_ref = ref_dequant_nvfp4(q[:ref_n], s[:ref_n], pts)
         y_ref = F.linear(x, w_ref)
 
-        def record(label: str, fn, y_cand=None):
+        def record(label: str, fn, y_cand_fn=None):
             try:
-                us = bench_ms(fn, warmup=6, iters=25) * 1000.0
+                y_cand = y_cand_fn() if callable(y_cand_fn) else y_cand_fn
+                us = bench_ms(fn, warmup=5, iters=15, flush_buf=flush_buf) * 1000.0
                 gbps = (w_bytes / (us * 1e-6)) / 1e9
                 acc = rel_l2_and_cos(y_ref, y_cand[:, :ref_n]) if y_cand is not None else None
                 entry["results"][label] = {
@@ -1155,7 +1182,7 @@ def main() -> int:
                 print(f"  {label:32s}: {us:7.2f} us | {gbps:6.1f} GB/s ({100*gbps/peak_gbps:4.1f}%) {acc_s}")
             except Exception as e:
                 entry["results"][label] = {"error": str(e)}
-                print(f"  {label:32s}: ERR {e}")
+                print(f"  {label:32s}: ERR {str(e)[:120]}")
 
         # 1. Stock Triton _w4a16_permute (software PRMT decode) if available
         if et_w4a16_permute is not None:
@@ -1172,11 +1199,20 @@ def main() -> int:
                         num_warps=w, num_stages=st,
                     )
                     return out
-                y_c = run_et().sum(0).to(torch.bfloat16)
-                record(f"et_prmt_bn{bn}_bk{bk}_sk{sk}", run_et, y_c)
+                record(f"et_prmt_bn{bn}_bk{bk}_sk{sk}", run_et, lambda r=run_et: r().sum(0).to(torch.bfloat16))
 
         # 2. K1a-Triton: native cvt.rn.f16x2.e2m1x2
-        for bn, bk, sk, w, st in [(64, 256, 1, 4, 3), (64, 256, 2, 4, 3), (64, 256, 8, 4, 3), (128, 256, 1, 8, 3), (128, 128, 4, 4, 3), (32, 512, 4, 4, 3)]:
+        for bn, bk, sk, w, st in [
+            (64, 256, 1, 4, 3),
+            (64, 256, 2, 4, 3),
+            (64, 256, 4, 4, 3),
+            (64, 256, 8, 4, 3),
+            (64, 256, 16, 4, 2),
+            (64, 128, 8, 4, 3),
+            (128, 256, 1, 8, 2),
+            (128, 128, 4, 4, 2),
+            (32, 256, 8, 4, 3),
+        ]:
             out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16) if sk == 1 else torch.empty((sk, M, N), device="cuda", dtype=torch.float32)
             def run_tr(out=out, bn=bn, bk=bk, sk=sk, w=w, st=st):
                 grid = (triton.cdiv(M, 16) * triton.cdiv(N, bn), sk)
@@ -1186,24 +1222,21 @@ def main() -> int:
                     num_warps=w, num_stages=st,
                 )
                 return out
-            y_c = run_tr()
-            if sk > 1:
-                y_c = y_c.sum(0).to(torch.bfloat16)
-            record(f"tr_cvt_bn{bn}_bk{bk}_sk{sk}", run_tr, y_c)
+            record(f"tr_cvt_bn{bn}_bk{bk}_sk{sk}", run_tr, lambda r=run_tr, sk=sk: r() if sk == 1 else r().sum(0).to(torch.bfloat16))
 
-        # 3. K1a-CUDA: custom SM120 kernels
+        # 3. K1a-CUDA: custom SM120a kernels
         if ext is not None:
-            record("cuda_v1_smem_w4_sk1", lambda: ext.launch_v1_smem(x, q, s, pts), ext.launch_v1_smem(x, q, s, pts))
+            record("cuda_v1_smem_w4_sk1", lambda: ext.launch_v1_smem(x, q, s, pts), lambda: ext.launch_v1_smem(x, q, s, pts))
             for sk in ([1, 2, 4, 8] if N <= 20000 else [1]):
-                record(f"cuda_v2_nosmem_w4_sk{sk}", lambda sk=sk: ext.launch_v2_nosmem(x, q, s, pts, sk, 4), ext.launch_v2_nosmem(x, q, s, pts, sk, 4))
+                record(f"cuda_v2_nosmem_w4_sk{sk}", lambda sk=sk: ext.launch_v2_nosmem(x, q, s, pts, sk, 4), lambda sk=sk: ext.launch_v2_nosmem(x, q, s, pts, sk, 4))
             for rpw in (2, 4):
                 for sk in ([1, 2, 4] if N <= 20000 else [1]):
-                    record(f"cuda_v3_rpw{rpw}_sk{sk}", lambda rpw=rpw, sk=sk: ext.launch_v3_rpw(x, q, s, pts, sk, rpw), ext.launch_v3_rpw(x, q, s, pts, sk, rpw))
+                    record(f"cuda_v3_rpw{rpw}_sk{sk}", lambda rpw=rpw, sk=sk: ext.launch_v3_rpw(x, q, s, pts, sk, rpw), lambda rpw=rpw, sk=sk: ext.launch_v3_rpw(x, q, s, pts, sk, rpw))
             for sk in ([1, 4, 8] if N <= 20000 else [1]):
-                record(f"cuda_v4_tc_sk{sk}", lambda sk=sk: ext.launch_v4_tc(x, q, s, pts, sk), ext.launch_v4_tc(x, q, s, pts, sk))
+                record(f"cuda_v4_tc_sk{sk}", lambda sk=sk: ext.launch_v4_tc(x, q, s, pts, sk), lambda sk=sk: ext.launch_v4_tc(x, q, s, pts, sk))
             for nw in (1, 2, 4):
                 for sk in ([1, 4] if N <= 20000 else [1]):
-                    record(f"cuda_v5_tcvec_nw{nw}_sk{sk}", lambda nw=nw, sk=sk: ext.launch_v5_tc_vec(x, q, s, pts, sk, nw), ext.launch_v5_tc_vec(x, q, s, pts, sk, nw))
+                    record(f"cuda_v5_tcvec_nw{nw}_sk{sk}", lambda nw=nw, sk=sk: ext.launch_v5_tc_vec(x, q, s, pts, sk, nw), lambda nw=nw, sk=sk: ext.launch_v5_tc_vec(x, q, s, pts, sk, nw))
 
         report["shapes"][name] = entry
 
@@ -1216,7 +1249,7 @@ def main() -> int:
         ref_u = F.linear(x, ref_dequant_nvfp4(q[19968:19968 + 256], s[19968:19968 + 256], pts))
         ref_gu = F.silu(ref_g) * ref_u
         yc = ext.launch_v4_tc_gate_up(x, q, s, pts)
-        us = bench_ms(lambda: ext.launch_v4_tc_gate_up(x, q, s, pts), 6, 25) * 1000.0
+        us = bench_ms(lambda: ext.launch_v4_tc_gate_up(x, q, s, pts), 5, 15, flush_buf=flush_buf) * 1000.0
         gbps = (w_bytes / (us * 1e-6)) / 1e9
         report["k1b_gate_up"]["cuda_v4_tc_fused"] = {"us": round(us, 2), "gbps": round(gbps, 1), "pct_peak": round(100 * gbps / peak_gbps, 1), "acc": rel_l2_and_cos(ref_gu, yc[:, :256])}
         print(f"  cuda_v4_tc_fused                : {us:7.2f} us | {gbps:6.1f} GB/s ({100*gbps/peak_gbps:4.1f}%) acc={report['k1b_gate_up']['cuda_v4_tc_fused']['acc']}")
@@ -1227,7 +1260,7 @@ def main() -> int:
             _w4a16_native_kernel[grid](x, q, s, pts, out, 16, 39936, 6656, 1, BM=16, BN=bn, BK=bk, FUSED_GATE_UP=True, num_warps=w, num_stages=st)
             return out
         yc = run_gu()
-        us = bench_ms(run_gu, 6, 25) * 1000.0
+        us = bench_ms(run_gu, 5, 15, flush_buf=flush_buf) * 1000.0
         gbps = (w_bytes / (us * 1e-6)) / 1e9
         report["k1b_gate_up"][f"tr_cvt_fused_bn{bn}_bk{bk}"] = {"us": round(us, 2), "gbps": round(gbps, 1), "pct_peak": round(100 * gbps / peak_gbps, 1)}
         print(f"  tr_cvt_fused_bn{bn}_bk{bk}          : {us:7.2f} us | {gbps:6.1f} GB/s ({100*gbps/peak_gbps:4.1f}%)")
