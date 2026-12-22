@@ -1438,7 +1438,7 @@ def run_pilot(args: argparse.Namespace) -> dict:
 
     if step0["swe_eval"]["unary_top1_acc"] < 0.18 or step0["swe_rollout"]["mean_accepted_per_step"] < 2.0:
         summary["step0_gate_failed"] = True
-        (out_dir / "pilot_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        (out_dir / "step0_failed.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(
             f"[pilot] STEP-0 FAIL-FAST GATE TRIGGERED: top1={step0['swe_eval']['unary_top1_acc']} "
             f"alpha={step0['swe_rollout']['mean_accepted_per_step']}",
