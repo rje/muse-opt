@@ -175,3 +175,11 @@ def test_tree_compaction_and_padding_invariants():
     for sh_name in ("build_worker_local.sh", "run_export_nvfp4_d1_sm120.sh", "serve_local_5080.sh"):
         r = subprocess.run(["bash", "-n", str(ROOT / "scripts" / sh_name)], capture_output=True, text=True)
         assert r.returncode == 0, f"{sh_name}: {r.stderr}"
+
+
+def test_c13_frontier_gate_patch_present():
+    src = (ROOT / "scripts" / "patch_executorch_c13.py").read_text(encoding="utf-8")
+    assert "MUSE_OPT_TREE_MAX_FRONTIER" in src
+    assert "tree_max_frontier_" in src
+    assert "under_frontier_gate" in src
+    assert "tree_verify frontier gate triggered" in src
