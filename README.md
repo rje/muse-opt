@@ -14,7 +14,8 @@ Every kept optimization is **zero-regression** (`GSM8K 98.0%`, `100.0%` on `f2-s
 | **RTX 4090** (24 GB, `sm_89`) | `glimmer15-d1-sm89-v7` + `workers/c9` (`ASYNC=1`) | Draft **`-28.3%`**, inter-graph gap **`-21.5%`**; 16k→23k coding-agent wall **`33.25 → 28.56 s (-14.1%)`**, decode **`+22.7%`**, TTIT **`-18.5%`** *(alt: `f2-sm89-v9` hits `100.0%` GSM8K, `-110.7 MB` `.ptd`)* | **`98.0%`** |
 | **RTX 3090** (24 GB, `sm_86`) | `glimmer15-d1-sm86-v7` + `workers/c9` (`ASYNC=1`) | Draft **`-32.5%`** (`draft.fc` `6.03×` faster); verify step **`-6.8% to -11.4%`**; decode **`+9.9% to +33.3%`** (`med_code 108.3 → 144.4`, `reasoning 172.5 → 209.0 tok/s`) | **`98.0%`** |
 | **RTX 5080** (16 GB, `sm_120`, PCIe Gen5 x16) | Stock `cuda-nvfp4-text` + **`workers/c10`** (`INPLACE_REWIND=1` + `ASYNC=1`) + `libmuse_dma_stage.so` **v3** (`keep_lm_head`, `2×76 MiB` ring, `EARLY_FORK=1`) | **44 `down_proj` (`fast-128k`):** `vstep` **`95.3 → 62.1 ms (-34.8%)`**, `code_edit` **`103.3 → 178.2–196.3 tok/s`**, `16k→23k` wall **`123.98 → 74.4–75.6 s (-39–40%)`**, cached TTFT **`5,711 → 589 ms (-89.7%)`** @ `80.1%` hit (`cols=2`) · **48 `down_proj` (`balanced-256k`):** `32k→40k` **`5/5` hits (`81.5%`), `84.9 s`, `67.3 ms/step`, `703 ms` cached TTFT** · **41 `down_proj` (`turbo-24k`):** **`58.3 ms/step`, `193.8 tok/s` edits, `68.5 s` agent** | **`96.0%`** *(prior 16 GB profile)* |
-| **≤10 GB Target** (12 GB GPUs: RTX 5070 / 4070 / 3060) | Stock `cuda-nvfp4-text` + **`workers/c10`** (`VRAM_CAP_MB=9600`, `INPLACE_REWIND=1`) + `libmuse_dma_stage.so` **v3** (`keep_lm_head`, `2×144 MiB` ring) | *Measured on PCIe Gen5 x16 5080 w/ hard cap:* **`balanced-128k` (44 MLPs):** peak **`9,570 MiB`**, `176.1 ms/step`, **`21.9 tok/s`** agent, **`64.7 / 59.2 tok/s`** edits, `1.12 s` cached TTFT · **`fast-64k` (42 MLPs):** peak **`10,000 MiB`**, **`168.2 ms/step`**, **`23.7 tok/s`** agent, **`67.7 tok/s`** edits · **`deep-256k` (46 MLPs, `32k→40k`):** peak **`9,266 MiB`**, `183.9 ms/step`, **`1.24 s`** cached TTFT (`81.5%` hit) | *bit-exact SHA-256* |
+| **RTX 5070** (12 GB, `sm_120`, PCIe Gen5 x16) | Stock `cuda-nvfp4-text` + **`workers/c10`** (`VRAM_CAP_MB=9600`, `INPLACE_REWIND=1`) + `libmuse_dma_stage.so` **v3** (`keep_lm_head`, `2×144 MiB` ring) | **`balanced-128k` (44 MLPs):** peak **`9,560 MiB`**, `189.3 ms/step`, **`21.0 tok/s`** agent, **`60.3 tok/s`** edits, `1.28 s` cached TTFT · **`deep-256k` (46 MLPs, `32k→40k`):** peak **`9,062 MiB`**, `1.48 s` cached TTFT (`81.5%` hit) · **`headless-64k` (38 MLPs):** peak **`10,724 MiB`**, **`164.5 ms/step`, `26.5 tok/s` agent, `69.1 tok/s` edits** | *bit-exact SHA-256* |
+| **RTX 3060** (12 GB, `sm_86`, PCIe Gen4 x16) | `glimmer15-d1-sm86-v7` (`ctx≤131072`) + **`workers/c10`** + `libmuse_dma_stage.so` **v3** (`keep_lm_head`, `2×144 MiB` ring) | **`balanced-128k` (38 MLPs):** peak **`10,137 MiB`**, `324.6 ms/step`, **`12.3 tok/s`** agent (**`27.95 tok/s` @ 16K!**), **`35.4 tok/s`** edits, `2.88 s` cached TTFT · **`fast/headless-64k` (34 MLPs):** peak **`10,855 MiB`**, **`294.0 ms/step`, `23.1 tok/s` agent, `38.5 tok/s` edits** | **`98.0%`** *(model)* |
 
 ---
 
@@ -42,16 +43,19 @@ Every kept optimization is **zero-regression** (`GSM8K 98.0%`, `100.0%` on `f2-s
    bash scripts/serve_local_5080.sh --profile deep-512k
    ```
 
-3. Launch on **12 GB GPUs (≤10 GB VRAM ceiling)** with [scripts/serve_local_12gb.sh](scripts/serve_local_12gb.sh) (same patterns work on `sm_120` RTX 5070 12 GB and `sm_86`/`sm_89` RTX 3060 / 4070 / 4070 Ti 12 GB with `cuda-int4-text` / `d1-v7`, which is `~1.6 GB` smaller; PCIe Gen4 x16 scales `vstep` ~2× vs Gen5 x16):
+3. Launch on **12 GB GPUs (≤10 GB VRAM ceiling, auto-detects `sm120` vs `sm86`/`sm89`)** with [scripts/serve_local_12gb.sh](scripts/serve_local_12gb.sh) (verified on real Vast **RTX 5070 Gen5 x16** and **RTX 3060 12GB Gen4 x16**; auto-clamps `--context` to `131072` for `d1-sm86/sm89-v7`):
    ```bash
-   # Default balanced 128K (44 MLPs, keep_lm_head, 9,570 MiB peak, 176.1 ms/step, 21.9 tok/s)
+   # Default balanced 128K (RTX 5070: 44 MLPs / 9,560 MiB / 21.0 tok/s; RTX 3060: 38 MLPs / 10,137 MiB / 12.3 tok/s)
    bash scripts/serve_local_12gb.sh --profile balanced-128k
 
-   # Fastest 64K (42 MLPs, 10,000 MiB peak, 168.2 ms/step, 23.7 tok/s, 67.7 tok/s edits)
+   # Fast 64K (5070: 42 MLPs / 9,862 MiB / 181 ms; 3060: 34 MLPs / 10,855 MiB / 23.1 tok/s)
    bash scripts/serve_local_12gb.sh --profile fast-64k
 
-   # Deep 256K / 32K->40K safe (46 MLPs, 9,266 MiB peak @ 40K, 1.24s cached TTFT)
+   # Deep 256K / 32K->40K (5070: 46 MLPs / 9,062 MiB; clamped to 128K on sm86/sm89)
    bash scripts/serve_local_12gb.sh --profile deep-256k
+
+   # Headless 12 GB max speed (5070: 38 MLPs / 10,724 MiB / 164.5 ms / 26.5 tok/s / 69.1 tok/s edits)
+   bash scripts/serve_local_12gb.sh --profile headless-64k
    ```
 
 ---

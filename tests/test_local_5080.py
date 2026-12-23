@@ -29,10 +29,13 @@ def test_serve_local_12gb_syntax_and_help():
     assert r_syn.returncode == 0, r_syn.stderr
     r_help = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
     assert r_help.returncode == 0, r_help.stderr
-    for profile in ("balanced-128k", "fast-64k", "deep-256k"):
+    for profile in ("balanced-128k", "fast-64k", "deep-256k", "headless-64k"):
         assert profile in r_help.stdout, f"missing profile {profile} in --help"
-    for flag in ("--vram-cap-mb", "--no-rewind", "--no-dma"):
+    for flag in ("--arch", "--vram-cap-mb", "--no-rewind", "--no-dma"):
         assert flag in r_help.stdout, f"missing flag {flag} in --help"
+    val_script = ROOT / "scripts" / "run_val_12gb.sh"
+    r_val = subprocess.run(["bash", "-n", str(val_script)], capture_output=True, text=True)
+    assert r_val.returncode == 0, r_val.stderr
 
 
 def test_bench_local_5080_matrix_syntax():
