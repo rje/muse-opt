@@ -456,6 +456,10 @@ def evaluate_samples(
                 "--cpus", str(workers),
                 "--memory=2g",
                 "--pids-limit=128",
+                "-e", "OPENBLAS_NUM_THREADS=1",
+                "-e", "OMP_NUM_THREADS=1",
+                "-e", "MKL_NUM_THREADS=1",
+                "-e", "NUMEXPR_NUM_THREADS=1",
                 "--read-only",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
                 "-v", f"{td}:/work:ro",
@@ -483,6 +487,19 @@ def evaluate_samples(
                 return json.load(f)
 
 
+def _token_stats(vals: list[int]) -> dict[str, int] | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    n = len(s)
+    return {
+        "min": s[0],
+        "p50": s[n // 2],
+        "p90": s[min(n - 1, int(n * 0.9))],
+        "max": s[-1],
+    }
+
+
 def summarize_results(
     problems: list[dict[str, Any]],
     grade_results: list[dict[str, Any]],
@@ -494,6 +511,7 @@ def summarize_results(
 ) -> dict[str, Any]:
     by_qid = {r["question_id"]: r for r in grade_results}
     by_diff: dict[str, list[bool]] = {}
+    by_diff_toks: dict[str, list[int]] = {}
     by_type: dict[str, list[bool]] = {}
     all_pass: list[bool] = []
     empty_count = 0
@@ -523,6 +541,7 @@ def summarize_results(
         ct = raw.get("completion_tokens")
         if isinstance(ct, int) and ct > 0:
             comp_toks.append(ct)
+            by_diff_toks.setdefault(diff, []).append(ct)
 
     total = len(all_pass)
     passed = sum(all_pass)
@@ -546,6 +565,10 @@ def summarize_results(
         "truncated_count": truncated_count,
         "error_count": error_count,
         "avg_completion_tokens": round(sum(comp_toks) / len(comp_toks), 1) if comp_toks else 0.0,
+        "completion_tokens_stats": {
+            "overall": _token_stats(comp_toks),
+            "by_difficulty": {k: _token_stats(v) for k, v in sorted(by_diff_toks.items())},
+        },
         "elapsed_s": round(elapsed_s, 2),
     }
 
@@ -568,11 +591,12 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--limit", type=int, default=100)
     ap.add_argument("--max-tokens", type=int, default=8192)
-    ap.add_argument("--reasoning-effort", default="medium", choices=["none", "low", "medium", "high"])
+    ap.add_argument("--reasoning-effort", default="medium", choices=["none", "low", "medium", "high", "xhigh"])
+    ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--timeout-per-test", type=float, default=6.0)
     ap.add_argument("--request-timeout", type=float, default=300.0)
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--docker-image", default="python:3.12-slim")
+    ap.add_argument("--docker-image", default="muse-lcb-sandbox:py312")
     ap.add_argument("--no-docker", action="store_true", help="Run tests locally without Docker (unit tests only)")
     ap.add_argument("--resume", action="store_true", help="Reuse completed rows in livecodebench_raw.jsonl")
     ap.add_argument("--evaluate-only", action="store_true", help="Skip generation; grade existing livecodebench_samples.jsonl")
@@ -634,7 +658,16 @@ def main() -> int:
                 raw_records[qid] = rec
                 fr.write(json.dumps(rec) + "\n")
                 fr.flush()
-                if idx % 10 == 0 or idx == len(problems):
+                log_every = max(1, int(args.log_every))
+                if log_every == 1:
+                    has_code = bool(extract_code_block(rec.get("raw")))
+                    print(
+                        f"[eval_lcb] {idx}/{len(problems)} qid={qid} diff={prob.get('difficulty')} "
+                        f"finish={rec.get('finish_reason')} ctok={rec.get('completion_tokens')} "
+                        f"t={rec.get('elapsed_s')}s code={has_code} err={rec.get('error')}",
+                        flush=True,
+                    )
+                elif idx % log_every == 0 or idx == len(problems):
                     trunc = sum(1 for p in problems if (raw_records.get(p["question_id"]) or {}).get("finish_reason") == "length")
                     empt = sum(1 for p in problems if p["question_id"] in raw_records and not extract_code_block((raw_records.get(p["question_id"]) or {}).get("raw")))
                     errs = sum(1 for p in problems if (raw_records.get(p["question_id"]) or {}).get("error"))

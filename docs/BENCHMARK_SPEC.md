@@ -49,12 +49,23 @@ For stable quality-parity and looping/quantization comparisons, datasets are fro
 |---|---|---:|---|
 | **HumanEval** (`164`) | `fast-128k` (`re=low`, `max_tok=2048`) | **`98.17%` (`161/164`)** | `empty=0`, `errors=0`, `486.7 s` (`~8.1 min`) |
 | **HumanEval+** (`164`) | `fast-128k` (`re=low`, `max_tok=2048`) | **`93.29%` (`153/164`)** | Matches published Glimmer 1.5 range (`97–98.8%` base) |
-| **LiveCodeBench-100** | `balanced-256k`\* (`re=medium`, `max_tok=8192`) | **`80.0%` (`80/100`)** | **Easy `30/30` (`100.0%`)**, **Medium `36/40` (`90.0%`)**, **Hard `14/30` (`46.7%`)** · `functional 37/42` (`88.1%`), `stdin 43/58` (`74.1%`) · `ok=80, empty=7, runtime_error=7, wrong_answer=5, syntax_error=1` · `trunc=8, err=0, avg_ctok=2,157.3` |
+| **LiveCodeBench-100** | `balanced-256k`\* (`re=medium`, `max_tok=8192`, `muse-lcb-sandbox:py312`) | **`87.0%` (`87/100`)** | **Easy `30/30` (`100.0%`)**, **Medium `38/40` (`95.0%`)**, **Hard `19/30` (`63.3%`)** · `functional 40/42` (`95.2%`), `stdin 47/58` (`81.0%`) · `ok=87, empty=7, wrong_answer=5, syntax_error=1` · `0` runtime errors |
+| **LiveCodeBench-100** (`xhigh/65K` probe on 13 misses) | `balanced-256k` (`re=xhigh`, `max_tok=65536`) | **`96.0%` implied (`87+9/100`)** | **`9/13` (`69.2%`) flipped to PASS** (`6/8` truncated + `3/5` wrong answers) → **Easy `30/30` (`100%`), Medium `40/40` (`100%`), Hard `26/30` (`86.7%`)** · **`functional 42/42` (`100%`), `stdin 54/58` (`93.1%`)** · `trunc=0, empty=0, err=0, 0 managed fallbacks` |
 
-*\*Note: `fast-128k` (`37 down_proj`, `15,868 MiB`) completed the first 47 problems cleanly (`30/30` Easy, `11/16` Hard), then hit `cudaGraphLaunch failed: out of memory` on problem #48 after repeated `8K`-token completions. Resuming (`--resume`) on `balanced-256k` (`40 down_proj`, `15,580 MiB`) completed #48–#100 with **`0` managed fallbacks and `0` errors**. Use `balanced-256k` for heavy `8K`-token reasoning suites.*
+*\*Notes:*
+- *`fast-128k` (`37 down_proj`, `15,868 MiB`) finished #1–#47 cleanly, then hit `cudaGraphLaunch failed: out of memory` on #48 after repeated `8K` completions. Resuming on `balanced-256k` (`40 down_proj`, `15,580 MiB`) held steady with `0` managed fallbacks and `0` errors through `42.8K`-token single-turn completions.*
+- *Sandbox bugfix: Initial bare `python:3.12-slim` lacked `numpy`/`scipy` (failed 7 AtCoder/LeetCode solutions, showing `80.0%`), and default OpenBLAS threading exceeded `--pids-limit=128` on 48-core hosts (`KeyboardInterrupt` on 5 solutions). `scripts/eval_livecodebench.py` now defaults to `muse-lcb-sandbox:py312` (`numpy`+`scipy`) with `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1`.*
+- *Empirical `xhigh` token distribution across the 13 hardest problems (`58m24s`): `min=2,322`, **`p50=19,720`**, **`p90=37,923`**, **`max=42,753`** (`avg=21,325.8`). Both `16K` and `32K` caps clip legitimate Hard `xhigh` reasoning; always use **`--max-tokens 65536`** with **`xhigh`** (or **`medium`** + **`65536`** for faster sweeps).*
+- *The 4 remaining `wrong_answer` problems even at `xhigh/65K`: `abc396_e` (`7,702 tok`), `arc190_a` (`16,539 tok`), `arc192_b` (`19,720 tok`), `arc193_a` (`17,178 tok`).*
 
 ### Re-Run Commands
 ```bash
+# Build sandbox image once (CPU-only, numpy+scipy for AtCoder/LeetCode solutions)
+docker build -t muse-lcb-sandbox:py312 - <<'EOF'
+FROM python:3.12-slim
+RUN pip install --no-cache-dir numpy scipy
+EOF
+
 # Re-freeze datasets (only needed once per machine; uses isolated /mnt/data/muse-opt/venvs/eval)
 EVALPLUS_CACHE=/mnt/data/muse-opt/datasets/evalplus_cache \
 XDG_CACHE_HOME=/mnt/data/muse-opt/datasets/evalplus_cache \
@@ -67,10 +78,10 @@ XDG_CACHE_HOME=/mnt/data/muse-opt/datasets/evalplus_cache \
   --base-url http://127.0.0.1:8000 --model glimmer_1_5 --limit 164 --max-tokens 2048 \
   --out-dir /mnt/data/muse-opt/runs/local-5080/<tag>/humaneval
 
-# LiveCodeBench-100 (isolated Docker --network=none --read-only; supports --resume)
+# LiveCodeBench-100 (isolated Docker --network=none --read-only; supports --resume; use balanced-256k)
 /mnt/data/muse-opt/venvs/eval/bin/python scripts/eval_livecodebench.py \
   --dataset /mnt/data/muse-opt/datasets/livecodebench_100.jsonl \
   --base-url http://127.0.0.1:8000 --model glimmer_1_5 --limit 100 \
-  --reasoning-effort medium --max-tokens 8192 \
+  --reasoning-effort xhigh --max-tokens 65536 --request-timeout 1200 --log-every 1 \
   --out-dir /mnt/data/muse-opt/runs/local-5080/<tag>/livecodebench
 ```
