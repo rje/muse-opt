@@ -586,6 +586,8 @@ def patch_cuda_dflash_executor_h(src: str) -> str:
   int lookup_max_proposals_ = 0;
   // [muse-opt C13] tree verify telemetry & temp
   float tree_temp_ = 0.0f;
+  int tree_max_frontier_ = -1;
+  bool tree_frontier_gated_logged_ = false;
   std::uint64_t tree_verify_cycles_ = 0;
   std::uint64_t tree_verify_accepted_ = 0;""",
         "cuda_dflash_executor.h.fields",
@@ -912,7 +914,33 @@ bool HiddenSnapshot::copy_indexed_rows(
     }""",
         """    // [muse-opt C13] Single-owner DFlash-2 Tree Verification fast path.
     const int tree_w = target_->tree_verify_width();
+    if (tree_w > 1 && tree_max_frontier_ < 0) {
+      const char* mf = std::getenv("MUSE_OPT_TREE_MAX_FRONTIER");
+      if (mf && mf[0] != '\\0') {
+        tree_max_frontier_ = std::max(0, std::atoi(mf));
+      } else {
+        tree_max_frontier_ = (tree_w <= 64) ? 160000 : 80000;
+      }
+      ET_LOG(
+          Error,
+          "[muse-opt C13] tree_verify max_frontier=%d (0=unlimited)",
+          tree_max_frontier_);
+    }
+    const bool under_frontier_gate =
+        (tree_max_frontier_ == 0) ||
+        (owners.size() == 1 &&
+         sessions_.at(owners[0]).frontier <= tree_max_frontier_);
+    if (!used_lookup && tree_w > 1 && owners.size() == 1 &&
+        !under_frontier_gate && !tree_frontier_gated_logged_) {
+      tree_frontier_gated_logged_ = true;
+      ET_LOG(
+          Error,
+          "[muse-opt C13] tree_verify frontier gate triggered (frontier=%d > max=%d); switching to linear forward_16",
+          sessions_.at(owners[0]).frontier,
+          tree_max_frontier_);
+    }
     const bool tree_eligible = !used_lookup && tree_w > 1 && owners.size() == 1 &&
+        under_frontier_gate &&
         selector_top_k_ > 0 &&
         sessions_.at(owners[0]).frontier + tree_w <= max_context_ &&
         sessions_.at(owners[0]).sampling &&
