@@ -171,3 +171,33 @@ Launch locally: `bash scripts/serve_local_5080.sh --profile balanced-256k` (or `
 | **`c10 balanced-256k` 32k→40k (`14` MLPs, `REWIND=1`)** | `0` OOM | `0.50–1.04 s` (T2/4/5/6) | 4/5 rewound | `36.9–53.7 tok/s` | — | `89.64 ms` | **`15,386 MiB`** |
 
 *`code_edit` SHA-256 verified bit-exact (`99b6584299aafe12` / `88134b02598e2e78`, `119.1–126.5 tok/s`).*
+
+### `keep_lm_head` + `down_proj`-Only + `libmuse_dma_stage.so` v3 (`$0.00` cloud cost)
+- **Root cause found:** Previously `lm_head` (`721.43 MiB`) was host-mapped zero-copy and excluded from DMA staging, burning `~20–35 ms/step` of un-overlapped PCIe stalls on every verify step. Keeping `lm_head` in VRAM and verifying against `dma=0 lookup=0` proved bit-exact SHA-256 (`b44ab7e339b375c8` / `996f04651dde4a81`).
+- **DMA v3 (`scripts/muse_dma_stage.cpp`):** Added `MUSE_OPT_DMA_STAGE_EARLY_FORK=1` (forks `dma_stream` & prefetches Bundle #0 at graph start, `-0.76 ms/step` on `m15`), dynamic `MUSE_OPT_DMA_STAGE_SLOT_MB` (`76 MiB × 2 = 152 MiB` ring for `down_proj`-only, `-136 MiB` VRAM), and `MUSE_OPT_DMA_STAGE_RING_SLOTS=2|3` (fixed `cur_slot` ping-pong advance on prefetch hit).
+- **`MAX_PREFILL_CHUNK=1024` rejected on 16 GB:** Spilled scratch on `42down` (`158.3 s` Turn-1 TTFT); keep `chunk=512`.
+
+| RTX 5080 Config (`keep_lm_head`, `REWIND=1`, `cols=2`) | Ring | `vstep` (p50) | `code_edit` tok/s | Agent Wall | TTFT (cold / cached) | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| `v3_m15_ef0_rs2` (`15` full MLPs, `ef=0`) | `2×144 MiB` | `64.62 ms` | `176.7 / 161.9` | `76.48 s` (`16k`) | `3.10 s` / `626 ms` | `15,704 MiB` |
+| `v3_m15_ef1_rs2` (`15` full MLPs, `ef=1`) | `2×144 MiB` | `63.86 ms` | `176.8 / 162.9` | `74.04 s` (`16k`) | `3.09 s` / `588 ms` | `15,704 MiB` |
+| **`fast-128k` (`44` `down_proj`, `ef=1`)** | `2×76 MiB` | **`62.09 ms`** | **`178.2 / 196.3`** | **`74.4–75.6 s` (`16k`)** | `3.09 s` / **`589 ms`** | `15,646` (`15,820` w/ `bench_muse`) |
+| `v3_42down_ef1_rs3` (`42` `down_proj`, `ef=1`) | `3×76 MiB` | **`59.61 ms`** | **`189.8 / 174.6`** | `72.67 s` (`16k`) | `3.16 s` / **`553 ms`** | `15,858 MiB` |
+| **`turbo-24k` (`41` `down_proj`, `ef=1`)** | `2×76 MiB` | **`58.25 ms`** | **`193.8 / 178.3`** | **`68.52 s` (`16k`)** | `3.10 s` / `597 ms` | `15,854 MiB` |
+| **`balanced-256k` (`48` `down_proj`, `ef=1`)** | `2×76 MiB` | **`67.30 ms`** | **`164.4 / 181.0`** | **`84.87 s` (`32k→40k`)** | `6.92 s` / **`703 ms`** | `15,790 MiB` *(w/ `32k` `bench_muse`)* |
+
+- **`32k→40k` rewind fix verified:** `5/5` (`81.5%`) `inplace_rewind` hits on both `m17` (`59.03 s`!) and `48down` (`84.87 s`), `0` OOM.
+- **Note on local `nsys`:** Local `/usr/local/cuda` is CUDA 11.8 (`nsys 2022.4`), which predates CUDA 13.2 `sm_120` CUPTI tracing; all optimizations were validated with direct A/B wall/`vstep`/SHA-256 runs.
+
+### New ≤10 GB VRAM Target for 12 GB GPUs (`MUSE_OPT_VRAM_CAP_MB=9600`, `$0.00` cloud cost)
+- Added `MUSE_OPT_VRAM_CAP_MB` hard ceiling to `scripts/patch_executorch_c10.py` (`cuda_weight_cache.cpp`) with automatic DMA registration for cap/reserve-spilled `[1, 180] MiB` weights, plus turnkey [scripts/serve_local_12gb.sh](../scripts/serve_local_12gb.sh).
+- All 4 candidates passed **`peak_vram_mib ≤ 10,240 MiB`**, `0` OOM, `5/5` rewind hits, and bit-exact SHA-256 (`b44ab7e339b375c8` / `996f04651dde4a81`):
+
+| 10 GB Profile (PCIe Gen5 x16 5080 w/ cap) | Offload | Workload | Wall | TTFT (cold / cached) | Decode | `vstep` (p50) | `code_edit` | Peak VRAM |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| **`fast-64k` (`42` MLPs, `keep_lm_head`)** | `42` MLPs | `16k→23k` | **`178.17 s`** | `5.39 s` / **`1.08 s`** | **`23.69 tok/s`** | **`168.24 ms`** | **`67.7 / 61.9`** | **`10,000 MiB`** |
+| **`balanced-128k` (`44` MLPs, `keep_lm_head`)** | `44` MLPs | `16k→23k` | **`192.67 s`** | `5.63 s` / **`1.12 s`** | **`21.85 tok/s`** | **`176.08 ms`** | **`64.7 / 59.2`** | **`9,570 MiB`** |
+| **`deep-256k` (`46` MLPs, `keep_lm_head`)** | `46` MLPs | `32k→40k` | **`220.16 s`** | `12.05 s` / **`1.24 s`** | **`19.63 tok/s`** | **`183.87 ms`** | **`62.0 / 56.7`** | **`9,266 MiB`** |
+| `10gb_off_lmhead_m40` *(rejected)* | `40` MLPs + `lm_head` | `16k→23k` | `213.55 s` | `6.03 s` / `1.18 s` | `19.66 tok/s` | `188.18 ms` | `60.5 / 55.4` | `9,710 MiB` |
+
+*`10gb_m44_benchmuse` (`balanced-128k`, `peak=9,666 MiB`): `short_cold 27.30 tok/s (357 ms)`, `reasoning_cold 28.41 tok/s (354 ms)`, `med_code 19.44 tok/s (1.26 s)`, `long_ctx_16k 26.81 tok/s (7.26 s)` (`vstep 175.8–176.2 ms`, `527/527` graph prefetch hits).*

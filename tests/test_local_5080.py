@@ -18,8 +18,32 @@ def test_serve_local_5080_syntax_and_help():
     assert r_syn.returncode == 0, r_syn.stderr
     r_help = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
     assert r_help.returncode == 0, r_help.stderr
-    for profile in ("balanced-256k", "fast-128k", "agent-cached", "deep-512k"):
+    for profile in ("balanced-256k", "fast-128k", "turbo-24k", "agent-cached", "deep-512k"):
         assert profile in r_help.stdout, f"missing profile {profile} in --help"
+
+
+def test_serve_local_12gb_syntax_and_help():
+    script = ROOT / "scripts" / "serve_local_12gb.sh"
+    assert script.is_file()
+    r_syn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert r_syn.returncode == 0, r_syn.stderr
+    r_help = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
+    assert r_help.returncode == 0, r_help.stderr
+    for profile in ("balanced-128k", "fast-64k", "deep-256k"):
+        assert profile in r_help.stdout, f"missing profile {profile} in --help"
+    for flag in ("--vram-cap-mb", "--no-rewind", "--no-dma"):
+        assert flag in r_help.stdout, f"missing flag {flag} in --help"
+
+
+def test_bench_local_5080_matrix_syntax():
+    script = ROOT / "scripts" / "bench_local_5080_matrix.sh"
+    r_syn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert r_syn.returncode == 0, r_syn.stderr
+    code_lines = [
+        ln for ln in script.read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith("#")
+    ]
+    assert all("pkill -f" not in ln for ln in code_lines)
 
 
 def test_muse_dma_stage_syntax():
@@ -33,6 +57,13 @@ def test_muse_dma_stage_syntax():
         text=True,
     )
     assert r.returncode == 0, r.stderr
+    txt = src.read_text(encoding="utf-8")
+    for env in (
+        "MUSE_OPT_DMA_STAGE_EARLY_FORK",
+        "MUSE_OPT_DMA_STAGE_SLOT_MB",
+        "MUSE_OPT_DMA_STAGE_RING_SLOTS",
+    ):
+        assert env in txt, f"missing {env} in muse_dma_stage.cpp"
 
 
 def test_patch_executorch_c10_loads():
@@ -45,6 +76,8 @@ def test_patch_executorch_c10_loads():
     spec.loader.exec_module(mod)
     assert hasattr(mod, "apply_all")
     assert hasattr(mod, "patch_serving_runtime_cpp")
+    assert hasattr(mod, "patch_weight_cache_vram_cap")
+    assert "MUSE_OPT_VRAM_CAP_MB" in path.read_text(encoding="utf-8")
     # Ensure help advertises --no-rewind
     r_help = subprocess.run(["bash", str(ROOT / "scripts" / "serve_local_5080.sh"), "--help"], capture_output=True, text=True)
     assert "--no-rewind" in r_help.stdout

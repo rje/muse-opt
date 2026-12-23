@@ -93,6 +93,14 @@ bool MuseGlimmerCudaDFlashExecutor::try_rewind(
   const auto it = sessions_.find(source);
   if (failed_ || it == sessions_.end() || it->second.poisoned || upto <= 0 ||
       upto > it->second.frontier) {{
+    ET_LOG(
+        Error,
+        "[muse-opt C10] try_rewind miss: precond failed=%d found=%d poisoned=%d upto=%d frontier=%d",
+        failed_ ? 1 : 0,
+        it != sessions_.end() ? 1 : 0,
+        (it != sessions_.end() && it->second.poisoned) ? 1 : 0,
+        upto,
+        it != sessions_.end() ? it->second.frontier : -1);
     return false;
   }}
   auto& state = it->second;
@@ -101,14 +109,32 @@ bool MuseGlimmerCudaDFlashExecutor::try_rewind(
   const auto kept =
       df::kept_hidden_rows(state.hidden.rows(), draft_position, upto);
   if (!kept) {{
+    ET_LOG(
+        Error,
+        "[muse-opt C10] try_rewind miss: kept_hidden_rows null (upto=%d frontier=%d draft=%d hidden_rows=%zu)",
+        upto,
+        old_frontier,
+        draft_position,
+        state.hidden.rows());
     return false;
   }}
   // Target rewind returns false cleanly without mutating when upto < ring floor;
   // do NOT poison the session on a graceful fallback.
   if (!target_->cache_control().rewind(state.target_id, upto)) {{
+    ET_LOG(
+        Error,
+        "[muse-opt C10] try_rewind miss: target rewind rejected (upto=%d frontier=%d draft=%d)",
+        upto,
+        old_frontier,
+        draft_position);
     return false;
   }}
   if (upto < draft_position && !draft_ctl_->rewind(state.draft_id, upto)) {{
+    ET_LOG(
+        Error,
+        "[muse-opt C10] try_rewind miss: draft rewind rejected (upto=%d draft=%d)",
+        upto,
+        draft_position);
     state.poisoned = true;
     return false;
   }}
@@ -380,6 +406,13 @@ def patch_serving_runtime_cpp(src: str) -> str:
       auto& slot = sessions_.at(key);
       const auto& prompt = request->text->prompt;
       if (!prompt || prompt->size() < 2 || slot.dirty || !slot.logical_history) {{
+        ET_LOG(
+            Error,
+            "[muse-opt C10] inplace_rewind skip: prompt_ok=%d prompt_sz=%zu dirty=%d hist=%d",
+            prompt ? 1 : 0,
+            prompt ? prompt->size() : 0,
+            slot.dirty ? 1 : 0,
+            slot.logical_history ? 1 : 0);
         return Selection::Unavailable;
       }}
       source = &*slot.session;
@@ -389,11 +422,13 @@ def patch_serving_runtime_cpp(src: str) -> str:
            prompt->size() - 1}});
     }}
     if (upto == 0) {{
+      ET_LOG(Error, "[muse-opt C10] inplace_rewind skip: upto=0");
       return Selection::Unavailable;
     }}
     auto sel = select_reuse_input(request, upto, checked);
     const auto* outcome = std::get_if<Selection>(&sel);
     if (!outcome || *outcome != Selection::Selected) {{
+      ET_LOG(Error, "[muse-opt C10] inplace_rewind skip: select_reuse_input rejected at upto=%zu", upto);
       return sel;
     }}
     bool ok = false;
@@ -464,11 +499,99 @@ def patch_serving_runtime_cpp(src: str) -> str:
     return src
 
 
+def patch_weight_cache_vram_cap(src: str) -> str:
+    marker = "// [muse-opt C10] MUSE_OPT_VRAM_CAP_MB hard VRAM cap"
+    if marker in src:
+        return src
+    old = """      if (reserve_bytes > 0 && !keep_in_vram && !too_small_for_hm) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+          if (free_bytes < reserve_bytes ||
+              free_bytes - reserve_bytes < allocation_size) {
+            reserve_triggered = true;
+            const cudaError_t err = try_alloc_host_mapped(
+                allocation_size, &host_mapped_ptr, &storage_data);
+            if (err != cudaSuccess) {
+              host_data->Free();
+              ET_LOG(
+                  Error,
+                  "[muse-opt C2] reserve fallback host-mapped failed for '%s' (%.2f MiB): %s",
+                  entry.fqn.c_str(),
+                  size_mb,
+                  cudaGetErrorString(err));
+              return Error::MemoryAllocationFailed;
+            }
+            ET_LOG(
+                Error,
+                "[muse-opt C2] reserve-fallback host-mapped '%s' (%.2f MiB; free=%.1f MiB, reserve=%.1f MiB)",
+                entry.fqn.c_str(),
+                size_mb,
+                static_cast<double>(free_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(reserve_bytes) / (1024.0 * 1024.0));
+          }
+        }
+      }"""
+    new = f"""      {marker}
+      const size_t cap_bytes = parse_env_mb_bytes("MUSE_OPT_VRAM_CAP_MB");
+      if ((reserve_bytes > 0 || cap_bytes > 0) && !keep_in_vram && !too_small_for_hm) {{
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {{
+          const size_t used_bytes =
+              (total_bytes > free_bytes) ? (total_bytes - free_bytes) : 0;
+          const bool over_reserve = reserve_bytes > 0 &&
+              (free_bytes < reserve_bytes ||
+               free_bytes - reserve_bytes < allocation_size);
+          const bool over_cap = cap_bytes > 0 &&
+              (used_bytes >= cap_bytes ||
+               cap_bytes - used_bytes < allocation_size);
+          if (over_reserve || over_cap) {{
+            reserve_triggered = true;
+            const cudaError_t err = try_alloc_host_mapped(
+                allocation_size, &host_mapped_ptr, &storage_data);
+            if (err != cudaSuccess) {{
+              host_data->Free();
+              ET_LOG(
+                  Error,
+                  "[muse-opt C2] reserve/cap fallback host-mapped failed for '%s' (%.2f MiB): %s",
+                  entry.fqn.c_str(),
+                  size_mb,
+                  cudaGetErrorString(err));
+              return Error::MemoryAllocationFailed;
+            }}
+            ET_LOG(
+                Error,
+                "[muse-opt C10] %s-fallback host-mapped '%s' (%.2f MiB; used=%.1f MiB, free=%.1f MiB, cap=%.1f MiB, reserve=%.1f MiB)",
+                over_cap ? "cap" : "reserve",
+                entry.fqn.c_str(),
+                size_mb,
+                static_cast<double>(used_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(free_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(cap_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(reserve_bytes) / (1024.0 * 1024.0));
+            if (allocation_size >= (1ULL << 20) &&
+                allocation_size <= (180ULL << 20) &&
+                entry.fqn.find("embed_tokens") == std::string::npos &&
+                entry.fqn.find("lm_head") == std::string::npos) {{
+              muse_opt_dma_register_weight(
+                  reinterpret_cast<uint64_t>(storage_data),
+                  host_mapped_ptr,
+                  allocation_size,
+                  entry.fqn.c_str());
+            }}
+          }}
+        }}
+      }}"""
+    return _replace_exact(src, old, new, "cuda_weight_cache.c10_vram_cap")
+
+
 def apply_all(root: pathlib.Path) -> list[pathlib.Path]:
     c9 = _load_c9()
     modified = list(c9.apply_all(root))
 
     patches = [
+        ("backends/cuda/runtime/cuda_weight_cache.cpp", patch_weight_cache_vram_cap),
         ("extension/llm/batching/executor.h", patch_executor_h),
         ("examples/models/muse-glimmer/runtime/cuda_dflash_executor.h", patch_dflash_h),
         ("examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp", patch_dflash_cpp),
