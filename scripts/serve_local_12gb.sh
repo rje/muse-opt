@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Turnkey <=10 GB VRAM launcher for Muse Glimmer 1.5 on 12 GB consumer GPUs.
 # Auto-detects GPU architecture (or pass --arch sm120|sm86|sm89):
-#   - sm_120 (RTX 5070 12 GB, stock cuda-nvfp4-text): 42-46 interleaved MLPs (38 headless)
+#   - sm_120 (RTX 5070 12 GB, stock cuda-nvfp4-text): 40-42 interleaved MLPs (38 headless), 144,72 MiB ring
 #   - sm_86 / sm_89 (RTX 3060 / 4070 / 4070 Ti 12 GB, glimmer15-d1-sm86-v7 / d1-sm89-v7):
-#     34-42 interleaved MLPs (~1.4 GB smaller .ptd), --context auto-clamped <= 131072!
+#     32-38 interleaved MLPs (30 headless, ~1.4 GB smaller .ptd), 134,68 MiB ring, --context auto-clamped <= 131072!
 #
-# Uses workers/c10 (in-place session KV rewind, cols=2 always, hard MUSE_OPT_VRAM_CAP_MB)
-# + libmuse_dma_stage.so v3 (early graph-start fork, 2x144 MiB ring) + keep_lm_head.
+# Uses workers/c11 (in-place session KV rewind, lazy single-column KV cols=1, 128 MiB mempool release,
+# pageable host-preferred embed_tokens UVM, hard MUSE_OPT_VRAM_CAP_MB) + libmuse_dma_stage.so v4
+# (early graph-start fork, asymmetric 2-slot ring) + keep_lm_head.
 #
-# Verified on REAL 12 GB Vast hardware (0 OOM, 5/5 rewind hits, $0.30 total validation):
-#   RTX 5070 12 GB (Gen5 x16, cuda-nvfp4-text):
-#     balanced-128k (default) -- 44 MLPs, peak  9,560 MiB, 189.3 ms/step, 20.96 tok/s agent, 60.3 tok/s edit, 1.28s cached TTFT
-#     fast-64k                -- 42 MLPs, peak  9,862 MiB, 181.2 ms/step, 21.01 tok/s agent, 62.8 tok/s edit, 1.25s cached TTFT
-#     deep-256k               -- 46 MLPs, peak  9,062 MiB, 197.8 ms/step, 18.36 tok/s (32K->40K), 1.48s cached TTFT (81.5% hit)
-#     headless-64k            -- 38 MLPs (cap 11200 MiB), peak 10,724 MiB, 164.5 ms/step, 26.49 tok/s agent, 69.1 tok/s edit
-#   RTX 3060 12 GB (Gen4 x16, glimmer15-d1-sm86-v7, context clamped to 131072):
-#     balanced-128k (default) -- 38 MLPs, peak 10,137 MiB, 324.6 ms/step, 12.33 tok/s agent (27.95 @ 16K!), 35.4 tok/s edit, 2.88s cached TTFT
-#     headless-64k / fast-64k -- 34 MLPs, peak 10,855 MiB, 294.0 ms/step, 23.05 tok/s agent, 38.5 tok/s edit, 2.77s cached TTFT
+# Verified results (0 OOM, 5/5 rewind hits, 0 MiB VmPin):
+#   sm_120 (c11 <=10 GB cap on Gen5 x16 5080, 144,72 = 216 MiB ring; real 5070 Gen5 validated on c10):
+#     balanced-128k (default) -- 40 MLPs, peak  9,920 MiB, 160.5 ms/step, 71.7/69.1 tok/s edit, 9.5 GiB RSS
+#     fast-64k                -- 40 MLPs, peak  9,920 MiB (strict <=10 GiB, ctx=65536)
+#     deep-256k               -- 42 MLPs, peak  9,586 MiB (32K->40K), 168.2 ms/step, 67.6/61.9 tok/s edit
+#     headless-64k            -- 38 MLPs (cap 11200 MiB), peak 10,320 MiB, 152.7 ms/step, 74.5/68.2 tok/s edit, 9.1 GiB RSS
+#   RTX 3060 12 GB (real Vast val-12gb-3060-c11-v2, Gen4 x16, d1-sm86-v7, 134,68 = 202 MiB ring, $0.09):
+#     balanced-128k (default) -- 36 MLPs, peak  9,963 MiB, 319.4 ms/step, 12.17 tok/s agent, 36.2 tok/s edit, 2.83s cached TTFT, 7.8 GiB RSS
+#     fast-64k                -- 32 MLPs (cap 10400 MiB), peak 10,681 MiB, 286.6 ms/step, 19.24 tok/s agent, 39.5 tok/s edit, 2.72s cached TTFT, 7.1 GiB RSS
+#     headless-64k            -- 30 MLPs (cap 11200 MiB), peak 11,071 MiB, 269.4 ms/step, 16.43 tok/s agent, 42.0 tok/s edit, 2.66s cached TTFT, 6.7 GiB RSS
 #
 # Usage:
 #   bash scripts/serve_local_12gb.sh [--profile balanced-128k|fast-64k|deep-256k|headless-64k]
@@ -180,23 +182,24 @@ fi
 DEFAULT_CAP=9600
 case "$ARCH" in
   sm120)
+    DMA_SLOT_MBS="144,72"
     case "$PROFILE" in
       balanced-128k)
         CONTEXT=131072
-        HM_PATTERNS="embed_tokens,layers.0.mlp.,layers.1.mlp.,layers.2.mlp.,layers.4.mlp.,layers.5.mlp.,layers.6.mlp.,layers.7.mlp.,layers.8.mlp.,layers.9.mlp.,layers.11.mlp.,layers.12.mlp.,layers.13.mlp.,layers.14.mlp.,layers.15.mlp.,layers.17.mlp.,layers.18.mlp.,layers.19.mlp.,layers.20.mlp.,layers.21.mlp.,layers.23.mlp.,layers.24.mlp.,layers.25.mlp.,layers.26.mlp.,layers.27.mlp.,layers.28.mlp.,layers.30.mlp.,layers.31.mlp.,layers.32.mlp.,layers.33.mlp.,layers.34.mlp.,layers.36.mlp.,layers.37.mlp.,layers.38.mlp.,layers.39.mlp.,layers.40.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
+        HM_PATTERNS="layers.0.mlp.,layers.1.mlp.,layers.3.mlp.,layers.4.mlp.,layers.5.mlp.,layers.7.mlp.,layers.8.mlp.,layers.9.mlp.,layers.10.mlp.,layers.12.mlp.,layers.13.mlp.,layers.14.mlp.,layers.16.mlp.,layers.17.mlp.,layers.18.mlp.,layers.20.mlp.,layers.21.mlp.,layers.22.mlp.,layers.24.mlp.,layers.25.mlp.,layers.26.mlp.,layers.27.mlp.,layers.29.mlp.,layers.30.mlp.,layers.31.mlp.,layers.33.mlp.,layers.34.mlp.,layers.35.mlp.,layers.37.mlp.,layers.38.mlp.,layers.39.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
         ;;
       fast-64k)
         CONTEXT=65536
-        HM_PATTERNS="embed_tokens,layers.0.mlp.,layers.1.mlp.,layers.2.mlp.,layers.4.mlp.,layers.5.mlp.,layers.6.mlp.,layers.7.mlp.,layers.9.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.16.mlp.,layers.17.mlp.,layers.19.mlp.,layers.20.mlp.,layers.21.mlp.,layers.22.mlp.,layers.24.mlp.,layers.25.mlp.,layers.26.mlp.,layers.27.mlp.,layers.29.mlp.,layers.30.mlp.,layers.31.mlp.,layers.32.mlp.,layers.34.mlp.,layers.35.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
+        HM_PATTERNS="layers.0.mlp.,layers.1.mlp.,layers.3.mlp.,layers.4.mlp.,layers.5.mlp.,layers.7.mlp.,layers.8.mlp.,layers.9.mlp.,layers.10.mlp.,layers.12.mlp.,layers.13.mlp.,layers.14.mlp.,layers.16.mlp.,layers.17.mlp.,layers.18.mlp.,layers.20.mlp.,layers.21.mlp.,layers.22.mlp.,layers.24.mlp.,layers.25.mlp.,layers.26.mlp.,layers.27.mlp.,layers.29.mlp.,layers.30.mlp.,layers.31.mlp.,layers.33.mlp.,layers.34.mlp.,layers.35.mlp.,layers.37.mlp.,layers.38.mlp.,layers.39.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.46.mlp.,layers.47.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
         ;;
       deep-256k)
         CONTEXT=262144
-        HM_PATTERNS="embed_tokens,layers.0.mlp.,layers.1.mlp.,layers.2.mlp.,layers.3.mlp.,layers.5.mlp.,layers.6.mlp.,layers.7.mlp.,layers.8.mlp.,layers.9.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.16.mlp.,layers.17.mlp.,layers.18.mlp.,layers.19.mlp.,layers.20.mlp.,layers.22.mlp.,layers.23.mlp.,layers.24.mlp.,layers.25.mlp.,layers.26.mlp.,layers.27.mlp.,layers.28.mlp.,layers.29.mlp.,layers.31.mlp.,layers.32.mlp.,layers.33.mlp.,layers.34.mlp.,layers.35.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.48.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
+        HM_PATTERNS="layers.0.mlp.,layers.1.mlp.,layers.2.mlp.,layers.4.mlp.,layers.5.mlp.,layers.6.mlp.,layers.7.mlp.,layers.9.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.16.mlp.,layers.17.mlp.,layers.19.mlp.,layers.20.mlp.,layers.21.mlp.,layers.22.mlp.,layers.24.mlp.,layers.25.mlp.,layers.26.mlp.,layers.27.mlp.,layers.29.mlp.,layers.30.mlp.,layers.31.mlp.,layers.32.mlp.,layers.34.mlp.,layers.35.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
         ;;
       headless-64k)
         CONTEXT=65536
         DEFAULT_CAP=11200
-        HM_PATTERNS="embed_tokens,layers.0.mlp.,layers.1.mlp.,layers.3.mlp.,layers.4.mlp.,layers.6.mlp.,layers.7.mlp.,layers.8.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.17.mlp.,layers.18.mlp.,layers.19.mlp.,layers.21.mlp.,layers.22.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.29.mlp.,layers.30.mlp.,layers.32.mlp.,layers.33.mlp.,layers.34.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.47.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
+        HM_PATTERNS="layers.0.mlp.,layers.1.mlp.,layers.3.mlp.,layers.4.mlp.,layers.6.mlp.,layers.7.mlp.,layers.8.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.17.mlp.,layers.18.mlp.,layers.19.mlp.,layers.21.mlp.,layers.22.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.29.mlp.,layers.30.mlp.,layers.32.mlp.,layers.33.mlp.,layers.34.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.47.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
         ;;
       *)
         echo "[serve_local_12gb] ERROR: unknown profile '$PROFILE' (expected balanced-128k|fast-64k|deep-256k|headless-64k)" >&2
@@ -206,20 +209,27 @@ case "$ARCH" in
     ;;
   sm86|sm89)
     # glimmer15-d1-sm86-v7 / d1-sm89-v7 are ~1.4 GB smaller and exported with max_context=131072.
+    # gate_up_proj is 130.71 MiB (codes 126.75 + scale 1.98 + offset 1.98), so slot 0 must be >=134 MiB.
+    DMA_SLOT_MBS="134,68"
     case "$PROFILE" in
       balanced-128k)
         CONTEXT=131072
-        HM_PATTERNS="embed_tokens,layers.0.mlp.,layers.1.mlp.,layers.3.mlp.,layers.4.mlp.,layers.6.mlp.,layers.7.mlp.,layers.8.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.17.mlp.,layers.18.mlp.,layers.19.mlp.,layers.21.mlp.,layers.22.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.29.mlp.,layers.30.mlp.,layers.32.mlp.,layers.33.mlp.,layers.34.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.47.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
+        HM_PATTERNS="layers.0.mlp.,layers.1.mlp.,layers.3.mlp.,layers.4.mlp.,layers.6.mlp.,layers.7.mlp.,layers.9.mlp.,layers.10.mlp.,layers.12.mlp.,layers.13.mlp.,layers.15.mlp.,layers.16.mlp.,layers.17.mlp.,layers.19.mlp.,layers.20.mlp.,layers.22.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.29.mlp.,layers.31.mlp.,layers.32.mlp.,layers.34.mlp.,layers.35.mlp.,layers.36.mlp.,layers.38.mlp.,layers.39.mlp.,layers.41.mlp.,layers.42.mlp.,layers.44.mlp.,layers.45.mlp.,layers.47.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
         ;;
-      fast-64k|headless-64k)
+      fast-64k)
         CONTEXT=65536
-        [ "$PROFILE" = "headless-64k" ] && DEFAULT_CAP=11200
-        HM_PATTERNS="embed_tokens,layers.0.mlp.,layers.2.mlp.,layers.3.mlp.,layers.5.mlp.,layers.6.mlp.,layers.8.mlp.,layers.9.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.17.mlp.,layers.19.mlp.,layers.20.mlp.,layers.22.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.29.mlp.,layers.31.mlp.,layers.32.mlp.,layers.34.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.42.mlp.,layers.43.mlp.,layers.45.mlp.,layers.46.mlp.,layers.48.mlp.,layers.49.mlp.,layers.51.mlp."
+        DEFAULT_CAP=10400
+        HM_PATTERNS="layers.0.mlp.,layers.2.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.8.mlp.,layers.10.mlp.,layers.12.mlp.,layers.13.mlp.,layers.15.mlp.,layers.16.mlp.,layers.18.mlp.,layers.20.mlp.,layers.21.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.30.mlp.,layers.31.mlp.,layers.33.mlp.,layers.35.mlp.,layers.36.mlp.,layers.38.mlp.,layers.39.mlp.,layers.41.mlp.,layers.43.mlp.,layers.44.mlp.,layers.46.mlp.,layers.48.mlp.,layers.49.mlp.,layers.51.mlp."
+        ;;
+      headless-64k)
+        CONTEXT=65536
+        DEFAULT_CAP=11200
+        HM_PATTERNS="layers.0.mlp.,layers.2.mlp.,layers.4.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.16.mlp.,layers.18.mlp.,layers.19.mlp.,layers.21.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.30.mlp.,layers.32.mlp.,layers.33.mlp.,layers.35.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.42.mlp.,layers.44.mlp.,layers.46.mlp.,layers.47.mlp.,layers.49.mlp.,layers.51.mlp."
         ;;
       deep-256k)
         echo "[serve_local_12gb] NOTE: clamping context 262144 -> 131072 (d1-sm86/sm89-v7 export max_context=131072)." >&2
         CONTEXT=131072
-        HM_PATTERNS="embed_tokens,layers.0.mlp.,layers.1.mlp.,layers.2.mlp.,layers.4.mlp.,layers.5.mlp.,layers.6.mlp.,layers.7.mlp.,layers.9.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.16.mlp.,layers.17.mlp.,layers.19.mlp.,layers.20.mlp.,layers.21.mlp.,layers.22.mlp.,layers.24.mlp.,layers.25.mlp.,layers.26.mlp.,layers.27.mlp.,layers.29.mlp.,layers.30.mlp.,layers.31.mlp.,layers.32.mlp.,layers.34.mlp.,layers.35.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.42.mlp.,layers.44.mlp.,layers.45.mlp.,layers.46.mlp.,layers.47.mlp.,layers.49.mlp.,layers.50.mlp.,layers.51.mlp."
+        HM_PATTERNS="layers.0.mlp.,layers.1.mlp.,layers.3.mlp.,layers.4.mlp.,layers.6.mlp.,layers.7.mlp.,layers.8.mlp.,layers.10.mlp.,layers.11.mlp.,layers.12.mlp.,layers.14.mlp.,layers.15.mlp.,layers.17.mlp.,layers.18.mlp.,layers.19.mlp.,layers.21.mlp.,layers.22.mlp.,layers.23.mlp.,layers.25.mlp.,layers.26.mlp.,layers.28.mlp.,layers.29.mlp.,layers.30.mlp.,layers.32.mlp.,layers.33.mlp.,layers.34.mlp.,layers.36.mlp.,layers.37.mlp.,layers.39.mlp.,layers.40.mlp.,layers.41.mlp.,layers.43.mlp.,layers.44.mlp.,layers.45.mlp.,layers.47.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
         ;;
       *)
         echo "[serve_local_12gb] ERROR: unknown profile '$PROFILE' (expected balanced-128k|fast-64k|deep-256k|headless-64k)" >&2
@@ -243,7 +253,7 @@ if [ "$SKIP_DEPLOY" != "1" ]; then
     echo "[serve_local_12gb] ERROR: worker binary not found in $WORKER_DIR" >&2
     exit 1
   fi
-  echo "[serve_local_12gb] Deploying workers/c10 from $WORKER_DIR -> $INSTALLED_DIR"
+  echo "[serve_local_12gb] Deploying workers/c11 from $WORKER_DIR -> $INSTALLED_DIR"
   cp -p "$WORKER_DIR/muse_glimmer_batching_worker" "$INSTALLED_BIN"
   chmod +x "$INSTALLED_BIN"
   for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
@@ -258,7 +268,7 @@ CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/nu
 
 PRELOAD_ENV=()
 if [ "$USE_DMA" = "1" ] && [ -f "$DMA_SO" ]; then
-  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1 MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH="$USE_GRAPH_PF" MUSE_OPT_DMA_STAGE_EARLY_FORK=1 MUSE_OPT_DMA_STAGE_SLOT_MB=144 MUSE_OPT_DMA_STAGE_RING_SLOTS=2)
+  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1 MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH="$USE_GRAPH_PF" MUSE_OPT_DMA_STAGE_EARLY_FORK=1 MUSE_OPT_DMA_STAGE_SLOT_MB=144 MUSE_OPT_DMA_STAGE_SLOT_MBS="$DMA_SLOT_MBS" MUSE_OPT_DMA_STAGE_RING_SLOTS=2)
 else
   PRELOAD_ENV=(MUSE_OPT_DMA_STAGE=0)
 fi
@@ -269,7 +279,7 @@ MODEL_ARGS=()
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_12gb] Launching arch=$ARCH profile=$PROFILE context=$CONTEXT port=$PORT vram_cap=${VRAM_CAP_MB}M rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=1,144Mx2) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS)"
+echo "[serve_local_12gb] Launching arch=$ARCH profile=$PROFILE context=$CONTEXT port=$PORT vram_cap=${VRAM_CAP_MB}M rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=1,slots=${DMA_SLOT_MBS}M) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS)"
 exec env \
   "${PRELOAD_ENV[@]}" \
   MUSE_OPT_ASYNC_GRAPH_EXEC="$USE_ASYNC" \
@@ -280,10 +290,15 @@ exec env \
   MUSE_OPT_MAX_DRAFT_CHUNK=512 \
   MUSE_OPT_HOST_MAPPED_PATTERNS="$HM_PATTERNS" \
   MUSE_OPT_HOST_MAPPED_MIN_MB="1.0" \
+  MUSE_OPT_MANAGED_PATTERNS="embed_tokens" \
+  MUSE_OPT_MANAGED_HOST_PREFERRED=1 \
   MUSE_OPT_KEEP_VRAM_PATTERNS="draft." \
   MUSE_OPT_VRAM_RESERVE_MB=0 \
   MUSE_OPT_VRAM_CAP_MB="$VRAM_CAP_MB" \
   MUSE_OPT_KV_MAX_COLUMNS=2 \
+  MUSE_OPT_KV_SINGLE_COL=1 \
+  MUSE_OPT_MEMPOOL_RELEASE_MB=128 \
+  MALLOC_ARENA_MAX=2 \
   MUSE_OPT_KV_VRAM_BUDGET_MB=256 \
   MUSE_OPT_KV_GROW_STEP_MB=128 \
   MUSE_OPT_ALLOC_MANAGED_FALLBACK=1 \

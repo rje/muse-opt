@@ -20,6 +20,13 @@ def test_serve_local_5080_syntax_and_help():
     assert r_help.returncode == 0, r_help.stderr
     for profile in ("balanced-256k", "fast-128k", "turbo-24k", "agent-cached", "deep-512k"):
         assert profile in r_help.stdout, f"missing profile {profile} in --help"
+    txt = script.read_text(encoding="utf-8")
+    for env in (
+        "MUSE_OPT_KV_SINGLE_COL=1",
+        "MUSE_OPT_MEMPOOL_RELEASE_MB=128",
+        "MUSE_OPT_MANAGED_HOST_PREFERRED=1",
+    ):
+        assert env in txt, f"missing {env} in serve_local_5080.sh"
 
 
 def test_serve_local_12gb_syntax_and_help():
@@ -33,9 +40,25 @@ def test_serve_local_12gb_syntax_and_help():
         assert profile in r_help.stdout, f"missing profile {profile} in --help"
     for flag in ("--arch", "--vram-cap-mb", "--no-rewind", "--no-dma"):
         assert flag in r_help.stdout, f"missing flag {flag} in --help"
+    txt = script.read_text(encoding="utf-8")
+    for env in (
+        "MUSE_OPT_KV_SINGLE_COL=1",
+        "MUSE_OPT_MEMPOOL_RELEASE_MB=128",
+        "MUSE_OPT_MANAGED_HOST_PREFERRED=1",
+        "MUSE_OPT_DMA_STAGE_SLOT_MBS",
+        'DMA_SLOT_MBS="144,72"',
+        'DMA_SLOT_MBS="134,68"',
+    ):
+        assert env in txt, f"missing {env} in serve_local_12gb.sh"
     val_script = ROOT / "scripts" / "run_val_12gb.sh"
     r_val = subprocess.run(["bash", "-n", str(val_script)], capture_output=True, text=True)
     assert r_val.returncode == 0, r_val.stderr
+    val_code = [
+        ln for ln in val_script.read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith("#")
+    ]
+    assert all("pkill -f" not in ln for ln in val_code)
+    assert "MUSE_OPT_DMA_STAGE_SLOT_MBS=134,68" in val_script.read_text(encoding="utf-8")
 
 
 def test_bench_local_5080_matrix_syntax():
@@ -64,7 +87,9 @@ def test_muse_dma_stage_syntax():
     for env in (
         "MUSE_OPT_DMA_STAGE_EARLY_FORK",
         "MUSE_OPT_DMA_STAGE_SLOT_MB",
+        "MUSE_OPT_DMA_STAGE_SLOT_MBS",
         "MUSE_OPT_DMA_STAGE_RING_SLOTS",
+        "find_fitting_slot_locked",
     ):
         assert env in txt, f"missing {env} in muse_dma_stage.cpp"
 
@@ -84,3 +109,28 @@ def test_patch_executorch_c10_loads():
     # Ensure help advertises --no-rewind
     r_help = subprocess.run(["bash", str(ROOT / "scripts" / "serve_local_5080.sh"), "--help"], capture_output=True, text=True)
     assert "--no-rewind" in r_help.stdout
+
+
+def test_patch_executorch_c11_loads():
+    import importlib.util
+
+    path = ROOT / "scripts" / "patch_executorch_c11.py"
+    spec = importlib.util.spec_from_file_location("patch_executorch_c11", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    for fn in (
+        "patch_cuda_kv_pool",
+        "patch_cuda_kv_cache",
+        "patch_cuda_allocator",
+        "patch_weight_cache_managed_host",
+        "apply_all",
+    ):
+        assert hasattr(mod, fn), f"missing {fn} in patch_executorch_c11.py"
+    txt = path.read_text(encoding="utf-8")
+    for env in (
+        "MUSE_OPT_KV_SINGLE_COL",
+        "MUSE_OPT_MEMPOOL_RELEASE_MB",
+        "MUSE_OPT_MANAGED_HOST_PREFERRED",
+    ):
+        assert env in txt, f"missing {env} in patch_executorch_c11.py"

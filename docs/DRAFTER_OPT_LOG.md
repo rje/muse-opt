@@ -212,3 +212,27 @@ Launch locally: `bash scripts/serve_local_5080.sh --profile balanced-256k` (or `
   - `3060_balanced_m38` (`38` MLPs, `cap=9600`): **`peak 10,137 MiB`**, `16k→23k` **`351.4 s` (`12.33 tok/s`, `324.57 ms/step`, `15.92 s` / `2.88 s` TTFT, `80.1%` hit)**, `edit 35.38 tok/s`, `bench_muse: short 12.41, reasoning 23.70, med_code 15.40, 16k 27.95 tok/s (316.4 ms/step)`.
   - `3060_fast_m34` (`34` MLPs, `cap=9600`): **`peak 10,855 MiB`** (headless 12 GB), `16k→23k` **`201.16 s` (`23.05 tok/s`, `293.95 ms/step`, `15.82 s` / `2.77 s` TTFT)**, `edit 38.48 tok/s`.
   - `3060_deep_m42` caught real constraint: `d1-sm86-v7` export has `max_context=131072`; updated `serve_local_12gb.sh` to auto-detect `sm120` vs `sm86/sm89` and clamp `--context` to `131072`.
+
+### Wave 8 — `workers/c11` Lossless VRAM + Host-RAM Reduction & DMA v4 (`$0.19` Vast, bit-exact)
+- **Three lossless runtime optimizations (`scripts/patch_executorch_c11.py`, extends `c10`):**
+  1. `MUSE_OPT_KV_SINGLE_COL=1` — lazy single-column KV (`columns=1` for single-user unpadded forwards; auto-promotes `1→2` before any padded forward or 2nd owner). Cut target KV VRAM **50%** (`674.7 → 337.4 MB`, **`-352 MiB` peak @ 23K**, `~-450 MiB` @ 40K, `~-1.1 GiB` @ 128K), `0` speed penalty.
+  2. `MUSE_OPT_MEMPOOL_RELEASE_MB=128` — overrides hardcoded `UINT64_MAX` stream-ordered `cudaMemPoolAttrReleaseThreshold` so dead Turn-1 prefill scratch returns to CUDA.
+  3. `MUSE_OPT_MANAGED_HOST_PREFERRED=1` + `MUSE_OPT_MANAGED_PATTERNS=embed_tokens` + `MALLOC_ARENA_MAX=2` — keeps `embed_tokens` (`721 MiB`) in pageable host RAM (`0 MiB` `VmPin` locked RAM) with zero VRAM migration and zero speed regression.
+- **DMA Interposer v4 (`scripts/muse_dma_stage.cpp`):** Added asymmetric per-slot ring sizing (`MUSE_OPT_DMA_STAGE_SLOT_MBS` + `find_fitting_slot_locked`):
+  - `sm_120`: **`144,72`** (`216 MiB` vs `288 MiB`, **`-72 MiB` exact**, `vstep 168.31 vs 168.28 ms`, `pf_ok=True`, bit-exact SHA `b44ab7e339b375c8` / `996f04651dde4a81`).
+  - `sm_86`/`sm_89`: **`134,68`** (`202 MiB` vs `288 MiB`, **`-86 MiB` exact**). *Real-hardware catch (`val-12gb-3060-c11`, `$0.10`):* `130,66` missed `d1-sm86-v7`'s `130.71 MiB` `gate_up_proj` by `0.71 MiB`, leaving `bundles=n_mlp` instead of `2×n_mlp` (`ttft1 56.9 s`). Raising slot 0 to `134 MiB` fixed staging `100%` (`bundles=[72/64/60]`, `pf_ok=True`).
+- **Rejected:** `MAX_PREFILL_CHUNK=256` on `10gb_m38` (`10,352` vs `10,320 MiB` VRAM, cold TTFT `9.33 s` vs `4.92 s`, wall `171.2 s` vs `159.9 s`). Keep `chunk=512`.
+
+| Tier / Profile (`workers/c11` + DMA v4) | Offload (`c10 → c11`) | `vstep` (p50) | `code_edit` tok/s | Agent Wall / Decode | Cached TTFT | Peak VRAM | Worker RSS / HWM (`VmPin=0`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **5080 `balanced-256k`** (`32k→40k`) | `48 →` **`40` `down_proj`** | `67.3 →` **`56.84 ms (-15.5%)`** | `164–181 →` **`194.2 / 213.9`** | `84.9 →` **`70.99 s` (`65.2 tok/s`)** | **`682 ms`** (`81.5%`) | `15,766 MiB` | **`4,048 / 4,563 MiB`** |
+| **5080 `fast-128k`** (`16k→23k`) | `44 →` **`37` `down_proj`** | `62.1 →` **`52.95 ms (-14.7%)`** | `178–196 →` **`212.5 / 204.7`** | `74.4 →` **`59.47 s` (`73.8 tok/s`)** | **`558 ms`** (`80.1%`) | `15,778 MiB` | **`3,837 / 4,355 MiB`** |
+| **5080 `turbo-24k`** (`16k→23k`) | `41 →` **`36` `down_proj`** | `58.3 →` **`51.72 ms (-11.2%)`** | `178–194 →` **`217.6 / 200.8`** | `68.5 →` **`63.22 s` (`69.4 tok/s`)** | **`570 ms`** | `15,828–15,860 MiB` | **`3,765 / 4,282 MiB`** |
+| **≤10 GB `sm120` `balanced-128k`** (`144,72`) | `44 →` **`40` MLPs** | `176.1 →` **`160.51 ms (-8.8%)`** | `64.7/59.2 →` **`71.7 / 69.1`** | `179.76 s` (`16k→23k`) | `1,029 ms` | **`9,920 MiB`** | `9,755 / 10,273 MiB` |
+| **≤10 GB `sm120` `deep-256k`** (`144,72`) | `46 →` **`42` MLPs** | `183.9 →` **`168.23 ms (-8.5%)`** | `62.0/56.7 →` **`67.6 / 61.9`** | `197.57 s` (`32k→40k`) | `1,178 ms` | **`9,586 MiB`** | `10,182 / 10,701 MiB` |
+| **≤10 GB `sm120` `headless-64k`** (`144,72`) | **`38` MLPs** | **`152.69 ms`** | **`74.5 / 68.2`** | `159.89 s` (`16k→23k`) | **`983 ms`** | `10,320 MiB` | `9,325 / 9,843 MiB` |
+| **RTX 3060 `balanced-128k`** (`134,68`, `$0.09`) | `38 →` **`36` MLPs** | `324.6 →` **`319.38 ms`** | `35.4 →` **`36.15`** | `355.88 s` (`12.2 tok/s`) | **`2,828 ms`** | **`9,963 MiB`** | **`8,013 / 8,580 MiB`** |
+| **RTX 3060 `fast-64k`** (`134,68`, `cap=10400`) | `34 →` **`32` MLPs** | `294.0 →` **`286.56 ms`** | `38.5 →` **`39.53`** | `235.38 s` (`19.2 tok/s`) | **`2,717 ms`** | **`10,681 MiB`** | **`7,236 / 7,805 MiB`** |
+| **RTX 3060 `headless-64k`** (`134,68`, `cap=11200`) | **`30` MLPs** | **`269.38 ms (-17.0%)`** | **`42.03 (+18.8%)`** | `270.39 s` (`16.4 tok/s`) | **`2,662 ms`** | `11,071 MiB` | **`6,848 / 7,416 MiB`** |
+
+*Note: `val-12gb-3060-c11-v2` (`67462595`, Serbia RS, `$0.082/h`, `$0.09` total, verified destroyed, `0` running instances). `edit_3060_c11_fast_m32` & `head_m30` matched exact SHA-256 `2517280b00b4edff`. Reconciled campaign spend updated: `+$0.19` (`val-12gb-3060-c11` `$0.10` + `v2` `$0.09`).*
