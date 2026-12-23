@@ -12,7 +12,9 @@ free -h | tee -a "$RUN_DIR/env_info.txt"
 df -h /workspace / | tee -a "$RUN_DIR/env_info.txt"
 
 echo '[a100] {"step": 5, "stage": "install_deps"}'
-pip install -q --no-cache-dir huggingface_hub safetensors transformers datasets accelerate
+# Ensure torch/safetensors/transformers are available even on PEP 668 Ubuntu images.
+python3 -m pip install -q --no-cache-dir --break-system-packages huggingface_hub safetensors transformers datasets accelerate || \
+  pip install -q --no-cache-dir huggingface_hub safetensors transformers datasets accelerate
 
 TARGET_DIR="/workspace/target_int4"
 mkdir -p "$TARGET_DIR"
