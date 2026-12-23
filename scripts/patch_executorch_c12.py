@@ -81,7 +81,7 @@ static bool kv_single_col_pad_enabled() {{
 
 static void pad_positions_for_static_step(
     std::vector<std::int64_t>& position_values,
-    const BatchInput& step,
+    const RawTargetStep& step,
     int off,
     int n,
     int width,
