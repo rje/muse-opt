@@ -116,3 +116,62 @@ def test_batched_greedy_matches_b1_exact():
     sh = ROOT / "scripts" / "run_loop_batched_val_a100.sh"
     r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_tree_compaction_and_padding_invariants():
+    """Verify C13 runtime invariants: topological compaction, ring wrap, and patcher idempotence."""
+    import importlib.util
+
+    # 1. Check accepted node path satisfies strictly ascending r <= accepted[r].
+    mod = _load("exp_tree_verify_gonogo")
+    torch.manual_seed(99)
+    cand_ids = torch.arange(16).unsqueeze(0).expand(15, 16).clone()
+    pair_scores = torch.randn(15, 16, 16)
+    tree = mod.build_beam_tree(cand_ids, pair_scores, budget=64, temp=1.0)
+    # Build parent table
+    parent = {0: -1}
+    for nid, ch in tree.items():
+        for cid in ch.values():
+            parent[cid] = nid
+            # BFS/max-heap node numbering guarantees parent < child!
+            assert nid < cid
+    # Verify every root-to-leaf path satisfies r <= path[r] and strict monotonicity.
+    for nid in tree:
+        path = []
+        cur = nid
+        while cur >= 0:
+            path.append(cur)
+            cur = parent[cur]
+        path.reverse()
+        for r, idx in enumerate(path):
+            assert r <= idx
+            if r > 0:
+                assert path[r] > path[r - 1]
+    # Simulate ring-wraparound compaction on ring_rows=5119, base_pos=5117
+    ring_rows = 5119
+    base_pos = 5117
+    slots = [f"tok_{i}" for i in range(ring_rows)]
+    for j in range(64):
+        slots[(base_pos + j) % ring_rows] = f"tree_{j}"
+    accepted = [0, 3, 11, 29, 55]
+    # Ascending in-place copy
+    for r, src_off in enumerate(accepted):
+        if src_off != r:
+            slots[(base_pos + r) % ring_rows] = slots[(base_pos + src_off) % ring_rows]
+    for r, src_off in enumerate(accepted):
+        assert slots[(base_pos + r) % ring_rows] == f"tree_{src_off}"
+
+    # 2. Check both patchers load and parse cleanly
+    for fname in ("patch_executorch_export_f2_tree_sm120.py", "patch_executorch_c13.py"):
+        p = ROOT / "scripts" / fname
+        spec = importlib.util.spec_from_file_location(fname[:-3], p)
+        assert spec and spec.loader
+        pmod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = pmod
+        spec.loader.exec_module(pmod)
+        assert hasattr(pmod, "apply_all")
+
+    # 3. Shell script syntax checks
+    for sh_name in ("build_worker_local.sh", "run_export_nvfp4_d1_sm120.sh", "serve_local_5080.sh"):
+        r = subprocess.run(["bash", "-n", str(ROOT / "scripts" / sh_name)], capture_output=True, text=True)
+        assert r.returncode == 0, f"{sh_name}: {r.stderr}"

@@ -99,9 +99,14 @@ git -C "$ET_DIR" checkout -- \
   backends/cuda/triton/kernels/nvfp4_small_m_gemm.py \
   backends/cuda/triton/kernels/nvfp4_gated_gemm.py \
   backends/cuda/quantize_op_dispatch/nvfp4_dispatch.py \
+  backends/cuda/triton/kernels/sdpa_varlen.py \
+  backends/cuda/passes/lower_offgraph_kv.py \
+  extension/llm/cache/update_and_attend.py \
+  examples/models/muse-glimmer/source_transformations/cuda.py \
   examples/models/muse-glimmer/source_transformations/nvfp4.py \
   examples/models/muse-glimmer/loaders/checkpoint_loader.py \
   examples/models/muse-glimmer/model/model.py \
+  examples/models/muse-glimmer/export/export_solo.py \
   examples/models/muse-glimmer/export/export_dflash.py
 rm -f "$ET_DIR/backends/cuda/triton/kernels/nvfp4_bf16_gated_gemm.py" \
   "$ET_DIR/backends/cuda/triton/kernels/w8a16_conv_proj.py"

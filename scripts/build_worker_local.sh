@@ -97,10 +97,12 @@ docker run --rm \
     git -C "$ET_DIR" checkout -- backends/cuda/runtime/cuda_delegate_handle.h \
       backends/cuda/runtime/cuda_backend.cpp \
       backends/cuda/runtime/cuda_kv_pool.cpp \
+      backends/cuda/runtime/cuda_kv_cache.h \
       backends/cuda/runtime/cuda_kv_cache.cpp \
       backends/cuda/runtime/cuda_weight_cache.cpp \
       backends/cuda/runtime/shims/memory.cpp \
       extension/cuda/cuda_allocator.cpp \
+      backends/cuda/batching/cuda_executor.h \
       backends/cuda/batching/cuda_executor.cpp \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.h \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp \
