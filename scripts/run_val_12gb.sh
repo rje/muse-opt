@@ -20,10 +20,11 @@ mkdir -p "$RUN_DIR"
 echo "=== ENV INFO ($MODE) ===" | tee "$RUN_DIR/env_info.txt"
 nvidia-smi --query-gpu=name,memory.total,pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,pcie.link.width.max,driver_version --format=csv,noheader | tee -a "$RUN_DIR/env_info.txt"
 free -h | tee -a "$RUN_DIR/env_info.txt"
-ldd --version | head -n1 | tee -a "$RUN_DIR/env_info.txt"
+LDD_FIRST="$(ldd --version | sed -n '1p')"
+echo "$LDD_FIRST" | tee -a "$RUN_DIR/env_info.txt"
 
 # Enable execstack tunable on glibc >= 2.41 hosts for ExecuTorch AOTI .so
-GLIBC_VER=$(ldd --version | head -n1 | grep -oE '[0-9]+\.[0-9]+' | tail -n1 || echo "0.0")
+GLIBC_VER=$(printf '%s\n' "$LDD_FIRST" | grep -oE '[0-9]+\.[0-9]+' | tail -n1 || echo "0.0")
 if python3 -c "import sys; v=tuple(map(int, sys.argv[1].split('.'))); sys.exit(0 if v>=(2,41) else 1)" "$GLIBC_VER" 2>/dev/null; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
   echo "GLIBC_TUNABLES=$GLIBC_TUNABLES (glibc $GLIBC_VER)" | tee -a "$RUN_DIR/env_info.txt"
@@ -74,7 +75,7 @@ for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
 done
 DMA_SO="$WORKER_DIR/libmuse_dma_stage.so"
 export LD_LIBRARY_PATH="$WORKER_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | head -n1 || true)
+CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | sed -n '1p' || true)
 [ -n "${CUDART_DIR:-}" ] && export LD_LIBRARY_PATH="$CUDART_DIR:$LD_LIBRARY_PATH"
 if ldd "$INSTALLED_BIN" 2>&1 | grep -q "libcudart.so.13 => not found"; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cuda-cudart-13-2
@@ -92,7 +93,7 @@ case "$MODE" in
     ;;
   3060)
     echo '[bench] {"step": 5, "stage": "load_d1_sm86"}'
-    D1_PTE=$(ls "$DATA_DIR/d1_sm86"/*.pte | head -n1)
+    D1_PTE=$(ls "$DATA_DIR/d1_sm86"/*.pte | sed -n '1p')
     [ -f "$D1_PTE" ] || { echo "ERROR: missing d1_sm86 .pte in $DATA_DIR/d1_sm86" >&2; exit 1; }
     MODEL_ARGS=(--model "$D1_PTE")
     ;;

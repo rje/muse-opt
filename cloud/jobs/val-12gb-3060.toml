@@ -25,7 +25,7 @@ max_gpu_ram_gb = 13
 min_pcie_bw = 20
 min_cpu_cores = 6
 min_ram_gb = 26
-min_inet_down_mbps = 300
+min_inet_down_mbps = 1000
 
 [budget]
 max_spend = 0.50
