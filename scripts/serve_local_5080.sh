@@ -9,9 +9,9 @@
 #   balanced-256k (default) -- 40 down_proj (keep_lm_head, 2x76 MiB ring), in-place KV rewind
 #                              (5/5 hits, 81.5% on 32K->40K), 56.8 ms/step, 71.0s 32K agent (65.2 tok/s),
 #                              682 ms cached TTFT, 194-214 tok/s code_edit, 15.8 GiB VRAM / 4.0 GiB RSS
-#   fast-128k               -- 37 down_proj (keep_lm_head, 2x76 MiB ring), 53.0 ms/step,
-#                              205-212 tok/s code_edit, 59.5s 16K agent (73.8 tok/s), 558 ms cached TTFT,
-#                              15.8 GiB VRAM / 3.8 GiB RSS
+#   fast-128k               -- 39 down_proj (keep_lm_head, 2x76 MiB ring), 55.6 ms/step,
+#                              195-202 tok/s code_edit, 63.1s 16K agent (69.2 tok/s), 559 ms cached TTFT,
+#                              15.6 GiB VRAM / 3.9 GiB RSS (safe headroom for 8K-18K+ reasoning bursts)
 #   turbo-24k               -- 36 down_proj (keep_lm_head, 2x76 MiB ring), 51.7 ms/step,
 #                              201-218 tok/s code_edit, 63.2s 16K agent (69.4 tok/s), 15.8-15.9 GiB VRAM / 3.7 GiB RSS
 #   agent-cached            -- 18 interleaved full MLPs (keep_lm_head), prefix_cache=1 fallback
@@ -188,7 +188,7 @@ case "$PROFILE" in
     DMA_SLOT_MB=76
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
-    HM_PATTERNS="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.13.mlp.down_proj.,layers.14.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.37.mlp.down_proj.,layers.38.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
+    HM_PATTERNS="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.19.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.32.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
     ;;
   turbo-24k)
     CONTEXT=24576
