@@ -42,15 +42,21 @@ For stable quality-parity and looping/quantization comparisons, datasets are fro
 | `humanevalplus_164.jsonl` | `164` | `00ff602245be8200` | `evalplus/humanevalplus` (`HumanEvalPlus v0.1.10`) |
 | `livecodebench_all.jsonl` | `342` | `d311b165f063cd89` | `livecodebench/code_generation_lite` (`test5.jsonl,test6.jsonl`, `0` decode errors; `84 easy / 104 medium / 154 hard`; `125 functional / 217 stdin`) |
 | `livecodebench_100.jsonl` | `100` | `18d1d13a2bf6dfd8` | Stratified slice (`seed=42`): **`30 easy / 40 medium / 30 hard`** (`42 functional / 58 stdin`) |
+| `livecodebench_hard20_fresh.jsonl` | `20` | `3630def4069cdf30` | Disjoint Hard slice (`seed=42`): `13 atcoder / 7 leetcode` |
+| `livecodebench_hard50.jsonl` | `50` | `7509600027db` | Combined Hard suite (`30` from `lcb100` + `20` fresh; `33 atcoder / 17 leetcode`) |
+| `swebench_verified_30.jsonl` | `30` | `fc01622ff9390b34` | `princeton-nlp/SWE-bench_Verified` (repo-stratified across 12 repos, `seed=42`) |
 
-### Baseline Scores — Local RTX 5080 (`workers/c11` + DMA v4, `$0` cloud cost)
+### Baseline Scores — Local RTX 5080 (`workers/c11` / `c12` + DMA v4, `$0` cloud cost)
 
 | Benchmark | Profile | Score | Breakdown / Diagnostics |
 |---|---|---:|---|
-| **HumanEval** (`164`) | `fast-128k` (`re=low`, `max_tok=2048`) | **`98.17%` (`161/164`)** | `empty=0`, `errors=0`, `486.7 s` (`~8.1 min`) |
-| **HumanEval+** (`164`) | `fast-128k` (`re=low`, `max_tok=2048`) | **`93.29%` (`153/164`)** | Matches published Glimmer 1.5 range (`97–98.8%` base) |
-| **LiveCodeBench-100** | `balanced-256k`\* (`re=medium`, `max_tok=8192`, `muse-lcb-sandbox:py312`) | **`87.0%` (`87/100`)** | **Easy `30/30` (`100.0%`)**, **Medium `38/40` (`95.0%`)**, **Hard `19/30` (`63.3%`)** · `functional 40/42` (`95.2%`), `stdin 47/58` (`81.0%`) · `ok=87, empty=7, wrong_answer=5, syntax_error=1` · `0` runtime errors |
-| **LiveCodeBench-100** (`xhigh/65K` probe on 13 misses) | `balanced-256k` (`re=xhigh`, `max_tok=65536`) | **`96.0%` implied (`87+9/100`)** | **`9/13` (`69.2%`) flipped to PASS** (`6/8` truncated + `3/5` wrong answers) → **Easy `30/30` (`100%`), Medium `40/40` (`100%`), Hard `26/30` (`86.7%`)** · **`functional 42/42` (`100%`), `stdin 54/58` (`93.1%`)** · `trunc=0, empty=0, err=0, 0 managed fallbacks` |
+| **HumanEval** (`164`) | `fast-128k` (`c11`, `re=low`, `max_tok=2048`) | **`98.17%` (`161/164`)** | `empty=0`, `errors=0`, `486.7 s` (`~8.1 min`) |
+| **HumanEval+** (`164`) | `fast-128k` (`c11`, `re=low`, `max_tok=2048`) | **`93.29%` (`153/164`)** | Matches published Glimmer 1.5 range (`97–98.8%` base) |
+| **LiveCodeBench-100** | `balanced-256k`\* (`c11`, `re=medium`, `max_tok=8192`, `muse-lcb-sandbox:py312`) | **`87.0%` (`87/100`)** | **Easy `30/30` (`100.0%`)**, **Medium `38/40` (`95.0%`)**, **Hard `19/30` (`63.3%`)** · `functional 40/42` (`95.2%`), `stdin 47/58` (`81.0%`) · `ok=87, empty=7, wrong_answer=5, syntax_error=1` · `0` runtime errors |
+| **LiveCodeBench-100** (`xhigh/65K` probe on 13 misses) | `balanced-256k` (`c11`, `re=xhigh`, `max_tok=65536`) | **`96.0%` implied (`87+9/100`)** | **`9/13` (`69.2%`) flipped to PASS** (`6/8` truncated + `3/5` wrong answers) → **Easy `30/30` (`100%`), Medium `40/40` (`100%`), Hard `26/30` (`86.7%`)** · **`functional 42/42` (`100%`), `stdin 54/58` (`93.1%`)** · `trunc=0, empty=0, err=0, 0 managed fallbacks` |
+| **LiveCodeBench-Hard20 fresh** | `balanced-256k` (**`c12` + `40 down_proj`**, `re=xhigh`, `max_tok=65536`) | **`85.0%` (`17/20`)** | **`functional 7/7` (`100.0%`), `stdin 10/13` (`76.9%`)** · `17/17` non-truncated passed · `avg=23,553 tok`, `p50=15,854`, `max=65,536` · `0` OOM, `0` fallbacks, `0` target KV promotions (`475.3 MiB` @ `67,595` rows) |
+| **LiveCodeBench-Hard50 (combined)** | `balanced-256k` (`xhigh/65K`) | **`86.0%` (`43/50`)** | **`functional 17/17` (`100.0%`), `stdin 26/33` (`78.8%`)** |
+| **SWE-bench Verified (`30`)** | `48 down_proj` (`c11`, `re=xhigh`, `max_tok=16384`, `step_limit=50`) | **`70.0%` (`21/30`)** | **`21/25` (`84.0%`)** of submitted non-empty patches resolved · `5` empty (`LimitsExceeded` at step 50) · `0` OOM, `0` infra errors · `avg 178.4 s/task` (`93.6–97.6%` cached tokens) |
 
 *\*Notes:*
 - *`fast-128k` (`37 down_proj`, `15,868 MiB`) finished #1–#47 cleanly, then hit `cudaGraphLaunch failed: out of memory` on #48 after repeated `8K` completions. Resuming on `balanced-256k` (`40 down_proj`, `15,580 MiB`) held steady with `0` managed fallbacks and `0` errors through `42.8K`-token single-turn completions.*
