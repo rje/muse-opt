@@ -23,10 +23,12 @@ import hashlib
 import http.client
 import json
 import subprocess
+import statistics
 import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,8 @@ TIER_TOKEN_MAP: dict[str, int] = {
     "200k": 200_000,
     "240k": 240_000,
     "256k": 245_000,
+    "480k": 480_000,
+    "512k": 495_000,
 }
 
 SYSTEM_PROMPT = (
@@ -351,6 +355,20 @@ class _VramPoller:
         return self.peak_mib
 
 
+def _close_session(base_url: str, session_id: str, timeout: float = 10.0) -> None:
+    parsed = urllib.parse.urlparse(base_url)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=timeout)
+    try:
+        conn.request("DELETE", f"/v1/sessions/{urllib.parse.quote(session_id)}")
+        resp = conn.getresponse()
+        resp.read()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
 def _post_chat_sse(
     base_url: str,
     model: str,
@@ -359,6 +377,7 @@ def _post_chat_sse(
     max_tokens: int,
     reasoning_effort: str | None,
     timeout: float,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(base_url)
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
@@ -372,11 +391,14 @@ def _post_chat_sse(
         "temperature": 0.0,
         "max_tokens": max_tokens,
     }
+    if session_id:
+        body["session_id"] = session_id
     if reasoning_effort:
         body["reasoning_effort"] = reasoning_effort
 
     t0 = time.perf_counter()
     first_tok_t: float | None = None
+    token_times: list[float] = []
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     usage: dict[str, Any] | None = None
@@ -416,8 +438,10 @@ def _post_chat_sse(
             c = delta.get("content")
             r = delta.get("reasoning_content")
             if c or r:
+                now = time.perf_counter()
                 if first_tok_t is None:
-                    first_tok_t = time.perf_counter()
+                    first_tok_t = now
+                token_times.append(now)
                 n_events += 1
                 if c:
                     content_parts.append(c)
@@ -446,6 +470,17 @@ def _post_chat_sse(
 
     prefill_tok_s = round(uncached / ttft_s, 1) if isinstance(uncached, int) and ttft_s > 0 else None
     decode_tok_s = round(comp_tokens / gen_s, 2) if gen_s > 0 and comp_tokens > 0 else None
+    steps_ms = [
+        (b - a) * 1000.0
+        for a, b in zip(token_times, token_times[1:])
+        if (b - a) * 1000.0 >= 10.0
+    ]
+    vstep_ms = round(statistics.median(steps_ms), 2) if len(steps_ms) >= 2 else None
+    acc_per_step = (
+        round((comp_tokens - 1) / len(steps_ms), 2)
+        if isinstance(comp_tokens, int) and comp_tokens >= 2 and steps_ms
+        else None
+    )
 
     return {
         "prompt_tokens": prompt_tokens,
@@ -455,6 +490,8 @@ def _post_chat_sse(
         "ttft_s": round(ttft_s, 3),
         "prefill_tok_s": prefill_tok_s,
         "decode_tok_s": decode_tok_s,
+        "vstep_ms": vstep_ms,
+        "acc_per_step": acc_per_step,
         "total_s": round(total_s, 3),
         "content": "".join(content_parts),
         "reasoning": "".join(reasoning_parts),
@@ -478,6 +515,7 @@ def run_benchmark(
     max_tokens: int = 256,
     reasoning_effort: str | None = "low",
     timeout: float = 600.0,
+    use_sessions: bool = False,
 ) -> dict[str, Any]:
     tokenizer = _try_load_tokenizer(tokenizer_path)
     out: dict[str, Any] = {
@@ -486,6 +524,7 @@ def run_benchmark(
         "tiers": tiers,
         "reasoning_effort": reasoning_effort,
         "max_tokens": max_tokens,
+        "use_sessions": use_sessions,
         "tokenizer_used": bool(tokenizer is not None),
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "results": {},
@@ -494,9 +533,11 @@ def run_benchmark(
     for tier in tiers:
         target_toks = parse_tier_tokens(tier)
         turns, needles, est_toks = build_agent_turns(tier, target_toks, tokenizer=tokenizer)
+        session_id = f"agent256k-{tier}-{uuid.uuid4().hex[:8]}" if use_sessions else None
         tier_entry: dict[str, Any] = {
             "target_tokens": target_toks,
             "est_corpus_tokens": est_toks,
+            "session_id": session_id,
             "needles": needles,
             "turns": [],
         }
@@ -519,6 +560,7 @@ def run_benchmark(
                         max_tokens=max_tokens,
                         reasoning_effort=reasoning_effort,
                         timeout=timeout,
+                        session_id=session_id,
                     )
                     combined = f"{res['content']}\n{res['reasoning']}"
                     exp_keys = _expected_keys_for_turn(turn["name"])
@@ -535,6 +577,8 @@ def run_benchmark(
                         "ttft_s": res["ttft_s"],
                         "prefill_tok_s": res["prefill_tok_s"],
                         "decode_tok_s": res["decode_tok_s"],
+                        "vstep_ms": res["vstep_ms"],
+                        "acc_per_step": res["acc_per_step"],
                         "total_s": res["total_s"],
                         "needle_hits": hits,
                         "needle_total": total,
@@ -546,6 +590,7 @@ def run_benchmark(
                         f"[{tier} {turn['name']}] ptok={res['prompt_tokens']} "
                         f"cached={res['cached_tokens']} ttft={res['ttft_s']:.2f}s "
                         f"prefill={res['prefill_tok_s']} tok/s decode={res['decode_tok_s']} tok/s "
+                        f"vstep={res['vstep_ms']}ms acc={res['acc_per_step']} "
                         f"needles={hits}/{total} (incl_r={hits_any}/{total})",
                         flush=True,
                     )
@@ -556,6 +601,8 @@ def run_benchmark(
                     print(f"[{tier} {turn['name']}] ERROR: {err_s}", flush=True)
                     break
         finally:
+            if session_id:
+                _close_session(base_url, session_id)
             tier_entry["peak_vram_mib"] = poller.stop()
         out["results"][tier] = tier_entry
 
@@ -571,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--timeout", type=float, default=600.0)
+    ap.add_argument("--use-sessions", action="store_true", help="Send per-tier session_id and DELETE on tier end")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -584,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens=args.max_tokens,
         reasoning_effort=effort,
         timeout=args.timeout,
+        use_sessions=args.use_sessions,
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

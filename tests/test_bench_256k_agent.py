@@ -25,6 +25,8 @@ def test_parse_tier_tokens():
     assert m.parse_tier_tokens("128k") == 128_000
     assert m.parse_tier_tokens("240k") == 240_000
     assert m.parse_tier_tokens("256k") == 245_000
+    assert m.parse_tier_tokens("480k") == 480_000
+    assert m.parse_tier_tokens("512k") == 495_000
     assert m.parse_tier_tokens("50000") == 50_000
     with pytest.raises(ValueError):
         m.parse_tier_tokens("invalid")
