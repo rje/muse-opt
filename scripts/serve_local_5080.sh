@@ -8,9 +8,10 @@
 # Prompt-Lookup + DFlash-2 + optional C13 Tree Verification).
 #
 # Profiles (verified on local PCIe Gen5 x16 RTX 5080, 57.74 GB/s H2D, 0 OOM):
-#   balanced-256k (default) -- 40 down_proj (keep_lm_head, 2x76 MiB ring), in-place KV rewind,
-#                              65K+ headroom verified (0 OOM, 0 fallbacks, 0 target promotions)
-#   fast-128k               -- 39 down_proj (stock) / 40 down_proj (f2-sm120)
+#   balanced-256k (default) -- auto tree=64 (T=1.0, 44 down_proj) on f2-tree-sm120-v1,
+#                              or linear (tree=0, 40 down_proj) on f2-sm120-v4/stock;
+#                              68.5K headroom verified (0 OOM, 0 fallbacks, 0 target promotions)
+#   fast-128k               -- same tree-aware f2-sm120 selection (44/46/40 down_proj) / 39 stock
 #   turbo-24k               -- 36 down_proj (keep_lm_head, 2x76 MiB ring), 51.7 ms/step
 #   agent-cached            -- 18 interleaved full MLPs (keep_lm_head), prefix_cache=1 fallback
 #   deep-512k               -- 512K headroom (--context 524288, 18 full MLPs, prefix_cache=0)
@@ -20,8 +21,8 @@
 #                                    [--port 8000]
 #                                    [--model /path/to/model.pte]
 #                                    [--model-variant auto|f2-sm120|stock]
-#                                    [--tree-verify 0|64|128|auto]
-#                                    [--tree-temp <float>]
+#                                    [--tree-verify auto|0|64|128]  # default auto (64 on f2-tree-sm120-v1)
+#                                    [--tree-temp <float>]          # default 1.0 (M=64), 2.0 (M=128)
 #                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
 #                                    [--venv /mnt/data/muse-opt/venvs/muse]
 #                                    [--prefix-cache-entries N]
@@ -40,7 +41,7 @@ PROFILE="balanced-256k"
 PORT=8000
 MODEL_PATH=""
 MODEL_VARIANT="auto"
-TREE_VERIFY="0"
+TREE_VERIFY="auto"
 TREE_TEMP=""
 WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
 MUSE_VENV=""
@@ -135,7 +136,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -193,6 +194,42 @@ elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] && [ -z "$MODEL_PATH" ]; then
 fi
 echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<default stock>} cc=${GPU_CC:-unknown}"
 
+# Resolve tree verification width and default temperature for the selected model & profile.
+RESOLVED_TREE="$TREE_VERIFY"
+if [ "$RESOLVED_TREE" = "auto" ]; then
+  if [[ "$MODEL_PATH" == *f2-tree-sm120* ]] && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ]; }; then
+    RESOLVED_TREE="64"
+  else
+    RESOLVED_TREE="0"
+  fi
+fi
+case "$RESOLVED_TREE" in
+  0|64|128) ;;
+  *)
+    echo "[serve_local_5080] ERROR: invalid --tree-verify '$TREE_VERIFY' (expected auto|0|64|128)" >&2
+    exit 2
+    ;;
+esac
+if [ -z "$TREE_TEMP" ]; then
+  if [ "$RESOLVED_TREE" = "64" ]; then
+    TREE_TEMP="1.0"
+  elif [ "$RESOLVED_TREE" = "128" ]; then
+    TREE_TEMP="2.0"
+  fi
+fi
+
+# Verified 65K+ headroom spaced down_proj patterns for f2-sm120 on RTX 5080 (0 OOM, 0 fallbacks, 0 target promotions).
+F2_HM_D40="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
+F2_HM_D44="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.14.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.19.mlp.down_proj.,layers.20.mlp.down_proj.,layers.22.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.29.mlp.down_proj.,layers.31.mlp.down_proj.,layers.32.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.37.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
+F2_HM_D46="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.6.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.14.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.37.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.45.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
+f2_hm_for_tree() {
+  case "$1" in
+    64)  printf '%s' "$F2_HM_D44" ;;
+    128) printf '%s' "$F2_HM_D46" ;;
+    *)   printf '%s' "$F2_HM_D40" ;;
+  esac
+}
+
 if [ "$CHECK_PCIE" = "1" ]; then
   echo "[serve_local_5080] Running pinned H2D/D2H bandwidth check..."
   "$MUSE_PY" - <<'PY'
@@ -230,8 +267,8 @@ case "$PROFILE" in
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
     if [ "$ACTIVE_VARIANT" = "f2-sm120" ]; then
-      # Verified 65K+ headroom on RTX 5080: 0 OOM, 0 fallbacks, 0 target promotions (peak 15,786 MiB).
-      HM_PATTERNS="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
+      # Verified 68.5K headroom on RTX 5080: d40 (tree=0, 15,786 MiB), d44 (tree=64, 15,716 MiB), d46 (tree=128, 15,724 MiB).
+      HM_PATTERNS="$(f2_hm_for_tree "$RESOLVED_TREE")"
     else
       HM_PATTERNS="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.14.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.37.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
     fi
@@ -244,7 +281,7 @@ case "$PROFILE" in
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
     if [ "$ACTIVE_VARIANT" = "f2-sm120" ]; then
-      HM_PATTERNS="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
+      HM_PATTERNS="$(f2_hm_for_tree "$RESOLVED_TREE")"
     else
       HM_PATTERNS="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.19.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.32.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
     fi
@@ -315,13 +352,13 @@ fi
 MODEL_ARGS=()
 [ -n "$MODEL_PATH" ] && MODEL_ARGS=(--model "$MODEL_PATH")
 
-TREE_ENV=(MUSE_OPT_TREE_VERIFY="$TREE_VERIFY")
+TREE_ENV=(MUSE_OPT_TREE_VERIFY="$RESOLVED_TREE")
 [ -n "$TREE_TEMP" ] && TREE_ENV+=(MUSE_OPT_TREE_TEMP="$TREE_TEMP")
 
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$TREE_VERIFY${TREE_TEMP:+(T=$TREE_TEMP)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
+echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
 exec env \
   "${PRELOAD_ENV[@]}" \
   "${TREE_ENV[@]}" \

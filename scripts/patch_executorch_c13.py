@@ -809,8 +809,64 @@ bool HiddenSnapshot::copy_indexed_rows(
     const std::vector<std::pair<const std::uint8_t*, int>>& hidden,
     std::vector<std::int64_t>* out_first_host,
     std::vector<float>* out_scores_host,
-    int* out_steps) {""",
+    int* out_steps) {
+  const bool want_draft_outputs =
+      (proposals != nullptr) ||
+      (out_first_host != nullptr && out_scores_host != nullptr &&
+       out_steps != nullptr);""",
         "cuda_dflash_executor.cpp.draft_sig",
+    )
+
+    src = _replace_exact(
+        src,
+        """    if (proposals && rows != count) {
+      return DraftStatus::Failed;
+    }""",
+        """    if (want_draft_outputs && rows != count) {
+      return DraftStatus::Failed;
+    }""",
+        "cuda_dflash_executor.cpp.draft_rows_check",
+    )
+
+    src = _replace_exact(
+        src,
+        """  const bool use_static = proposals && static_drafts_[owners.size()] &&
+      std::all_of(plan->counts.begin(), plan->counts.end(), [this](int n) {
+                            return n <= block_;
+                          });
+  const bool use_dynamic_static_dflash2 = proposals && selector_top_k_ > 0 &&
+      !use_static && enable_draft_graph_ && owners.size() == 1 &&
+      std::all_of(plan->counts.begin(), plan->counts.end(), [this](int n) {
+        return n <= block_;
+      });
+  if ((use_static || use_dynamic_static_dflash2) &&
+      !df::pad_to_static(*plan, static_cast<int>(owners.size()), block_)) {
+    return DraftStatus::Failed;
+  }
+  const int padded = plan->context + plan->padding;
+  const int kv_rows = padded + q;
+  const int steps = proposals
+      ? (use_dynamic_static_dflash2 ? block_ - 1 : proposals_)
+      : 1;""",
+        """  const bool use_static = want_draft_outputs && static_drafts_[owners.size()] &&
+      std::all_of(plan->counts.begin(), plan->counts.end(), [this](int n) {
+                            return n <= block_;
+                          });
+  const bool use_dynamic_static_dflash2 = want_draft_outputs && selector_top_k_ > 0 &&
+      !use_static && enable_draft_graph_ && owners.size() == 1 &&
+      std::all_of(plan->counts.begin(), plan->counts.end(), [this](int n) {
+        return n <= block_;
+      });
+  if ((use_static || use_dynamic_static_dflash2) &&
+      !df::pad_to_static(*plan, static_cast<int>(owners.size()), block_)) {
+    return DraftStatus::Failed;
+  }
+  const int padded = plan->context + plan->padding;
+  const int kv_rows = padded + q;
+  const int steps = want_draft_outputs
+      ? (use_dynamic_static_dflash2 ? block_ - 1 : proposals_)
+      : 1;""",
+        "cuda_dflash_executor.cpp.draft_want_outputs",
     )
 
     src = _replace_exact(
