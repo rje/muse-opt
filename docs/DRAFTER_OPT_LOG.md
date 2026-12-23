@@ -201,3 +201,14 @@ Launch locally: `bash scripts/serve_local_5080.sh --profile balanced-256k` (or `
 | `10gb_off_lmhead_m40` *(rejected)* | `40` MLPs + `lm_head` | `16k→23k` | `213.55 s` | `6.03 s` / `1.18 s` | `19.66 tok/s` | `188.18 ms` | `60.5 / 55.4` | `9,710 MiB` |
 
 *`10gb_m44_benchmuse` (`balanced-128k`, `peak=9,666 MiB`): `short_cold 27.30 tok/s (357 ms)`, `reasoning_cold 28.41 tok/s (354 ms)`, `med_code 19.44 tok/s (1.26 s)`, `long_ctx_16k 26.81 tok/s (7.26 s)` (`vstep 175.8–176.2 ms`, `527/527` graph prefetch hits).*
+
+### Real 12 GB Hardware Validation on Vast (`$0.30` total: `5070` `$0.17` + `3060` `$0.12` + `ep0 SIGPIPE` `$0.01`)
+- **`val-12gb-5070` (`67437949`, RTX 5070 `12,227 MiB`, Gen5 x16, Utah, `30 GiB` RAM, stock `cuda-nvfp4-text`, `workers/c10` + DMA v3, `0` OOM, `5/5` hits):**
+  - `5070_balanced_m44` (`44` MLPs, `cap=9600`): **`peak 9,560 MiB`**, `16k→23k` **`202.01 s` (`20.96 tok/s`, `189.29 ms/step`, `6.47 s` / `1.28 s` TTFT)**, `edit 60.3 / 58.6 tok/s`, `bench_muse: short 24.23, reasoning 26.65, med_code 18.56, 16k 23.81 tok/s`.
+  - `5070_fast_m42` (`42` MLPs, `cap=9600`): **`peak 9,862 MiB`**, `16k→23k` **`201.22 s` (`21.01 tok/s`, `181.19 ms/step`, `1.25 s` cached TTFT)**, `edit 62.8 / 57.6 tok/s` *(bit-exact `b44ab7e339b375c8` / `996f04651dde4a81`)*.
+  - `5070_deep_m46` (`46` MLPs, `32k→40k`, `cap=9600`): **`peak 9,062 MiB`**, **`237.64 s` (`18.36 tok/s`, `197.77 ms/step`, `14.47 s` / `1.48 s` TTFT, `81.5%` hit)**.
+  - `5070_headless_m38` (`38` MLPs, `cap=11200`): **`peak 10,724 MiB`**, `16k→23k` **`161.42 s` (`26.49 tok/s`, `164.47 ms/step`, `1.18 s` cached TTFT)**, `edit 69.1 / 63.4 tok/s` *(bit-exact `b44ab7e339b375c8` / `996f04651dde4a81`)*.
+- **`val-12gb-3060` (`67437956`, RTX 3060 `12,288 MiB`, Gen4 x16, Utah, `251 GiB` RAM, `glimmer15-d1-sm86-v7`, `workers/c10` + DMA v3, `0` OOM, `5/5` hits):**
+  - `3060_balanced_m38` (`38` MLPs, `cap=9600`): **`peak 10,137 MiB`**, `16k→23k` **`351.4 s` (`12.33 tok/s`, `324.57 ms/step`, `15.92 s` / `2.88 s` TTFT, `80.1%` hit)**, `edit 35.38 tok/s`, `bench_muse: short 12.41, reasoning 23.70, med_code 15.40, 16k 27.95 tok/s (316.4 ms/step)`.
+  - `3060_fast_m34` (`34` MLPs, `cap=9600`): **`peak 10,855 MiB`** (headless 12 GB), `16k→23k` **`201.16 s` (`23.05 tok/s`, `293.95 ms/step`, `15.82 s` / `2.77 s` TTFT)**, `edit 38.48 tok/s`.
+  - `3060_deep_m42` caught real constraint: `d1-sm86-v7` export has `max_context=131072`; updated `serve_local_12gb.sh` to auto-detect `sm120` vs `sm86/sm89` and clamp `--context` to `131072`.
