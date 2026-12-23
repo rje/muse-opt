@@ -3,13 +3,14 @@
 # (stock Meta cuda-nvfp4-text model + libmuse_dma_stage.so interleaved async double-buffered
 # DMA staging + async CUDA graph replay + Hybrid Prompt-Lookup + DFlash-2 + KV_MAX_COLUMNS=3).
 #
-# Profiles (verified on local PCIe Gen5 x16 RTX 5080, 57.74 GB/s H2D, 0 OOM):
-#   balanced-256k (default) -- 14 interleaved MLPs, ~86.8 ms/step, 15.4 GiB peak @ 32K,
-#                              256K headroom (--context 327680, prefix_cache=0)
-#   fast-128k               -- 12 interleaved MLPs, ~79.8-82.7 ms/step, 120-131 tok/s code_edit,
-#                              32K + 16K agent clean (--context 131072, prefix_cache=0)
-#   agent-cached            -- 18 interleaved MLPs, prefix_cache=1, 6/6 agent turns @ 15.5 GiB,
-#                              689 ms cached Turn-2+ TTFT (8.3x faster vs uncached!)
+# Profiles (verified on local PCIe Gen5 x16 RTX 5080, 57.74 GB/s H2D, workers/c10, 0 OOM):
+#   balanced-256k (default) -- 14 interleaved MLPs, in-place KV rewind (80.1% cache hit @ cols=2!),
+#                              727 ms cached Turn-2+ TTFT, 82.3s 16K agent (-33.6%), 32K->40K safe,
+#                              15.1 GiB @ 23K / 15.4 GiB @ 40K (--context 327680, prefix_cache=0)
+#   fast-128k               -- 12 interleaved MLPs, in-place KV rewind (80.1% cache hit @ cols=2!),
+#                              714 ms cached Turn-2+ TTFT, 79.1s 16K agent (-36.2%), 82.5 ms/step,
+#                              119-127 tok/s code_edit (--context 131072, prefix_cache=0)
+#   agent-cached            -- 18 interleaved MLPs, prefix_cache=1 for multi-branch / >2048-tok turns
 #   deep-512k               -- 512K headroom (--context 524288, 18 interleaved MLPs, prefix_cache=0)
 #
 # Usage:
@@ -21,6 +22,7 @@
 #                                    [--prefix-cache-entries N]
 #                                    [--lookup-proposals N]  # default 15; opt-in 31 (may OOM on long agents)
 #                                    [--no-async]
+#                                    [--no-rewind]
 #                                    [--no-dma]
 #                                    [--no-graph-prefetch]
 #                                    [--no-lookup]
@@ -49,6 +51,7 @@ USE_DMA=1
 USE_GRAPH_PF=1
 USE_LOOKUP=1
 USE_ASYNC=1
+USE_REWIND=1
 LOOKUP_PROPOSALS=15
 CHECK_PCIE=0
 SKIP_DEPLOY=0
@@ -85,6 +88,10 @@ while [ $# -gt 0 ]; do
       ;;
     --no-async)
       USE_ASYNC=0
+      shift
+      ;;
+    --no-rewind)
+      USE_REWIND=0
       shift
       ;;
     --no-dma)
@@ -227,10 +234,11 @@ MODEL_ARGS=()
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES dma=$USE_DMA(gpf=$USE_GRAPH_PF) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
+echo "[serve_local_5080] Launching profile=$PROFILE context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
 exec env \
   "${PRELOAD_ENV[@]}" \
   MUSE_OPT_ASYNC_GRAPH_EXEC="$USE_ASYNC" \
+  MUSE_OPT_INPLACE_REWIND="$USE_REWIND" \
   MUSE_OPT_PROMPT_LOOKUP="$USE_LOOKUP" \
   MUSE_OPT_LOOKUP_PROPOSALS="$LOOKUP_PROPOSALS" \
   MUSE_OPT_MAX_PREFILL_CHUNK=512 \

@@ -157,3 +157,17 @@ Systematic **thesis → measure → keep/reject** campaign optimizing the DFlash
 | `m12_pc0_c2_k31` (`K=31` lookup) | `12` | — | HTTP 500 Turn 2 | **REJECT as default**: keep `K=15` default |
 
 Launch locally: `bash scripts/serve_local_5080.sh --profile balanced-256k` (or `fast-128k` / `agent-cached` / `deep-512k`).
+
+### `workers/c10` Zero-Column In-Place KV Rewind (`MUSE_OPT_INPLACE_REWIND=1`, `$0.00` cloud cost)
+- **Root cause fixed:** On a single persistent coding-agent session, Turn N+1 diverges from Turn N's `to=self` reasoning tokens at `upto = common_prefix(history, prompt)`. With `prefix_cache_entries=0`, `serving_runtime` discarded the whole KV cache (`4.5–6.3 s` cold prefill every turn). With `prefix_cache_entries=1`, `serving_runtime` transiently held 3 live sequences + 1 scratch and resized KV to **`columns=4` (`1.86 GB`)**, forcing `18` offloaded MLPs (`103.5 ms/step`).
+- **Fix (`scripts/patch_executorch_c10.py`):** Added `try_rewind` / `rewind_async` across `Executor`, `Runner`, `MuseGlimmerCudaDFlashExecutor`, and `ServingRuntime`. Rewinds the live session in-place on `col 0` when `upto` is inside the ring window (**`columns=2` ALWAYS, `0` KV copy, `-1.2 GB` VRAM**, graceful non-poisoning fallback otherwise).
+
+| 6-Turn Coding-Agent (`scripts/bench_coding_agent.py`) | Total Wall | Turn-2+ Cached TTFT (p50) | Cache Hit | Overall Decode | Edit Decode | `vstep` (p50) | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `base_bal256k_v1` (`16` MLPs, `pcache=0`) | `123.98 s` | `5,711.2 ms` | `0.0%` | `42.73 tok/s` | `42.81 tok/s` | `95.25 ms` | `15,180 MiB` |
+| `agent-cached` (`18` MLPs, `pcache=1`, `cols=4`) | `114.28 s` | `688.9 ms` | `80.1%` | `37.17 tok/s` | `34.47 tok/s` | `103.53 ms` | `15,454 MiB` |
+| **`c10 fast-128k` (`12` MLPs, `REWIND=1`, `cols=2`)** | **`79.12 s (-36.2%)`** | **`714.4 ms (-87.5%)`** | **`80.1%`** | **`55.23 tok/s (+29.3%)`** | **`52.41 tok/s (+22.4%)`** | **`82.47 ms (-13.4%)`** | `15,660 MiB` |
+| **`c10 balanced-256k` (`14` MLPs, `REWIND=1`, `cols=2`)** | **`82.27 s (-33.6%)`** | **`726.5 ms (-87.3%)`** | **`80.1%`** | **`53.04 tok/s (+24.1%)`** | **`48.74 tok/s (+13.9%)`** | **`89.30 ms (-6.2%)`** | **`15,132 MiB`** |
+| **`c10 balanced-256k` 32k→40k (`14` MLPs, `REWIND=1`)** | `0` OOM | `0.50–1.04 s` (T2/4/5/6) | 4/5 rewound | `36.9–53.7 tok/s` | — | `89.64 ms` | **`15,386 MiB`** |
+
+*`code_edit` SHA-256 verified bit-exact (`99b6584299aafe12` / `88134b02598e2e78`, `119.1–126.5 tok/s`).*

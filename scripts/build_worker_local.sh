@@ -103,7 +103,11 @@ docker run --rm \
       extension/cuda/cuda_allocator.cpp \
       backends/cuda/batching/cuda_executor.cpp \
       examples/models/muse-glimmer/runtime/cuda_dflash_executor.h \
-      examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp
+      examples/models/muse-glimmer/runtime/cuda_dflash_executor.cpp \
+      extension/llm/batching/executor.h \
+      extension/llm/batching/runner.h \
+      extension/llm/batching/runner.cpp \
+      extension/llm/serving/serving_runtime.cpp
     python "/repo/$PATCHER_REL" "$ET_DIR"
     git -C "$ET_DIR" diff > "/out/$PATCH_NAME"
 
