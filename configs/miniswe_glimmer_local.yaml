@@ -1,0 +1,25 @@
+# Local muse-inference override config for mini-swe-agent 3.1.0 on SWE-bench Verified.
+# Merged on top of mini-swe-agent's official `benchmarks/swebench.yaml` so system/instance
+# prompts and tool schemas match Meta's published mini_swe_agent harness.
+agent:
+  step_limit: 50
+  cost_limit: 0.0
+
+model:
+  model_name: "openai/glimmer_1_5"
+  context_window: 327680
+  cost_tracking: "ignore_errors"
+  model_kwargs:
+    api_base: "http://127.0.0.1:8000/v1"
+    api_key: "local"
+    custom_llm_provider: "openai"
+    temperature: 0.0
+    max_tokens: 16384
+    reasoning_effort: "xhigh"
+    timeout: 600
+    drop_params: true
+    parallel_tool_calls: true
+
+environment:
+  environment_class: "docker"
+  timeout: 60
