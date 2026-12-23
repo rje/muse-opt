@@ -275,12 +275,12 @@ def main() -> int:
         print(f"[swe] running official swebench.harness.run_evaluation on {len(instances)} instances...", flush=True)
         eval_cmd = [
             sys.executable, "-m", "swebench.harness.run_evaluation",
-            "--dataset_name", "princeton-nlp/SWE-bench_Verified",
+            "--dataset_name", "SWE-bench/SWE-bench_Verified",
             "--predictions_path", str(subset_preds),
             "--instance_ids", *instance_ids,
             "--max_workers", str(args.eval_workers),
             "--run_id", args.run_id,
-            "--cache_level", "env",
+            "--report_dir", str(out_dir),
         ]
         eval_log = out_dir / f"swebench_eval_{args.run_id}.log"
         proc = subprocess.run(eval_cmd, capture_output=True, text=True, cwd=str(out_dir))
