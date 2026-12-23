@@ -94,3 +94,11 @@ def test_stage3b_awq_and_helpers():
     sh = ROOT / "scripts" / "run_overnight_v2_stage3b_a100.sh"
     r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_bf16_pass1_showdown_helpers(tmp_path):
+    mod = _load("exp_bf16_pass1_showdown")
+    assert mod.run_dry_run(tmp_path) == 0
+    sh = ROOT / "scripts" / "run_overnight_v2_bf16_pass1_a100.sh"
+    r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
