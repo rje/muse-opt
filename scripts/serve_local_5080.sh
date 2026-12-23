@@ -7,14 +7,16 @@
 # + 128 MiB mempool release + pageable host-preferred embed_tokens UVM + Hybrid
 # Prompt-Lookup + DFlash-2 + optional C13 Tree Verification).
 #
-# Profiles (verified on local PCIe Gen5 x16 RTX 5080, 57.74 GB/s H2D, 0 OOM):
-#   balanced-256k (default) -- auto tree=64 (T=1.0, 44 down_proj) on f2-tree-sm120-v1,
-#                              or linear (tree=0, 40 down_proj) on f2-sm120-v4/stock;
-#                              68.5K headroom verified (0 OOM, 0 fallbacks, 0 target promotions)
-#   fast-128k               -- same tree-aware f2-sm120 selection (44/46/40 down_proj) / 39 stock
+# Profiles (verified on PCIe Gen5 x16 RTX 5080, 0 OOM):
+#   balanced-256k (default) -- 52 down_proj + tree=64 (T=1.0) on f2-tree-sm120-v1;
+#                              verified clean through 241.8K tok (0 alloc_fb, 0 OOM, 52.6-83.1 tok/s at 240K,
+#                              81.9-117.0 tok/s at 128K). Note: for pure 240K+ speed, deep-512k (tree=0) is faster.
+#   fast-128k               -- 44 down_proj (tree=64/0) / 46 (tree=128) on f2-sm120, verified through 129.7K
+#                              (85.7-128.9 tok/s at 128K, 6/6 needles; hits UVM cliff past ~130K).
 #   turbo-24k               -- 36 down_proj (keep_lm_head, 2x76 MiB ring), 51.7 ms/step
 #   agent-cached            -- 18 interleaved full MLPs (keep_lm_head), prefix_cache=1 fallback
-#   deep-512k               -- 512K headroom (--context 524288, 18 full MLPs, prefix_cache=0)
+#   deep-512k               -- 512K headroom (--context 524288, 18 full MLPs, auto tree=0): fastest true 240K+
+#                              (69.5-94.9 tok/s at 240K, 6/6 needles, 0 alloc_fb) and clears 481.7K (6.1-6.7 tok/s, 6/6 needles).
 #
 # Usage:
 #   bash scripts/serve_local_5080.sh [--profile balanced-256k|fast-128k|turbo-24k|agent-cached|deep-512k]
@@ -218,15 +220,19 @@ if [ -z "$TREE_TEMP" ]; then
   fi
 fi
 
-# Verified 65K+ headroom spaced down_proj patterns for f2-sm120 on RTX 5080 (0 OOM, 0 fallbacks, 0 target promotions).
-F2_HM_D40="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
+# Verified f2-sm120 down_proj patterns on RTX 5080 (PCIe Gen5 x16, 0 OOM):
+#   F2_HM_D40: 68.5K max (hits allocate_async UVM cliff below 128K).
+#   F2_HM_D44: 129.7K max (85.7-128.9 tok/s at 128K, 6/6 needles; hits allocate_async UVM cliff past ~130K).
+#   F2_HM_D46: tree=128 68.5K-verified / 128K profile.
+#   F2_HM_D52: all 52 down_proj, verified clean through 241.8K tok (0 alloc_fb, 17 graceful kv_fb, 0 OOM).
+F2_HM_D40="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.14.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.19.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.32.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.37.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
 F2_HM_D44="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.14.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.19.mlp.down_proj.,layers.20.mlp.down_proj.,layers.22.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.29.mlp.down_proj.,layers.31.mlp.down_proj.,layers.32.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.37.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
 F2_HM_D46="layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.6.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.14.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.37.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.45.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj."
-f2_hm_for_tree() {
+F2_HM_D52="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.2.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.6.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.14.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.19.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.32.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.37.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.45.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.49.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
+f2_hm_for_128k() {
   case "$1" in
-    64)  printf '%s' "$F2_HM_D44" ;;
     128) printf '%s' "$F2_HM_D46" ;;
-    *)   printf '%s' "$F2_HM_D40" ;;
+    *)   printf '%s' "$F2_HM_D44" ;;
   esac
 }
 
@@ -267,8 +273,9 @@ case "$PROFILE" in
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
     if [ "$ACTIVE_VARIANT" = "f2-sm120" ]; then
-      # Verified 68.5K headroom on RTX 5080: d40 (tree=0, 15,786 MiB), d44 (tree=64, 15,716 MiB), d46 (tree=128, 15,724 MiB).
-      HM_PATTERNS="$(f2_hm_for_tree "$RESOLVED_TREE")"
+      # Verified clean through 241.8K tok on Vast RTX 5080 (0 alloc_fb, 17 graceful kv_fb, 0 OOM).
+      # (d44/d40 hit a 225x allocate_async UVM cliff at ~130K/<128K.)
+      HM_PATTERNS="$F2_HM_D52"
     else
       HM_PATTERNS="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.14.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.37.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
     fi
@@ -281,7 +288,8 @@ case "$PROFILE" in
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
     if [ "$ACTIVE_VARIANT" = "f2-sm120" ]; then
-      HM_PATTERNS="$(f2_hm_for_tree "$RESOLVED_TREE")"
+      # Verified clean through 129.7K tok on Vast RTX 5080 (d44: 85.7-128.9 tok/s, 6/6 needles; d40 timed out below 128K).
+      HM_PATTERNS="$(f2_hm_for_128k "$RESOLVED_TREE")"
     else
       HM_PATTERNS="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.11.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.15.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.19.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.23.mlp.down_proj.,layers.24.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.28.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.32.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.36.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.40.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
     fi
