@@ -71,3 +71,26 @@ def test_load_target_mod_dataclass_registration():
         tmod = mod._load_target_mod()
         assert hasattr(tmod, "MuseGlimmerTargetINT4")
         assert hasattr(tmod, "DraftCfg")
+
+
+def test_stage3b_awq_and_helpers():
+    mod = _load("exp_stage3b_looping_and_awq3")
+    torch.manual_seed(0)
+    w = torch.randn(128, 128)
+    act = torch.ones(128)
+    act[:4] = 40.0
+    w_raw = mod.fake_quant_awq_swiglu(w, act, bits=3, group_size=64, beta=0.0)
+    w_awq = mod.fake_quant_awq_swiglu(w, act, bits=3, group_size=64, beta=0.5)
+    err_raw = float(((w - w_raw) * act[None]).pow(2).mean())
+    err_awq = float(((w - w_awq) * act[None]).pow(2).mean())
+    assert err_awq < err_raw
+
+    # Check HumanEval harness + sibling sys.modules loader
+    ok, err = mod._run_he_test("def add(a, b):\n", "    return a + b\n", "def check(fn):\n    assert fn(2, 3) == 5\n", "add")
+    assert ok, err
+    assert hasattr(mod._load_sibling("train_dflash_lora_pilot"), "MuseGlimmerTargetINT4")
+    assert len(mod.select_he30_slice([{"task_id": f"HumanEval/{i}"} for i in range(164)])) == 30
+
+    sh = ROOT / "scripts" / "run_overnight_v2_stage3b_a100.sh"
+    r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
