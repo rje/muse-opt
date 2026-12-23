@@ -3,11 +3,11 @@
 # Uses workers/c10 (MUSE_OPT_INPLACE_REWIND=1, MUSE_OPT_VRAM_CAP_MB) + libmuse_dma_stage.so v3.
 #
 # Usage:
-#   bash scripts/run_val_12gb.sh <run_dir> <5070|3060>
+#   bash scripts/run_val_12gb.sh <run_dir> <5070|3060|3060-c11>
 set -euo pipefail
 
 RUN_DIR="${1:?RUN_DIR required}"
-MODE="${2:?mode required (5070|3060)}"
+MODE="${2:?mode required (5070|3060|3060-c11)}"
 PORT="${MUSE_PORT:-8000}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -91,25 +91,27 @@ case "$MODE" in
       sleep 10
     done
     ;;
-  3060)
+  3060|3060-c11)
     echo '[bench] {"step": 5, "stage": "load_d1_sm86"}'
     D1_PTE=$(ls "$DATA_DIR/d1_sm86"/*.pte | sed -n '1p')
     [ -f "$D1_PTE" ] || { echo "ERROR: missing d1_sm86 .pte in $DATA_DIR/d1_sm86" >&2; exit 1; }
     MODEL_ARGS=(--model "$D1_PTE")
     ;;
   *)
-    echo "ERROR: unknown mode '$MODE' (expected 5070|3060)" >&2
+    echo "ERROR: unknown mode '$MODE' (expected 5070|3060|3060-c11)" >&2
     exit 2
     ;;
 esac
 
 make_mlp_pat() {
-  python3 - "$1" <<'PY'
+  python3 - "$1" "${2:-1}" <<'PY'
 import sys
 n = int(sys.argv[1])
+include_emb = sys.argv[2] == "1"
 idxs = sorted(set(round(i * 51 / (n - 1)) for i in range(n)))
 assert len(idxs) == n, (n, len(idxs))
-print("embed_tokens," + ",".join(f"layers.{i}.mlp." for i in idxs))
+prefix = "embed_tokens," if include_emb else ""
+print(prefix + ",".join(f"layers.{i}.mlp." for i in idxs))
 PY
 }
 
@@ -136,12 +138,25 @@ trap stop_server EXIT
 run_cfg() {
   local tag="$1" n_mlp="$2" ctx="$3" cap_mb="$4" do_bench="$5" bench_max="$6" edit_reps="$7" agent_init="$8"
   local pat log vram_log
-  pat="$(make_mlp_pat "$n_mlp")"
+  local -a extra_env=()
+  if [ "$MODE" = "3060-c11" ]; then
+    pat="$(make_mlp_pat "$n_mlp" 0)"
+    extra_env=(
+      MUSE_OPT_DMA_STAGE_SLOT_MBS=130,66
+      MUSE_OPT_KV_SINGLE_COL=1
+      MUSE_OPT_MEMPOOL_RELEASE_MB=128
+      MUSE_OPT_MANAGED_PATTERNS=embed_tokens
+      MUSE_OPT_MANAGED_HOST_PREFERRED=1
+      MALLOC_ARENA_MAX=2
+    )
+  else
+    pat="$(make_mlp_pat "$n_mlp" 1)"
+  fi
   log="$RUN_DIR/serve_${tag}.log"
   vram_log="$RUN_DIR/vram_${tag}.csv"
 
   stop_server
-  echo "[val-12gb] === $tag (n_mlp=$n_mlp ctx=$ctx cap=${cap_mb}M agent=$agent_init) ==="
+  echo "[val-12gb] === $tag (n_mlp=$n_mlp ctx=$ctx cap=${cap_mb}M agent=$agent_init mode=$MODE) ==="
   env \
     LD_PRELOAD="$DMA_SO" \
     MUSE_OPT_DMA_STAGE=1 \
@@ -167,6 +182,7 @@ run_cfg() {
     MUSE_OPT_KV_GROW_STEP_MB=128 \
     MUSE_OPT_ALLOC_MANAGED_FALLBACK=1 \
     MUSE_OPT_KV_MANAGED_FALLBACK=1 \
+    "${extra_env[@]}" \
     "$MUSE_PY" "$REPO_ROOT/scripts/serve_muse.py" \
       "${MODEL_ARGS[@]}" \
       --dflash --port "$PORT" --context "$ctx" --concurrency 1 --prefix-cache-entries 0 \
@@ -174,9 +190,18 @@ run_cfg() {
   SERVER_PID=$!
 
   (
-    echo "ts,mem_used_mib,mem_free_mib,pcie_gen,pcie_width"
+    echo "ts,mem_used_mib,mem_free_mib,pcie_gen,pcie_width,vm_rss_mib,vm_hwm_mib,vm_pin_mib,vm_lck_mib"
     while true; do
-      nvidia-smi --query-gpu=timestamp,memory.used,memory.free,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits || true
+      g=$(nvidia-smi --query-gpu=timestamp,memory.used,memory.free,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits 2>/dev/null || echo ",,,,")
+      wpid=$(pgrep -x muse_glimmer_ba 2>/dev/null | sed -n '1p' || true)
+      rss=""; hwm=""; pin=""; lck=""
+      if [ -n "$wpid" ] && [ -r "/proc/$wpid/status" ]; then
+        rss=$(awk '/^VmRSS:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+        hwm=$(awk '/^VmHWM:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+        pin=$(awk '/^VmPin:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+        lck=$(awk '/^VmLck:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+      fi
+      echo "$g,$rss,$hwm,$pin,$lck"
       sleep 1
     done
   ) > "$vram_log" 2>/dev/null &
@@ -226,7 +251,7 @@ run_cfg() {
   fi
 
   stop_server
-  grep -E "muse-opt DMA|muse-opt C10|host-mapped|fallback|OOM|ERROR" "$log" | tail -n 20 || true
+  grep -E "muse-opt DMA|muse-opt C10|muse-opt C11|offgraph_kv:|host-mapped|fallback|OOM|ERROR" "$log" | tail -n 25 || true
 }
 
 if [ "$MODE" = "5070" ]; then
@@ -241,6 +266,15 @@ if [ "$MODE" = "5070" ]; then
 
   echo '[bench] {"step": 85, "stage": "5070_headless_m38"}'
   run_cfg 5070_headless_m38 38 65536 11200 0 0 2 16000 || echo "5070_headless_m38 FAILED"
+elif [ "$MODE" = "3060-c11" ]; then
+  echo '[bench] {"step": 15, "stage": "3060_c11_bal_m34"}'
+  run_cfg 3060_c11_bal_m34 34 131072 9600 1 256 1 16000 || echo "3060_c11_bal_m34 FAILED"
+
+  echo '[bench] {"step": 48, "stage": "3060_c11_fast_m32"}'
+  run_cfg 3060_c11_fast_m32 32 65536 10400 0 0 1 16000 || echo "3060_c11_fast_m32 FAILED"
+
+  echo '[bench] {"step": 78, "stage": "3060_c11_head_m30"}'
+  run_cfg 3060_c11_head_m30 30 65536 11200 0 0 1 16000 || echo "3060_c11_head_m30 FAILED"
 else
   echo '[bench] {"step": 15, "stage": "3060_balanced_m38"}'
   run_cfg 3060_balanced_m38 38 131072 9600 1 256 1 16000 || echo "3060_balanced_m38 FAILED"
@@ -263,16 +297,34 @@ configs = {}
 for vp in sorted(run_dir.glob("vram_*.csv")):
     tag = vp.stem[len("vram_"):]
     peak = 0
+    rss_max = 0
+    hwm_max = 0
+    pin_max = 0
     gens = set()
     with vp.open() as f:
         for row in csv.DictReader(f):
             mu = (row.get("mem_used_mib") or "").strip()
             pg = (row.get("pcie_gen") or "").strip()
+            rs = (row.get("vm_rss_mib") or "").strip()
+            hw = (row.get("vm_hwm_mib") or "").strip()
+            pn = (row.get("vm_pin_mib") or "").strip()
             if mu.isdigit():
                 peak = max(peak, int(mu))
             if pg.isdigit():
                 gens.add(int(pg))
-    entry = {"peak_vram_mib": peak, "pcie_gens": sorted(gens)}
+            if rs.isdigit():
+                rss_max = max(rss_max, int(rs))
+            if hw.isdigit():
+                hwm_max = max(hwm_max, int(hw))
+            if pn.isdigit():
+                pin_max = max(pin_max, int(pn))
+    entry = {
+        "peak_vram_mib": peak,
+        "vm_rss_mib": rss_max,
+        "vm_hwm_mib": hwm_max,
+        "vm_pin_mib": pin_max,
+        "pcie_gens": sorted(gens),
+    }
     ap = run_dir / f"agent_{tag}.json"
     ep = run_dir / f"edit_{tag}.json"
     bp = run_dir / f"bench_{tag}.json"

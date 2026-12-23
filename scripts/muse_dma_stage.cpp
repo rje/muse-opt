@@ -17,7 +17,8 @@
 //   MUSE_OPT_DMA_STAGE_GRAPH=1          stage inside CUDA Graph capture via fork/join (default 1)
 //   MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH=1 enable lookahead prefetch inside CUDA Graph capture (default 1)
 //   MUSE_OPT_DMA_STAGE_EARLY_FORK=1     fork dma_stream & prefetch bundle #0 at graph start (default 1)
-//   MUSE_OPT_DMA_STAGE_SLOT_MB=144      staging slot size in MiB, clamped [32, 256] (default 144)
+//   MUSE_OPT_DMA_STAGE_SLOT_MB=144      uniform staging slot size in MiB, clamped [32, 256] (default 144)
+//   MUSE_OPT_DMA_STAGE_SLOT_MBS=144,72  asymmetric per-slot MiB list (overrides SLOT_MB & RING_SLOTS)
 //   MUSE_OPT_DMA_STAGE_RING_SLOTS=2     number of staging ring slots: 2 or 3 (default 2)
 //   MUSE_OPT_DMA_STAGE_PROFILE=0        print CUDA event H2D timing summary on exit (default 0)
 //
@@ -129,7 +130,8 @@ struct DmaState {
   bool graph_enabled = true;
   bool graph_prefetch_enabled = true;
   bool early_fork_enabled = true;
-  size_t slot_bytes = kDefaultSlotBytes;
+  size_t slot_bytes[kMaxRingSlots] = {kDefaultSlotBytes, kDefaultSlotBytes, kDefaultSlotBytes};
+  size_t max_slot_bytes = kDefaultSlotBytes;
   int ring_slots = 2;
   bool init_attempted = false;
   bool init_ok = false;
@@ -245,7 +247,9 @@ void check_env_locked(DmaState& s) {
   if (const char* smb = std::getenv("MUSE_OPT_DMA_STAGE_SLOT_MB")) {
     const long long v = std::strtoll(smb, nullptr, 10);
     if (v >= 32 && v <= 256) {
-      s.slot_bytes = static_cast<size_t>(v) * 1024ULL * 1024ULL;
+      const size_t b = static_cast<size_t>(v) * 1024ULL * 1024ULL;
+      for (int i = 0; i < kMaxRingSlots; ++i) s.slot_bytes[i] = b;
+      s.max_slot_bytes = b;
     }
   }
   if (const char* rs = std::getenv("MUSE_OPT_DMA_STAGE_RING_SLOTS")) {
@@ -254,17 +258,42 @@ void check_env_locked(DmaState& s) {
       s.ring_slots = static_cast<int>(v);
     }
   }
+  if (const char* smbs = std::getenv("MUSE_OPT_DMA_STAGE_SLOT_MBS")) {
+    if (smbs[0] != '\0') {
+      int n = 0;
+      size_t mx = 0;
+      const char* p = smbs;
+      while (*p != '\0' && n < kMaxRingSlots) {
+        char* end = nullptr;
+        const long long v = std::strtoll(p, &end, 10);
+        if (end == p) break;
+        if (v >= 32 && v <= 256) {
+          const size_t b = static_cast<size_t>(v) * 1024ULL * 1024ULL;
+          s.slot_bytes[n++] = b;
+          if (b > mx) mx = b;
+        }
+        p = end;
+        while (*p == ',' || *p == ' ') ++p;
+      }
+      if (n >= 2) {
+        s.ring_slots = n;
+        s.max_slot_bytes = mx;
+      }
+    }
+  }
   if (s.enabled && !s.atexit_registered) {
     s.atexit_registered = true;
     std::atexit(dump_stats);
     std::fprintf(
         stderr,
-        "[muse-opt DMA] enabled (prefetch=%d graph=%d graph_pf=%d early_fork=%d slot_mb=%zu x%d)\n",
+        "[muse-opt DMA] enabled (prefetch=%d graph=%d graph_pf=%d early_fork=%d slots_mb=[%zu,%zu,%zu] n=%d)\n",
         s.prefetch_enabled ? 1 : 0,
         s.graph_enabled ? 1 : 0,
         s.graph_prefetch_enabled ? 1 : 0,
         s.early_fork_enabled ? 1 : 0,
-        s.slot_bytes / (1024 * 1024),
+        s.slot_bytes[0] / (1024 * 1024),
+        s.ring_slots > 1 ? s.slot_bytes[1] / (1024 * 1024) : 0,
+        s.ring_slots > 2 ? s.slot_bytes[2] / (1024 * 1024) : 0,
         s.ring_slots);
     std::fflush(stderr);
   }
@@ -404,24 +433,26 @@ bool slots_ready_locked(const DmaState& s) {
 
 bool ensure_slots_locked(DmaState& s) {
   if (slots_ready_locked(s)) return true;
+  size_t total_ring_mb = 0;
   for (int i = 0; i < s.ring_slots; ++i) {
     if (s.slot_ptr[i] == 0) {
-      if (s.fn_mem_alloc(&s.slot_ptr[i], s.slot_bytes) != kCudaSuccess) {
+      if (s.fn_mem_alloc(&s.slot_ptr[i], s.slot_bytes[i]) != kCudaSuccess) {
         std::fprintf(
             stderr,
             "[muse-opt DMA] WARNING: failed to allocate staging slot %d (%zu MiB); disabling\n",
             i,
-            s.slot_bytes / (1024 * 1024));
+            s.slot_bytes[i] / (1024 * 1024));
         s.init_ok = false;
         return false;
       }
     }
+    total_ring_mb += s.slot_bytes[i] / (1024 * 1024);
   }
   std::fprintf(
       stderr,
-      "[muse-opt DMA] allocated %d x %zu MiB VRAM staging ring\n",
+      "[muse-opt DMA] allocated %d-slot VRAM staging ring (total=%zu MiB)\n",
       s.ring_slots,
-      s.slot_bytes / (1024 * 1024));
+      total_ring_mb);
   std::fflush(stderr);
   return true;
 }
@@ -612,6 +643,15 @@ bool key_in_prefetch_queue_locked(const DmaState& s, uint64_t key) {
   return false;
 }
 
+int find_fitting_slot_locked(const DmaState& s, size_t nbytes, int start_slot, int avoid_slot) {
+  for (int i = 0; i < s.ring_slots; ++i) {
+    const int sl = (start_slot + i) % s.ring_slots;
+    if (sl == avoid_slot) continue;
+    if (s.slot_bytes[sl] >= nbytes) return sl;
+  }
+  return -1;
+}
+
 void fill_prefetch_queue_locked(DmaState& s, uint64_t anchor_key, int anchor_slot, bool capturing) {
   const int max_pf = s.ring_slots - 1;
   uint64_t prev_key = (s.pf_count > 0)
@@ -634,9 +674,17 @@ void fill_prefetch_queue_locked(DmaState& s, uint64_t anchor_key, int anchor_slo
       break;
     }
     auto bit = s.bundles.find(next_key);
-    if (bit == s.bundles.end() || bit->second.total_bytes > s.slot_bytes) break;
-    const int pf_slot = (prev_slot + 1) % s.ring_slots;
-    if (pf_slot == anchor_slot) break;
+    if (bit == s.bundles.end() || bit->second.total_bytes > s.max_slot_bytes) break;
+    int pf_slot = find_fitting_slot_locked(s, bit->second.total_bytes, (prev_slot + 1) % s.ring_slots, anchor_slot);
+    if (pf_slot < 0) break;
+    bool slot_taken = false;
+    for (int qi = 0; qi < s.pf_count; ++qi) {
+      if (s.pf_queue[(s.pf_head + qi) & 3].slot == pf_slot) {
+        slot_taken = true;
+        break;
+      }
+    }
+    if (slot_taken) break;
     copy_bundle_to_slot_locked(s, bit->second, pf_slot);
     s.pf_queue[s.pf_tail] = PrefetchEntry{bit->first, pf_slot};
     s.pf_tail = (s.pf_tail + 1) & 3;
@@ -755,24 +803,26 @@ CUresult intercept_launch(
         auto eit = s.cap_entry_bundle.find(f);
         if (eit != s.cap_entry_bundle.end()) {
           auto bit = s.bundles.find(eit->second);
-          if (bit != s.bundles.end() && bit->second.total_bytes <= s.slot_bytes) {
-            s.fn_event_record(s.fork_ev, hStream);
-            s.fn_stream_wait(s.dma_stream, s.fork_ev, 0);
-            s.capture_stream = hStream;
-            s.capture_forked = true;
-            s.capture_seen.clear();
-            for (int i = 0; i < kMaxRingSlots; ++i) s.slot_busy[i] = false;
-            s.cur_slot = 0;
-            clear_prefetch_queue_locked(s);
-            copy_bundle_to_slot_locked(s, bit->second, 0);
-            s.pf_queue[s.pf_tail] = PrefetchEntry{bit->first, 0};
-            s.pf_tail = (s.pf_tail + 1) & 3;
-            ++s.pf_count;
-            s.cur_slot = 1 % s.ring_slots;
-            ++s.graph_prefetch_queued;
-            ++s.early_forks;
-            if (s.ring_slots > 2) {
-              fill_prefetch_queue_locked(s, bit->first, 0, true);
+          if (bit != s.bundles.end() && bit->second.total_bytes <= s.max_slot_bytes) {
+            const int ef_slot = find_fitting_slot_locked(s, bit->second.total_bytes, 0, -1);
+            if (ef_slot >= 0) {
+              s.fn_event_record(s.fork_ev, hStream);
+              s.fn_stream_wait(s.dma_stream, s.fork_ev, 0);
+              s.capture_stream = hStream;
+              s.capture_forked = true;
+              s.capture_seen.clear();
+              for (int i = 0; i < kMaxRingSlots; ++i) s.slot_busy[i] = false;
+              clear_prefetch_queue_locked(s);
+              copy_bundle_to_slot_locked(s, bit->second, ef_slot);
+              s.pf_queue[s.pf_tail] = PrefetchEntry{bit->first, ef_slot};
+              s.pf_tail = (s.pf_tail + 1) & 3;
+              ++s.pf_count;
+              s.cur_slot = (ef_slot + 1) % s.ring_slots;
+              ++s.graph_prefetch_queued;
+              ++s.early_forks;
+              if (s.ring_slots > 2) {
+                fill_prefetch_queue_locked(s, bit->first, ef_slot, true);
+              }
             }
           }
         }
@@ -801,7 +851,7 @@ CUresult intercept_launch(
           f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
           sharedMemBytes, hStream, kernelParams, extra);
     }
-    if (bundle.total_bytes > s.slot_bytes) {
+    if (bundle.total_bytes > s.max_slot_bytes) {
       ++s.oversized_skips;
       if (bundle.total_bytes > s.oversized_max_bytes) {
         s.oversized_max_bytes = bundle.total_bytes;
@@ -867,9 +917,14 @@ CUresult intercept_launch(
       ++s.prefetch_hits;
       if (capturing) ++s.graph_prefetch_hits;
     } else {
-      // Stale prefetch queue — discard logical queue cleanly and stage into cur_slot
+      // Stale prefetch queue — discard logical queue cleanly and stage into a fitting slot
       clear_prefetch_queue_locked(s);
-      use_slot = s.cur_slot;
+      use_slot = find_fitting_slot_locked(s, bundle.total_bytes, s.cur_slot, -1);
+      if (use_slot < 0) {
+        return real_fn(
+            f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
+            sharedMemBytes, hStream, kernelParams, extra);
+      }
       copy_bundle_to_slot_locked(s, bundle, use_slot);
     }
     s.cur_slot = (use_slot + 1) % s.ring_slots;

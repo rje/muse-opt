@@ -1,0 +1,48 @@
+# Real 12 GB Ampere C11 lossless re-validation: RTX 3060 12GB (Gen4 x16, glimmer15-d1-sm86-v7, workers/c11 + DMA v4)
+[job]
+name = "val-12gb-3060-c11"
+command = "if [ ! -f \"$RUN_DIR/summary.json\" ]; then bash scripts/run_val_12gb.sh \"$RUN_DIR\" 3060-c11; fi && test -f \"$RUN_DIR/summary.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 3060"]
+max_price_per_gpu = 0.20
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.0
+episode_hours = 1.0
+download_gb = 25.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China"]
+min_reliability = 0.95
+min_disk_gb = 80
+min_gpu_ram_gb = 11
+max_gpu_ram_gb = 13
+min_pcie_bw = 20
+min_cpu_cores = 6
+min_ram_gb = 26
+min_inet_down_mbps = 1000
+
+[budget]
+max_spend = 0.40
+max_hours = 1.1
+
+[watch]
+boot_min = 18
+setup_grace_min = 25
+stall_min = 25
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c11"
+local = "worker"
+
+[[data]]
+remote = "artifacts/glimmer15-d1-sm86-v7"
+local = "d1_sm86"

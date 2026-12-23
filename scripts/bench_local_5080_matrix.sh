@@ -25,6 +25,7 @@ USE_DMA="${USE_DMA:-1}"
 GRAPH_PF="${GRAPH_PF:-1}"
 DMA_EARLY_FORK="${DMA_EARLY_FORK:-1}"
 DMA_SLOT_MB="${DMA_SLOT_MB:-144}"
+DMA_SLOT_MBS="${DMA_SLOT_MBS:-}"
 DMA_RING_SLOTS="${DMA_RING_SLOTS:-2}"
 USE_ASYNC="${USE_ASYNC:-1}"
 USE_LOOKUP="${USE_LOOKUP:-1}"
@@ -32,6 +33,11 @@ LOOKUP_PROPOSALS="${LOOKUP_PROPOSALS:-15}"
 VRAM_RESERVE_MB="${VRAM_RESERVE_MB:-2800}"
 VRAM_CAP_MB="${VRAM_CAP_MB:-0}"
 KV_MAX_COLUMNS="${KV_MAX_COLUMNS:-3}"
+KV_SINGLE_COL="${KV_SINGLE_COL:-0}"
+MEMPOOL_RELEASE_MB="${MEMPOOL_RELEASE_MB:-}"
+MANAGED_PATTERNS="${MANAGED_PATTERNS:-}"
+MANAGED_HOST_PREFERRED="${MANAGED_HOST_PREFERRED:-0}"
+MALLOC_ARENA_MAX_VAL="${MALLOC_ARENA_MAX_VAL:-}"
 INPLACE_REWIND="${INPLACE_REWIND:-0}"
 KV_VRAM_BUDGET_MB="${KV_VRAM_BUDGET_MB:-256}"
 KV_GROW_STEP_MB="${KV_GROW_STEP_MB:-256}"
@@ -96,7 +102,7 @@ trap stop_all EXIT
 
 PRELOAD_ENV=()
 if [ "$USE_DMA" = "1" ] && [ -f "$DMA_SO" ]; then
-  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1 MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH="$GRAPH_PF" MUSE_OPT_DMA_STAGE_EARLY_FORK="$DMA_EARLY_FORK" MUSE_OPT_DMA_STAGE_SLOT_MB="$DMA_SLOT_MB" MUSE_OPT_DMA_STAGE_RING_SLOTS="$DMA_RING_SLOTS")
+  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1 MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH="$GRAPH_PF" MUSE_OPT_DMA_STAGE_EARLY_FORK="$DMA_EARLY_FORK" MUSE_OPT_DMA_STAGE_SLOT_MB="$DMA_SLOT_MB" MUSE_OPT_DMA_STAGE_SLOT_MBS="$DMA_SLOT_MBS" MUSE_OPT_DMA_STAGE_RING_SLOTS="$DMA_RING_SLOTS")
 else
   PRELOAD_ENV=(MUSE_OPT_DMA_STAGE=0)
 fi
@@ -117,10 +123,15 @@ CMD=(
   MUSE_OPT_MAX_DRAFT_CHUNK="$MAX_DRAFT_CHUNK"
   MUSE_OPT_HOST_MAPPED_PATTERNS="$HM_PATTERNS"
   MUSE_OPT_HOST_MAPPED_MIN_MB="1.0"
+  MUSE_OPT_MANAGED_PATTERNS="$MANAGED_PATTERNS"
+  MUSE_OPT_MANAGED_HOST_PREFERRED="$MANAGED_HOST_PREFERRED"
   MUSE_OPT_KEEP_VRAM_PATTERNS="draft."
   MUSE_OPT_VRAM_RESERVE_MB="$VRAM_RESERVE_MB"
   MUSE_OPT_VRAM_CAP_MB="$VRAM_CAP_MB"
   MUSE_OPT_KV_MAX_COLUMNS="$KV_MAX_COLUMNS"
+  MUSE_OPT_KV_SINGLE_COL="$KV_SINGLE_COL"
+  MUSE_OPT_MEMPOOL_RELEASE_MB="$MEMPOOL_RELEASE_MB"
+  ${MALLOC_ARENA_MAX_VAL:+MALLOC_ARENA_MAX="$MALLOC_ARENA_MAX_VAL"}
   MUSE_OPT_KV_VRAM_BUDGET_MB="$KV_VRAM_BUDGET_MB"
   MUSE_OPT_KV_GROW_STEP_MB="$KV_GROW_STEP_MB"
   MUSE_OPT_ALLOC_MANAGED_FALLBACK=1
@@ -145,11 +156,20 @@ else
 fi
 SERVER_PID=$!
 
-# Sample VRAM peak at 1s intervals
+# Sample VRAM + worker host RAM (VmRSS/VmHWM/VmPin/VmLck) peak at 1s intervals
 (
-  echo "ts,mem_used_mib,mem_free_mib,pcie_gen,pcie_width"
+  echo "ts,mem_used_mib,mem_free_mib,pcie_gen,pcie_width,vm_rss_mib,vm_hwm_mib,vm_pin_mib,vm_lck_mib"
   while true; do
-    nvidia-smi --query-gpu=timestamp,memory.used,memory.free,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits || true
+    g=$(nvidia-smi --query-gpu=timestamp,memory.used,memory.free,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits 2>/dev/null || echo ",,,,")
+    wpid=$(pgrep -x muse_glimmer_ba 2>/dev/null | sed -n '1p' || true)
+    rss=""; hwm=""; pin=""; lck=""
+    if [ -n "$wpid" ] && [ -r "/proc/$wpid/status" ]; then
+      rss=$(awk '/^VmRSS:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+      hwm=$(awk '/^VmHWM:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+      pin=$(awk '/^VmPin:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+      lck=$(awk '/^VmLck:/{printf "%.0f", $2/1024}' "/proc/$wpid/status" 2>/dev/null || true)
+    fi
+    echo "$g,$rss,$hwm,$pin,$lck"
     sleep 1
   done
 ) > "$VRAM_LOG" 2>/dev/null &
@@ -200,7 +220,10 @@ import csv
 p = "$VRAM_LOG"
 rows = list(csv.DictReader(open(p)))
 if rows:
-    peak = max(int(r["mem_used_mib"].strip()) for r in rows if r["mem_used_mib"].strip().isdigit())
-    gens = sorted({r["pcie_gen"].strip() for r in rows if r["pcie_gen"].strip().isdigit()})
-    print(f"[5080] $LABEL peak_vram_mib={peak} pcie_gens={gens}")
+    peak = max(int(r["mem_used_mib"].strip()) for r in rows if (r.get("mem_used_mib") or "").strip().isdigit())
+    gens = sorted({r["pcie_gen"].strip() for r in rows if (r.get("pcie_gen") or "").strip().isdigit()})
+    rss = max((int(r["vm_rss_mib"].strip()) for r in rows if (r.get("vm_rss_mib") or "").strip().isdigit()), default=0)
+    hwm = max((int(r["vm_hwm_mib"].strip()) for r in rows if (r.get("vm_hwm_mib") or "").strip().isdigit()), default=0)
+    pin = max((int(r["vm_pin_mib"].strip()) for r in rows if (r.get("vm_pin_mib") or "").strip().isdigit()), default=0)
+    print(f"[5080] $LABEL peak_vram_mib={peak} vm_rss_mib={rss} vm_hwm_mib={hwm} vm_pin_mib={pin} pcie_gens={gens}")
 PY
