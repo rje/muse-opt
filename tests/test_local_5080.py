@@ -33,3 +33,18 @@ def test_muse_dma_stage_syntax():
         text=True,
     )
     assert r.returncode == 0, r.stderr
+
+
+def test_patch_executorch_c10_loads():
+    import importlib.util
+
+    path = ROOT / "scripts" / "patch_executorch_c10.py"
+    spec = importlib.util.spec_from_file_location("patch_executorch_c10", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    assert hasattr(mod, "apply_all")
+    assert hasattr(mod, "patch_serving_runtime_cpp")
+    # Ensure help advertises --no-rewind
+    r_help = subprocess.run(["bash", str(ROOT / "scripts" / "serve_local_5080.sh"), "--help"], capture_output=True, text=True)
+    assert "--no-rewind" in r_help.stdout
