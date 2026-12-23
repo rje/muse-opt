@@ -116,3 +116,30 @@ def test_evaluate_samples_local_stdin_functional_timeout():
     assert by_q["func_ok"]["passed"] is True
     assert by_q["timeout_case"]["passed"] is False
     assert "timeout" in by_q["timeout_case"]["reason"]
+
+
+def test_eval_livecodebench_xhigh_blas_and_token_stats():
+    lcb = _load_script("eval_livecodebench")
+    src = (ROOT / "scripts" / "eval_livecodebench.py").read_text(encoding="utf-8")
+    for token in ('"xhigh"', "OPENBLAS_NUM_THREADS=1", "OMP_NUM_THREADS=1", "muse-lcb-sandbox:py312"):
+        assert token in src, f"missing {token} in eval_livecodebench.py"
+    problems = [
+        {"question_id": "p1", "difficulty": "hard", "fn_name": ""},
+        {"question_id": "p2", "difficulty": "hard", "fn_name": ""},
+        {"question_id": "p3", "difficulty": "medium", "fn_name": "f"},
+    ]
+    grades = [
+        {"question_id": "p1", "passed": True, "reason": "ok"},
+        {"question_id": "p2", "passed": False, "reason": "wrong_answer@tc0"},
+        {"question_id": "p3", "passed": True, "reason": "ok"},
+    ]
+    raw = {
+        "p1": {"raw": "```python\nprint(1)\n```", "completion_tokens": 1000, "finish_reason": "stop"},
+        "p2": {"raw": "```python\nprint(2)\n```", "completion_tokens": 3000, "finish_reason": "stop"},
+        "p3": {"raw": "```python\ndef f(): return 1\n```", "completion_tokens": 500, "finish_reason": "stop"},
+    }
+    s = lcb.summarize_results(problems, grades, raw, dataset_path="", model="m", elapsed_s=1.0)
+    stats = s["completion_tokens_stats"]
+    assert stats["overall"] == {"min": 500, "p50": 1000, "p90": 3000, "max": 3000}
+    assert stats["by_difficulty"]["hard"]["max"] == 3000
+    assert stats["by_difficulty"]["medium"]["p50"] == 500
