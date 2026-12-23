@@ -142,7 +142,7 @@ run_cfg() {
   if [ "$MODE" = "3060-c11" ]; then
     pat="$(make_mlp_pat "$n_mlp" 0)"
     extra_env=(
-      MUSE_OPT_DMA_STAGE_SLOT_MBS=130,66
+      MUSE_OPT_DMA_STAGE_SLOT_MBS=134,68
       MUSE_OPT_KV_SINGLE_COL=1
       MUSE_OPT_MEMPOOL_RELEASE_MB=128
       MUSE_OPT_MANAGED_PATTERNS=embed_tokens
@@ -267,8 +267,8 @@ if [ "$MODE" = "5070" ]; then
   echo '[bench] {"step": 85, "stage": "5070_headless_m38"}'
   run_cfg 5070_headless_m38 38 65536 11200 0 0 2 16000 || echo "5070_headless_m38 FAILED"
 elif [ "$MODE" = "3060-c11" ]; then
-  echo '[bench] {"step": 15, "stage": "3060_c11_bal_m34"}'
-  run_cfg 3060_c11_bal_m34 34 131072 9600 1 256 1 16000 || echo "3060_c11_bal_m34 FAILED"
+  echo '[bench] {"step": 15, "stage": "3060_c11_bal_m36"}'
+  run_cfg 3060_c11_bal_m36 36 131072 9600 1 256 1 16000 || echo "3060_c11_bal_m36 FAILED"
 
   echo '[bench] {"step": 48, "stage": "3060_c11_fast_m32"}'
   run_cfg 3060_c11_fast_m32 32 65536 10400 0 0 1 16000 || echo "3060_c11_fast_m32 FAILED"
