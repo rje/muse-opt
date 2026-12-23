@@ -62,3 +62,12 @@ def test_rys_loop_residual_and_syntax():
     sh = ROOT / "scripts" / "run_overnight_v2_a100.sh"
     r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_load_target_mod_dataclass_registration():
+    """Regression test: Python 3.12+ @dataclass requires sys.modules registration."""
+    for name in ("analyze_sub4bit_offload", "exp_rys_looping_sweep"):
+        mod = _load(name)
+        tmod = mod._load_target_mod()
+        assert hasattr(tmod, "MuseGlimmerTargetINT4")
+        assert hasattr(tmod, "DraftCfg")

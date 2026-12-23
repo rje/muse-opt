@@ -28,7 +28,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import pathlib
+import sys
 import time
 from typing import Any
 
@@ -47,6 +49,7 @@ def _load_target_mod():
     spec = importlib.util.spec_from_file_location("train_dflash_lora_pilot", p)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -237,9 +240,6 @@ def _tap_drift(ref_taps: list[dict[int, torch.Tensor]], cand_taps: list[dict[int
             "norm_ratio": round(sum(ratios) / len(ratios), 4),
         }
     return out
-
-
-import math  # noqa: E402
 
 
 def run_dry_run(out_dir: pathlib.Path) -> int:
