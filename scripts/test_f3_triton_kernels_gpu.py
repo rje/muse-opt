@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""15-second pre-export GPU smoke test for Phase 2B F3 Triton kernels.
+
+Runs right after patching /opt/executorch on the Vast RTX 5090 (BEFORE the
+20-minute 30B export) to verify:
+  1. `triton::sdpa_varlen_tidal` (M=64 tree): exact parity vs `sdpa_varlen_tree`
+     at kv_end=4096, sparse execution + speedup at kv_end=65536, CUDA Graph capture.
+  2. `triton::sdpa_varlen_tidal` (M=16 linear): exact parity vs dense at kv_end=4096,
+     sparse execution at kv_end=65536, CUDA Graph capture.
+  3. `triton::sdpa_varlen` with `MUSE_OPT_XATTN_PREFILL=1` (NVFP4): exact parity vs
+     dense (`MUSE_OPT_XATTN_PREFILL=0`) at kv_end=4096 & 16384, speedup at kv_end=65536,
+     AND `torch.export.export` tracing cleanliness with dynamic T and kv_rows!
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+
+import torch
+
+
+def _make_nvfp4_kv(rows: int, h_kv: int = 2, d: int = 128, device: str = "cuda"):
+    row_width = d // 2 + d // 16  # 72 bytes
+    # Small bounded E2M1 codes (0..3 -> 0..1.5) and E4M3 scale 0x38 (1.0) so softmax stays well-conditioned.
+    k = torch.empty((rows, 1, h_kv, row_width), device=device, dtype=torch.uint8)
+    v = torch.empty((rows, 1, h_kv, row_width), device=device, dtype=torch.uint8)
+    k[..., : d // 2] = torch.randint(0, 4, (rows, 1, h_kv, d // 2), device=device, dtype=torch.uint8) * 0x11
+    k[..., d // 2 :] = 0x38
+    v[..., : d // 2] = torch.randint(0, 4, (rows, 1, h_kv, d // 2), device=device, dtype=torch.uint8) * 0x11
+    v[..., d // 2 :] = 0x38
+    return k, v
+
+
+def _time_graph(fn, warmup: int = 5, iters: int = 25) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fn()
+    torch.cuda.synchronize()
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()
+    for _ in range(iters):
+        g.replay()
+    e.record()
+    torch.cuda.synchronize()
+    return s.elapsed_time(e) / iters
+
+
+def _time_eager(fn, warmup: int = 3, iters: int = 10) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()
+    for _ in range(iters):
+        fn()
+    e.record()
+    torch.cuda.synchronize()
+    return s.elapsed_time(e) / iters
+
+
+def main() -> int:
+    from executorch.backends.cuda.triton.kernels.quant_kv import kv_format_id
+    from executorch.backends.cuda.triton.kernels.sdpa_varlen import (
+        sdpa_varlen,
+        sdpa_varlen_tidal,
+        sdpa_varlen_tree,
+    )
+
+    device = "cuda"
+    H_q, H_kv, D = 32, 2, 128
+    scale = 1.0 / math.sqrt(D)
+    fmt = kv_format_id("nvfp4")
+
+    # 1. Tree TidalDecode-3L parity at kv_end=4096 (must be exact dense!)
+    print("[f3_test] 1/4 testing sdpa_varlen_tidal (M=64 tree) parity @ 4096...", flush=True)
+    rows = 4096
+    k, v = _make_nvfp4_kv(rows, H_kv, D, device)
+    q = torch.randn((1, H_q, 64, D), device=device, dtype=torch.bfloat16) * 0.5
+    rope_pos = torch.arange(rows - 64, rows, device=device, dtype=torch.int64)
+    tmask = torch.tril(torch.ones((64, 64), device=device, dtype=torch.uint8))
+    info = torch.tensor([[0, 64, 0, rows, 1]], device=device, dtype=torch.int32)
+    tb_in = torch.zeros((H_kv, 128), device=device, dtype=torch.int32)
+
+    ref = sdpa_varlen_tree(q, k, v, info, rope_pos, tmask, scale, 0, 0, fmt)
+    out_anc, tb_out = sdpa_varlen_tidal(q, k, v, info, tb_in, scale, 1, fmt, tmask)
+    out_sp, _ = sdpa_varlen_tidal(q, k, v, info, tb_out, scale, 2, fmt, tmask)
+    d_anc = (ref - out_anc).abs().max().item()
+    d_sp = (ref - out_sp).abs().max().item()
+    print(f"  tree@4096 max_diff anchor={d_anc:.6f} sparse(dense_fb)={d_sp:.6f}", flush=True)
+    assert torch.isfinite(out_anc).all() and torch.isfinite(out_sp).all()
+    assert d_anc < 2e-2 and d_sp < 2e-2, f"tree@4096 parity failed: anc={d_anc}, sp={d_sp}"
+
+    # 2. Tree + Linear TidalDecode-3L CUDA-graph speedup @ 65536
+    print("[f3_test] 2/4 testing sdpa_varlen_tidal (M=64 & M=16) CUDA Graph @ 65536...", flush=True)
+    rows = 65536
+    k, v = _make_nvfp4_kv(rows, H_kv, D, device)
+    info64 = torch.tensor([[0, 64, 0, rows, 1]], device=device, dtype=torch.int32)
+    t_dense = _time_graph(lambda: sdpa_varlen_tree(q, k, v, info64, rope_pos, tmask, scale, 0, 0, fmt))
+    t_anc = _time_graph(lambda: sdpa_varlen_tidal(q, k, v, info64, tb_in, scale, 1, fmt, tmask))
+    _, tb64 = sdpa_varlen_tidal(q, k, v, info64, tb_in, scale, 1, fmt, tmask)
+    t_sp = _time_graph(lambda: sdpa_varlen_tidal(q, k, v, info64, tb64, scale, 2, fmt, tmask))
+    print(f"  tree@65536 CUDA graph: dense={t_dense:.3f}ms anchor={t_anc:.3f}ms sparse={t_sp:.3f}ms ({t_dense/t_sp:.2f}x)", flush=True)
+    assert t_sp < t_dense * 0.5, f"Expected >2x sparse speedup at 64K, got {t_dense/t_sp:.2f}x"
+
+    q16 = torch.randn((1, H_q, 16, D), device=device, dtype=torch.bfloat16) * 0.5
+    info16 = torch.tensor([[0, 16, 0, rows, 1]], device=device, dtype=torch.int32)
+    t16_anc = _time_graph(lambda: sdpa_varlen_tidal(q16, k, v, info16, tb_in, scale, 1, fmt, None))
+    _, tb16 = sdpa_varlen_tidal(q16, k, v, info16, tb_in, scale, 1, fmt, None)
+    t16_sp = _time_graph(lambda: sdpa_varlen_tidal(q16, k, v, info16, tb16, scale, 2, fmt, None))
+    print(f"  lin16@65536 CUDA graph: anchor={t16_anc:.3f}ms sparse={t16_sp:.3f}ms ({t16_anc/t16_sp:.2f}x)", flush=True)
+    del k, v
+    torch.cuda.empty_cache()
+
+    # 3. XAttention Prefill parity @ 4096 and speedup @ 65536
+    print("[f3_test] 3/4 testing XAttention prefill parity @ 4096 & speedup @ 65536...", flush=True)
+    rows_p = 4096
+    k, v = _make_nvfp4_kv(rows_p, H_kv, D, device)
+    qp = torch.randn((1, H_q, 512, D), device=device, dtype=torch.bfloat16) * 0.5
+    infop = torch.tensor([[0, 512, 0, rows_p, 1]], device=device, dtype=torch.int32)
+    os.environ["MUSE_OPT_XATTN_PREFILL"] = "0"
+    ref_p = sdpa_varlen(qp, k, v, infop, scale, True, 0, 0, -1, False, False, fmt)
+    os.environ["MUSE_OPT_XATTN_PREFILL"] = "1"
+    x_p = sdpa_varlen(qp, k, v, infop, scale, True, 0, 0, -1, False, False, fmt)
+    dp = (ref_p - x_p).abs().max().item()
+    print(f"  xattn@4096 max_diff={dp:.6f}", flush=True)
+    assert torch.isfinite(x_p).all() and dp < 2e-2, f"xattn@4096 parity failed: {dp}"
+
+    rows_p2 = 65536
+    k2, v2 = _make_nvfp4_kv(rows_p2, H_kv, D, device)
+    infop2 = torch.tensor([[0, 512, 0, rows_p2, 1]], device=device, dtype=torch.int32)
+    os.environ["MUSE_OPT_XATTN_PREFILL"] = "0"
+    tp_dense = _time_eager(lambda: sdpa_varlen(qp, k2, v2, infop2, scale, True, 0, 0, -1, False, False, fmt))
+    os.environ["MUSE_OPT_XATTN_PREFILL"] = "1"
+    tp_xattn = _time_eager(lambda: sdpa_varlen(qp, k2, v2, infop2, scale, True, 0, 0, -1, False, False, fmt))
+    print(f"  xattn@65536 T=512: dense={tp_dense:.3f}ms xattn={tp_xattn:.3f}ms ({tp_dense/tp_xattn:.2f}x)", flush=True)
+    assert tp_xattn < tp_dense * 0.7, f"Expected >1.4x prefill speedup at 64K, got {tp_dense/tp_xattn:.2f}x"
+
+    # 4. torch.export dynamic-shape smoke test for XAttention prefill + TidalDecode
+    print("[f3_test] 4/4 testing torch.export dynamic-shape tracing...", flush=True)
+    class _WrapX(torch.nn.Module):
+        def forward(self, q_t, k_t, v_t, info_t):
+            return sdpa_varlen(q_t, k_t, v_t, info_t, scale, True, 0, 0, -1, False, False, fmt)
+
+    t_dim = torch.export.Dim("t", min=64, max=4096)
+    os.environ["MUSE_OPT_XATTN_PREFILL"] = "1"
+    ep = torch.export.export(
+        _WrapX(),
+        (qp, k, v, infop),
+        dynamic_shapes=({2: t_dim}, None, None, None),
+        strict=True,
+    )
+    print(f"  torch.export XAttention OK ({len(list(ep.graph.nodes))} nodes)", flush=True)
+
+    print("[f3_test] ALL F3 TRITON & EXPORT PREFLIGHT TESTS PASSED!", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

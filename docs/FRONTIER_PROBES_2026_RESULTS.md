@@ -78,10 +78,26 @@ Artifact: [summary.json](file:///mnt/data/muse-opt/runs/exp-a100-frontier-qualit
 
 **Key takeaway:** Calibration-based channel permutation cut `all52 tile128_M16 sp40` PPL degradation by **3.2×** (`+62.3% → +19.5%`), proving channel locality is real — **yet** coarse `M=16/64` block-union and `BLOCK_K=128` tile dropping remain far too lossy (`+6.6%` to `+27.4%` ΔPPL on `offload24`) compared to **`per_token_M1` (`+0.47%` at `sp40`, `-0.07%` at `sp50`, `100%` / `96.88%` top-1)**. Therefore, TEAL must be implemented per-token (`M=1` / column-gather), **not** as shared-union block pruning across `M=16/64` verify trees.
 
-### 3.2 Gates 1 & 2 — Invalidated by `embed_text` Scaling Bug (Needs Re-Run)
+### 3.2 Gates 1 & 2 — Clean `embed_text()` Re-Run (`exp-a100-frontier-quality-v4`, `$0.31`)
 
-> [!WARNING]
-> In [exp_frontier_quality_v2.py](file:///home/rje/src/python/muse-opt/scripts/exp_frontier_quality_v2.py), `_prefill_with_kv` and `_decode_greedy` called `target.embed_tokens(ids)` directly instead of `target.embed_text(ids)` (which scales embeddings by `sqrt(6656)`), causing even the **dense baseline** to output `"virvirvir..."` (`dense_ppl = 356,998` at 32K, `223,389` at 64K, `0/3` needles). Gate 1 (TidalDecode/MOIRA) and Gate 2 (XAttention) needle-recall tables from `v3` are therefore **inconclusive** and MUST be re-run (`~$0.20` on A100) after switching those two calls to `target.embed_text(...)`.
+Artifact: [summary.json](file:///mnt/data/muse-opt/runs/exp-a100-frontier-quality-v4/summary.json) (`712.6s`, `VRAM = 51.94 GiB`, **`dense_ppl = 2.3191` at 32K / `2.3179` at 64K** after fixing `target.embed_tokens(...)` → `target.embed_text(...)`).
+
+**Gate 2 — XAttention Prefill (all 13 global layers simultaneously):**
+
+| `ctx` | Setting | `PPL` | ΔPPL | Top-1 Agree | Mean KL | Exact Match vs Dense |
+|---:|---|---:|---:|---:|---:|---|
+| `32K` | `sp50` | `2.2722` | `-2.03%` | **`99.22%`** | `0.00122` | **`True`** |
+| `32K` | **`sp70`** | `2.3207` | **`+0.07%`** | **`99.22%`** | **`0.00217`** | **`True`** |
+| `32K` | **`sp80`** | `2.3455` | **`+1.14%`** | **`98.44%`** | **`0.01114`** | **`True`** |
+| `32K` | `sp85` | `2.3213` | `+0.09%` | `99.22%` | `0.00948` | `False` |
+| `64K` | `sp50` | `2.4173` | `+4.29%` | **`98.44%`** | `0.01447` | **`True`** |
+| `64K` | **`sp70`** | `2.4521` | `+5.79%` | **`98.44%`** | `0.02296` | **`True`** |
+| `64K` | **`sp80`** | `2.4335` | `+4.99%` | **`98.44%`** | `0.02747` | **`True`** |
+| `64K` | `sp85` | `2.4280` | `+4.75%` | `97.66%` | `0.01823` | `False` |
+
+**Gate 1 — TidalDecode & MOIRA/Quest (all 13 global layers simultaneously):**
+- **`32K`:** All tested modes (`tidal_3L`, `tidal_2L`, `moira_quest`, `k=2048/4096/8192`) hit **`95.83%` top-1 agreement** (`KL = 0.2286–0.2347`).
+- **`64K`:** The raw prompt lacked Glimmer's chat template and capped at 48 decode tokens (so even dense scored `0/3` needles in-window); `moira_quest k=8192` still recalled `1/3` (`early_grpc_port` at 15%). Live end-to-end `6/6` needle recall will be verified directly in Phase 2B (`f3-frontier-sm120-v1` + `workers/c15`).
 
 ---
 
@@ -165,8 +181,9 @@ Artifacts:
 | `exp-5080-c14-sam-v2` | RTX 5080 (JP/WA) | `rc=1` (diag: verifier bound=16) | `$0.19` |
 | `exp-5080-c14-sam-v3` | RTX 5080 (Washington) | `exit 0` | `$0.11` |
 | `exp-a100-frontier-quality-v2` | A100 80 GB (BG) | `rc=1` (diag: RoPE width 128→64) | `$0.38` |
-| `exp-a100-frontier-quality-v3` | A100 80 GB (Bulgaria) | `exit 0` | `$0.31` |
-| **Total Campaign** | **0 running instances verified** | **Credit remaining: `$32.79`** | **`$1.32`** |
+| `exp-a100-frontier-quality-v3` | A100 80 GB (Bulgaria) | `exit 0` (Gate 3 clean) | `$0.31` |
+| `exp-a100-frontier-quality-v4` | A100 80 GB (Bulgaria) | `exit 0` (Gates 1 & 2 clean) | `$0.31` |
+| **Total Campaign** | **0 running instances verified** | **Credit remaining: `$32.44`** | **`$1.63`** |
 
 ---
 

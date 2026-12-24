@@ -132,6 +132,16 @@ mkdir -p "$SDK_PY" "$SDK_EGG"
 )
 export PYTHONPATH="$SDK_PY:$ET_DIR/src"
 
+if [ "${MUSE_OPT_F3_PREFLIGHT_TEST:-0}" = "1" ]; then
+  echo '[bench] {"step": 30, "stage": "f3_triton_preflight"}'
+  "$EXP_PY" scripts/test_f3_triton_kernels_gpu.py > "$RUN_DIR/f3_preflight.log" 2>&1 || {
+    echo "[export_nvfp4] ERROR: f3_triton_preflight failed:" >&2
+    cat "$RUN_DIR/f3_preflight.log" >&2 || true
+    exit 1
+  }
+  cat "$RUN_DIR/f3_preflight.log"
+fi
+
 # Disable --helion-attention by default (requires nvidia-cutlass-dsl >= 4.8.1 + apache-tvm-ffi).
 HELION_FLAG=""
 if [ "${MUSE_OPT_USE_HELION:-0}" = "1" ]; then
