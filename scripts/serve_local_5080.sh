@@ -29,6 +29,10 @@
 #                                    [--venv /mnt/data/muse-opt/venvs/muse]
 #                                    [--prefix-cache-entries N]
 #                                    [--lookup-proposals N]  # default 15; opt-in 31 (may OOM on long agents)
+#                                    [--sam]                 # opt-in workers/c14 SAM-Decoding (default OFF; +36.8% on verbatim repeats, -12% on general tree=64)
+#                                    [--no-sam]
+#                                    [--sam-min-match N]     # optional override (default 6 on tree>1, 4 on linear)
+#                                    [--sam-max-proposals N] # default 15 (f2-tree-v1 verifier cap is 16)
 #                                    [--no-async]
 #                                    [--no-rewind]
 #                                    [--no-dma]
@@ -62,6 +66,9 @@ PREFIX_CACHE_OVERRIDE=""
 USE_DMA=1
 USE_GRAPH_PF=1
 USE_LOOKUP=1
+USE_SAM=0
+SAM_MIN_MATCH=""
+SAM_MAX_PROPOSALS=15
 USE_ASYNC=1
 USE_REWIND=1
 LOOKUP_PROPOSALS=15
@@ -112,6 +119,22 @@ while [ $# -gt 0 ]; do
       ;;
     --lookup-proposals)
       LOOKUP_PROPOSALS="${2:?--lookup-proposals requires an integer}"
+      shift 2
+      ;;
+    --sam)
+      USE_SAM=1
+      shift
+      ;;
+    --no-sam)
+      USE_SAM=0
+      shift
+      ;;
+    --sam-min-match)
+      SAM_MIN_MATCH="${2:?--sam-min-match requires an integer}"
+      shift 2
+      ;;
+    --sam-max-proposals)
+      SAM_MAX_PROPOSALS="${2:?--sam-max-proposals requires an integer}"
       shift 2
       ;;
     --no-async)
@@ -375,13 +398,17 @@ TREE_ENV=(MUSE_OPT_TREE_VERIFY="$RESOLVED_TREE")
 [ -n "$TREE_TEMP" ] && TREE_ENV+=(MUSE_OPT_TREE_TEMP="$TREE_TEMP")
 [ -n "$TREE_MAX_FRONTIER" ] && TREE_ENV+=(MUSE_OPT_TREE_MAX_FRONTIER="$TREE_MAX_FRONTIER")
 
+SAM_ENV=(MUSE_OPT_SAM_DECODING="$USE_SAM" MUSE_OPT_SAM_SHARED_POOL="$USE_SAM" MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS")
+[ -n "$SAM_MIN_MATCH" ] && SAM_ENV+=(MUSE_OPT_SAM_MIN_MATCH="$SAM_MIN_MATCH")
+
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)}${TREE_MAX_FRONTIER:+(gate=$TREE_MAX_FRONTIER)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
+echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)}${TREE_MAX_FRONTIER:+(gate=$TREE_MAX_FRONTIER)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) sam=$USE_SAM(max=$SAM_MAX_PROPOSALS${SAM_MIN_MATCH:+,min=$SAM_MIN_MATCH}) resv=${VRAM_RESERVE_MB}M"
 exec env \
   "${PRELOAD_ENV[@]}" \
   "${TREE_ENV[@]}" \
+  "${SAM_ENV[@]}" \
   MUSE_OPT_ASYNC_GRAPH_EXEC="$USE_ASYNC" \
   MUSE_OPT_INPLACE_REWIND="$USE_REWIND" \
   MUSE_OPT_PROMPT_LOOKUP="$USE_LOOKUP" \
