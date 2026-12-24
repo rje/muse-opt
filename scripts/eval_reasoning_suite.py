@@ -182,11 +182,13 @@ def answers_equal(pred: str | None, gold: str, *, is_aime: bool = False) -> bool
         g = normalize_aime_int(gold)
         return p is not None and g is not None and p == g
 
-    # Strip leading variable assignment like "x=3" if gold doesn't have "="
+    # Strip leading variable assignment like "x=3" on either side when the other lacks "="
     np = _strip_tex_wrappers(pred)
     ng = _strip_tex_wrappers(gold)
     if "=" in np and "=" not in ng:
         np = np.split("=")[-1]
+    elif "=" in ng and "=" not in np:
+        ng = ng.split("=")[-1]
     if np.lower() == ng.lower():
         return True
     # Comma-separated numeric comparison (e.g. 1,000 vs 1000)
@@ -276,6 +278,7 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     ap.add_argument("--model", default="auto")
     ap.add_argument("--out-dir", type=pathlib.Path, required=True)
+    ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--reasoning-effort", default="high")
     ap.add_argument("--max-tokens", type=int, default=16384)
@@ -291,6 +294,8 @@ def main() -> int:
     is_aime = "aime" in ds_path.name.lower()
 
     rows = [json.loads(l) for l in ds_path.read_text().splitlines() if l.strip()]
+    if args.offset > 0:
+        rows = rows[args.offset :]
     if args.limit > 0:
         rows = rows[: args.limit]
 
