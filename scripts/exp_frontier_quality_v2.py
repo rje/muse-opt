@@ -112,13 +112,14 @@ def _load_sibling(name: str):
 
 
 def _rotate_half(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    xf = x.float()
+    x1, x2 = xf.chunk(2, dim=-1)
+    return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).to(x.dtype)
 
 
 def _rope_slice(inv_freq: torch.Tensor, pos: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     freqs = torch.outer(pos.float(), inv_freq.float())
-    return freqs.cos().to(dtype)[None, None, :, :], freqs.sin().to(dtype)[None, None, :, :]
+    return freqs.cos()[None, None, :, :], freqs.sin()[None, None, :, :]
 
 
 def _build_3needle_prompt(tokenizer, target_tokens: int, seed: int) -> tuple[torch.Tensor, dict[str, str]]:
@@ -394,7 +395,7 @@ def _prefill_with_kv(
             t = end - start
             pos = torch.arange(start, end, device=device)
             cos, sin = _rope_slice(target.inv_freq, pos, dtype)
-            x = target.embed_tokens(ids[:, start:end]).to(dtype)
+            x = target.embed_text(ids[:, start:end]).to(dtype)
 
             for li, layer in enumerate(target.layers):
                 attn = layer.attn
@@ -482,7 +483,7 @@ def _decode_greedy(
             pos_val = prompt_len + step
             pos = torch.tensor([pos_val], device=device)
             cos, sin = _rope_slice(target.inv_freq, pos, dtype)
-            x = target.embed_tokens(torch.tensor([[cur_tok]], device=device)).to(dtype)
+            x = target.embed_text(torch.tensor([[cur_tok]], device=device)).to(dtype)
             active_blocks = None
 
             for li, layer in enumerate(target.layers):
@@ -802,6 +803,7 @@ def main() -> int:
     ap.add_argument("--target-dir", default="")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--ctx-lens", default="32768,65536")
+    ap.add_argument("--skip-gate3", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -827,7 +829,10 @@ def main() -> int:
 
     attn_gates = run_attention_gates(target, tokenizer, device, ctx_lens)
     torch.cuda.empty_cache()
-    teal_gate = run_teal_gate3(target, tokenizer, device)
+    if args.skip_gate3:
+        teal_gate = {"skipped": True}
+    else:
+        teal_gate = run_teal_gate3(target, tokenizer, device)
 
     report = {
         "elapsed_s": round(time.time() - t0, 1),

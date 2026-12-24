@@ -26,9 +26,15 @@ snapshot_download(
 print("downloaded target shards 1-3 OK")
 PY
 
+EXTRA_ARGS=()
+if [ "${SKIP_GATE3:-0}" = "1" ]; then
+  EXTRA_ARGS+=(--skip-gate3)
+fi
+
 python3 scripts/exp_frontier_quality_v2.py \
   --target-dir "$TARGET_DIR" \
   --out-dir "$RUN_DIR" \
-  --ctx-lens "32768,65536"
+  --ctx-lens "32768,65536" \
+  "${EXTRA_ARGS[@]}"
 
 echo '[qual_v2] {"step": 100, "stage": "done"}'
