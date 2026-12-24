@@ -1,0 +1,42 @@
+# Phase 3 (sm_120 Blackwell export v4): glimmer15-f4-loop-sm120-v1
+#   Same verified v3 patch (which compiled all 64/76/88-layer graphs cleanly to Done.,
+#   model.pte = 156.6 MB, 0 errors/warnings) + live compile progress heartbeats in
+#   run_export_nvfp4_d1_sm120.sh (v3 hit stall_min=75 right after Done. before upload).
+#   Includes strict post-export assertion that model.pte carries all 88 KV layers (0..87).
+[job]
+name = "export-sm120-f4-loop-v4"
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then B2_ARTIFACT_NAME=glimmer15-f4-loop-sm120-v1 MUSE_OPT_KV_CACHE_DTYPE=nvfp4 MUSE_OPT_INT8_CONV=1 MUSE_OPT_TREE_SIZES=64 MUSE_OPT_TIDAL_DECODE=1 MUSE_OPT_XATTN_PREFILL=1 MUSE_OPT_LOOP_SIZES=1,2,3 MUSE_OPT_LOOP_WINDOW=16,28 MUSE_OPT_LOOP_ALPHAS=0.30,0.20,0.15 MUSE_OPT_F3_PREFLIGHT_TEST=0 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_f4_loop_sm120.py bash scripts/run_export_nvfp4_d1_sm120.sh \"$RUN_DIR\" export-sm120-f4-loop-v4; fi && python3 -c 'import pathlib, re, sys; p=pathlib.Path(\"/opt/export/glimmer15-f4-loop-sm120-v1/model.pte\"); ids=sorted({int(m) for m in re.findall(rb\"__et_offgraph_kv_layer_(\\d+)_k\", p.read_bytes())}); print(f\"[verify] unique KV layers in model.pte: {len(ids)} (min={ids[0] if ids else None}, max={ids[-1] if ids else None})\"); sys.exit(0 if ids == list(range(88)) else 1)' && test -f \"$RUN_DIR/export_manifest.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.75
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 2.25
+download_gb = 50.0
+upload_gb = 22.0
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming"]
+min_reliability = 0.97
+min_disk_gb = 160
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 700
+
+[budget]
+max_spend = 3.00
+max_hours = 2.75
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 120
+poll_s = 60
+max_failures = 0
+min_steps_per_min = 0
