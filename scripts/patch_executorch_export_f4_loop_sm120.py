@@ -153,21 +153,22 @@ def patch_muse_cuda_source_transforms_f4(src: str) -> str:
     if _loop_sizes_raw:
         _l_max = max(int(s) for s in _loop_sizes_raw.split(",") if s.strip())
         _ws, _we = [int(x) for x in _loop_win_raw.split(",")]
-        _base_n = len(model.layers)
-        _vid = _base_n
-        for _lp in range(_l_max):
-            for _j in range(_ws, _we):
-                _src_attn = model.layers[_j].self_attn
-                _entry = {
-                    "layer_id": _vid,
-                    "policy": "ring" if _src_attn.is_sliding else "flat",
-                    "window": _src_attn.window_size if _src_attn.is_sliding else 0,
-                }
-                if kv_dtypes is not None:
-                    _entry["kv_dtype"] = kv_dtypes[_j]
-                layers.append(_entry)
-                _vid += 1
-        print(f"[muse-opt F4] Registered {_l_max * (_we - _ws)} virtual loop KV layers ({_base_n}..{_vid - 1}) for window [{_ws}, {_we}), L_max={_l_max}")
+        if len(model.layers) >= _we:
+            _base_n = len(model.layers)
+            _vid = _base_n
+            for _lp in range(_l_max):
+                for _j in range(_ws, _we):
+                    _src_attn = model.layers[_j].self_attn
+                    _entry = {
+                        "layer_id": _vid,
+                        "policy": "ring" if _src_attn.is_sliding else "flat",
+                        "window": _src_attn.window_size if _src_attn.is_sliding else 0,
+                    }
+                    if kv_dtypes is not None:
+                        _entry["kv_dtype"] = kv_dtypes[_j]
+                    layers.append(_entry)
+                    _vid += 1
+            print(f"[muse-opt F4] Registered {_l_max * (_we - _ws)} virtual loop KV layers ({_base_n}..{_vid - 1}) for window [{_ws}, {_we}), L_max={_l_max}")
 
     return json.dumps(""",
         "source_transformations.cuda.f4_manifest",
@@ -192,12 +193,13 @@ def patch_muse_cuda_source_transforms_f4(src: str) -> str:
     if _loop_sizes_raw:
         _l_max = max(int(s) for s in _loop_sizes_raw.split(",") if s.strip())
         _ws, _we = [int(x) for x in _loop_win_raw.split(",")]
-        for _lp in range(_l_max):
-            for _j in range(_ws, _we):
-                _attn = model.layers[_j].self_attn
-                kv_heads.append(_attn.n_kv_heads)
-                head_dims.append(_attn.head_dim)
-                windows.append(_attn.window_size if _attn.is_sliding else 0)
+        if len(model.layers) >= _we:
+            for _lp in range(_l_max):
+                for _j in range(_ws, _we):
+                    _attn = model.layers[_j].self_attn
+                    kv_heads.append(_attn.n_kv_heads)
+                    head_dims.append(_attn.head_dim)
+                    windows.append(_attn.window_size if _attn.is_sliding else 0)
     return write_cache_geometry(kv_heads, head_dims, windows)""",
         "source_transformations.cuda.f4_geom",
     )
