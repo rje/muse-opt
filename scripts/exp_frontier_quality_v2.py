@@ -699,7 +699,7 @@ def run_teal_gate3(target, tokenizer, device: torch.device) -> dict[str, Any]:
     eval_seqs = [(nm, tokenizer.encode(txt, return_tensors="pt").to(device)) for nm, txt in EVAL_TEXTS]
 
     # Calibration pass on CAL_TEXTS: compute per-channel activation frequency -> lossless perm P.
-    freq_sum = {i: torch.zeros(12288, device=device, dtype=torch.float32) for i in range(52)}
+    freq_sum: dict[int, torch.Tensor] = {}
     tok_count = 0
 
     def cal_mlp(layer, x):
@@ -709,6 +709,8 @@ def run_teal_gate3(target, tokenizer, device: torch.device) -> dict[str, Any]:
         act = g * torch.sigmoid(g) * u
         ab = act.abs()
         med = ab.median(dim=-1, keepdim=True).values
+        if layer.idx not in freq_sum:
+            freq_sum[layer.idx] = torch.zeros(act.shape[-1], device=device, dtype=torch.float32)
         freq_sum[layer.idx] += (ab > med).float().sum(dim=(0, 1))
         return layer.down_proj(act.to(torch.bfloat16))
 
@@ -772,8 +774,9 @@ def run_teal_gate3(target, tokenizer, device: torch.device) -> dict[str, Any]:
 
 def run_dry_run(out_dir: pathlib.Path) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
-    act = torch.randn((1, 64, 12288))
-    perm = torch.randperm(12288)
+    # Glimmer 1.5 exact intermediate_size = 19968 (156 tiles of BLOCK_K=128).
+    act = torch.randn((1, 64, 19968))
+    perm = torch.randperm(19968)
     u16 = _prune_block_union(act, 0.4, 16)
     t16 = _prune_tile128(act, 0.4, 16, perm)
     k = torch.randn((1, 2, 256, 128))
