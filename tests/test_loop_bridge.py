@@ -79,3 +79,30 @@ def test_difficulty_anchored_loss():
     assert loss.item() > 0 and ce_v > 0 and kl_v >= 0 and kl_v < 1e-5
     loss.backward()
     assert logits_l.grad is not None and logits_l.grad[1, 2].abs() > logits_l.grad[0, 0].abs()
+
+    # Verify chunked exact-gradient backward matches unchunked backward to atol=1e-5
+    proj = torch.nn.Linear(8, 5, bias=False)
+    h_base = torch.randn(1, 9, 8)
+    h_0 = torch.randn(1, 9, 8)
+    tok = torch.randint(0, 5, (1, 9))
+    mask = torch.tensor([[False, False, True, True, True, True, True, True, True]])
+
+    h1 = h_base.clone().requires_grad_(True)
+    idx = mask[:, 1:].reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    l1, ce1, kl1 = mod.compute_difficulty_anchored_loss(
+        proj(h1[:, :-1, :].reshape(-1, 8)[idx]),
+        proj(h_0[:, :-1, :].reshape(-1, 8)[idx]).detach(),
+        tok[:, 1:].reshape(-1)[idx],
+        hard_weight=2.0, kl_weight=0.05,
+    )
+    (l1 * 0.25).backward()
+
+    h2 = h_base.clone().requires_grad_(True)
+    l2, ce2, kl2 = mod._chunked_anchored_backward(
+        proj, h2, h_0, tok, mask,
+        scale=0.25, chunk_size=2, hard_weight=2.0, kl_weight=0.05,
+    )
+    assert abs(l2 - l1.item() * 0.25) < 1e-5
+    assert abs(ce2 - ce1 * 0.25) < 1e-5
+    assert abs(kl2 - kl1 * 0.25) < 1e-5
+    assert torch.allclose(h1.grad, h2.grad, atol=1e-5)

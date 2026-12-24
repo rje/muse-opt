@@ -59,13 +59,18 @@ def _load_sibling(name: str):
 def _forward_block_ckpt(
     layers, start: int, end: int, x: torch.Tensor,
     cos: torch.Tensor, sin: torch.Tensor, swa: torch.Tensor, glob: torch.Tensor,
+    *, chunk_layers: int = 2,
 ) -> torch.Tensor:
-    def _run(h):
-        cur = h
-        for j in range(start, end):
-            cur = layers[j].forward_full(cur, cos, sin, swa, glob)
-        return cur
-    return grad_ckpt(_run, x, use_reentrant=False)
+    cur = x
+    for s in range(start, end, chunk_layers):
+        e = min(end, s + chunk_layers)
+        def _run(h, _s=s, _e=e):
+            z = h
+            for j in range(_s, _e):
+                z = layers[j].forward_full(z, cos, sin, swa, glob)
+            return z
+        cur = grad_ckpt(_run, cur, use_reentrant=False)
+    return cur
 
 
 def _forward_train_looped(
@@ -90,11 +95,11 @@ def _forward_train_looped(
     h = h_0
     for t in range(n_loops):
         h_in = bridge.prepare_input(t, h, h_0)
-        x_loop = _forward_block_ckpt(target.layers, start, end, h_in, cos, sin, swa, glob)
+        x_loop = _forward_block_ckpt(target.layers, start, end, h_in, cos, sin, swa, glob, chunk_layers=2)
         h = bridge.apply_update(t, h, h_0, x_loop)
 
     if end < len(target.layers):
-        h = _forward_block_ckpt(target.layers, end, len(target.layers), h, cos, sin, swa, glob)
+        h = _forward_block_ckpt(target.layers, end, len(target.layers), h, cos, sin, swa, glob, chunk_layers=4)
     h_out_l = F.rms_norm(h.float(), (h.shape[-1],), target.output_norm, 1e-5).to(h.dtype)
     return h_out_l, h_out_0
 
@@ -134,13 +139,89 @@ def compute_difficulty_anchored_loss(
     return total, float(weighted_ce.item()), float(kl_loss.item())
 
 
+def _chunked_anchored_backward(
+    softcap_fn,
+    h_out_l: torch.Tensor,
+    h_out_0: torch.Tensor,
+    tokens: torch.Tensor,
+    loss_mask: torch.Tensor,
+    *,
+    scale: float = 1.0,
+    chunk_size: int = 128,
+    hard_thresh: float = 0.5,
+    hard_weight: float = 2.0,
+    easy_thresh: float = 0.85,
+    kl_weight: float = 0.05,
+) -> tuple[float, float, float]:
+    """Exact chunked backward for difficulty-weighted CE + easy-token KL anchor.
+
+    Keeps peak logit VRAM < 0.5 GiB regardless of sequence length or 202K vocab.
+    """
+    idx = loss_mask[:, 1:].reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    if idx.numel() == 0:
+        (h_out_l.sum() * 0.0).backward()
+        return 0.0, 0.0, 0.0
+
+    d = h_out_l.shape[-1]
+    hl_all = h_out_l[:, :-1, :].reshape(-1, d)
+    h0_all = h_out_0[:, :-1, :].reshape(-1, d)
+    y_all = tokens[:, 1:].reshape(-1)
+
+    # Pass 1 (no_grad): exact denominators total_w and total_easy
+    total_w = 0.0
+    total_easy = 0
+    for c0 in range(0, int(idx.numel()), chunk_size):
+        ci = idx[c0 : c0 + chunk_size]
+        with torch.no_grad():
+            log_p0 = F.log_softmax(softcap_fn(h0_all[ci]).float(), dim=-1)
+            p0_true = log_p0.exp().gather(-1, y_all[ci].unsqueeze(-1)).squeeze(-1)
+            w = torch.where(p0_true < hard_thresh, float(hard_weight), 1.0)
+            total_w += float(w.sum().item())
+            total_easy += int((p0_true > easy_thresh).sum().item())
+    total_w = max(total_w, 1e-6)
+
+    # Pass 2: stream per-chunk exact gradients into grad_h_flat, then single h_out_l.backward()
+    grad_hl_flat = torch.zeros_like(hl_all)
+    tot_ce = 0.0
+    tot_kl = 0.0
+    for c0 in range(0, int(idx.numel()), chunk_size):
+        ci = idx[c0 : c0 + chunk_size]
+        with torch.no_grad():
+            log_p0 = F.log_softmax(softcap_fn(h0_all[ci]).float(), dim=-1)
+            p0 = log_p0.exp()
+            p0_true = p0.gather(-1, y_all[ci].unsqueeze(-1)).squeeze(-1)
+            w = torch.where(p0_true < hard_thresh, float(hard_weight), 1.0)
+            easy_mask = p0_true > easy_thresh
+
+        hl_c = hl_all[ci].detach().requires_grad_(True)
+        log_pl = F.log_softmax(softcap_fn(hl_c).float(), dim=-1)
+        ce_tok = -log_pl.gather(-1, y_all[ci].unsqueeze(-1)).squeeze(-1)
+        ce_term = (ce_tok * w).sum() / total_w
+        if easy_mask.any() and kl_weight > 0.0 and total_easy > 0:
+            kl_sum = (p0[easy_mask] * (log_p0[easy_mask] - log_pl[easy_mask])).sum(dim=-1).sum()
+            kl_term = kl_sum / float(total_easy)
+        else:
+            kl_term = ce_term.new_zeros(())
+
+        chunk_loss = (ce_term + float(kl_weight) * kl_term) * float(scale)
+        chunk_loss.backward()
+        grad_hl_flat[ci] = hl_c.grad.detach()
+        tot_ce += float(ce_term.item())
+        tot_kl += float(kl_term.item())
+
+    grad_full = torch.zeros_like(h_out_l)
+    grad_full[:, :-1, :] = grad_hl_flat.view(h_out_l.shape[0], h_out_l.shape[1] - 1, d)
+    h_out_l.backward(grad_full)
+    tot_loss = tot_ce + float(kl_weight) * tot_kl
+    return tot_loss * float(scale), tot_ce * float(scale), tot_kl * float(scale)
+
+
 def _compute_masked_anchored_loss(target, h_out_l, h_out_0, tokens, loss_mask, **kw):
     labels_full = tokens[:, 1:]
     mask = loss_mask[:, 1:]
     idx = mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
     if idx.numel() == 0:
         return h_out_l.sum() * 0.0, 0.0, 0.0
-    # Chunk if very long to keep logit VRAM small
     hl_flat = h_out_l[:, :-1, :].reshape(-1, h_out_l.shape[-1])[idx]
     h0_flat = h_out_0[:, :-1, :].reshape(-1, h_out_0.shape[-1])[idx]
     y_flat = labels_full.reshape(-1)[idx]
@@ -514,14 +595,16 @@ def main() -> int:
             mask[:, plen:] = True
             n_loops = rng.randint(1, cfg.l_max)
             h_out_l, h_out_0 = _forward_train_looped(target, bridge, tok, n_loops=n_loops, start=cfg.window_start, end=cfg.window_end)
-            loss, ce_v, kl_v = _compute_masked_anchored_loss(
-                target, h_out_l, h_out_0, tok, mask,
-                hard_weight=args.hard_weight, kl_weight=args.kl_weight,
+            loss_v, ce_v, kl_v = _chunked_anchored_backward(
+                target.softcap_logits, h_out_l, h_out_0, tok, mask,
+                scale=1.0 / float(args.grad_accum),
+                chunk_size=128,
+                hard_weight=args.hard_weight,
+                kl_weight=args.kl_weight,
             )
-            (loss / float(args.grad_accum)).backward()
-            tot_loss += float(loss.item()) / float(args.grad_accum)
-            tot_ce += ce_v / float(args.grad_accum)
-            tot_kl += kl_v / float(args.grad_accum)
+            tot_loss += loss_v
+            tot_ce += ce_v
+            tot_kl += kl_v
         torch.nn.utils.clip_grad_norm_(bridge.parameters(), 1.0)
         opt.step()
         sched.step()

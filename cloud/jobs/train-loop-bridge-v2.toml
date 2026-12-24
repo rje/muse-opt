@@ -1,0 +1,40 @@
+# Phase 2 v2: Multi-Domain Difficulty-Anchored LoopBridge Training (chunked exact-grad loss, ~55 GiB VRAM)
+[job]
+name = "train-loop-bridge-v2"
+command = "if [ ! -f \"$RUN_DIR/summary.json\" ]; then LOOP_STEPS=350 bash scripts/run_train_loop_bridge.sh \"$RUN_DIR\"; fi && test -f \"$RUN_DIR/summary.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["H100 SXM", "H100 PCIE", "A100 SXM4", "A100 PCIE"]
+max_price_per_gpu = 2.80
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 12.8
+episode_hours = 1.2
+download_gb = 36.0
+upload_gb = 0.3
+interruptible = false
+exclude_geo = ["CN", "China"]
+min_reliability = 0.95
+min_disk_gb = 100
+min_gpu_ram_gb = 75
+max_gpu_ram_gb = 90
+min_pcie_bw = 10
+min_cpu_cores = 8
+min_ram_gb = 64
+min_inet_down_mbps = 700
+
+[budget]
+max_spend = 4.00
+max_hours = 2.0
+
+[watch]
+boot_min = 18
+setup_grace_min = 25
+stall_min = 25
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
