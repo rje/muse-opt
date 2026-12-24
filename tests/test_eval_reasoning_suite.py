@@ -35,6 +35,7 @@ def test_math_equality():
     m = _load_eval_mod()
     assert m.answers_equal(r"\dfrac{2}{4}", r"\frac{1}{2}") or m.HAS_SYMPY is False
     assert m.answers_equal(r"x = \frac{1}{2}", r"\frac{1}{2}")
+    assert m.answers_equal("5", "x=5")
     assert m.answers_equal(r"1,024", "1024")
     assert m.answers_equal(r"30^\circ", "30")
     assert m.answers_equal(r"(1, 2)", "(1,2)")
