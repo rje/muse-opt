@@ -66,21 +66,25 @@ class _RefSuffixAutomaton:
             return nxt, ln + 1
         return 0, 0
 
-    def sync_from_history(self, hist: list[int], min_sep: int = 16) -> None:
-        hn = len(hist)
-        if hn < self.synced_hist or hn < self.match_hist:
+    def sync_from_history(self, hist: list[int], eff_hn: int | None = None, min_sep: int = 16) -> None:
+        if eff_hn is None:
+            eff_hn = len(hist)
+        if eff_hn > len(hist):
+            eff_hn = len(hist)
+        if eff_hn < self.synced_hist or eff_hn < self.match_hist:
             self.reset()
-        limit = min(max(0, hn - min_sep), self.max_tokens)
+        limit = min(max(0, eff_hn - min_sep), self.max_tokens)
         while self.synced_hist < limit:
             self.extend(hist[self.synced_hist])
             self.synced_hist += 1
-        if self.match_hist == 0 and hn > 64:
-            self.match_hist = hn - 64
-            self.match_state = 0
-            self.match_len = 0
-        while self.match_hist < hn:
-            self.match_state, self.match_len = self.step_from(self.match_state, self.match_len, hist[self.match_hist])
-            self.match_hist += 1
+        # Recompute cursor over bounded tail [tail_start, eff_hn) so SAM state
+        # cloning during extend() can never leave match_state/match_len stale.
+        self.match_state = 0
+        self.match_len = 0
+        tail_start = max(0, eff_hn - 64)
+        for ti in range(tail_start, eff_hn):
+            self.match_state, self.match_len = self.step_from(self.match_state, self.match_len, hist[ti])
+        self.match_hist = eff_hn
 
     def peek_match(self, anchor: int) -> tuple[int, int]:
         if not self.tokens:
@@ -98,7 +102,7 @@ def test_sam_exact_longest_suffix_and_rewind():
     filler = list(range(900, 940))
     hist = block + cont + filler + block[:10]
     sam = _RefSuffixAutomaton()
-    sam.sync_from_history(hist, min_sep=16)
+    sam.sync_from_history(hist, len(hist), min_sep=16)
     mlen, end_pos = sam.peek_match(block[10])
     assert mlen == 11
     assert end_pos == 10
@@ -106,8 +110,30 @@ def test_sam_exact_longest_suffix_and_rewind():
 
     # Rewind triggers clean reset and exact rebuild.
     short_hist = block + cont
-    sam.sync_from_history(short_hist, min_sep=16)
+    sam.sync_from_history(short_hist, len(short_hist), min_sep=16)
     assert sam.synced_hist == len(short_hist) - 16
+
+
+def test_sam_decode_step_frontier_plus_one_alignment_and_cloning():
+    # After commit() in C7/C13, hist.size() == frontier + 1 and hist[frontier] == anchors[0].
+    # Use repeated overlapping motifs to force SAM state cloning during extend().
+    block = [1, 2, 1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    middle = [50 + i for i in range(40)]
+    prefix = block + middle + [1, 2, 3, 4, 5, 6, 7]
+    anchor = 8
+    hist = prefix + [anchor]
+    fr = len(prefix)
+    assert len(hist) == fr + 1 and hist[fr] == anchor
+
+    sam = _RefSuffixAutomaton()
+    # First sync partway to force subsequent extend() cloning on the same SAM.
+    sam.sync_from_history(hist, fr - 4, min_sep=16)
+    sam.sync_from_history(hist, fr, min_sep=16)
+    mlen, end_pos = sam.peek_match(anchor)
+    assert mlen == 8
+    assert end_pos == 12
+    assert hist[end_pos] == anchor
+    assert hist[end_pos + 1 : end_pos + 16] == [9, 10, 11] + middle[:12]
 
 
 def test_sam_shared_pool_cross_request():
@@ -142,5 +168,11 @@ def test_patch_executorch_c14_loads_and_markers():
         "MUSE_OPT_SAM_MAX_PROPOSALS",
         "SuffixAutomaton",
         "sam_hit",
+        "sam_stats",
+        "hist_aligned",
+        "sam_min_match_explicit_",
+        "sam_tree_gate_",
+        "best_src_len",
+        "sync_from_history(hist, fr, 16)",
     ):
         assert tok in src
