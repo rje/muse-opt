@@ -368,12 +368,13 @@ case "$PROFILE" in
     PREFIX_CACHE_ENTRIES=0
     if [ "$ACTIVE_VARIANT" = "f4-loop" ]; then
       # Loop-aware placement: keep 100% of looped window [16..27] VRAM-resident (0 extra PCIe DMA per loop pass!).
-      # 18 evenly spaced full MLPs strictly from [0..15] U [28..51].
-      VRAM_RESERVE_MB=2550
+      # 21 full MLPs strictly from [0..15] U [28..51] give ~642 MiB extra headroom for 88 virtual KV layers
+      # + 9 extra CUDA loop methods so cudaGraph capture succeeds with 0 managed fallbacks on 16 GB RTX 5080.
+      VRAM_RESERVE_MB=2600
       DMA_SLOT_MB=144
       DMA_RING_SLOTS=2
       DMA_EARLY_FORK=1
-      HM_PATTERNS="layers.1.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.13.mlp.,layers.15.mlp.,layers.29.mlp.,layers.31.mlp.,layers.34.mlp.,layers.36.mlp.,layers.39.mlp.,layers.41.mlp.,layers.44.mlp.,layers.46.mlp.,layers.49.mlp.,layers.51.mlp."
+      HM_PATTERNS="layers.1.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.13.mlp.,layers.15.mlp.,layers.28.mlp.,layers.30.mlp.,layers.32.mlp.,layers.34.mlp.,layers.36.mlp.,layers.38.mlp.,layers.40.mlp.,layers.42.mlp.,layers.44.mlp.,layers.46.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
     elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
       # Verified on Vast RTX 5080 (workers/c15 f3-frontier un-gated; c13 f2-tree gated 160K): 18 full MLPs strictly beat d52
       # at both 128K (96.5-124.6 tok/s f3) and 240K (74.8-93.8 tok/s f3, 6/6 needles, 0 alloc_fb, 0 IMA/OOM).
@@ -399,12 +400,13 @@ case "$PROFILE" in
     DMA_EARLY_FORK=1
     if [ "$ACTIVE_VARIANT" = "f4-loop" ]; then
       # Loop-aware placement: keep 100% of looped window [16..27] VRAM-resident (0 extra PCIe DMA per loop pass!).
-      # 18 evenly spaced full MLPs strictly from [0..15] U [28..51].
-      VRAM_RESERVE_MB=2550
+      # 21 full MLPs strictly from [0..15] U [28..51] give ~642 MiB extra headroom for 88 virtual KV layers
+      # + 9 extra CUDA loop methods so cudaGraph capture succeeds with 0 managed fallbacks on 16 GB RTX 5080.
+      VRAM_RESERVE_MB=2600
       DMA_SLOT_MB=144
       DMA_RING_SLOTS=2
       DMA_EARLY_FORK=1
-      HM_PATTERNS="layers.1.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.13.mlp.,layers.15.mlp.,layers.29.mlp.,layers.31.mlp.,layers.34.mlp.,layers.36.mlp.,layers.39.mlp.,layers.41.mlp.,layers.44.mlp.,layers.46.mlp.,layers.49.mlp.,layers.51.mlp."
+      HM_PATTERNS="layers.1.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.13.mlp.,layers.15.mlp.,layers.28.mlp.,layers.30.mlp.,layers.32.mlp.,layers.34.mlp.,layers.36.mlp.,layers.38.mlp.,layers.40.mlp.,layers.42.mlp.,layers.44.mlp.,layers.46.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
     elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
       # Verified clean through 129.7K tok on Vast RTX 5080 (d44: 85.7-128.9 tok/s, 6/6 needles; d40 timed out below 128K).
       HM_PATTERNS="$(f2_hm_for_128k "$RESOLVED_TREE")"
