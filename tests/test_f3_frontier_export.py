@@ -60,3 +60,7 @@ def test_f3_patcher_applies_cleanly_and_parses():
                 ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         # Idempotency check
         assert f3.apply_all(tmp) == []
+        # Tuple-unwrapping guard for TidalDecode-3L outputs in lower_offgraph_kv.py
+        lo_text = (tmp / "backends/cuda/passes/lower_offgraph_kv.py").read_text(encoding="utf-8")
+        assert "if isinstance(new_node, tuple):" in lo_text
+        assert "user.target is _operator.getitem" in lo_text
