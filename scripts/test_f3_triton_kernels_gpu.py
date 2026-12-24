@@ -158,26 +158,29 @@ def main() -> int:
 
     # Verify Inductor compilation of both @triton_ops before the 25-min 30B export.
     print("[f3_test] 4b/4 testing torch.compile(inductor) for XAttention & TidalDecode...", flush=True)
+    qp_dyn = qp.clone()
+    torch._dynamo.mark_dynamic(qp_dyn, 2)
     c_xattn = torch.compile(
         lambda q_t, k_t, v_t, info_t: sdpa_varlen(
-            q_t, k_t, v_t, info_t, scale, True, 0, 0, -1, False, False, fmt
+            q_t, k_t, v_t, info_t, float(scale), True, 0, 0, -1, False, False, 3
         ),
         backend="inductor",
-        dynamic=True,
     )
-    cx_out = c_xattn(qp, k, v, infop)
-    assert torch.isfinite(cx_out).all(), "inductor XAttention output not finite"
-    print("  inductor XAttention (dynamic=True) OK", flush=True)
+    cx_out = c_xattn(qp_dyn, k, v, infop)
+    assert torch.isfinite(cx_out).all(), "inductor XAttention@4K output not finite"
+    cx_out2 = c_xattn(qp_dyn, k2, v2, infop2)
+    assert torch.isfinite(cx_out2).all(), "inductor XAttention@64K output not finite"
+    print("  inductor XAttention (mark_dynamic T, 4K & 64K) OK", flush=True)
 
     c_tidal1 = torch.compile(
         lambda q_t, k_t, v_t, info_t, tb_t, tm_t: sdpa_varlen_tidal(
-            q_t, k_t, v_t, info_t, tb_t, scale, 1, fmt, tm_t
+            q_t, k_t, v_t, info_t, tb_t, float(scale), 1, 3, tm_t
         ),
         backend="inductor",
     )
     c_tidal2 = torch.compile(
         lambda q_t, k_t, v_t, info_t, tb_t, tm_t: sdpa_varlen_tidal(
-            q_t, k_t, v_t, info_t, tb_t, scale, 2, fmt, tm_t
+            q_t, k_t, v_t, info_t, tb_t, float(scale), 2, 3, tm_t
         ),
         backend="inductor",
     )
