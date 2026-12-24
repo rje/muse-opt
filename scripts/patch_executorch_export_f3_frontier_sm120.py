@@ -364,7 +364,7 @@ def sdpa_varlen_tidal(
     scale: float,
     tidal_mode: int,
     kv_format: int = KV_FORMAT_BF16,
-    tree_mask: Optional[torch.Tensor] = None,
+    tree_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Static-grid, CUDA-graph-capturable TidalDecode-3L global attention."""
     fmt = kv_format_spec(kv_format)
