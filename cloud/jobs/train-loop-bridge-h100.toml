@@ -1,4 +1,4 @@
-# Phase 2: Train LoopBridge adapter for multi-iteration L=1,2,3 reasoning (H100 / A100 80 GB)
+# Phase 2: Multi-Domain Difficulty-Anchored LoopBridge Training (H100 / A100 80 GB)
 [job]
 name = "train-loop-bridge-h100"
 command = "if [ ! -f \"$RUN_DIR/summary.json\" ]; then bash scripts/run_train_loop_bridge.sh \"$RUN_DIR\"; fi && test -f \"$RUN_DIR/summary.json\""
@@ -13,9 +13,9 @@ max_price_per_gpu = 2.80
 bid_multiplier = 1.25
 image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
 min_cuda = 12.8
-episode_hours = 1.5
-download_gb = 32.0
-upload_gb = 0.2
+episode_hours = 1.0
+download_gb = 36.0
+upload_gb = 0.3
 interruptible = false
 exclude_geo = ["CN", "China"]
 min_reliability = 0.95
@@ -28,8 +28,8 @@ min_ram_gb = 64
 min_inet_down_mbps = 700
 
 [budget]
-max_spend = 6.50
-max_hours = 2.25
+max_spend = 5.50
+max_hours = 1.75
 
 [watch]
 boot_min = 18
