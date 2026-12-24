@@ -60,3 +60,22 @@ def test_dedup_contamination_filter(tmp_path):
     keys = build_exclusion_keys([eval_file])
     assert is_contaminated(prob.upper(), keys)
     assert not is_contaminated("A completely different geometry problem about cyclic quadrilaterals and altitudes.", keys)
+
+
+def test_difficulty_anchored_loss():
+    import importlib.util, pathlib, sys
+    p = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "train_loop_bridge.py"
+    spec = importlib.util.spec_from_file_location("train_loop_bridge", p)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    torch.manual_seed(0)
+    logits_0 = torch.tensor([[5.0, 0.0, 0.0], [0.0, 0.0, 0.0]])  # row 0 easy (p0>0.98), row 1 hard (p0=0.33)
+    logits_l = logits_0.clone().requires_grad_(True)
+    labels = torch.tensor([0, 2])
+    loss, ce_v, kl_v = mod.compute_difficulty_anchored_loss(logits_l, logits_0, labels, hard_weight=2.0, kl_weight=0.05)
+    assert loss.item() > 0 and ce_v > 0 and kl_v >= 0 and kl_v < 1e-5
+    loss.backward()
+    assert logits_l.grad is not None and logits_l.grad[1, 2].abs() > logits_l.grad[0, 0].abs()
