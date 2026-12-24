@@ -106,14 +106,15 @@ static int c17_detect_effort_index(
     size_t off,
     size_t len) {
   // Exact Glimmer 1.5 tokens for "Reasoning strength: {8|32|256|512|1024}."
+  // Trailing token is 26 (".") standalone or 1574 (".\\n\\n") inside chat template.
   const size_t limit = std::min(toks.size(), off + std::min<size_t>(len, 512));
   for (size_t i = off; i + 7 <= limit; ++i) {
     if (toks[i] != 34956) continue;
-    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 36, 26})) return 0; // low (8)
-    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 1271, 26})) return 1; // medium (32)
-    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 6506, 26})) return 2; // high (256)
-    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 14274, 26})) return 3; // xhigh (512)
-    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 6368, 32, 26})) return 4; // max (1024)
+    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 36}) && (toks[i + 6] == 26 || toks[i + 6] == 1574)) return 0; // low (8)
+    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 1271}) && (toks[i + 6] == 26 || toks[i + 6] == 1574)) return 1; // medium (32)
+    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 6506}) && (toks[i + 6] == 26 || toks[i + 6] == 1574)) return 2; // high (256)
+    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 14274}) && (toks[i + 6] == 26 || toks[i + 6] == 1574)) return 3; // xhigh (512)
+    if (c17_match_seq(toks, i, limit, {34956, 300, 9762, 38, 220, 6368, 32}) && i + 7 < limit && (toks[i + 7] == 26 || toks[i + 7] == 1574)) return 4; // max (1024)
   }
   return -1;
 }
