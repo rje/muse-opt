@@ -4,7 +4,7 @@
 #   over window [16, 28) (36 virtual KV layers: 52..87, sharing 100% of weights).
 [job]
 name = "export-sm120-f4-loop-v1"
-command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then BRIDGE_ARG=\"\"; if [ -f \"$WORK/loop_bridge/loop_bridge.pt\" ]; then BRIDGE_ARG=\"MUSE_OPT_LOOP_BRIDGE_PT=$WORK/loop_bridge/loop_bridge.pt\"; fi; env $BRIDGE_ARG B2_ARTIFACT_NAME=glimmer15-f4-loop-sm120-v1 MUSE_OPT_KV_CACHE_DTYPE=nvfp4 MUSE_OPT_INT8_CONV=1 MUSE_OPT_TREE_SIZES=64 MUSE_OPT_TIDAL_DECODE=1 MUSE_OPT_XATTN_PREFILL=1 MUSE_OPT_LOOP_SIZES=1,2,3 MUSE_OPT_LOOP_WINDOW=16,28 MUSE_OPT_LOOP_ALPHAS=0.30,0.20,0.15 MUSE_OPT_F3_PREFLIGHT_TEST=0 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_f4_loop_sm120.py bash scripts/run_export_nvfp4_d1_sm120.sh \"$RUN_DIR\" export-sm120-f4-loop-v1; fi && test -f \"$RUN_DIR/export_manifest.json\""
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then BRIDGE_ARG=\"\"; if [ -f \"$DATA/loop_bridge/loop_bridge.pt\" ]; then BRIDGE_ARG=\"MUSE_OPT_LOOP_BRIDGE_PT=$DATA/loop_bridge/loop_bridge.pt\"; fi; env $BRIDGE_ARG B2_ARTIFACT_NAME=glimmer15-f4-loop-sm120-v1 MUSE_OPT_KV_CACHE_DTYPE=nvfp4 MUSE_OPT_INT8_CONV=1 MUSE_OPT_TREE_SIZES=64 MUSE_OPT_TIDAL_DECODE=1 MUSE_OPT_XATTN_PREFILL=1 MUSE_OPT_LOOP_SIZES=1,2,3 MUSE_OPT_LOOP_WINDOW=16,28 MUSE_OPT_LOOP_ALPHAS=0.30,0.20,0.15 MUSE_OPT_F3_PREFLIGHT_TEST=0 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_f4_loop_sm120.py bash scripts/run_export_nvfp4_d1_sm120.sh \"$RUN_DIR\" export-sm120-f4-loop-v1; fi && test -f \"$RUN_DIR/export_manifest.json\""
 setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
 progress_regex = '"step": (\d+)'
 rolling = ""
