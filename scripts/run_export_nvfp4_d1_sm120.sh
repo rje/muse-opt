@@ -201,7 +201,20 @@ rm -rf "$EXPORT_DIR" && mkdir -p "$EXPORT_DIR"
     --forward-sizes 1,16,32 \
     --max-seq-len 876544 \
     --output-dir "$EXPORT_DIR"
-) > "$RUN_DIR/export_dflash_sm120.log" 2>&1 || {
+) > "$RUN_DIR/export_dflash_sm120.log" 2>&1 &
+EXPORT_PID=$!
+LAST_STEP=60
+while kill -0 "$EXPORT_PID" 2>/dev/null; do
+  sleep 30
+  N_COMPILED=$(grep -c "CUDA compiled " "$RUN_DIR/export_dflash_sm120.log" 2>/dev/null || true)
+  N_COMPILED="${N_COMPILED:-0}"
+  NEW_STEP=$((60 + (N_COMPILED > 25 ? 25 : N_COMPILED)))
+  if [ "$NEW_STEP" -gt "$LAST_STEP" ]; then
+    echo "[bench] {\"step\": ${NEW_STEP}, \"stage\": \"compile_${N_COMPILED}\"}"
+    LAST_STEP="$NEW_STEP"
+  fi
+done
+wait "$EXPORT_PID" || {
   echo "[export_nvfp4] ERROR: export_dflash failed; tail:" >&2
   tail -n 80 "$RUN_DIR/export_dflash_sm120.log" >&2 || true
   exit 1
