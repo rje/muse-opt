@@ -17,6 +17,7 @@
 //   MUSE_OPT_DMA_STAGE_GRAPH=1          stage inside CUDA Graph capture via fork/join (default 1)
 //   MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH=1 enable lookahead prefetch inside CUDA Graph capture (default 1)
 //   MUSE_OPT_DMA_STAGE_EARLY_FORK=1     fork dma_stream & prefetch bundle #0 at graph start (default 1)
+//   MUSE_OPT_DMA_STAGE_DRAFT_PREFETCH=0 start bundle #0 H2D DMA during DFlash draft() (default 0)
 //   MUSE_OPT_DMA_STAGE_SLOT_MB=144      uniform staging slot size in MiB, clamped [32, 256] (default 144)
 //   MUSE_OPT_DMA_STAGE_SLOT_MBS=144,72  asymmetric per-slot MiB list (overrides SLOT_MB & RING_SLOTS)
 //   MUSE_OPT_DMA_STAGE_RING_SLOTS=2     number of staging ring slots: 2 or 3 (default 2)
@@ -130,6 +131,13 @@ struct DmaState {
   bool graph_enabled = true;
   bool graph_prefetch_enabled = true;
   bool early_fork_enabled = true;
+  bool draft_prefetch_enabled = false;
+  bool in_tree_verify = false;
+  bool draft_tree_captured = false;
+  bool pre_armed = false;
+  uint64_t draft_first_bundle_key = 0;
+  uint64_t capture_preloaded_key = 0;
+  int capture_preloaded_slot = -1;
   size_t slot_bytes[kMaxRingSlots] = {kDefaultSlotBytes, kDefaultSlotBytes, kDefaultSlotBytes};
   size_t max_slot_bytes = kDefaultSlotBytes;
   int ring_slots = 2;
@@ -157,6 +165,8 @@ struct DmaState {
   CUevent done_ev[kMaxRingSlots] = {nullptr, nullptr, nullptr};
   CUevent fork_ev = nullptr;
   CUevent join_ev = nullptr;
+  CUevent pre_fork_ev = nullptr;
+  CUevent pre_ready_ev = nullptr;
   bool slot_busy[kMaxRingSlots] = {false, false, false};
   int cur_slot = 0;
 
@@ -192,6 +202,8 @@ struct DmaState {
   uint64_t graph_prefetch_hits = 0;
   uint64_t graph_prefetch_queued = 0;
   uint64_t early_forks = 0;
+  uint64_t draft_prefetches = 0;
+  uint64_t draft_prefetch_hits = 0;
   uint64_t graph_captures = 0;
   uint64_t graph_skips = 0;
   uint64_t oversized_skips = 0;
@@ -215,7 +227,7 @@ void dump_stats() {
   std::fprintf(
       stderr,
       "[muse-opt DMA] summary launches=%llu hits=%llu prefetch_hits=%llu "
-      "graph_pf_hits=%llu graph_pf_queued=%llu early_forks=%llu oversized_skips=%llu oversized_max_mb=%.1f "
+      "graph_pf_hits=%llu graph_pf_queued=%llu early_forks=%llu draft_pf=%llu draft_pf_hits=%llu oversized_skips=%llu oversized_max_mb=%.1f "
       "bytes_staged_gb=%.2f graph_captures=%llu graph_skips=%llu\n",
       static_cast<unsigned long long>(s.launches),
       static_cast<unsigned long long>(s.hits),
@@ -223,6 +235,8 @@ void dump_stats() {
       static_cast<unsigned long long>(s.graph_prefetch_hits),
       static_cast<unsigned long long>(s.graph_prefetch_queued),
       static_cast<unsigned long long>(s.early_forks),
+      static_cast<unsigned long long>(s.draft_prefetches),
+      static_cast<unsigned long long>(s.draft_prefetch_hits),
       static_cast<unsigned long long>(s.oversized_skips),
       static_cast<double>(s.oversized_max_bytes) / (1024.0 * 1024.0),
       static_cast<double>(s.bytes_staged) / 1e9,
@@ -244,6 +258,8 @@ void check_env_locked(DmaState& s) {
   s.graph_prefetch_enabled = !(gpf != nullptr && gpf[0] == '0');
   const char* ef = std::getenv("MUSE_OPT_DMA_STAGE_EARLY_FORK");
   s.early_fork_enabled = !(ef != nullptr && ef[0] == '0');
+  const char* dpf = std::getenv("MUSE_OPT_DMA_STAGE_DRAFT_PREFETCH");
+  s.draft_prefetch_enabled = (dpf != nullptr && dpf[0] == '1');
   if (const char* smb = std::getenv("MUSE_OPT_DMA_STAGE_SLOT_MB")) {
     const long long v = std::strtoll(smb, nullptr, 10);
     if (v >= 32 && v <= 256) {
@@ -286,11 +302,12 @@ void check_env_locked(DmaState& s) {
     std::atexit(dump_stats);
     std::fprintf(
         stderr,
-        "[muse-opt DMA] enabled (prefetch=%d graph=%d graph_pf=%d early_fork=%d slots_mb=[%zu,%zu,%zu] n=%d)\n",
+        "[muse-opt DMA] enabled (prefetch=%d graph=%d graph_pf=%d early_fork=%d draft_pf=%d slots_mb=[%zu,%zu,%zu] n=%d)\n",
         s.prefetch_enabled ? 1 : 0,
         s.graph_enabled ? 1 : 0,
         s.graph_prefetch_enabled ? 1 : 0,
         s.early_fork_enabled ? 1 : 0,
+        s.draft_prefetch_enabled ? 1 : 0,
         s.slot_bytes[0] / (1024 * 1024),
         s.ring_slots > 1 ? s.slot_bytes[1] / (1024 * 1024) : 0,
         s.ring_slots > 2 ? s.slot_bytes[2] / (1024 * 1024) : 0,
@@ -409,7 +426,9 @@ bool ensure_runtime_locked(DmaState& s) {
 
   if (s.fn_stream_create(&s.dma_stream, kStreamNonBlocking) != kCudaSuccess ||
       s.fn_event_create(&s.fork_ev, kEventDisableTiming) != kCudaSuccess ||
-      s.fn_event_create(&s.join_ev, kEventDisableTiming) != kCudaSuccess) {
+      s.fn_event_create(&s.join_ev, kEventDisableTiming) != kCudaSuccess ||
+      s.fn_event_create(&s.pre_fork_ev, kEventDisableTiming) != kCudaSuccess ||
+      s.fn_event_create(&s.pre_ready_ev, kEventDisableTiming) != kCudaSuccess) {
     std::fprintf(stderr, "[muse-opt DMA] WARNING: failed to create DMA stream/events\n");
     return false;
   }
@@ -489,6 +508,7 @@ const FuncParamInfo& get_ptr_params_locked(DmaState& s, CUfunction f) {
 }
 
 void copy_bundle_to_slot_locked(DmaState& s, const Bundle& b, int slot) {
+  if (slot == 0) s.pre_armed = false;
   if (s.slot_busy[slot]) {
     s.fn_stream_wait(s.dma_stream, s.done_ev[slot], 0);
   }
@@ -516,7 +536,80 @@ CUresult intercept_end_capture(CUstream hStream, CUgraph* phGraph);
 
 }  // namespace
 
+void copy_bundle_to_slot_locked(DmaState& s, const Bundle& b, int slot);
+
+void enqueue_pre_bundle0_locked(DmaState& s, CUstream compute_stream, const Bundle& b) {
+  s.fn_event_record(s.pre_fork_ev, compute_stream);
+  s.fn_stream_wait(s.dma_stream, s.pre_fork_ev, 0);
+  const CUdeviceptr base = s.slot_ptr[0];
+  for (const auto& m : b.items) {
+    s.fn_h2d_async(base + m.offset, m.host_ptr, m.nbytes, s.dma_stream);
+    s.bytes_staged += m.nbytes;
+  }
+  s.fn_event_record(s.pre_ready_ev, s.dma_stream);
+  s.pre_armed = true;
+}
+
 extern "C" {
+
+// [muse-opt C16] Draft-overlapped early DMA prefetch hooks (dlsym'd by worker).
+__attribute__((visibility("default")))
+void muse_opt_dma_prefetch_first(void* compute_stream) {
+  DmaState& s = state();
+  std::lock_guard<std::mutex> lock(s.mu);
+  check_env_locked(s);
+  if (!s.enabled || !s.draft_prefetch_enabled || !s.init_ok ||
+      !slots_ready_locked(s) || !s.draft_tree_captured ||
+      s.draft_first_bundle_key == 0 || s.in_tree_verify || s.pre_armed) {
+    return;
+  }
+  int cap_status = 0;
+  s.fn_is_capturing(compute_stream, &cap_status);
+  if (cap_status == kCaptureStatusActive) {
+    return;
+  }
+  const auto bit = s.bundles.find(s.draft_first_bundle_key);
+  if (bit == s.bundles.end() || bit->second.total_bytes > s.slot_bytes[0]) {
+    return;
+  }
+  enqueue_pre_bundle0_locked(s, compute_stream, bit->second);
+  ++s.draft_prefetches;
+}
+
+__attribute__((visibility("default")))
+void muse_opt_dma_begin_tree_verify(void* compute_stream) {
+  DmaState& s = state();
+  std::lock_guard<std::mutex> lock(s.mu);
+  check_env_locked(s);
+  s.in_tree_verify = true;
+  if (!s.enabled || !s.draft_prefetch_enabled || !s.init_ok ||
+      !slots_ready_locked(s) || !s.draft_tree_captured ||
+      s.draft_first_bundle_key == 0) {
+    return;
+  }
+  int cap_status = 0;
+  s.fn_is_capturing(compute_stream, &cap_status);
+  if (cap_status == kCaptureStatusActive) {
+    return;
+  }
+  const auto bit = s.bundles.find(s.draft_first_bundle_key);
+  if (bit == s.bundles.end() || bit->second.total_bytes > s.slot_bytes[0]) {
+    return;
+  }
+  if (!s.pre_armed) {
+    enqueue_pre_bundle0_locked(s, compute_stream, bit->second);
+  }
+  s.fn_stream_wait(compute_stream, s.pre_ready_ev, 0);
+  s.pre_armed = false;
+  ++s.draft_prefetch_hits;
+}
+
+__attribute__((visibility("default")))
+void muse_opt_dma_end_tree_verify() {
+  DmaState& s = state();
+  std::lock_guard<std::mutex> lock(s.mu);
+  s.in_tree_verify = false;
+}
 
 __attribute__((visibility("default")))
 CUresult cuLaunchKernel(
@@ -701,6 +794,8 @@ void reset_capture_state_locked(DmaState& s) {
   s.capture_recorded_first = false;
   s.capture_entry_fn = nullptr;
   s.capture_stream = nullptr;
+  s.capture_preloaded_key = 0;
+  s.capture_preloaded_slot = -1;
   s.capture_seen.clear();
   for (int i = 0; i < kMaxRingSlots; ++i) s.slot_busy[i] = false;
   s.cur_slot = 0;
@@ -718,6 +813,16 @@ void finish_capture_join_locked(DmaState& s, CUstream hStream, const char* via) 
   s.fn_event_record(s.join_ev, s.dma_stream);
   s.fn_stream_wait(target, s.join_ev, 0);
   const size_t seen_n = s.capture_seen.size();
+  if (s.in_tree_verify && s.draft_prefetch_enabled &&
+      s.draft_first_bundle_key != 0 && seen_n > 0) {
+    s.draft_tree_captured = true;
+    std::fprintf(
+        stderr,
+        "[muse-opt DMA] armed draft_prefetch for tree_verify bundle_0=0x%llx (bundles=%zu)\n",
+        static_cast<unsigned long long>(s.draft_first_bundle_key),
+        seen_n);
+    std::fflush(stderr);
+  }
   reset_capture_state_locked(s);
   ++s.graph_captures;
   if (s.graph_captures <= 6) {
@@ -798,6 +903,28 @@ CUresult intercept_launch(
       s.capture_saw_kernel = true;
       s.capture_entry_fn = f;
       s.capture_recorded_first = false;
+      // [muse-opt C16] During tree_verify capture, assume bundle_0 is preloaded into slot 0
+      // before graph replay (by muse_opt_dma_prefetch_first/begin_tree_verify) and start
+      // prefetching bundle_1 into slot 1 immediately at graph start!
+      if (!s.capture_forked && s.in_tree_verify && s.draft_prefetch_enabled &&
+          s.prefetch_enabled && s.graph_prefetch_enabled &&
+          s.draft_first_bundle_key != 0 && slots_ready_locked(s)) {
+        auto bit = s.bundles.find(s.draft_first_bundle_key);
+        if (bit != s.bundles.end() && bit->second.total_bytes <= s.slot_bytes[0]) {
+          s.fn_event_record(s.fork_ev, hStream);
+          s.fn_stream_wait(s.dma_stream, s.fork_ev, 0);
+          s.capture_stream = hStream;
+          s.capture_forked = true;
+          s.capture_seen.clear();
+          for (int i = 0; i < kMaxRingSlots; ++i) s.slot_busy[i] = false;
+          s.slot_busy[0] = true;
+          clear_prefetch_queue_locked(s);
+          s.capture_preloaded_key = s.draft_first_bundle_key;
+          s.capture_preloaded_slot = 0;
+          s.cur_slot = 1 % s.ring_slots;
+          fill_prefetch_queue_locked(s, s.draft_first_bundle_key, 0, true);
+        }
+      }
       if (!s.capture_forked && s.early_fork_enabled && s.prefetch_enabled &&
           s.graph_prefetch_enabled && slots_ready_locked(s)) {
         auto eit = s.cap_entry_bundle.find(f);
@@ -900,6 +1027,10 @@ CUresult intercept_launch(
     }
 
     // Record deterministic bundle sequence for lookahead prefetching
+    if (!capturing && s.in_tree_verify && s.draft_prefetch_enabled &&
+        s.draft_first_bundle_key == 0 && bundle.total_bytes <= s.slot_bytes[0]) {
+      s.draft_first_bundle_key = bundle.key;
+    }
     if (s.last_bundle_key != 0 && s.last_bundle_key != bundle.key) {
       s.next_bundle[s.last_bundle_key] = bundle.key;
     }
@@ -909,7 +1040,17 @@ CUresult intercept_launch(
     const bool allow_pf = s.prefetch_enabled && (!capturing || s.graph_prefetch_enabled);
     int use_slot = s.cur_slot;
     bool hit_prefetch = false;
-    if (allow_pf && s.pf_count > 0 && s.pf_queue[s.pf_head].key == bundle.key) {
+    bool skip_ready_wait = false;
+    if (capturing && s.capture_preloaded_key != 0 &&
+        bundle.key == s.capture_preloaded_key && s.capture_preloaded_slot >= 0) {
+      use_slot = s.capture_preloaded_slot;
+      s.capture_preloaded_key = 0;
+      s.capture_preloaded_slot = -1;
+      hit_prefetch = true;
+      skip_ready_wait = true;
+      ++s.prefetch_hits;
+      ++s.graph_prefetch_hits;
+    } else if (allow_pf && s.pf_count > 0 && s.pf_queue[s.pf_head].key == bundle.key) {
       use_slot = s.pf_queue[s.pf_head].slot;
       s.pf_head = (s.pf_head + 1) & 3;
       --s.pf_count;
@@ -930,7 +1071,10 @@ CUresult intercept_launch(
     s.cur_slot = (use_slot + 1) % s.ring_slots;
 
     // Wait on ready_ev[use_slot] before launching kernel on hStream
-    s.fn_stream_wait(hStream, s.ready_ev[use_slot], 0);
+    // (unless preloaded outside graph via muse_opt_dma_begin_tree_verify).
+    if (!skip_ready_wait) {
+      s.fn_stream_wait(hStream, s.ready_ev[use_slot], 0);
+    }
 
     // Build patched parameter table on stack (preserve ALL num_params incl. trailing scalars!)
     size_t max_pi = 0;
