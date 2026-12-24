@@ -29,10 +29,11 @@
 #                                    [--venv /mnt/data/muse-opt/venvs/muse]
 #                                    [--prefix-cache-entries N]
 #                                    [--lookup-proposals N]  # default 15; opt-in 31 (may OOM on long agents)
-#                                    [--sam]                 # opt-in workers/c14+ SAM-Decoding (default OFF; +31-54% on verbatim edits, -17-21% on general 32K tree=64)
+#                                    [--sam]                 # opt-in linear SAM-Decoding (default OFF on f2-tree; on f3-frontier tree=64 uses SAM-in-Tree!)
 #                                    [--no-sam]
 #                                    [--sam-min-match N]     # optional override (default 6 on tree>1, 4 on linear)
 #                                    [--sam-max-proposals N] # default 31 on f3-frontier, 15 on f2-tree-v1 (verifier cap 16)
+#                                    [--no-draft-prefetch]   # disable C16 draft-overlapped early DMA prefetch (default ON with tree=64)
 #                                    [--no-async]
 #                                    [--no-rewind]
 #                                    [--no-dma]
@@ -65,8 +66,12 @@ fi
 PREFIX_CACHE_OVERRIDE=""
 USE_DMA=1
 USE_GRAPH_PF=1
+USE_DRAFT_PF=1
 USE_LOOKUP=1
 USE_SAM=0
+USE_SAM_IN_TREE="auto"
+NO_SAM_FLAG=0
+SAM_TREE_BRANCH=15
 SAM_MIN_MATCH=""
 SAM_MAX_PROPOSALS=""
 USE_ASYNC=1
@@ -123,10 +128,17 @@ while [ $# -gt 0 ]; do
       ;;
     --sam)
       USE_SAM=1
+      NO_SAM_FLAG=0
       shift
       ;;
     --no-sam)
       USE_SAM=0
+      USE_SAM_IN_TREE=0
+      NO_SAM_FLAG=1
+      shift
+      ;;
+    --no-draft-prefetch)
+      USE_DRAFT_PF=0
       shift
       ;;
     --sam-min-match)
@@ -255,6 +267,21 @@ if [ -z "$SAM_MAX_PROPOSALS" ]; then
   else
     SAM_MAX_PROPOSALS=15
   fi
+fi
+# Phase 2C verified on Vast RTX 5080 (workers/c16 + glimmer15-f3-frontier-sm120-v1):
+#   SAM-in-Tree (branch=15, min_match=6) lifts 32K coding agent +49.5% overall (+83.1% edit, peak 183 tok/s)
+#   with 5/5 bit-exact parity and 0 regressions!
+if [ "$USE_SAM_IN_TREE" = "auto" ]; then
+  if [ "$NO_SAM_FLAG" = "0" ] && [ "$USE_SAM" = "0" ] && [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ "$RESOLVED_TREE" = "64" ]; then
+    USE_SAM_IN_TREE=1
+    [ -z "$SAM_MIN_MATCH" ] && SAM_MIN_MATCH=6
+  else
+    USE_SAM_IN_TREE=0
+  fi
+fi
+# Keep C16 draft-overlapped early DMA prefetch ON only when DMA + tree=64 are active.
+if [ "$USE_DMA" != "1" ] || [ "$RESOLVED_TREE" != "64" ]; then
+  USE_DRAFT_PF=0
 fi
 case "$RESOLVED_TREE" in
   0|64|128) ;;
@@ -409,7 +436,7 @@ CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/nu
 
 PRELOAD_ENV=()
 if [ "$USE_DMA" = "1" ] && [ -f "$DMA_SO" ]; then
-  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1 MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH="$USE_GRAPH_PF" MUSE_OPT_DMA_STAGE_EARLY_FORK="$DMA_EARLY_FORK" MUSE_OPT_DMA_STAGE_SLOT_MB="$DMA_SLOT_MB" MUSE_OPT_DMA_STAGE_RING_SLOTS="$DMA_RING_SLOTS")
+  PRELOAD_ENV=(LD_PRELOAD="$DMA_SO" MUSE_OPT_DMA_STAGE=1 MUSE_OPT_DMA_STAGE_PREFETCH=1 MUSE_OPT_DMA_STAGE_GRAPH=1 MUSE_OPT_DMA_STAGE_GRAPH_PREFETCH="$USE_GRAPH_PF" MUSE_OPT_DMA_STAGE_EARLY_FORK="$DMA_EARLY_FORK" MUSE_OPT_DMA_STAGE_DRAFT_PREFETCH="$USE_DRAFT_PF" MUSE_OPT_DMA_STAGE_SLOT_MB="$DMA_SLOT_MB" MUSE_OPT_DMA_STAGE_RING_SLOTS="$DMA_RING_SLOTS")
 else
   PRELOAD_ENV=(MUSE_OPT_DMA_STAGE=0)
 fi
@@ -421,13 +448,15 @@ TREE_ENV=(MUSE_OPT_TREE_VERIFY="$RESOLVED_TREE")
 [ -n "$TREE_TEMP" ] && TREE_ENV+=(MUSE_OPT_TREE_TEMP="$TREE_TEMP")
 [ -n "$TREE_MAX_FRONTIER" ] && TREE_ENV+=(MUSE_OPT_TREE_MAX_FRONTIER="$TREE_MAX_FRONTIER")
 
-SAM_ENV=(MUSE_OPT_SAM_DECODING="$USE_SAM" MUSE_OPT_SAM_SHARED_POOL="$USE_SAM" MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS")
+SAM_SHARED="$USE_SAM"
+[ "$USE_SAM_IN_TREE" = "1" ] && SAM_SHARED=1
+SAM_ENV=(MUSE_OPT_SAM_DECODING="$USE_SAM" MUSE_OPT_SAM_IN_TREE="$USE_SAM_IN_TREE" MUSE_OPT_SAM_TREE_BRANCH="$SAM_TREE_BRANCH" MUSE_OPT_SAM_SHARED_POOL="$SAM_SHARED" MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS")
 [ -n "$SAM_MIN_MATCH" ] && SAM_ENV+=(MUSE_OPT_SAM_MIN_MATCH="$SAM_MIN_MATCH")
 
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)}${TREE_MAX_FRONTIER:+(gate=$TREE_MAX_FRONTIER)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) sam=$USE_SAM(max=$SAM_MAX_PROPOSALS${SAM_MIN_MATCH:+,min=$SAM_MIN_MATCH}) resv=${VRAM_RESERVE_MB}M"
+echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)}${TREE_MAX_FRONTIER:+(gate=$TREE_MAX_FRONTIER)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,dpf=$USE_DRAFT_PF,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) sam=$USE_SAM/tree=$USE_SAM_IN_TREE(b=$SAM_TREE_BRANCH,max=$SAM_MAX_PROPOSALS${SAM_MIN_MATCH:+,min=$SAM_MIN_MATCH}) resv=${VRAM_RESERVE_MB}M"
 exec env \
   "${PRELOAD_ENV[@]}" \
   "${TREE_ENV[@]}" \
