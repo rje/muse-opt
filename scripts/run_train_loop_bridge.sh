@@ -12,7 +12,8 @@ L_MAX="${LOOP_L_MAX:-3}"
 RANK="${LOOP_RANK:-384}"
 INIT_ALPHAS="${LOOP_INIT_ALPHAS:-0.30,0.20,0.15}"
 INIT_BETA="${LOOP_INIT_BETA:-0.15}"
-STEPS="${LOOP_STEPS:-600}"
+STEPS="${LOOP_STEPS:-350}"
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 echo "=== ENV INFO ===" | tee "$RUN_DIR/env_info.txt"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | tee -a "$RUN_DIR/env_info.txt"
