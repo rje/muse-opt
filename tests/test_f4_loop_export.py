@@ -53,5 +53,9 @@ def test_f4_loop_export_patcher_full_chain_and_idempotent(tmp_path):
     ):
         assert "[muse-opt F4]" in (dst / rel).read_text(encoding="utf-8")
 
+    # Guard against 5-layer draft_model indexing target loop window [16, 28)
+    cuda_txt = (dst / "examples/models/muse-glimmer/source_transformations/cuda.py").read_text(encoding="utf-8")
+    assert cuda_txt.count("if len(model.layers) >= _we:") == 2
+
     # Must be strictly idempotent on second run.
     assert p4.apply_all(dst) == []
