@@ -13,7 +13,7 @@ max_price_per_gpu = 0.75
 bid_multiplier = 1.25
 image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
 min_cuda = 13.2
-episode_hours = 1.5
+episode_hours = 2.25
 download_gb = 22.0
 upload_gb = 0.5
 interruptible = false
@@ -26,13 +26,13 @@ min_ram_gb = 48
 min_inet_down_mbps = 700
 
 [budget]
-max_spend = 2.50
-max_hours = 2.25
+max_spend = 3.25
+max_hours = 3.0
 
 [watch]
 boot_min = 18
 setup_grace_min = 30
-stall_min = 35
+stall_min = 45
 poll_s = 60
 max_failures = 0
 min_steps_per_min = 0

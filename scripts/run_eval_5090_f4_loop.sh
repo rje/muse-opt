@@ -141,6 +141,10 @@ start_server() {
 
 echo '[f4_5090] {"step": 15, "stage": "matrix_L0_to_L3"}'
 for L in 0 1 2 3; do
+  if [ -f "$RUN_DIR/matrix/agent_32k_L${L}.json" ]; then
+    echo "[f4_5090] matrix L${L} already done, skipping"
+    continue
+  fi
   start_server "$L" "matrix_L${L}"
   python3 scripts/bench_coding_agent.py \
     --base-url "http://127.0.0.1:$PORT" \
@@ -163,7 +167,8 @@ for L in 1 2 3; do
     --out-dir "$RUN_DIR/evals/aime_L${L}" \
     --reasoning-effort high \
     --max-tokens 16384 \
-    --temperature 0.0
+    --temperature 0.0 \
+    --resume
   STEP=$((STEP + 8))
 
   echo "[f4_5090] {\"step\": $STEP, \"stage\": \"math500_L${L}\"}"
@@ -174,7 +179,8 @@ for L in 1 2 3; do
     --limit 48 \
     --reasoning-effort high \
     --max-tokens 8192 \
-    --temperature 0.0
+    --temperature 0.0 \
+    --resume
   STEP=$((STEP + 6))
 
   if [ -f "$DATA_DIR/datasets/livecodebench_hard20_fresh.jsonl" ]; then
@@ -186,7 +192,8 @@ for L in 1 2 3; do
       --reasoning-effort xhigh \
       --max-tokens 32768 \
       --request-timeout 600 \
-      --no-docker || true
+      --no-docker \
+      --resume || true
   fi
   STEP=$((STEP + 6))
 done
@@ -202,7 +209,8 @@ python3 scripts/eval_reasoning_suite.py \
   --limit 30 \
   --reasoning-effort medium \
   --max-tokens 16384 \
-  --temperature 0.0
+  --temperature 0.0 \
+  --resume
 
 stop_server
 
