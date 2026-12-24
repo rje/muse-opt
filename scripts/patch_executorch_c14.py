@@ -17,7 +17,7 @@ Env controls:
   - MUSE_OPT_SAM_DECODING=1       enable SAM-Decoding (overrides C7 4-gram lookup)
   - MUSE_OPT_SAM_SHARED_POOL=1    enable cross-request in-RAM assistant token pool
   - MUSE_OPT_SAM_MIN_MATCH=N      min suffix match len (default 6 if tree>1, else 4)
-  - MUSE_OPT_SAM_MAX_PROPOSALS=N  max proposal cap clamped [15, 31] (default 31)
+  - MUSE_OPT_SAM_MAX_PROPOSALS=N  max proposal cap clamped [15, 31] (default 15; set 31 only when verifier supports M=32)
 
 Usage:
   python3 scripts/patch_executorch_c14.py /opt/executorch
@@ -259,7 +259,7 @@ def patch_dflash_header_c14(src: str) -> str:
   int sam_min_match_ = 4;
   bool sam_min_match_explicit_ = false;
   int sam_tree_gate_ = 160000;
-  int sam_max_proposals_ = 31;
+  int sam_max_proposals_ = 15;
   std::uint64_t sam_hits_ = 0;
   std::uint64_t sam_shared_hits_ = 0;
   std::uint64_t sam_misses_ = 0;
@@ -309,7 +309,7 @@ def patch_dflash_cpp_c14(src: str) -> str:
     if (smp && smp[0] != '\\0') {{
       sam_max_proposals_ = std::max(15, std::min(31, std::atoi(smp)));
     }} else {{
-      sam_max_proposals_ = 31;
+      sam_max_proposals_ = 15;
     }}
     ET_LOG(
         Error,
