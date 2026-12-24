@@ -34,6 +34,7 @@ def test_patch_cuda_kv_pool_c15_idempotent_and_exact():
 """
     patched = c15.patch_cuda_kv_pool_c15(sample)
     assert "cudaMemAdviseSetPreferredLocation" in patched
+    assert "cudaMemLocationTypeHost" in patched
     assert "cudaCpuDeviceId" in patched
     assert "cudaMemAdviseSetAccessedBy" in patched
     assert "[muse-opt C15] offgraph_kv managed fallback (Host-preferred, %zu bytes)" in patched
