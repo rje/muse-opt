@@ -169,30 +169,35 @@ struct SuffixAutomaton {
     match_len = res.second;
   }
 
-  // Sync automaton and match cursor from a session's token_history.
-  // Keeps the last token out of the indexed SAM window so matches never
-  // trivially self-match the tail of the current query.
-  void sync_from_history(const std::vector<batching::Token>& hist, std::size_t min_sep = 16) {
-    const std::size_t hn = hist.size();
-    if (hn < synced_hist || hn < match_hist) {
+  // Sync automaton and match cursor from a session's token_history prefix [0, eff_hn).
+  // Keeps the last `min_sep` tokens out of the indexed SAM window so matches never
+  // trivially self-match the tail of the current query. Recomputes the cursor over
+  // the bounded tail after any extend() so state cloning can never leave it stale.
+  void sync_from_history(
+      const std::vector<batching::Token>& hist,
+      std::size_t eff_hn,
+      std::size_t min_sep = 16) {
+    if (eff_hn > hist.size()) {
+      eff_hn = hist.size();
+    }
+    if (eff_hn < synced_hist || eff_hn < match_hist) {
       reset();
     }
-    const std::size_t target_idx = (hn > min_sep) ? (hn - min_sep) : 0;
+    const std::size_t target_idx = (eff_hn > min_sep) ? (eff_hn - min_sep) : 0;
     const std::size_t limit = std::min(target_idx, max_tokens);
     while (synced_hist < limit) {
       extend(hist[synced_hist]);
       ++synced_hist;
     }
-    // Keep cursor tracking the latest suffix of hist (at most last 64 tokens on reset).
-    if (match_hist == 0 && hn > 64) {
-      match_hist = hn - 64;
-      match_state = 0;
-      match_len = 0;
+    // Recompute cursor over bounded tail [tail_start, eff_hn) so SAM state
+    // cloning during extend() can never leave match_state/match_len stale.
+    match_state = 0;
+    match_len = 0;
+    const std::size_t tail_start = (eff_hn > 64) ? (eff_hn - 64) : 0;
+    for (std::size_t ti = tail_start; ti < eff_hn; ++ti) {
+      advance_match(hist[ti]);
     }
-    while (match_hist < hn) {
-      advance_match(hist[match_hist]);
-      ++match_hist;
-    }
+    match_hist = eff_hn;
   }
 
   // Query longest suffix match ending with `anchor` against indexed tokens.
@@ -252,6 +257,8 @@ def patch_dflash_header_c14(src: str) -> str:
   bool sam_decoding_ = false;
   bool sam_shared_pool_ = false;
   int sam_min_match_ = 4;
+  bool sam_min_match_explicit_ = false;
+  int sam_tree_gate_ = 160000;
   int sam_max_proposals_ = 31;
   std::uint64_t sam_hits_ = 0;
   std::uint64_t sam_shared_hits_ = 0;
@@ -287,8 +294,16 @@ def patch_dflash_cpp_c14(src: str) -> str:
     const char* sm = std::getenv("MUSE_OPT_SAM_MIN_MATCH");
     if (sm && sm[0] != '\\0') {{
       sam_min_match_ = std::max(2, std::min(64, std::atoi(sm)));
+      sam_min_match_explicit_ = true;
     }} else {{
       sam_min_match_ = (target_ && target_->tree_verify_width() > 1) ? 6 : 4;
+      sam_min_match_explicit_ = false;
+    }}
+    const char* mf_sam = std::getenv("MUSE_OPT_TREE_MAX_FRONTIER");
+    if (mf_sam && mf_sam[0] != '\\0') {{
+      sam_tree_gate_ = std::max(0, std::atoi(mf_sam));
+    }} else {{
+      sam_tree_gate_ = (target_ && target_->tree_verify_width() > 64) ? 80000 : 160000;
     }}
     const char* smp = std::getenv("MUSE_OPT_SAM_MAX_PROPOSALS");
     if (smp && smp[0] != '\\0') {{
@@ -298,9 +313,11 @@ def patch_dflash_cpp_c14(src: str) -> str:
     }}
     ET_LOG(
         Error,
-        "[muse-opt C14] SAM-Decoding ENABLED (shared_pool=%d, min_match=%d, max_proposals=%d)",
+        "[muse-opt C14] SAM-Decoding ENABLED (shared_pool=%d, min_match=%d, explicit=%d, tree_gate=%d, max_proposals=%d)",
         sam_shared_pool_ ? 1 : 0,
         sam_min_match_,
+        sam_min_match_explicit_ ? 1 : 0,
+        sam_tree_gate_,
         sam_max_proposals_);
   }}""",
         "dflash_cpp.c14_ctor",
@@ -362,47 +379,59 @@ def patch_dflash_cpp_c14(src: str) -> str:
       const std::size_t max_h = static_cast<std::size_t>(fresh_context_);
       const auto& hist = st.token_history;
       const std::size_t hn = hist.size();
-      if (hn >= static_cast<std::size_t>(sam_min_match_) &&
-          static_cast<std::size_t>(st.frontier) == hn) {
-        st.sam.sync_from_history(hist, 16);
+      const std::size_t fr = static_cast<std::size_t>(st.frontier);
+      // After commit(), record_history_tokens writes anchors[0] at start_pos and
+      // all k committed tokens at start_pos+1..start_pos+k, leaving hn == fr + 1
+      // with hist[fr] == next cycle's anchors[0]. Step 0 after prefill has hn == fr.
+      const bool hist_aligned =
+          (hn == fr) || (hn == fr + 1 && fr < hn && hist[fr] == anchors[0]);
+      const int eff_min_match =
+          sam_min_match_explicit_
+              ? sam_min_match_
+              : ((target_ && target_->tree_verify_width() > 1 &&
+                  (sam_tree_gate_ == 0 || st.frontier <= sam_tree_gate_))
+                     ? 6
+                     : 4);
+      if (hist_aligned && fr >= static_cast<std::size_t>(eff_min_match)) {
+        st.sam.sync_from_history(hist, fr, 16);
         const auto m_sess = st.sam.peek_match(anchors[0]);
         int best_len = 0;
         int best_end = -1;
         const std::vector<Token>* best_src = nullptr;
+        std::size_t best_src_len = 0;
         const char* best_name = "none";
 
         const std::size_t h_room =
             (max_h > st.hidden.rows() + 1) ? (max_h - st.hidden.rows() - 1) : 0;
         const std::size_t c_room =
-            (static_cast<std::size_t>(max_context_) >
-             static_cast<std::size_t>(st.frontier) + 1)
-                ? (static_cast<std::size_t>(max_context_) -
-                   static_cast<std::size_t>(st.frontier) - 1)
+            (static_cast<std::size_t>(max_context_) > fr + 1)
+                ? (static_cast<std::size_t>(max_context_) - fr - 1)
                 : 0;
         const std::size_t room = std::min(h_room, c_room);
 
-        if (m_sess.first >= sam_min_match_ && m_sess.second >= 0 &&
+        if (m_sess.first >= eff_min_match && m_sess.second >= 0 &&
             static_cast<std::size_t>(m_sess.second) < st.sam.tokens.size() &&
             st.sam.tokens[static_cast<std::size_t>(m_sess.second)] == anchors[0] &&
-            static_cast<std::size_t>(m_sess.second) + 16 <= hn) {
+            static_cast<std::size_t>(m_sess.second) + 16 <= fr) {
           best_len = m_sess.first;
           best_end = m_sess.second;
           best_src = &hist;
+          best_src_len = fr;
           best_name = "session";
         }
         if (sam_shared_pool_ && !shared_sam_.tokens.empty()) {
           // Track session suffix against shared pool independently (bounded tail walk).
           int s_st = 0;
           int s_ln = 0;
-          const std::size_t tail_start = (hn > 64) ? (hn - 64) : 0;
-          for (std::size_t ti = tail_start; ti < hn; ++ti) {
+          const std::size_t tail_start = (fr > 64) ? (fr - 64) : 0;
+          for (std::size_t ti = tail_start; ti < fr; ++ti) {
             const auto adv = shared_sam_.step_from(s_st, s_ln, hist[ti]);
             s_st = adv.first;
             s_ln = adv.second;
           }
           const auto adv_a = shared_sam_.step_from(s_st, s_ln, anchors[0]);
           if (adv_a.first > 0 && adv_a.second > best_len &&
-              adv_a.second >= sam_min_match_) {
+              adv_a.second >= eff_min_match) {
             const int ep = shared_sam_.states[static_cast<std::size_t>(adv_a.first)].end_pos;
             if (ep >= 0 &&
                 static_cast<std::size_t>(ep) < shared_sam_.tokens.size() &&
@@ -411,12 +440,13 @@ def patch_dflash_cpp_c14(src: str) -> str:
               best_len = adv_a.second;
               best_end = ep;
               best_src = &shared_sam_.tokens;
+              best_src_len = shared_sam_.tokens.size();
               best_name = "shared";
             }
           }
         }
         if (best_src != nullptr) {
-          const std::size_t avail = best_src->size() - static_cast<std::size_t>(best_end + 1);
+          const std::size_t avail = best_src_len - static_cast<std::size_t>(best_end + 1);
           int pcount = 0;
           // Strictly snap to CUDA graph buckets: 31 (forward_32) or 15 (forward_16).
           if (sam_max_proposals_ >= 31 && best_len >= 8 &&
@@ -437,7 +467,7 @@ def patch_dflash_cpp_c14(src: str) -> str:
             if (best_name[1] == 'h') {
               ++sam_shared_hits_;
             }
-            if ((sam_hits_ % 50) == 0 || sam_hits_ <= 3) {
+            if (sam_hits_ <= 5 || (sam_hits_ % 25) == 0) {
               ET_LOG(
                   Error,
                   "[muse-opt C14] sam_hit #%llu (src=%s, match_len=%d, prop=%d, shared_hits=%llu, misses=%llu, frontier=%d)",
@@ -454,6 +484,18 @@ def patch_dflash_cpp_c14(src: str) -> str:
       }
       if (!used_lookup) {
         ++sam_misses_;
+        if (sam_misses_ == 50 || sam_misses_ == 200 || (sam_misses_ % 500) == 0) {
+          ET_LOG(
+              Error,
+              "[muse-opt C14] sam_stats hits=%llu shared_hits=%llu misses=%llu shared_pool_tokens=%zu frontier=%d hn=%zu aligned=%d",
+              static_cast<unsigned long long>(sam_hits_),
+              static_cast<unsigned long long>(sam_shared_hits_),
+              static_cast<unsigned long long>(sam_misses_),
+              shared_sam_.tokens.size(),
+              st.frontier,
+              hn,
+              hist_aligned ? 1 : 0);
+        }
       }
     } else if (prompt_lookup_ && owners.size() == 1) {""",
         "dflash_cpp.c14_spec_sam",

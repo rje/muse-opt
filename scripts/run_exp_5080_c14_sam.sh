@@ -27,7 +27,9 @@ if [ ! -f "$RUN_DIR/env_info.txt" ]; then
 fi
 
 # Stage 1: SM120 Triton sparse-attention microbenchmark (system python3 has torch + triton).
-if [ ! -f "$RUN_DIR/sparse_attn_sm120.json" ]; then
+if [ "${SKIP_SPARSE_BENCH:-0}" = "1" ]; then
+  echo "[c14_sam] skipping Stage 1 sparse_attn_sm120 (SKIP_SPARSE_BENCH=1)"
+elif [ ! -f "$RUN_DIR/sparse_attn_sm120.json" ]; then
   echo '[bench] {"step": 10, "stage": "sparse_attn_sm120"}'
   python3 scripts/bench_sparse_attn_sm120.py --out "$RUN_DIR/sparse_attn_sm120.json" \
     > "$RUN_DIR/sparse_attn_sm120.log" 2>&1 || {
@@ -223,8 +225,13 @@ for name in ("c13_baseline", "c14_sam"):
     if lp.exists():
         txt = lp.read_text(errors="replace")
         m["sam_summary"] = re.findall(r"\[muse-opt C14\] sam_decoding summary.*", txt)
-        m["sam_hits_sample"] = re.findall(r"\[muse-opt C14\] sam_hit .*", txt)[:6]
+        m["sam_hits_sample"] = re.findall(r"\[muse-opt C14\] sam_hit .*", txt)[:20]
+        m["sam_hits_total_logged"] = len(re.findall(r"\[muse-opt C14\] sam_hit ", txt))
+        m["sam_stats"] = re.findall(r"\[muse-opt C14\] sam_stats .*", txt)[:20]
+        m["sam_enabled"] = re.findall(r"\[muse-opt C14\] SAM-Decoding ENABLED.*", txt)
+        m["forward_32_events"] = re.findall(r".*forward_32.*", txt)[:10]
         m["c7_summary"] = re.findall(r"\[muse-opt C7\] prompt_lookup summary.*", txt)
+        m["c7_hits_sample"] = re.findall(r"\[muse-opt C7\] prompt_lookup hit .*", txt)[:10]
         m["alloc_fb"] = txt.lower().count("allocate_async managed fallback")
         m["kv_fb"] = txt.lower().count("offgraph_kv managed fallback")
         m["oom"] = txt.lower().count("out of memory")
