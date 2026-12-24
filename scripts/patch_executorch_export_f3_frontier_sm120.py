@@ -148,28 +148,84 @@ _TIDAL_DENSE_THRESHOLD = 16384
 
 
 @triton.jit
-def _tidal_finalize_scores_kernel(
+def _tidal_select_topb_kernel(
     Scores_ptr,
+    TidalOut_ptr,
     Info_ptr,
     M_TOKENS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    TOP_B: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
     SINK_BLOCKS: tl.constexpr,
     LOCAL_BLOCKS: tl.constexpr,
-    BLOCK_B: tl.constexpr,
 ):
-    pid_b = tl.program_id(0)
-    h_kv = tl.program_id(1)
+    h_kv = tl.program_id(0)
     kv_end = tl.load(Info_ptr + _INFO_KV_END)
     prefix_len = tl.maximum(kv_end - M_TOKENS, 0)
     n_blk = tl.minimum(tl.cdiv(prefix_len, BLOCK_N), MAX_BLOCKS)
-    offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
-    ptr = Scores_ptr + h_kv * MAX_BLOCKS + offs_b
-    sc = tl.load(ptr)
-    valid = offs_b < n_blk
-    forced = valid & ((offs_b < SINK_BLOCKS) | (offs_b >= n_blk - LOCAL_BLOCKS))
-    out = tl.where(forced, 1.0e9, tl.where(valid, sc, -1.0e9))
-    tl.store(ptr, out)
+    sc_base = h_kv * MAX_BLOCKS
+    out_base = h_kv * TOP_B
+
+    if n_blk <= TOP_B:
+        for bi in range(0, TOP_B):
+            tl.store(TidalOut_ptr + out_base + bi, tl.where(bi < n_blk, bi, -1).to(tl.int32))
+    else:
+        mid_start = SINK_BLOCKS
+        mid_end = n_blk - LOCAL_BLOCKS
+        target_keep = TOP_B - SINK_BLOCKS - LOCAL_BLOCKS
+        offs_v = tl.arange(0, 256)
+
+        # Pass 1: vectorized [s_min, s_max] over middle blocks.
+        s_min = tl.full([], 1.0e9, dtype=tl.float32)
+        s_max = tl.full([], -1.0e9, dtype=tl.float32)
+        for b0 in range(mid_start, mid_end, 256):
+            idx = b0 + offs_v
+            m = idx < mid_end
+            v = tl.load(Scores_ptr + sc_base + idx, mask=m, other=0.0)
+            s_min = tl.minimum(s_min, tl.min(tl.where(m, v, 1.0e9), axis=0))
+            s_max = tl.maximum(s_max, tl.max(tl.where(m, v, -1.0e9), axis=0))
+
+        # 12-iteration vectorized binary search for exact ~target_keep threshold.
+        lo = s_min
+        hi = s_max
+        for _ in range(12):
+            mid = 0.5 * (lo + hi)
+            cnt = tl.zeros([], dtype=tl.int32)
+            for b0 in range(mid_start, mid_end, 256):
+                idx = b0 + offs_v
+                m = idx < mid_end
+                v = tl.load(Scores_ptr + sc_base + idx, mask=m, other=-1.0e9)
+                cnt = cnt + tl.sum((m & (v >= mid)).to(tl.int32), axis=0)
+            lo = tl.where(cnt > target_keep, mid, lo)
+            hi = tl.where(cnt > target_keep, hi, mid)
+
+        # Count blocks strictly above hi to budget exact ties.
+        n_above = tl.zeros([], dtype=tl.int32)
+        for b0 in range(mid_start, mid_end, 256):
+            idx = b0 + offs_v
+            m = idx < mid_end
+            v = tl.load(Scores_ptr + sc_base + idx, mask=m, other=-1.0e9)
+            n_above = n_above + tl.sum((m & (v > hi)).to(tl.int32), axis=0)
+        tie_budget = tl.maximum(target_keep - n_above, 0).to(tl.int32)
+
+        # Pass 2: branchless masked compaction (sink + top middle + local).
+        out_n = tl.zeros([], dtype=tl.int32)
+        for bi in range(0, SINK_BLOCKS):
+            tl.store(TidalOut_ptr + out_base + out_n, bi)
+            out_n = out_n + 1
+
+        for bi in range(mid_start, mid_end):
+            sc = tl.load(Scores_ptr + sc_base + bi)
+            strict = sc > hi
+            tie = (~strict) & (sc >= lo) & (tie_budget > 0)
+            take = strict | tie
+            tl.store(TidalOut_ptr + out_base + out_n, bi, mask=take)
+            out_n = out_n + take.to(tl.int32)
+            tie_budget = tie_budget - tie.to(tl.int32)
+
+        for bi in range(mid_end, n_blk):
+            tl.store(TidalOut_ptr + out_base + out_n, bi)
+            out_n = out_n + 1
 
 
 @triton.jit
@@ -441,18 +497,19 @@ def sdpa_varlen_tidal(
         num_warps=4,
     )
     if tidal_mode == 1:
-        wrap_triton(_tidal_finalize_scores_kernel)[(_TIDAL_MAX_BLOCKS // 256, Hkv)](
+        tidal_out = torch.empty((Hkv, _TIDAL_TOP_B), device=query.device, dtype=torch.int32)
+        wrap_triton(_tidal_select_topb_kernel)[(Hkv,)](
             block_scores,
+            tidal_out,
             seq_info,
             M_TOKENS=M,
             BLOCK_N=block_n,
+            TOP_B=_TIDAL_TOP_B,
             MAX_BLOCKS=_TIDAL_MAX_BLOCKS,
             SINK_BLOCKS=_TIDAL_SINK_BLOCKS,
             LOCAL_BLOCKS=_TIDAL_LOCAL_BLOCKS,
-            BLOCK_B=256,
             num_warps=4,
         )
-        tidal_out = torch.topk(block_scores, _TIDAL_TOP_B, dim=-1).indices.to(torch.int32)
     else:
         tidal_out = tidal_blocks_in.clone()
     return out, tidal_out

@@ -103,6 +103,13 @@ def main() -> int:
     t_dense = _time_graph(lambda: sdpa_varlen_tree(q, k, v, info64, rope_pos, tmask, scale, 0, 0, fmt))
     t_anc = _time_graph(lambda: sdpa_varlen_tidal(q, k, v, info64, tb_in, scale, 1, fmt, tmask))
     _, tb64 = sdpa_varlen_tidal(q, k, v, info64, tb_in, scale, 1, fmt, tmask)
+    assert tb64.shape == (H_kv, 128) and tb64.dtype == torch.int32
+    for h in range(H_kv):
+        row = tb64[h].tolist()
+        assert len(set(row)) == 128, f"head {h} expected 128 unique blocks, got {len(set(row))}"
+        assert min(row) >= 0 and max(row) < 1023, f"head {h} out-of-range block: [{min(row)}, {max(row)}]"
+        assert {0, 1, 2, 3}.issubset(row), f"head {h} missing sink blocks"
+        assert set(range(1023 - 8, 1023)).issubset(row), f"head {h} missing local blocks"
     t_sp = _time_graph(lambda: sdpa_varlen_tidal(q, k, v, info64, tb64, scale, 2, fmt, tmask))
     print(f"  tree@65536 CUDA graph: dense={t_dense:.3f}ms anchor={t_anc:.3f}ms sparse={t_sp:.3f}ms ({t_dense/t_sp:.2f}x)", flush=True)
     assert t_sp < t_dense * 0.5, f"Expected >2x sparse speedup at 64K, got {t_dense/t_sp:.2f}x"
