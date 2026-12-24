@@ -1132,6 +1132,49 @@ def patch_lower_offgraph_kv_f3(src: str) -> str:
                     )""",
         "lower_offgraph_kv_f3.call",
     )
+
+    src = _replace_exact(
+        src,
+        """                new_node.meta = node.meta.copy()
+                node.replace_all_uses_with(new_node)
+                # The signature names the replacement where it named the call
+                # (a program output).
+                exported_program.graph_signature.replace_all_uses(
+                    node.name, new_node.name
+                )
+                graph_module.graph.erase_node(node)""",
+        """                if isinstance(new_node, tuple):
+                    import operator as _operator
+                    for user in list(node.users):
+                        if (
+                            user.op == "call_function"
+                            and user.target is _operator.getitem
+                            and len(user.args) == 2
+                            and isinstance(user.args[1], int)
+                        ):
+                            rep = new_node[user.args[1]]
+                            rep.meta = user.meta.copy()
+                            user.replace_all_uses_with(rep)
+                            exported_program.graph_signature.replace_all_uses(
+                                user.name, rep.name
+                            )
+                            graph_module.graph.erase_node(user)
+                        else:
+                            raise RuntimeError(
+                                f"unexpected user of tuple-returning tidal node: {user}"
+                            )
+                    graph_module.graph.erase_node(node)
+                else:
+                    new_node.meta = node.meta.copy()
+                    node.replace_all_uses_with(new_node)
+                    # The signature names the replacement where it named the call
+                    # (a program output).
+                    exported_program.graph_signature.replace_all_uses(
+                        node.name, new_node.name
+                    )
+                    graph_module.graph.erase_node(node)""",
+        "lower_offgraph_kv_f3.tuple_unwrap",
+    )
     return src + LOWER_OFFGRAPH_F3_HELPERS
 
 
