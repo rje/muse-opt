@@ -454,7 +454,7 @@ def sdpa_varlen_tidal(
         )
         tidal_out = torch.topk(block_scores, _TIDAL_TOP_B, dim=-1).indices.to(torch.int32)
     else:
-        tidal_out = tidal_blocks_in
+        tidal_out = tidal_blocks_in.clone()
     return out, tidal_out
 
 
@@ -498,8 +498,11 @@ def _xattn_score_kernel(
     HEAD_DIM: tl.constexpr,
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
+    DENSE_THRESHOLD: tl.constexpr,
+    SINK_BLOCKS: tl.constexpr,
+    LOCAL_BLOCKS: tl.constexpr,
 ):
-    pid_k = tl.program_id(0)
+    sm_scale = sm_scale.to(tl.float32)
     pid_q = tl.program_id(1)
     h_kv = tl.program_id(2)
 
@@ -510,50 +513,52 @@ def _xattn_score_kernel(
 
     q_blk_start = pid_q * BLOCK_N
     q_abs_end = (kv_end - q0_len) + tl.minimum(q_blk_start + BLOCK_N, q0_len)
-    k_blk_start = pid_k * BLOCK_N
+    n_causal = tl.minimum(tl.cdiv(q_abs_end, BLOCK_N), n_k_blks)
 
-    if (q0_start != 0) | (q0_len != T_Q) | (kv_end <= 16384):
-        # Single-segment fallback or short context: mark all causal blocks kept.
-        val = tl.where(k_blk_start < q_abs_end, 1.0e9, -1.0e9)
-        tl.store(Scores_ptr + (h_kv * tl.num_programs(1) + pid_q) * n_k_blks + pid_k, val)
-        return
+    if (
+        (q0_start == 0)
+        & (q0_len == T_Q)
+        & (kv_end > DENSE_THRESHOLD)
+        & (n_causal > SINK_BLOCKS + LOCAL_BLOCKS + 4)
+    ):
+        mid_start = SINK_BLOCKS
+        mid_end = n_causal - LOCAL_BLOCKS
+        stride_kr, _ = _storage_pitch(Info_ptr, stride_kc, stride_kc)
+        if KV_FORMAT == _BF16:
+            k_base = K_ptr + col * stride_kc + h_kv * stride_kh
+        else:
+            k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
 
-    if k_blk_start >= q_abs_end:
-        tl.store(Scores_ptr + (h_kv * tl.num_programs(1) + pid_q) * n_k_blks + pid_k, -1.0e9)
-        return
+        offs_a = tl.arange(0, N_ANTI)
+        q_rows = q_blk_start + offs_a * ANTI_STRIDE
+        q_valid = q_rows < q0_len
+        offs_d = tl.arange(0, HEAD_DIM)
+        row_out_base = (h_kv * tl.num_programs(1) + pid_q) * n_k_blks
 
-    stride_kr, _ = _storage_pitch(Info_ptr, stride_kc, stride_kc)
-    if KV_FORMAT == _BF16:
-        k_base = K_ptr + col * stride_kc + h_kv * stride_kh
-    else:
-        k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
+        for pid_k in range(mid_start + tl.program_id(0), mid_end, tl.num_programs(0)):
+            k_blk_start = pid_k * BLOCK_N
+            k_rows = k_blk_start + (BLOCK_N - 1 - offs_a * ANTI_STRIDE)
+            k_valid = k_rows < kv_end
+            k = _load_kv_tile(k_base, k_rows, k_valid, stride_kr, N_ANTI, HEAD_DIM, KV_FORMAT).to(tl.float32)
 
-    offs_a = tl.arange(0, N_ANTI)
-    q_rows = q_blk_start + offs_a * ANTI_STRIDE
-    k_rows = k_blk_start + (BLOCK_N - 1 - offs_a * ANTI_STRIDE)
-    q_valid = q_rows < T_Q
-    k_valid = k_rows < kv_end
-    k = _load_kv_tile(k_base, k_rows, k_valid, stride_kr, N_ANTI, HEAD_DIM, KV_FORMAT).to(tl.float32)
+            acc_max = tl.full([], -1.0e9, dtype=tl.float32)
+            acc_sum = tl.zeros([], dtype=tl.float32)
+            for g in range(G_SIZE):
+                h_q = h_kv * G_SIZE + g
+                q = tl.load(
+                    Q_ptr + h_q * stride_qh + q_rows[:, None] * stride_qt + offs_d[None, :],
+                    mask=q_valid[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                dots = tl.sum(q * k, axis=1) * sm_scale
+                dots = tl.where(q_valid & k_valid, dots, -1.0e9)
+                m_g = tl.max(dots, axis=0)
+                new_m = tl.maximum(acc_max, m_g)
+                acc_sum = acc_sum * tl.exp(acc_max - new_m) + tl.sum(tl.exp(dots - new_m), axis=0)
+                acc_max = new_m
 
-    offs_d = tl.arange(0, HEAD_DIM)
-    acc_max = -1.0e9
-    acc_sum = 0.0
-    for g in range(G_SIZE):
-        h_q = h_kv * G_SIZE + g
-        q = tl.load(
-            Q_ptr + h_q * stride_qh + q_rows[:, None] * stride_qt + offs_d[None, :],
-            mask=q_valid[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        dots = tl.sum(q * k, axis=1) * sm_scale
-        dots = tl.where(q_valid & k_valid, dots, -1.0e9)
-        m_g = tl.max(dots, axis=0)
-        new_m = tl.maximum(acc_max, m_g)
-        acc_sum = acc_sum * tl.exp(acc_max - new_m) + tl.sum(tl.exp(dots - new_m), axis=0)
-        acc_max = new_m
-
-    lse = acc_max + tl.log(tl.maximum(acc_sum, 1.0e-12))
-    tl.store(Scores_ptr + (h_kv * tl.num_programs(1) + pid_q) * n_k_blks + pid_k, lse)
+            lse = acc_max + tl.log(tl.maximum(acc_sum, 1.0e-12))
+            tl.store(Scores_ptr + row_out_base + pid_k, lse)
 
 
 @triton.jit
@@ -585,57 +590,57 @@ def _xattn_select_histogram_kernel(
         for bi in range(n_causal):
             tl.store(SelIdx_ptr + row_base + bi, bi)
         tl.store(SelCount_ptr + h_kv * tl.num_programs(0) + pid_q, n_causal)
-        return
+    else:
+        mid_start = SINK_BLOCKS
+        mid_end = n_causal - LOCAL_BLOCKS
+        n_mid = mid_end - mid_start
+        target_keep = tl.maximum(1, n_mid // 4)  # sp = 0.75
 
-    mid_start = SINK_BLOCKS
-    mid_end = n_causal - LOCAL_BLOCKS
-    n_mid = mid_end - mid_start
-    target_keep = tl.maximum(1, n_mid // 4)  # sp = 0.75
+        # Pass 1: find [s_min, s_max] over middle blocks.
+        s_min = tl.full([], 1.0e9, dtype=tl.float32)
+        s_max = tl.full([], -1.0e9, dtype=tl.float32)
+        for bi in range(mid_start, mid_end):
+            sc = tl.load(Scores_ptr + row_base + bi)
+            s_min = tl.minimum(s_min, sc)
+            s_max = tl.maximum(s_max, sc)
 
-    # Pass 1: find [s_min, s_max] over middle blocks.
-    s_min = 1.0e9
-    s_max = -1.0e9
-    for bi in range(mid_start, mid_end):
-        sc = tl.load(Scores_ptr + row_base + bi)
-        s_min = tl.minimum(s_min, sc)
-        s_max = tl.maximum(s_max, sc)
-
-    span = s_max - s_min
-    thr = s_max
-    if span > 1.0e-5:
-        # 16-bin histogram via binary search refinement (4 scalar scans -> exact ~25% quantile).
+        # 8-step binary search refinement over [s_min, s_max] -> exact ~25% quantile.
         lo = s_min
         hi = s_max
-        for _ in range(6):
+        for _ in range(8):
             mid = 0.5 * (lo + hi)
-            cnt = 0
+            cnt = tl.zeros([], dtype=tl.int32)
             for bi in range(mid_start, mid_end):
-                cnt += (tl.load(Scores_ptr + row_base + bi) >= mid).to(tl.int32)
-            # If too many blocks pass, raise threshold; else lower it.
+                cnt = cnt + (tl.load(Scores_ptr + row_base + bi) >= mid).to(tl.int32)
             lo = tl.where(cnt > target_keep, mid, lo)
             hi = tl.where(cnt > target_keep, hi, mid)
-        thr = lo
 
-    # Pass 2: compact kept indices (sink + selected middle + local).
-    out_n = 0
-    for bi in range(0, SINK_BLOCKS):
-        tl.store(SelIdx_ptr + row_base + out_n, bi)
-        out_n += 1
+        # Count blocks strictly above hi (guaranteed <= target_keep) to budget exact ties.
+        n_above = tl.zeros([], dtype=tl.int32)
+        for bi in range(mid_start, mid_end):
+            n_above = n_above + (tl.load(Scores_ptr + row_base + bi) > hi).to(tl.int32)
+        tie_budget = tl.maximum(target_keep - n_above, 0).to(tl.int32)
 
-    eq_budget = target_keep
-    for bi in range(mid_start, mid_end):
-        sc = tl.load(Scores_ptr + row_base + bi)
-        take = (sc > thr) | ((sc >= thr) & (eq_budget > 0))
-        if take:
+        # Pass 2: branchless masked store (sink + selected middle + local).
+        out_n = tl.zeros([], dtype=tl.int32)
+        for bi in range(0, SINK_BLOCKS):
             tl.store(SelIdx_ptr + row_base + out_n, bi)
-            out_n += 1
-            eq_budget -= 1
+            out_n = out_n + 1
 
-    for bi in range(mid_end, n_causal):
-        tl.store(SelIdx_ptr + row_base + out_n, bi)
-        out_n += 1
+        for bi in range(mid_start, mid_end):
+            sc = tl.load(Scores_ptr + row_base + bi)
+            strict = sc > hi
+            tie = (~strict) & (sc >= lo) & (tie_budget > 0)
+            take = strict | tie
+            tl.store(SelIdx_ptr + row_base + out_n, bi, mask=take)
+            out_n = out_n + take.to(tl.int32)
+            tie_budget = tie_budget - tie.to(tl.int32)
 
-    tl.store(SelCount_ptr + h_kv * tl.num_programs(0) + pid_q, out_n)
+        for bi in range(mid_end, n_causal):
+            tl.store(SelIdx_ptr + row_base + out_n, bi)
+            out_n = out_n + 1
+
+        tl.store(SelCount_ptr + h_kv * tl.num_programs(0) + pid_q, out_n)
 
 
 @triton.jit
@@ -665,6 +670,7 @@ def _xattn_attend_kernel(
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
 ):
+    sm_scale = sm_scale.to(tl.float32)
     pid_q = tl.program_id(0)
     h_q = tl.program_id(1)
     h_kv = h_q // G_SIZE
@@ -676,12 +682,13 @@ def _xattn_attend_kernel(
     stride_kr, stride_vr = _storage_pitch(Info_ptr, stride_kc, stride_vc)
     col = tl.load(Info_ptr + _INFO_COL)
     kv_end = tl.load(Info_ptr + _INFO_KV_END)
+    q_start = tl.load(Info_ptr + _INFO_Q_START)
     q_len = tl.load(Info_ptr + _INFO_Q_LEN)
     prefix_len = kv_end - q_len
 
     offs_m = pid_q * BLOCK_M + tl.arange(0, BLOCK_M)
-    m_valid = offs_m < T_Q
-    q_abs = prefix_len + offs_m
+    m_valid = (offs_m >= q_start) & (offs_m < q_start + q_len)
+    q_abs = prefix_len + (offs_m - q_start)
     offs_d = tl.arange(0, HEAD_DIM)
     q = tl.load(
         Q_ptr + h_q * stride_qh + offs_m[:, None] * stride_qt + offs_d[None, :],
@@ -759,13 +766,16 @@ def patch_sdpa_varlen_f3(src: str) -> str:
         scores = torch.empty((Hkv, n_q_blks, n_k_blks), device=query.device, dtype=torch.float32)
         sel_idx = torch.empty((Hkv, n_q_blks, n_k_blks), device=query.device, dtype=torch.int32)
         sel_count = torch.empty((Hkv, n_q_blks), device=query.device, dtype=torch.int32)
-        wrap_triton(_xattn_score_kernel)[(n_k_blks, n_q_blks, Hkv)](
+        wrap_triton(_xattn_score_kernel)[(64, n_q_blks, Hkv)](
             query, key, scores, seq_info, n_k_blks,
             query.stride(1), query.stride(2),
             key.stride(1), key.stride(2),
             float(scale), T,
             G_SIZE=Hq // Hkv, BLOCK_N=64, N_ANTI=8, ANTI_STRIDE=8,
             HEAD_DIM=D, KV_FORMAT=kv_format, ROW_WIDTH=row_width,
+            DENSE_THRESHOLD=_TIDAL_DENSE_THRESHOLD,
+            SINK_BLOCKS=_TIDAL_SINK_BLOCKS,
+            LOCAL_BLOCKS=_TIDAL_LOCAL_BLOCKS,
             num_warps=4,
         )
         wrap_triton(_xattn_select_histogram_kernel)[(n_q_blks, Hkv)](
@@ -784,6 +794,7 @@ def patch_sdpa_varlen_f3(src: str) -> str:
             G_SIZE=Hq // Hkv, BLOCK_M=64, BLOCK_N=64,
             HEAD_DIM=D, KV_FORMAT=kv_format, ROW_WIDTH=row_width,
             num_warps=4,
+            num_stages=2,
         )
         return out
     if by_segment:

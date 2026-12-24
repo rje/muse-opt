@@ -156,6 +156,37 @@ def main() -> int:
     )
     print(f"  torch.export XAttention OK ({len(list(ep.graph.nodes))} nodes)", flush=True)
 
+    # Verify Inductor compilation of both @triton_ops before the 25-min 30B export.
+    print("[f3_test] 4b/4 testing torch.compile(inductor) for XAttention & TidalDecode...", flush=True)
+    c_xattn = torch.compile(
+        lambda q_t, k_t, v_t, info_t: sdpa_varlen(
+            q_t, k_t, v_t, info_t, scale, True, 0, 0, -1, False, False, fmt
+        ),
+        backend="inductor",
+        dynamic=True,
+    )
+    cx_out = c_xattn(qp, k, v, infop)
+    assert torch.isfinite(cx_out).all(), "inductor XAttention output not finite"
+    print("  inductor XAttention (dynamic=True) OK", flush=True)
+
+    c_tidal1 = torch.compile(
+        lambda q_t, k_t, v_t, info_t, tb_t, tm_t: sdpa_varlen_tidal(
+            q_t, k_t, v_t, info_t, tb_t, scale, 1, fmt, tm_t
+        ),
+        backend="inductor",
+    )
+    c_tidal2 = torch.compile(
+        lambda q_t, k_t, v_t, info_t, tb_t, tm_t: sdpa_varlen_tidal(
+            q_t, k_t, v_t, info_t, tb_t, scale, 2, fmt, tm_t
+        ),
+        backend="inductor",
+    )
+    ct1_out, ct1_tb = c_tidal1(q, k2, v2, info64, tb_in, tmask)
+    ct2_out, ct2_tb = c_tidal2(q, k2, v2, info64, ct1_tb, tmask)
+    assert torch.isfinite(ct1_out).all() and torch.isfinite(ct2_out).all()
+    assert ct2_tb.shape == tb_in.shape and ct2_tb.dtype == torch.int32
+    print("  inductor TidalDecode mode=1 & mode=2 OK", flush=True)
+
     print("[f3_test] ALL F3 TRITON & EXPORT PREFLIGHT TESTS PASSED!", flush=True)
     return 0
 
