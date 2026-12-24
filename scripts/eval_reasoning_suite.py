@@ -106,10 +106,12 @@ def _strip_tex_wrappers(s: str) -> str:
     s = s.replace("\\%", "").replace("%", "")
     s = s.replace("\\ ", " ")
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = re.sub(r"\\text\s*\{\s*(degrees?|cents?|dollars?|units?|meters?|feet|inches|cm|mm|km|hours?|minutes?|seconds?|miles?)\s*\}", "", s, flags=re.I)
     s = re.sub(r"\\text\s*\{([^}]*)\}", r"\1", s)
     s = re.sub(r"\\mathrm\s*\{([^}]*)\}", r"\1", s)
     s = re.sub(r"\\mathbf\s*\{([^}]*)\}", r"\1", s)
-    # Remove trailing degree marker
+    # Remove trailing degree/unit markers
+    s = re.sub(r"\\text\s*\{\s*(degrees?|cents?|dollars?|units?|meters?|feet|inches|cm|mm|km|hours?|minutes?|seconds?|miles?)\s*\}", "", s, flags=re.I)
     s = re.sub(r"\^\s*\\circ|\^\\circ|°", "", s)
     # Collapse simple \frac12 -> \frac{1}{2}
     s = re.sub(r"\\frac\s*(\d)\s*(\d)", r"\\frac{\1}{\2}", s)
@@ -194,6 +196,21 @@ def answers_equal(pred: str | None, gold: str, *, is_aime: bool = False) -> bool
     # Comma-separated numeric comparison (e.g. 1,000 vs 1000)
     if np.replace(",", "") == ng.replace(",", ""):
         return True
+    # Normalize \frac{a}{b} -> a/b for matrix/list string comparison
+    def _flat_frac(t: str) -> str:
+        return re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1/\2", t)
+    if _flat_frac(np).lower() == _flat_frac(ng).lower():
+        return True
+    # Expand simple a \pm b -> {a-b, a+b} for set comparison
+    for lhs, rhs in ((np, ng), (ng, np)):
+        if "\\pm" in lhs and "," in rhs:
+            m = re.fullmatch(r"([^\\]+)\\pm(.+)", lhs)
+            if m:
+                a, b = m.group(1), m.group(2)
+                cands = {f"{a}-{b}", f"{a}+{b}"}
+                parts = {p.strip() for p in rhs.split(",") if p.strip()}
+                if cands == parts:
+                    return True
 
     if HAS_SYMPY and "," not in np and "," not in ng and "=" not in np and "=" not in ng:
         try:
