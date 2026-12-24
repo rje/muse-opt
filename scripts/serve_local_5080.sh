@@ -7,16 +7,15 @@
 # + 128 MiB mempool release + pageable host-preferred embed_tokens UVM + Hybrid
 # Prompt-Lookup + DFlash-2 + optional C13 Tree Verification).
 #
-# Profiles (verified on PCIe Gen5 x16 RTX 5080, 0 OOM):
-#   balanced-256k (default) -- 52 down_proj + tree=64 (T=1.0) on f2-tree-sm120-v1;
-#                              verified clean through 241.8K tok (0 alloc_fb, 0 OOM, 52.6-83.1 tok/s at 240K,
-#                              81.9-117.0 tok/s at 128K). Note: for pure 240K+ speed, deep-512k (tree=0) is faster.
+# Profiles (verified on PCIe Gen5 x16 RTX 5080, 0 OOM, dynamic frontier-gated workers/c13):
+#   balanced-256k (default) -- 18 interleaved full MLPs + auto tree=64 (T=1.0, gate=160K -> linear M=16);
+#                              83.4-120.2 tok/s at 128K (6/6 needles), 65.4-109.9 tok/s at 240K (0 alloc_fb, 9 graceful kv_fb).
 #   fast-128k               -- 44 down_proj (tree=64/0) / 46 (tree=128) on f2-sm120, verified through 129.7K
 #                              (85.7-128.9 tok/s at 128K, 6/6 needles; hits UVM cliff past ~130K).
 #   turbo-24k               -- 36 down_proj (keep_lm_head, 2x76 MiB ring), 51.7 ms/step
 #   agent-cached            -- 18 interleaved full MLPs (keep_lm_head), prefix_cache=1 fallback
-#   deep-512k               -- 512K headroom (--context 524288, 18 full MLPs, auto tree=0): fastest true 240K+
-#                              (69.5-94.9 tok/s at 240K, 6/6 needles, 0 alloc_fb) and clears 481.7K (6.1-6.7 tok/s, 6/6 needles).
+#   deep-512k               -- 24 even-spaced full MLPs (--context 524288, auto tree=64, gate=160K -> linear M=16);
+#                              47.8-70.7 tok/s at 480K (10.5x vs 18mlp's 6.1-6.7 tok/s, 6/6 needles, 0 alloc_fb, 0 OOM).
 #
 # Usage:
 #   bash scripts/serve_local_5080.sh [--profile balanced-256k|fast-128k|turbo-24k|agent-cached|deep-512k]
@@ -25,6 +24,7 @@
 #                                    [--model-variant auto|f2-sm120|stock]
 #                                    [--tree-verify auto|0|64|128]  # default auto (64 on f2-tree-sm120-v1)
 #                                    [--tree-temp <float>]          # default 1.0 (M=64), 2.0 (M=128)
+#                                    [--tree-max-frontier <int>]    # default C13 160000 (M=64) / 80000 (M=128); 0=unlimited
 #                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
 #                                    [--venv /mnt/data/muse-opt/venvs/muse]
 #                                    [--prefix-cache-entries N]
@@ -45,6 +45,7 @@ MODEL_PATH=""
 MODEL_VARIANT="auto"
 TREE_VERIFY="auto"
 TREE_TEMP=""
+TREE_MAX_FRONTIER=""
 WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
 MUSE_VENV=""
 for _cand_venv in /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
@@ -93,6 +94,10 @@ while [ $# -gt 0 ]; do
       TREE_TEMP="${2:?--tree-temp requires a float}"
       shift 2
       ;;
+    --tree-max-frontier)
+      TREE_MAX_FRONTIER="${2:?--tree-max-frontier requires an integer}"
+      shift 2
+      ;;
     --worker-dir)
       WORKER_DIR="${2:?--worker-dir requires a path}"
       shift 2
@@ -138,7 +143,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -199,7 +204,7 @@ echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<defa
 # Resolve tree verification width and default temperature for the selected model & profile.
 RESOLVED_TREE="$TREE_VERIFY"
 if [ "$RESOLVED_TREE" = "auto" ]; then
-  if [[ "$MODEL_PATH" == *f2-tree-sm120* ]] && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ]; }; then
+  if [[ "$MODEL_PATH" == *f2-tree-sm120* ]] && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="64"
   else
     RESOLVED_TREE="0"
@@ -268,15 +273,19 @@ case "$PROFILE" in
   balanced-256k)
     CONTEXT=327680
     PREFIX_CACHE_ENTRIES=0
-    VRAM_RESERVE_MB=1200
-    DMA_SLOT_MB=76
-    DMA_RING_SLOTS=2
-    DMA_EARLY_FORK=1
     if [ "$ACTIVE_VARIANT" = "f2-sm120" ]; then
-      # Verified clean through 241.8K tok on Vast RTX 5080 (0 alloc_fb, 17 graceful kv_fb, 0 OOM).
-      # (d44/d40 hit a 225x allocate_async UVM cliff at ~130K/<128K.)
-      HM_PATTERNS="$F2_HM_D52"
+      # Verified on Vast RTX 5080 (workers/c13 gated 160K): 18 full MLPs strictly beat d52
+      # at both 128K (83.4-120.2 tok/s) and 240K (65.4-109.9 tok/s, 0 alloc_fb, 9 graceful kv_fb, 0 OOM).
+      VRAM_RESERVE_MB=2400
+      DMA_SLOT_MB=144
+      DMA_RING_SLOTS=2
+      DMA_EARLY_FORK=1
+      HM_PATTERNS="layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp.,layers.49.mlp.,layers.51.mlp."
     else
+      VRAM_RESERVE_MB=1200
+      DMA_SLOT_MB=76
+      DMA_RING_SLOTS=2
+      DMA_EARLY_FORK=1
       HM_PATTERNS="layers.0.mlp.down_proj.,layers.1.mlp.down_proj.,layers.3.mlp.down_proj.,layers.4.mlp.down_proj.,layers.5.mlp.down_proj.,layers.7.mlp.down_proj.,layers.8.mlp.down_proj.,layers.9.mlp.down_proj.,layers.10.mlp.down_proj.,layers.12.mlp.down_proj.,layers.13.mlp.down_proj.,layers.14.mlp.down_proj.,layers.16.mlp.down_proj.,layers.17.mlp.down_proj.,layers.18.mlp.down_proj.,layers.20.mlp.down_proj.,layers.21.mlp.down_proj.,layers.22.mlp.down_proj.,layers.24.mlp.down_proj.,layers.25.mlp.down_proj.,layers.26.mlp.down_proj.,layers.27.mlp.down_proj.,layers.29.mlp.down_proj.,layers.30.mlp.down_proj.,layers.31.mlp.down_proj.,layers.33.mlp.down_proj.,layers.34.mlp.down_proj.,layers.35.mlp.down_proj.,layers.37.mlp.down_proj.,layers.38.mlp.down_proj.,layers.39.mlp.down_proj.,layers.41.mlp.down_proj.,layers.42.mlp.down_proj.,layers.43.mlp.down_proj.,layers.44.mlp.down_proj.,layers.46.mlp.down_proj.,layers.47.mlp.down_proj.,layers.48.mlp.down_proj.,layers.50.mlp.down_proj.,layers.51.mlp.down_proj."
     fi
     ;;
@@ -319,7 +328,9 @@ case "$PROFILE" in
     DMA_SLOT_MB=144
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
-    HM_PATTERNS="layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp.,layers.49.mlp.,layers.51.mlp."
+    # Verified on Vast RTX 5080 (workers/c13 gated 160K): 24 zero-adjacent even-spaced full MLPs
+    # lift 480K decode from 6.1-6.7 tok/s (18mlp) to 47.8-70.7 tok/s (10.5x!), 6/6 needles, 0 alloc_fb, 0 OOM.
+    HM_PATTERNS="layers.2.mlp.,layers.4.mlp.,layers.6.mlp.,layers.8.mlp.,layers.10.mlp.,layers.12.mlp.,layers.14.mlp.,layers.16.mlp.,layers.18.mlp.,layers.20.mlp.,layers.22.mlp.,layers.24.mlp.,layers.26.mlp.,layers.28.mlp.,layers.30.mlp.,layers.32.mlp.,layers.34.mlp.,layers.36.mlp.,layers.38.mlp.,layers.40.mlp.,layers.42.mlp.,layers.44.mlp.,layers.46.mlp.,layers.48.mlp."
     ;;
   *)
     echo "[serve_local_5080] ERROR: unknown profile '$PROFILE' (expected balanced-256k|fast-128k|turbo-24k|agent-cached|deep-512k)" >&2
@@ -362,11 +373,12 @@ MODEL_ARGS=()
 
 TREE_ENV=(MUSE_OPT_TREE_VERIFY="$RESOLVED_TREE")
 [ -n "$TREE_TEMP" ] && TREE_ENV+=(MUSE_OPT_TREE_TEMP="$TREE_TEMP")
+[ -n "$TREE_MAX_FRONTIER" ] && TREE_ENV+=(MUSE_OPT_TREE_MAX_FRONTIER="$TREE_MAX_FRONTIER")
 
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
+echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)}${TREE_MAX_FRONTIER:+(gate=$TREE_MAX_FRONTIER)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) resv=${VRAM_RESERVE_MB}M"
 exec env \
   "${PRELOAD_ENV[@]}" \
   "${TREE_ENV[@]}" \
