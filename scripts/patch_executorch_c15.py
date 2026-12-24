@@ -56,6 +56,28 @@ def patch_cuda_kv_pool_c15(src: str) -> str:
             if (error == cudaSuccess) {{
               // Advise host-preferred + GPU-accessed so UVM KV blocks stay
               // stably mapped across pool growth and Triton attention launches.
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+              cudaMemLocation host_loc{{}};
+              host_loc.type = cudaMemLocationTypeHost;
+              host_loc.id = 0;
+              cudaMemLocation dev_loc{{}};
+              dev_loc.type = cudaMemLocationTypeDevice;
+              dev_loc.id = device_;
+              if (cudaMemAdvise(
+                      ptr,
+                      bytes,
+                      cudaMemAdviseSetPreferredLocation,
+                      host_loc) != cudaSuccess) {{
+                (void)cudaGetLastError();
+              }}
+              if (cudaMemAdvise(
+                      ptr,
+                      bytes,
+                      cudaMemAdviseSetAccessedBy,
+                      dev_loc) != cudaSuccess) {{
+                (void)cudaGetLastError();
+              }}
+#else
               if (cudaMemAdvise(
                       ptr,
                       bytes,
@@ -70,6 +92,7 @@ def patch_cuda_kv_pool_c15(src: str) -> str:
                       device_) != cudaSuccess) {{
                 (void)cudaGetLastError();
               }}
+#endif
               ET_LOG(
                   Error,
                   "{marker} (Host-preferred, %zu bytes)",
