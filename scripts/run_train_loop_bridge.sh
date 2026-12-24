@@ -24,6 +24,8 @@ TARGET_DIR="/workspace/target_int4"
 mkdir -p "$TARGET_DIR"
 
 echo '[train_lb] {"step": 8, "stage": "download_target_and_eval_datasets"}'
+DRAFT_DIR="/workspace/draft_assistant"
+mkdir -p "$DRAFT_DIR"
 python3 - <<PY
 import json, pathlib, random
 from datasets import load_dataset
@@ -38,6 +40,11 @@ snapshot_download(
         "model-00002-of-00004.safetensors",
         "model-00003-of-00004.safetensors",
     ],
+)
+snapshot_download(
+    repo_id="meta-models/Muse-Glimmer-1.5-30B-assistant",
+    local_dir="$DRAFT_DIR",
+    allow_patterns=["*.json", "*.safetensors"],
 )
 
 ds_dir = pathlib.Path("$RUN_DIR/datasets")
@@ -80,6 +87,20 @@ python3 scripts/train_loop_bridge.py \
   --max-examples 800 \
   --val-every 50
 
-echo '[train_lb] {"step": 95, "stage": "done_training"}'
-cp "$RUN_DIR/loop_bridge/train_history.json" "$RUN_DIR/summary.json"
+echo '[train_lb] {"step": 80, "stage": "eval_heldout_l0_to_lmax"}'
+python3 scripts/eval_loop_bridge_a100.py \
+  --target-dir "$TARGET_DIR" \
+  --bridge-ckpt "$RUN_DIR/loop_bridge/loop_bridge.pt" \
+  --draft-dir "$DRAFT_DIR" \
+  --math500-jsonl "$RUN_DIR/datasets/math500_l5.jsonl" \
+  --aime-jsonl "$RUN_DIR/datasets/aime_24_25.jsonl" \
+  --out-dir "$RUN_DIR/eval" \
+  --batch-size 16 \
+  --math-limit 48 \
+  --aime-offset 30 \
+  --aime-limit 30 \
+  --math-max-tokens 4096 \
+  --aime-max-tokens 6144
+
+cp "$RUN_DIR/eval/eval_summary.json" "$RUN_DIR/summary.json"
 echo '[train_lb] {"step": 100, "stage": "done"}'
