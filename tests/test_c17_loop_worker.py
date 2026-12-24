@@ -59,6 +59,8 @@ def test_c17_patcher_applies_cleanly_and_is_idempotent(tmp_path):
     assert "MUSE_OPT_LOOP_COUNT" in cpp
     # Chat template uses token 1574 (".\n\n"); standalone string uses 26 (".").
     assert "1574" in cpp
+    # forward_1 -> forward_l{k}_16 fallback must pad input tensors to width 16.
+    assert "exec_width = 16" in cpp
     kvp = (dst / "backends/cuda/runtime/cuda_kv_pool.cpp").read_text(encoding="utf-8")
     assert "found_layers <= layers_.size()" in kvp
     # Idempotency
