@@ -118,8 +118,7 @@ def _rotate_half(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch
 
 def _rope_slice(inv_freq: torch.Tensor, pos: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     freqs = torch.outer(pos.float(), inv_freq.float())
-    emb = torch.cat([freqs, freqs], dim=-1)
-    return emb.cos().to(dtype)[None, None, :, :], emb.sin().to(dtype)[None, None, :, :]
+    return freqs.cos().to(dtype)[None, None, :, :], freqs.sin().to(dtype)[None, None, :, :]
 
 
 def _build_3needle_prompt(tokenizer, target_tokens: int, seed: int) -> tuple[torch.Tensor, dict[str, str]]:
@@ -779,6 +778,10 @@ def run_dry_run(out_dir: pathlib.Path) -> int:
     perm = torch.randperm(19968)
     u16 = _prune_block_union(act, 0.4, 16)
     t16 = _prune_tile128(act, 0.4, 16, perm)
+    inv_freq = 1.0 / (500000.0 ** (torch.arange(0, 128, 2, dtype=torch.float32) / 128.0))
+    cos, sin = _rope_slice(inv_freq, torch.arange(16), torch.bfloat16)
+    q_rot = _rotate_half(torch.randn((1, 32, 16, 128), dtype=torch.bfloat16), cos, sin)
+    assert q_rot.shape == (1, 32, 16, 128)
     k = torch.randn((1, 2, 256, 128))
     kmin, kmax = _compute_kv_block_minmax(k, 256)
     q = torch.randn((1, 32, 1, 128))
