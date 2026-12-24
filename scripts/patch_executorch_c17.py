@@ -258,9 +258,41 @@ def patch_cuda_executor_cpp(src: str) -> str:
     )
 
     # Route execute_raw slice method selection through per-session loop count
+    # (BEFORE sizing/padding tensors so forward_1 -> forward_l{k}_16 pads width 1 -> 16).
     src = _replace_exact(
         src,
-        """    auto result = module_->execute(method.name, {tokens, positions, selector});""",
+        """    // Static selector widths are fixed; dynamic selectors have an independent
+    // axis but are still bounded by the exported maximum step.
+    const auto row_limit = static_cast<std::size_t>(
+        method.is_static ? slice.width : method.max_tokens);
+    if (selected.size() > row_limit) {
+      ET_LOG(
+          Error,
+          "CudaExecutor: too many raw selectors for %s",
+          method.name.c_str());
+      return false;
+    }
+    const std::size_t rows = method.is_static
+        ? slice.width
+        : std::max<std::size_t>(selected.size(), min_selected_rows_);
+    selected.resize(rows, selected.empty() ? 0 : selected.back());
+    if (!ctl_->declare_step(std::vector<std::int32_t>(
+            step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+      return false;
+    }
+    std::vector<std::int64_t> token_values(
+        step.tokens.begin() + off, step.tokens.begin() + off + n);
+    std::vector<std::int64_t> position_values(
+        step.positions.begin() + off, step.positions.begin() + off + n);
+    token_values.resize(slice.width, 0);
+    pad_positions_for_static_step(
+        position_values, step, off, n, slice.width, max_session_tokens_);
+    auto tokens = make_tensor_ptr({1, slice.width}, std::move(token_values));
+    auto positions = make_tensor_ptr({slice.width}, std::move(position_values));
+    auto selector = make_tensor_ptr(
+        {static_cast<::executorch::aten::SizesType>(rows)},
+        std::move(selected));
+    auto result = module_->execute(method.name, {tokens, positions, selector});""",
         """    int active_l = 0;
     if (max_loop_count_ > 0 && n > 0) {
       const std::int32_t sid = step.seq_ids[off];
@@ -289,6 +321,8 @@ def patch_cuda_executor_cpp(src: str) -> str:
       }
     }
     std::string exec_name = method.name;
+    auto exec_width = slice.width;
+    bool exec_static = method.is_static;
     if (active_l > 0) {
       const std::string cand = c17_loop_method_name(method.name, active_l);
       if (loop_methods_.count(cand) > 0) {
@@ -297,14 +331,48 @@ def patch_cuda_executor_cpp(src: str) -> str:
         const std::string cand16 = "forward_l" + std::to_string(active_l) + "_16";
         if (loop_methods_.count(cand16) > 0) {
           exec_name = cand16;
+          exec_width = 16;
+          exec_static = true;
         }
       } else if (method.is_static && method.max_tokens <= 512) {
         const std::string cand512 = "forward_l" + std::to_string(active_l) + "_others";
         if (loop_methods_.count(cand512) > 0) {
           exec_name = cand512;
+          exec_static = false;
         }
       }
     }
+    // Static selector widths are fixed; dynamic selectors have an independent
+    // axis but are still bounded by the exported maximum step.
+    const auto row_limit = static_cast<std::size_t>(
+        exec_static ? exec_width : method.max_tokens);
+    if (selected.size() > row_limit) {
+      ET_LOG(
+          Error,
+          "CudaExecutor: too many raw selectors for %s",
+          exec_name.c_str());
+      return false;
+    }
+    const std::size_t rows = exec_static
+        ? exec_width
+        : std::max<std::size_t>(selected.size(), min_selected_rows_);
+    selected.resize(rows, selected.empty() ? 0 : selected.back());
+    if (!ctl_->declare_step(std::vector<std::int32_t>(
+            step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+      return false;
+    }
+    std::vector<std::int64_t> token_values(
+        step.tokens.begin() + off, step.tokens.begin() + off + n);
+    std::vector<std::int64_t> position_values(
+        step.positions.begin() + off, step.positions.begin() + off + n);
+    token_values.resize(exec_width, 0);
+    pad_positions_for_static_step(
+        position_values, step, off, n, exec_width, max_session_tokens_);
+    auto tokens = make_tensor_ptr({1, exec_width}, std::move(token_values));
+    auto positions = make_tensor_ptr({exec_width}, std::move(position_values));
+    auto selector = make_tensor_ptr(
+        {static_cast<::executorch::aten::SizesType>(rows)},
+        std::move(selected));
     auto result = module_->execute(exec_name, {tokens, positions, selector});""",
         "cuda_executor.cpp.c17_exec_raw",
     )
