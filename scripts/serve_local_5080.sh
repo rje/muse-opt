@@ -21,18 +21,18 @@
 #   bash scripts/serve_local_5080.sh [--profile balanced-256k|fast-128k|turbo-24k|agent-cached|deep-512k]
 #                                    [--port 8000]
 #                                    [--model /path/to/model.pte]
-#                                    [--model-variant auto|f2-sm120|stock]
-#                                    [--tree-verify auto|0|64|128]  # default auto (64 on f2-tree-sm120-v1)
+#                                    [--model-variant auto|f3-frontier|f2-sm120|stock]
+#                                    [--tree-verify auto|0|64|128]  # default auto (64 on f3-frontier/f2-tree-sm120-v1)
 #                                    [--tree-temp <float>]          # default 1.0 (M=64), 2.0 (M=128)
-#                                    [--tree-max-frontier <int>]    # default C13 160000 (M=64) / 80000 (M=128); 0=unlimited
+#                                    [--tree-max-frontier <int>]    # default 0 (unlimited) on f3-frontier; C13 160000 (M=64) / 80000 (M=128) on f2-tree
 #                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
 #                                    [--venv /mnt/data/muse-opt/venvs/muse]
 #                                    [--prefix-cache-entries N]
 #                                    [--lookup-proposals N]  # default 15; opt-in 31 (may OOM on long agents)
-#                                    [--sam]                 # opt-in workers/c14 SAM-Decoding (default OFF; +36.8% on verbatim repeats, -12% on general tree=64)
+#                                    [--sam]                 # opt-in workers/c14+ SAM-Decoding (default OFF; +31-54% on verbatim edits, -17-21% on general 32K tree=64)
 #                                    [--no-sam]
 #                                    [--sam-min-match N]     # optional override (default 6 on tree>1, 4 on linear)
-#                                    [--sam-max-proposals N] # default 15 (f2-tree-v1 verifier cap is 16)
+#                                    [--sam-max-proposals N] # default 31 on f3-frontier, 15 on f2-tree-v1 (verifier cap 16)
 #                                    [--no-async]
 #                                    [--no-rewind]
 #                                    [--no-dma]
@@ -68,7 +68,7 @@ USE_GRAPH_PF=1
 USE_LOOKUP=1
 USE_SAM=0
 SAM_MIN_MATCH=""
-SAM_MAX_PROPOSALS=15
+SAM_MAX_PROPOSALS=""
 USE_ASYNC=1
 USE_REWIND=1
 LOOKUP_PROPOSALS=15
@@ -90,7 +90,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --model-variant)
-      MODEL_VARIANT="${2:?--model-variant requires auto|f2-sm120|stock}"
+      MODEL_VARIANT="${2:?--model-variant requires auto|f3-frontier|f2-sm120|stock}"
       shift 2
       ;;
     --tree-verify)
@@ -196,11 +196,15 @@ ACTIVE_VARIANT="$MODEL_VARIANT"
 if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
+      *f3-frontier*) ACTIVE_VARIANT="f3-frontier" ;;
       *f2-tree-sm120*|*f2-sm120*) ACTIVE_VARIANT="f2-sm120" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
   elif [ "$GPU_CC" = "12.0" ]; then
-    if [ -f /mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte ]; then
+    if [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
+      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
+      ACTIVE_VARIANT="f3-frontier"
+    elif [ -f /mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte ]; then
       MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte"
       ACTIVE_VARIANT="f2-sm120"
     elif [ -f /mnt/data/muse-opt/models/glimmer15-f2-sm120-v4/model.pte ]; then
@@ -211,6 +215,13 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
     fi
   else
     ACTIVE_VARIANT="stock"
+  fi
+elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
+  if [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
+  else
+    echo "[serve_local_5080] ERROR: --model-variant f3-frontier requested but no local glimmer15-f3-frontier-sm120-v1/model.pte found" >&2
+    exit 1
   fi
 elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] && [ -z "$MODEL_PATH" ]; then
   if [ -f /mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte ]; then
@@ -224,13 +235,25 @@ elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] && [ -z "$MODEL_PATH" ]; then
 fi
 echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<default stock>} cc=${GPU_CC:-unknown}"
 
-# Resolve tree verification width and default temperature for the selected model & profile.
+# Resolve tree verification width, frontier gate, SAM cap, and default temperature.
 RESOLVED_TREE="$TREE_VERIFY"
 if [ "$RESOLVED_TREE" = "auto" ]; then
-  if [[ "$MODEL_PATH" == *f2-tree-sm120* ]] && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
+  if { [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="64"
   else
     RESOLVED_TREE="0"
+  fi
+fi
+if [ -z "$TREE_MAX_FRONTIER" ] && [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+  # Verified on Vast RTX 5080 & RTX 5090 (glimmer15-f3-frontier-sm120-v1 + workers/c15):
+  # TidalDecode-3L + XAttention prefill unlock un-gated tree=64 through 480K (36/36 needles, 0 IMA/OOM).
+  TREE_MAX_FRONTIER="0"
+fi
+if [ -z "$SAM_MAX_PROPOSALS" ]; then
+  if [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+    SAM_MAX_PROPOSALS=31
+  else
+    SAM_MAX_PROPOSALS=15
   fi
 fi
 case "$RESOLVED_TREE" in
@@ -296,9 +319,9 @@ case "$PROFILE" in
   balanced-256k)
     CONTEXT=327680
     PREFIX_CACHE_ENTRIES=0
-    if [ "$ACTIVE_VARIANT" = "f2-sm120" ]; then
-      # Verified on Vast RTX 5080 (workers/c13 gated 160K): 18 full MLPs strictly beat d52
-      # at both 128K (83.4-120.2 tok/s) and 240K (65.4-109.9 tok/s, 0 alloc_fb, 9 graceful kv_fb, 0 OOM).
+    if [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+      # Verified on Vast RTX 5080 (workers/c15 f3-frontier un-gated; c13 f2-tree gated 160K): 18 full MLPs strictly beat d52
+      # at both 128K (96.5-124.6 tok/s f3) and 240K (74.8-93.8 tok/s f3, 6/6 needles, 0 alloc_fb, 0 IMA/OOM).
       VRAM_RESERVE_MB=2400
       DMA_SLOT_MB=144
       DMA_RING_SLOTS=2
@@ -319,7 +342,7 @@ case "$PROFILE" in
     DMA_SLOT_MB=76
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
-    if [ "$ACTIVE_VARIANT" = "f2-sm120" ]; then
+    if [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
       # Verified clean through 129.7K tok on Vast RTX 5080 (d44: 85.7-128.9 tok/s, 6/6 needles; d40 timed out below 128K).
       HM_PATTERNS="$(f2_hm_for_128k "$RESOLVED_TREE")"
     else
