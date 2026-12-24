@@ -1,0 +1,49 @@
+# Phase 2B live server validation on Vast RTX 5080 (16 GB, SM120, PCIe Gen5 x16):
+#   glimmer15-f3-frontier-sm120-v1 + workers/c15 (un-gated tree=64 at 128K/240K/480K!).
+[job]
+name = "exp-5080-f3-frontier-val"
+command = "if [ ! -f \"$RUN_DIR/summary.json\" ]; then bash scripts/run_exp_f3_frontier_val.sh \"$RUN_DIR\" 5080; fi && test -f \"$RUN_DIR/summary.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5080"]
+max_price_per_gpu = 0.50
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.0
+download_gb = 22.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "South Korea"]
+min_reliability = 0.96
+min_disk_gb = 80
+min_gpu_ram_gb = 15
+max_gpu_ram_gb = 18
+min_pcie_bw = 45
+min_cpu_cores = 8
+min_ram_gb = 28
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 1.50
+max_hours = 1.3
+
+[watch]
+boot_min = 18
+setup_grace_min = 25
+stall_min = 30
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c15"
+local = "worker"
+
+[[data]]
+remote = "artifacts/glimmer15-f3-frontier-sm120-v1"
+local = "model"
