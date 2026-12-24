@@ -36,6 +36,10 @@ def test_math_equality():
     assert m.answers_equal(r"\dfrac{2}{4}", r"\frac{1}{2}") or m.HAS_SYMPY is False
     assert m.answers_equal(r"x = \frac{1}{2}", r"\frac{1}{2}")
     assert m.answers_equal("5", "x=5")
+    assert m.answers_equal(r"\frac{270}{7}", r"\frac{270}7\text{ degrees}")
+    assert m.answers_equal("5.4", r"5.4 \text{ cents}")
+    assert m.answers_equal(r"1-\sqrt{19},1+\sqrt{19}", r"1 \pm \sqrt{19}")
+    assert m.answers_equal(r"\begin{pmatrix} \frac{1}{5} \\ -\frac{18}{5} \end{pmatrix}", r"\begin{pmatrix} 1/5 \\ -18/5 \end{pmatrix}")
     assert m.answers_equal(r"1,024", "1024")
     assert m.answers_equal(r"30^\circ", "30")
     assert m.answers_equal(r"(1, 2)", "(1,2)")
