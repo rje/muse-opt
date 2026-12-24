@@ -336,11 +336,47 @@ def patch_cuda_executor_cpp(src: str) -> str:
     return src
 
 
+def patch_cuda_kv_pool_cpp(src: str) -> str:
+    marker = "// [muse-opt C17] Allow subset virtual KV layers"
+    if marker in src:
+        return src
+    return _replace_exact(
+        src,
+        """  ET_CHECK_OR_RETURN_ERROR(
+      found_layers == 0 || found_layers == layers_.size(),
+      InvalidProgram,
+      "offgraph_kv: program carries %zu of %zu layers' storage",
+      found_layers,
+      layers_.size());
+  ET_CHECK_OR_RETURN_ERROR(
+      found_side == (found_layers == 0 ? 0 : side_specs_.size()),
+      InvalidProgram,
+      "offgraph_kv: program carries %zu of %zu side buffers",
+      found_side,
+      side_specs_.size());""",
+        f"""  {marker} (e.g. L=0 carries 52 of 88 layers)
+  ET_CHECK_OR_RETURN_ERROR(
+      found_layers == 0 || found_layers <= layers_.size(),
+      InvalidProgram,
+      "offgraph_kv: program carries %zu of %zu layers' storage",
+      found_layers,
+      layers_.size());
+  ET_CHECK_OR_RETURN_ERROR(
+      found_side <= (found_layers == 0 ? 0 : side_specs_.size()),
+      InvalidProgram,
+      "offgraph_kv: program carries %zu of %zu side buffers",
+      found_side,
+      side_specs_.size());""",
+        "cuda_kv_pool.cpp.c17_subset_layers",
+    )
+
+
 def apply_all(root: pathlib.Path) -> list[pathlib.Path]:
     c16 = _load_c16()
     modified: list[pathlib.Path] = list(c16.apply_all(root))
 
     for rel, fn in [
+        ("backends/cuda/runtime/cuda_kv_pool.cpp", patch_cuda_kv_pool_cpp),
         ("backends/cuda/batching/cuda_executor.h", patch_cuda_executor_h),
         ("backends/cuda/batching/cuda_executor.cpp", patch_cuda_executor_cpp),
     ]:

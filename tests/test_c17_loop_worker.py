@@ -57,5 +57,7 @@ def test_c17_patcher_applies_cleanly_and_is_idempotent(tmp_path):
     assert "forward_l" in cpp
     assert "MUSE_OPT_EFFORT_LOOP_MAP" in cpp
     assert "MUSE_OPT_LOOP_COUNT" in cpp
+    kvp = (dst / "backends/cuda/runtime/cuda_kv_pool.cpp").read_text(encoding="utf-8")
+    assert "found_layers <= layers_.size()" in kvp
     # Idempotency
     assert c17.apply_all(dst) == []
