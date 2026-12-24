@@ -307,8 +307,98 @@ def patch_export_solo_f4(src: str) -> str:
         "export_solo.f4_step_width",
     )
 
+    # 1b. Patch embeddings_step_forward so DFlash-tapped models (which bypass _run_blocks) run loops!
+    src = _replace_exact(
+        src,
+        """        tapped = []
+        for i, layer in enumerate(model.layers):
+            if i in model._dflash_target_layer_ids:
+                tapped.append(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
+            x = layer(x, input_pos, sliding_mask, global_mask)
+        taps = torch.cat(tapped, dim=-1)""",
+        """        tapped = []
+        _f4_loop_cfg = getattr(model, "_active_loop_cfg", None)
+        _f4_use_loop = _f4_loop_cfg is not None and int(_f4_loop_cfg.get("n_loops", 0)) > 0
+        for i, layer in enumerate(model.layers):
+            if i in model._dflash_target_layer_ids:
+                tapped.append(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
+            x = layer(x, input_pos, sliding_mask, global_mask)
+            if _f4_use_loop and i == int(_f4_loop_cfg["window_end"]) - 1:
+                x = _f4_run_loop_passes(
+                    model, x, input_pos, sliding_mask, global_mask, _f4_loop_cfg
+                )
+        taps = torch.cat(tapped, dim=-1)""",
+        "export_solo.f4_embeddings_step_forward",
+    )
+
     # 2. Add helper functions + loop export block right after forward_others export
     helper_block = f"""{marker}
+def _f4_run_loop_passes(
+    model: MuseGlimmerModel,
+    x: torch.Tensor,
+    input_pos: torch.Tensor,
+    sliding_mask,
+    global_mask,
+    loop_cfg: dict,
+) -> torch.Tensor:
+    _base_n = len(model.layers)
+    _ws = int(loop_cfg["window_start"])
+    _we = int(loop_cfg["window_end"])
+    _n_loops = int(loop_cfg["n_loops"])
+    _alphas = loop_cfg["alphas"]
+    _bridge = getattr(model, "_loop_bridge", None)
+    _h0 = x
+    _h = x
+    for _lp in range(_n_loops):
+        if _bridge is not None:
+            _it = _bridge.iters[_lp]
+            _beta = torch.sigmoid(_it.beta_logit).to(torch.float32)
+            _mixed = (1.0 - _beta) * _h.float() + _beta * _h0.float()
+            _hn = torch.nn.functional.rms_norm(
+                _h.float(), (_h.shape[-1],), _it.norm_w.float(), _it.eps
+            ).to(_it.w_down.weight.dtype)
+            _delta = _it.w_up(torch.nn.functional.silu(_it.w_down(_hn))).float()
+            _xl = (_mixed + _delta).to(_h.dtype)
+        else:
+            _xl = _h
+        # Isolate Tidal block cache per loop pass and bind virtual KV layer IDs [52..87]
+        _loop_tidal_states = {{}}
+        _prev_tidal = {{}}
+        _prev_lids = {{}}
+        _v_base = _base_n + _lp * (_we - _ws)
+        for _off, _j in enumerate(range(_ws, _we)):
+            _attn = model.layers[_j].self_attn
+            _prev_lids[_j] = getattr(_attn, "_loop_kv_layer_id", None)
+            _attn._loop_kv_layer_id = _v_base + _off
+            _ts = getattr(_attn, "_tidal_state", None)
+            if _ts is not None:
+                _key = id(_ts)
+                if _key not in _loop_tidal_states:
+                    _loop_tidal_states[_key] = {{"blocks": _ts["blocks"].clone()}}
+                _prev_tidal[_j] = _ts
+                _attn._tidal_state = _loop_tidal_states[_key]
+        try:
+            for _j in range(_ws, _we):
+                _xl = model.layers[_j](_xl, input_pos, sliding_mask, global_mask)
+        finally:
+            for _j in range(_ws, _we):
+                _attn = model.layers[_j].self_attn
+                if _prev_lids[_j] is None:
+                    if hasattr(_attn, "_loop_kv_layer_id"):
+                        delattr(_attn, "_loop_kv_layer_id")
+                else:
+                    _attn._loop_kv_layer_id = _prev_lids[_j]
+                if _j in _prev_tidal:
+                    _attn._tidal_state = _prev_tidal[_j]
+        if _bridge is not None:
+            _alpha_v = _bridge.iters[_lp].alpha_vec.float()
+            _h = (_h.float() + _alpha_v * (_xl.float() - _h.float())).to(_h.dtype)
+        else:
+            _a = float(_alphas[min(_lp, len(_alphas) - 1)])
+            _h = (_h.float() + _a * (_xl.float() - _h.float())).to(_h.dtype)
+    return _h
+
+
 def _f4_parse_loop_config():
     import os
     raw = os.environ.get("MUSE_OPT_LOOP_SIZES", "").strip()
