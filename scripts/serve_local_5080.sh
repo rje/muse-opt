@@ -21,7 +21,9 @@
 #   bash scripts/serve_local_5080.sh [--profile balanced-256k|fast-128k|turbo-24k|agent-cached|deep-512k]
 #                                    [--port 8000]
 #                                    [--model /path/to/model.pte]
-#                                    [--model-variant auto|f3-frontier|f2-sm120|stock]
+#                                    [--model-variant auto|f4-loop|f3-frontier|f2-sm120|stock]
+#                                    [--loop-count auto|0|1|2|3]    # C17/F4 explicit override or auto effort-gated
+#                                    [--effort-loop-map <spec>]     # e.g. low:0,medium:0,high:1,xhigh:2,max:3
 #                                    [--tree-verify auto|0|64|128]  # default auto (64 on f3-frontier/f2-tree-sm120-v1)
 #                                    [--tree-temp <float>]          # default 1.0 (M=64), 2.0 (M=128)
 #                                    [--tree-max-frontier <int>]    # default 0 (unlimited) on f3-frontier; C13 160000 (M=64) / 80000 (M=128) on f2-tree
@@ -76,6 +78,8 @@ SAM_MIN_MATCH=""
 SAM_MAX_PROPOSALS=""
 USE_ASYNC=1
 USE_REWIND=1
+LOOP_COUNT="auto"
+EFFORT_LOOP_MAP="low:0,medium:0,high:1,xhigh:2,max:3"
 LOOKUP_PROPOSALS=15
 CHECK_PCIE=0
 SKIP_DEPLOY=0
@@ -95,7 +99,15 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --model-variant)
-      MODEL_VARIANT="${2:?--model-variant requires auto|f3-frontier|f2-sm120|stock}"
+      MODEL_VARIANT="${2:?--model-variant requires auto|f4-loop|f3-frontier|f2-sm120|stock}"
+      shift 2
+      ;;
+    --loop-count)
+      LOOP_COUNT="${2:?--loop-count requires auto|0|1|2|3}"
+      shift 2
+      ;;
+    --effort-loop-map)
+      EFFORT_LOOP_MAP="${2:?--effort-loop-map requires a mapping spec}"
       shift 2
       ;;
     --tree-verify)
@@ -208,6 +220,7 @@ ACTIVE_VARIANT="$MODEL_VARIANT"
 if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
+      *f4-loop*) ACTIVE_VARIANT="f4-loop" ;;
       *f3-frontier*) ACTIVE_VARIANT="f3-frontier" ;;
       *f2-tree-sm120*|*f2-sm120*) ACTIVE_VARIANT="f2-sm120" ;;
       *) ACTIVE_VARIANT="stock" ;;
@@ -227,6 +240,13 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
     fi
   else
     ACTIVE_VARIANT="stock"
+  fi
+elif [ "$ACTIVE_VARIANT" = "f4-loop" ] && [ -z "$MODEL_PATH" ]; then
+  if [ -f /mnt/data/muse-opt/models/glimmer15-f4-loop-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-loop-sm120-v1/model.pte"
+  else
+    echo "[serve_local_5080] ERROR: --model-variant f4-loop requested but no local glimmer15-f4-loop-sm120-v1/model.pte found" >&2
+    exit 1
   fi
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
   if [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
@@ -250,19 +270,19 @@ echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<defa
 # Resolve tree verification width, frontier gate, SAM cap, and default temperature.
 RESOLVED_TREE="$TREE_VERIFY"
 if [ "$RESOLVED_TREE" = "auto" ]; then
-  if { [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
+  if { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="64"
   else
     RESOLVED_TREE="0"
   fi
 fi
-if [ -z "$TREE_MAX_FRONTIER" ] && [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+if [ -z "$TREE_MAX_FRONTIER" ] && { [ "$ACTIVE_VARIANT" = "f3-frontier" ] || [ "$ACTIVE_VARIANT" = "f4-loop" ]; }; then
   # Verified on Vast RTX 5080 & RTX 5090 (glimmer15-f3-frontier-sm120-v1 + workers/c15):
   # TidalDecode-3L + XAttention prefill unlock un-gated tree=64 through 480K (36/36 needles, 0 IMA/OOM).
   TREE_MAX_FRONTIER="0"
 fi
 if [ -z "$SAM_MAX_PROPOSALS" ]; then
-  if [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+  if [ "$ACTIVE_VARIANT" = "f3-frontier" ] || [ "$ACTIVE_VARIANT" = "f4-loop" ]; then
     SAM_MAX_PROPOSALS=31
   else
     SAM_MAX_PROPOSALS=15
@@ -272,7 +292,7 @@ fi
 #   SAM-in-Tree (branch=15, min_match=6) lifts 32K coding agent +49.5% overall (+83.1% edit, peak 183 tok/s)
 #   with 5/5 bit-exact parity and 0 regressions!
 if [ "$USE_SAM_IN_TREE" = "auto" ]; then
-  if [ "$NO_SAM_FLAG" = "0" ] && [ "$USE_SAM" = "0" ] && [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ "$RESOLVED_TREE" = "64" ]; then
+  if [ "$NO_SAM_FLAG" = "0" ] && [ "$USE_SAM" = "0" ] && { [ "$ACTIVE_VARIANT" = "f3-frontier" ] || [ "$ACTIVE_VARIANT" = "f4-loop" ]; } && [ "$RESOLVED_TREE" = "64" ]; then
     USE_SAM_IN_TREE=1
     [ -z "$SAM_MIN_MATCH" ] && SAM_MIN_MATCH=6
   else
@@ -346,7 +366,15 @@ case "$PROFILE" in
   balanced-256k)
     CONTEXT=327680
     PREFIX_CACHE_ENTRIES=0
-    if [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+    if [ "$ACTIVE_VARIANT" = "f4-loop" ]; then
+      # Loop-aware placement: keep 100% of looped window [16..27] VRAM-resident (0 extra PCIe DMA per loop pass!).
+      # 18 evenly spaced full MLPs strictly from [0..15] U [28..51].
+      VRAM_RESERVE_MB=2550
+      DMA_SLOT_MB=144
+      DMA_RING_SLOTS=2
+      DMA_EARLY_FORK=1
+      HM_PATTERNS="layers.1.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.13.mlp.,layers.15.mlp.,layers.29.mlp.,layers.31.mlp.,layers.34.mlp.,layers.36.mlp.,layers.39.mlp.,layers.41.mlp.,layers.44.mlp.,layers.46.mlp.,layers.49.mlp.,layers.51.mlp."
+    elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
       # Verified on Vast RTX 5080 (workers/c15 f3-frontier un-gated; c13 f2-tree gated 160K): 18 full MLPs strictly beat d52
       # at both 128K (96.5-124.6 tok/s f3) and 240K (74.8-93.8 tok/s f3, 6/6 needles, 0 alloc_fb, 0 IMA/OOM).
       VRAM_RESERVE_MB=2400
@@ -369,7 +397,15 @@ case "$PROFILE" in
     DMA_SLOT_MB=76
     DMA_RING_SLOTS=2
     DMA_EARLY_FORK=1
-    if [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+    if [ "$ACTIVE_VARIANT" = "f4-loop" ]; then
+      # Loop-aware placement: keep 100% of looped window [16..27] VRAM-resident (0 extra PCIe DMA per loop pass!).
+      # 18 evenly spaced full MLPs strictly from [0..15] U [28..51].
+      VRAM_RESERVE_MB=2550
+      DMA_SLOT_MB=144
+      DMA_RING_SLOTS=2
+      DMA_EARLY_FORK=1
+      HM_PATTERNS="layers.1.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.13.mlp.,layers.15.mlp.,layers.29.mlp.,layers.31.mlp.,layers.34.mlp.,layers.36.mlp.,layers.39.mlp.,layers.41.mlp.,layers.44.mlp.,layers.46.mlp.,layers.49.mlp.,layers.51.mlp."
+    elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
       # Verified clean through 129.7K tok on Vast RTX 5080 (d44: 85.7-128.9 tok/s, 6/6 needles; d40 timed out below 128K).
       HM_PATTERNS="$(f2_hm_for_128k "$RESOLVED_TREE")"
     else
@@ -453,14 +489,20 @@ SAM_SHARED="$USE_SAM"
 SAM_ENV=(MUSE_OPT_SAM_DECODING="$USE_SAM" MUSE_OPT_SAM_IN_TREE="$USE_SAM_IN_TREE" MUSE_OPT_SAM_TREE_BRANCH="$SAM_TREE_BRANCH" MUSE_OPT_SAM_SHARED_POOL="$SAM_SHARED" MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS")
 [ -n "$SAM_MIN_MATCH" ] && SAM_ENV+=(MUSE_OPT_SAM_MIN_MATCH="$SAM_MIN_MATCH")
 
+LOOP_ENV=(MUSE_OPT_EFFORT_LOOP_MAP="$EFFORT_LOOP_MAP")
+if [ "$LOOP_COUNT" != "auto" ]; then
+  LOOP_ENV+=(MUSE_OPT_LOOP_COUNT="$LOOP_COUNT")
+fi
+
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)}${TREE_MAX_FRONTIER:+(gate=$TREE_MAX_FRONTIER)} context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,dpf=$USE_DRAFT_PF,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) sam=$USE_SAM/tree=$USE_SAM_IN_TREE(b=$SAM_TREE_BRANCH,max=$SAM_MAX_PROPOSALS${SAM_MIN_MATCH:+,min=$SAM_MIN_MATCH}) resv=${VRAM_RESERVE_MB}M"
+echo "[serve_local_5080] Launching profile=$PROFILE variant=$ACTIVE_VARIANT tree=$RESOLVED_TREE${TREE_TEMP:+(T=$TREE_TEMP)}${TREE_MAX_FRONTIER:+(gate=$TREE_MAX_FRONTIER)} loop=$LOOP_COUNT(map=$EFFORT_LOOP_MAP) context=$CONTEXT port=$PORT prefix_cache=$PREFIX_CACHE_ENTRIES rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=$DMA_EARLY_FORK,dpf=$USE_DRAFT_PF,${DMA_SLOT_MB}Mx${DMA_RING_SLOTS}) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS) sam=$USE_SAM/tree=$USE_SAM_IN_TREE(b=$SAM_TREE_BRANCH,max=$SAM_MAX_PROPOSALS${SAM_MIN_MATCH:+,min=$SAM_MIN_MATCH}) resv=${VRAM_RESERVE_MB}M"
 exec env \
   "${PRELOAD_ENV[@]}" \
   "${TREE_ENV[@]}" \
   "${SAM_ENV[@]}" \
+  "${LOOP_ENV[@]}" \
   MUSE_OPT_ASYNC_GRAPH_EXEC="$USE_ASYNC" \
   MUSE_OPT_INPLACE_REWIND="$USE_REWIND" \
   MUSE_OPT_PROMPT_LOOKUP="$USE_LOOKUP" \
