@@ -23,6 +23,8 @@
 # Usage:
 #   bash scripts/serve_local_12gb.sh [--profile balanced-128k|fast-64k|deep-256k|headless-64k]
 #                                    [--arch auto|sm120|sm86|sm89]
+#                                    [--model-variant auto|f3-frontier|stock]
+#                                    [--tiered-256k]          # Enable C16 Anchor-Pinned Host KV Tiering (opt-in)
 #                                    [--port 8000]
 #                                    [--model /path/to/model.pte]
 #                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
@@ -41,6 +43,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="balanced-128k"
 ARCH="auto"
+MODEL_VARIANT="auto"
+TIERED_256K=0
 PORT=8000
 MODEL_PATH=""
 WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
@@ -74,6 +78,14 @@ while [ $# -gt 0 ]; do
     --arch)
       ARCH="${2:?--arch requires auto|sm120|sm86|sm89}"
       shift 2
+      ;;
+    --model-variant)
+      MODEL_VARIANT="${2:?--model-variant requires auto|f3-frontier|stock}"
+      shift 2
+      ;;
+    --tiered-256k)
+      TIERED_256K=1
+      shift
       ;;
     --port)
       PORT="${2:?--port requires a value}"
@@ -253,7 +265,7 @@ if [ "$SKIP_DEPLOY" != "1" ]; then
     echo "[serve_local_12gb] ERROR: worker binary not found in $WORKER_DIR" >&2
     exit 1
   fi
-  echo "[serve_local_12gb] Deploying workers/c11 from $WORKER_DIR -> $INSTALLED_DIR"
+  echo "[serve_local_12gb] Deploying worker from $WORKER_DIR -> $INSTALLED_DIR"
   cp -p "$WORKER_DIR/muse_glimmer_batching_worker" "$INSTALLED_BIN"
   chmod +x "$INSTALLED_BIN"
   for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
@@ -274,14 +286,59 @@ else
 fi
 
 MODEL_ARGS=()
+ACTIVE_VARIANT="$MODEL_VARIANT"
+if [ "$ACTIVE_VARIANT" = "auto" ]; then
+  if [ -n "$MODEL_PATH" ]; then
+    case "$MODEL_PATH" in
+      *f3-frontier*) ACTIVE_VARIANT="f3-frontier" ;;
+      *) ACTIVE_VARIANT="stock" ;;
+    esac
+  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
+  else
+    ACTIVE_VARIANT="stock"
+  fi
+elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
+  if [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
+  else
+    echo "[serve_local_12gb] ERROR: --model-variant f3-frontier requested but no local glimmer15-f3-frontier-sm120-v1/model.pte found" >&2
+    exit 1
+  fi
+fi
 [ -n "$MODEL_PATH" ] && MODEL_ARGS=(--model "$MODEL_PATH")
+
+C16_ENV=()
+if [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+  C16_ENV=(
+    MUSE_OPT_TREE_VERIFY=64
+    MUSE_OPT_TREE_TEMP=1.0
+    MUSE_OPT_TREE_MAX_FRONTIER=0
+    MUSE_OPT_SAM_IN_TREE=1
+    MUSE_OPT_SAM_DECODING=0
+    MUSE_OPT_SAM_SHARED_POOL=1
+    MUSE_OPT_SAM_TREE_BRANCH=15
+    MUSE_OPT_SAM_MIN_MATCH=6
+    MUSE_OPT_SAM_MAX_PROPOSALS=31
+    MUSE_OPT_DMA_STAGE_DRAFT_PREFETCH=1
+  )
+fi
+if [ "$TIERED_256K" = "1" ]; then
+  C16_ENV+=(
+    MUSE_OPT_KV_HOST_LAYERS="7,11,15,23,27,31,39,43,47,51"
+    MUSE_OPT_KV_ANCHOR_LAYERS="3,19,35"
+    MUSE_OPT_KV_HOST_MIN_ROWS=65536
+  )
+fi
 
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
   export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 fi
-echo "[serve_local_12gb] Launching arch=$ARCH profile=$PROFILE context=$CONTEXT port=$PORT vram_cap=${VRAM_CAP_MB}M rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=1,slots=${DMA_SLOT_MBS}M) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS)"
+echo "[serve_local_12gb] Launching arch=$ARCH variant=$ACTIVE_VARIANT profile=$PROFILE tiered=$TIERED_256K context=$CONTEXT port=$PORT vram_cap=${VRAM_CAP_MB}M rewind=$USE_REWIND dma=$USE_DMA(gpf=$USE_GRAPH_PF,ef=1,slots=${DMA_SLOT_MBS}M) async=$USE_ASYNC lookup=$USE_LOOKUP(K=$LOOKUP_PROPOSALS)"
 exec env \
   "${PRELOAD_ENV[@]}" \
+  "${C16_ENV[@]}" \
   MUSE_OPT_ASYNC_GRAPH_EXEC="$USE_ASYNC" \
   MUSE_OPT_INPLACE_REWIND="$USE_REWIND" \
   MUSE_OPT_PROMPT_LOOKUP="$USE_LOOKUP" \
@@ -292,7 +349,7 @@ exec env \
   MUSE_OPT_HOST_MAPPED_MIN_MB="1.0" \
   MUSE_OPT_MANAGED_PATTERNS="embed_tokens" \
   MUSE_OPT_MANAGED_HOST_PREFERRED=1 \
-  MUSE_OPT_KEEP_VRAM_PATTERNS="draft." \
+  MUSE_OPT_KEEP_VRAM_PATTERNS="draft.,lm_head" \
   MUSE_OPT_VRAM_RESERVE_MB=0 \
   MUSE_OPT_VRAM_CAP_MB="$VRAM_CAP_MB" \
   MUSE_OPT_KV_MAX_COLUMNS=2 \
