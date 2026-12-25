@@ -1,0 +1,46 @@
+# Ada (sm_89) F3 Frontier export for RTX 4090 (built on L40S/L40 48 GB):
+#   - f2-sm89 base (QAT 8da4w target, fq4_w4a16 drafter, folded post_attn_norm, INT8 W8A16 conv)
+#   - forward_tree_64 + widened verifiers (max width 32 for SAM-in-Tree)
+#   - TidalDecode-3L sparse global decode + XAttention stride-8 sparse global prefill
+#   - q4_gs32_zpf16 KV cache, max_seq_len=524288 (supports 128K, 240K, 480K)
+[job]
+name = "export-sm89-f3-frontier-v1"
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then B2_ARTIFACT_NAME=glimmer15-f3-frontier-sm89-v1 MUSE_OPT_DRAFT_QUANT=fq4_w4a16 MUSE_OPT_INT8_CONV=1 MUSE_OPT_TREE_SIZES=64 MUSE_OPT_TIDAL_DECODE=1 MUSE_OPT_XATTN_PREFILL=1 MUSE_OPT_MAX_SEQ_LEN=524288 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_f3_frontier_sm89.py bash scripts/run_export_b2_sm86.sh \"$RUN_DIR\" export-sm89-f3-frontier-v1; fi && test -f \"$RUN_DIR/export_manifest.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["L40S", "L40"]
+max_price_per_gpu = 0.95
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.5
+download_gb = 40.0
+upload_gb = 20.0
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming"]
+min_reliability = 0.97
+min_disk_gb = 160
+min_gpu_ram_gb = 44
+min_cpu_cores = 12
+min_ram_gb = 64
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 1.60
+max_hours = 2.0
+
+[watch]
+boot_min = 18
+setup_grace_min = 30
+stall_min = 60
+poll_s = 60
+max_failures = 0
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c16"
+local = "worker"

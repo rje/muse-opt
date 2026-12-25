@@ -26,6 +26,7 @@ SRC_TARGET="/opt/models/Muse-Glimmer-1.5-30B-INT4"
 SRC_DRAFT="/opt/models/Muse-Glimmer-1.5-30B-INT4-assistant"
 ARTIFACT_NAME="${B2_ARTIFACT_NAME:-glimmer15-b2-sm86-v6}"
 DRAFT_QUANT="${MUSE_OPT_DRAFT_QUANT:-w4a16}"
+MAX_SEQ_LEN="${MUSE_OPT_MAX_SEQ_LEN:-131072}"
 export MUSE_OPT_DRAFT_QUANT="$DRAFT_QUANT"
 CONVERTED_TARGET="/opt/models/glimmer-1.5-8da4w"
 EXPORT_DIR="/opt/export/$ARTIFACT_NAME"
@@ -138,7 +139,11 @@ git -C "$ET_DIR" checkout -- \
   examples/models/muse-glimmer/source_transformations/cuda.py \
   examples/models/muse-glimmer/source_transformations/torchao_8da4w.py \
   examples/models/muse-glimmer/model/model.py \
+  examples/models/muse-glimmer/export/export_solo.py \
   examples/models/muse-glimmer/export/export_dflash.py \
+  extension/llm/cache/update_and_attend.py \
+  backends/cuda/triton/kernels/sdpa_varlen.py \
+  backends/cuda/passes/lower_offgraph_kv.py \
   backends/cuda/triton/kernels/int8_act_quant.py \
   backends/cuda/q4_zpf16_a8_linear.py
 rm -f "$ET_DIR/backends/cuda/triton/kernels/fq4_w4a16_gemm.py" \
@@ -219,6 +224,7 @@ if [ ! -f "$EXPORT_DIR/model.pte" ] || [ ! -f "$EXPORT_DIR/aoti_cuda_blob.ptd" ]
       --max-step-tokens 4096 \
       --max-draft-owners 2 \
       --forward-sizes 1,16,32 \
+      --max-seq-len "$MAX_SEQ_LEN" \
       --output-dir "$EXPORT_DIR"
   ) > "$EXP_LOG" 2>&1 &
   EXP_PID=$!
@@ -333,7 +339,7 @@ fi
 # Stage 6: Upload artifact to B2 artifacts/${ARTIFACT_NAME} BEFORE smoke test
 # ==============================================================================
 echo '[bench] {"step": 85, "stage": "upload_artifact_b2"}'
-EXPORT_DIR="$EXPORT_DIR" RUN_DIR="$RUN_DIR" TAG="$TAG" ARTIFACT_NAME="$ARTIFACT_NAME" DRAFT_QUANT="$DRAFT_QUANT" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
+EXPORT_DIR="$EXPORT_DIR" RUN_DIR="$RUN_DIR" TAG="$TAG" ARTIFACT_NAME="$ARTIFACT_NAME" DRAFT_QUANT="$DRAFT_QUANT" MAX_SEQ_LEN="$MAX_SEQ_LEN" PYTHONPATH="/workspace/code/src" "$EXP_PY" - <<'PY'
 import hashlib, json, os, pathlib, subprocess, time
 from cloudrun import b2
 from cloudrun.creds import B2Creds
@@ -380,6 +386,10 @@ manifest = {
     "max_step_tokens": 4096,
     "max_draft_owners": 2,
     "forward_sizes": [1, 16, 32],
+    "max_seq_len": int(os.environ.get("MAX_SEQ_LEN", "131072")),
+    "tree_sizes": [int(x) for x in os.environ.get("MUSE_OPT_TREE_SIZES", "").split(",") if x.strip()],
+    "tidal_decode": os.environ.get("MUSE_OPT_TIDAL_DECODE") == "1",
+    "xattn_prefill": os.environ.get("MUSE_OPT_XATTN_PREFILL") == "1",
     "artifacts": artifacts,
 }
 out = run_dir / "export_manifest.json"
@@ -400,7 +410,7 @@ if [ -f "$PREBUILT_CAND" ]; then
   chmod +x "$INSTALLED_BIN"
   WORKER_DIR="$(dirname "$INSTALLED_BIN")"
   PREBUILT_DIR="$(dirname "$PREBUILT_CAND")"
-  for so in libaoti_cuda_shims.so libextension_cuda.so; do
+  for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
     if [ -f "$PREBUILT_DIR/$so" ]; then
       [ -f "$WORKER_DIR/$so" ] && [ ! -f "$WORKER_DIR/${so}.orig" ] && cp -p "$WORKER_DIR/$so" "$WORKER_DIR/${so}.orig" || true
       cp -p "$PREBUILT_DIR/$so" "$WORKER_DIR/$so"
