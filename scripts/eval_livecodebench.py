@@ -111,15 +111,19 @@ def generate_one(
     max_tokens: int = 8192,
     reasoning_effort: str = "medium",
     use_reasoning_effort: bool = True,
+    temperature: float = 0.0,
+    seed: int | None = None,
     timeout: float = 300.0,
 ) -> tuple[dict[str, Any], bool]:
     """Call /v1/chat/completions for one LiveCodeBench problem."""
     payload: dict[str, Any] = {
         "model": model,
         "messages": build_messages(problem),
-        "temperature": 0.0,
+        "temperature": float(temperature),
         "max_tokens": max_tokens,
     }
+    if seed is not None:
+        payload["seed"] = int(seed)
     send_re = use_reasoning_effort and reasoning_effort and reasoning_effort.lower() != "none"
     if send_re:
         payload["reasoning_effort"] = reasoning_effort
@@ -592,6 +596,8 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=100)
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--reasoning-effort", default="medium", choices=["none", "low", "medium", "high", "xhigh"])
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--timeout-per-test", type=float, default=6.0)
     ap.add_argument("--request-timeout", type=float, default=300.0)
@@ -643,6 +649,8 @@ def main() -> int:
                         max_tokens=args.max_tokens,
                         reasoning_effort=args.reasoning_effort,
                         use_reasoning_effort=use_re,
+                        temperature=args.temperature,
+                        seed=args.seed,
                         timeout=args.request_timeout,
                     )
                 except Exception as exc:
