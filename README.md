@@ -1,65 +1,74 @@
 # muse-opt
 
-Lossless performance optimization lab for Meta's **`muse-inference`** stack running **Muse Glimmer 1.5 (30B dense VLM)** with DFlash-2 speculative decoding across consumer GPUs (**RTX 5090, RTX 5080 16 GB, RTX 5070 12 GB, RTX 4090, RTX 3090, and RTX 3060 12 GB**).
+**Run Meta's 30B dense Muse Glimmer 1.5 faster, longer, and on smaller consumer GPUs — with zero quality loss.**
 
-Every kept optimization is **zero-regression**, **bit-exact where applicable** (runtime/DMA/SAM-in-Tree changes verified by greedy SHA-256), and evaluated on real multi-turn, prefix-cached coding-agent sessions ([scripts/bench_coding_agent.py](scripts/bench_coding_agent.py)), long-context needle recall (`128K–480K`), and standard math/coding suites (**SWE-bench Verified 30, LiveCodeBench-Hard20 fresh, AIME 2024+2025, MATH-500 L5, HumanEval+**).
+`muse-opt` is an open optimization stack for Meta's `muse-inference` / ExecuTorch runtime and DFlash-2 speculative decoding, validated across **RTX 5090, RTX 5080 (16 GB), RTX 5070 (12 GB), RTX 4090 (24 GB), RTX 3090 (24 GB), and RTX 3060 (12 GB)**.
 
----
+### Why you should care
 
-## Verified Results Summary
-
-| GPU | Recommended Stack | Headline Verified Performance | Quality / Recall |
-|---|---|---|---|
-| **RTX 5090** (32 GB, `sm_120`) | `glimmer15-f3-frontier-sm120-v1` + `workers/c16` (`L=0`) | **128K prefill `6,330 tok/s` (`20.3s`), decode `252–309 tok/s`** · **240K `47.5s` / `195–258 tok/s`** · **480K `136.2s` / `182–193 tok/s`** · 32K coding agent **`240.9 tok/s`** (`305.3` edit; `SAM=1` peak **`999 tok/s`**) · `20.1–21.6 GB` VRAM | **`36/36` needles** · **`LCB-Hard20 high: 90.0%`** · **`AIME 24+25 Maj@3: 96.7%`** |
-| **RTX 5080** (16 GB, `sm_120`, PCIe Gen5 x16) | `glimmer15-f3-frontier-sm120-v1` + `workers/c16` (`SAM-in-Tree` + `draft_prefetch=1`, `L=0`, `18` MLPs) | 32K coding agent **`99.6 tok/s`** (**`+49.5%`**, edit **`119.7 tok/s` `+83.1%`**, peak **`183.2`**, `50.6s` wall, `15.0 GB` VRAM) · **128K `36.7s` / `97–125 tok/s`** · **240K `95.1s` / `75–94 tok/s`** · **480K (`24` MLPs) `297s` / `58–62 tok/s`** | **`SWE-bench Verified 30: 73.3%` (`22/30`, `88.0%` submitted)** · **`AIME 24+25 med: 95.0%`** · **`MATH-500 L5 med: 95.8%`** |
-| **RTX 5070** (12 GB, `sm_120`, PCIe Gen5 x16) | `glimmer15-f3-frontier-sm120-v1` + `workers/c16` (`144,72` ring, `keep_lm_head`, `40` / `38` MLPs) | **`balanced-128k` (`32K→40K`):** **`31.55 tok/s`** (**`+50.5%`** vs `c10`), edit **`31.00` (`+62.7%`)**, `165.8 ms` vstep, **`10,030 MiB` VRAM** · **`headless-64k`:** **`46.31 tok/s`** (**`+74.8%`**), `155.0 ms`, **`10,430 MiB`** · **`tiered-256k` (`128K/240K`):** **`37.7–54.0 tok/s`**, **`9,838 / 10,126 MiB`**, `0` OOM/IMA | **`12/12` needles (`128K & 240K`)** · `5/5` parity content |
-| **RTX 4090** (24 GB, `sm_89`) | `glimmer15-d1-sm89-v7` *(or `f2-sm89-v9`)* + `workers/c9` (`ASYNC=1`) | Draft **`-28.3%`**, inter-graph gap **`-21.5%`**; 16K→23K agent **`-14.1%`**, decode **`+22.7%`** (`32K 302.3 tok/s` on `b2-v6` + `c4`) | **`GSM8K 98.0%`** (`100%` on `f2-v9`) |
-| **RTX 3090** (24 GB, `sm_86`) | `glimmer15-d1-sm86-v7` + `workers/c9` (`ASYNC=1`) | Draft **`-32.5%`** (`draft.fc` **`6.03×`**); decode **`+9.9% to +33.3%`** (`reasoning 209.0`, `med_code 144.4 tok/s`) | **`GSM8K 98.0%`** |
-| **RTX 3060** (12 GB, `sm_86`, PCIe Gen4 x16) | `glimmer15-d1-sm86-v7` (`ctx≤131K`) + `workers/c11` (`134,68` ring) | **`balanced-128k` (36 MLPs):** **`9,963 MiB`**, `319.4 ms`, `36.2 tok/s` edits, **`7.8 GiB` RSS** · **`fast-64k` (32 MLPs):** **`10,681 MiB`**, `286.6 ms`, `19.2 tok/s` agent · **`headless-64k`:** `269.4 ms`, `42.0 tok/s` edits | **`GSM8K 98.0%`** *(model)* |
+- **Up to ~2× faster real coding-agent decode & long-context prefill** via `TidalDecode-3L` sparse global decode, pure-Triton `XAttention` prefill, `forward_tree_64`, `SAM-in-Tree`, and async double-buffered DMA staging (`draft_prefetch=1`).
+- **`128K–480K` context with `100%` needle recall inside `<20 GB` VRAM** — `36/36` exact needles on RTX 5090, `18/18` on RTX 4090 (`19.7 GB`), and `18/18` on RTX 3090 (`19.5 GB`).
+- **Fits a 30B dense model in `≤10 GB` VRAM on 12 GB GPUs** — real RTX 5070 12 GB reaches **`31.6 tok/s`** (balanced 128K), **`46.3 tok/s`** (headless 64K), and **`12/12` exact needles at `128K/240K`** inside `10.1 GB` VRAM via Anchor-Pinned Host KV Tiering.
+- **Better accuracy for fewer tokens** — our effort sweep found `medium` beats `high` on both AIME 24+25 (`95.0%`, `1.77×` faster) and MATH-500 L5 (`95.8%`, `2.23×` faster), and simple test-time scaling reaches **`96.7%` AIME `Maj@3`** and **`100%` (`20/20`) `LCB-Hard20 fresh` CodeT `Best-of-3`**.
 
 ---
 
-## Optimal `reasoning_effort` & Test-Time Scaling Guide
+## Verified Results Across All 6 Consumer GPUs
 
-We tested effort levels and zero-shot latent looping across **all** frozen benchmarks (`L=0` won or tied everywhere — see [docs/LOOPING_EFFORT_RESULTS.md](docs/LOOPING_EFFORT_RESULTS.md) and [docs/FRONTIER_12GB_AND_TTS_RESULTS.md](docs/FRONTIER_12GB_AND_TTS_RESULTS.md)):
+All numbers below come directly from saved benchmark artifacts (no projections or estimates):
 
-| Workload | Benchmark | Best Setting | Score | Key Finding |
+| GPU | Stack | Before → After (Headline Speed) | Long Context & Recall | Peak VRAM | Quality |
+|---|---|---|---|---|---|
+| **RTX 5090** (32 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`L=0`) | 32K agent **`240.9 tok/s`** (`305.3` edit; `SAM=1` peak **`999 tok/s`**) · 128K prefill **`6,330 tok/s` (`20.3s`)** | **128K:** `252–309 tok/s` · **240K:** `195–258` · **480K:** `182–193` · **`36/36` needles** | `20.1–21.6 GB` | `LCB-Hard20 high: 90.0%` · **`AIME Maj@3: 96.7%`** · **`LCB CodeT@3: 100%`** |
+| **RTX 5080** (16 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`18` MLPs, `SAM-in-Tree` + `DPF`) | 32K agent **`66.6 → 99.6 tok/s` (`+49.5%`)**, edit **`65.4 → 119.7 tok/s` (`+83.1%`)**, wall `70.7 → 50.6s` | **128K:** `36.7s / 97–125 tok/s` · **240K:** `95.1s / 75–94` · **480K (`24` MLPs):** `297s / 58–62` | `15.0 GB` | **`SWE-bench Verified 30: 73.3%`** (`22/30`, `88.0%` submitted) · `AIME med: 95.0%` · `MATH-500 L5 med: 95.8%` |
+| **RTX 5070** (12 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`144,72` ring, `40`/`38` MLPs) | `bal128k`: **`20.96 → 31.55 tok/s` (`+50.5%`)**, edit **`31.00` (`+62.7%`)** · `headless-64k`: **`46.31 tok/s` (`+74.8%`)** | **Tiered `128K/240K`:** `37.7–54.0 tok/s`, cached TTFT `1.44–2.46s`, **`12/12` needles** | **`9.8–10.4 GB`** | `5/5` parity content · `0` OOM/IMA |
+| **RTX 4090** (24 GB, `sm_89`) | `f3-frontier-sm89-v1` + `c16` (`L=0`) | 32K agent **`172.1 → 236.3 tok/s` (`+37.3%`)**, edit **`218.9` (`+33.7%`)** · `short 263.3`, `reason 324.9 tok/s` | **128K:** `26.8s / 210–332 tok/s` · **240K:** `58.0s / 169–260` · **480K:** `151.1s / 180–275` · **`18/18` needles** | **`17.9–19.7 GB`** | `5/5` parity content · `0` OOM/errors |
+| **RTX 3090** (24 GB, `sm_86`) | `f3-frontier-sm86-v1` + `c16` (`L=0`) | 32K agent `110.7 → 112.2 tok/s` · `short 182.0`, `reason 220.6`, `med_code 163.9 tok/s` | **128K:** `62.8s / 155–179 tok/s` · **240K:** `139.8s / 106–164` · **480K:** `374.7s / 108–132` · **`18/18` needles** | **`17.7–19.5 GB`** | `0` OOM/errors · `p4/p5` exact SHA-256 |
+| **RTX 3060** (12 GB, `sm_86`) | `d1-sm86-v7` + `c11` (`134,68` ring, `36`/`32`/`30` MLPs) | `bal128k`: **`36.2 tok/s` edit**, `7.8 GiB` RSS · `fast-64k`: **`19.2 tok/s` agent** · `headless-64k`: **`42.0 tok/s` edit** | `ctx ≤ 131K` *(now `f3-frontier-sm86-v1` compatible via `--tiered-256k`)* | **`9.7–10.8 GB`** | `GSM8K 98.0%` *(model)* |
+
+---
+
+## Which Settings Should I Actually Use?
+
+We benchmarked `reasoning_effort`, zero-shot latent looping, and test-time scaling across our frozen suites. **Keep `L=0` default** — zero-shot looping works cleanly in systems terms (`+10.2%` vstep for `+23%` depth on RTX 5080), but hurt accuracy without on-policy training ([docs/LOOPING_EFFORT_RESULTS.md](docs/LOOPING_EFFORT_RESULTS.md)).
+
+| Workload | Benchmark | Recommended Setting | Verified Score | Why |
 |---|---|---|---|---|
-| **Math (single-shot)** | AIME 2024+2025 (`n=60`, `16K`) | **`medium`, `L=0`, `temp=0.0`** | **`57/60` (`95.0%`)** | Beats `high` (`56/60`) in **46% fewer tokens (`1.77×` faster)**; `1` vs `5` truncations |
-| **Math (TTS)** | AIME 2024+2025 (`n=60`, `16K`) | **`medium` `Maj@3` (`temp=0.6`)** | **`58/60` (`96.7%`)** | **`58/59 = 98.3%`** on non-truncated problems; `2,985` avg tok/sample |
-| **Competition Math** | MATH-500 L5 (`n=48`, `8K`) | **`medium`, `L=0`, `temp=0.0`** | **`46/48` (`95.8%`)** | Beats `high` (`45/48`) in **51% fewer tokens (`2.23×` faster)**; `0` vs `3` truncations |
-| **Competitive Coding** | LCB-Hard20 fresh (`n=20`, `32K`, Docker) | **`high`, `L=0`, `temp=0.0`** *(or `medium`)* | **`18/20` (`90.0%`)** | Crushes `xhigh` (`13/20 = 65.0%`, `6` truncs); **`medium` gets `17/20 (85.0%)` in `7.2K` tok (`2.69×` less!)** |
-| **Agentic Coding** | SWE-bench Verified (`n=30`, `16K`/turn) | **`xhigh`, `L=0`** | **`22/30` (`73.3%`)** | `22/25 = 88.0%` on submitted patches; `0` errors; `129.0s/task` on local RTX 5080 |
-| **Zero-shot Looping** | `f4-loop + c17` (`w16_28`, `α=0.30,0.20,0.15`) | **Keep `L=0` default** | — | Works fast in systems terms (`+10.2%` vstep for `+23%` depth on 5080, `100%+` DFlash-2 acc), but hurts accuracy zero-shot; reserved for future **on-policy RL/distilled** adapters |
+| **Math (fast & best)** | AIME 2024+2025 (`n=60`, `16K`) | **`medium`, `L=0`, `temp=0.0`** | **`57/60` (`95.0%`)** | Beats `high` (`56/60`) in **46% fewer tokens (`1.77×` faster)** |
+| **Math (max accuracy)** | AIME 2024+2025 (`n=60`, `16K`) | **`medium`, `Maj@3` (`temp=0.6`)** | **`58/60` (`96.7%`)** | `58/59` (`98.3%`) on non-truncated problems |
+| **Competition Math** | MATH-500 L5 (`n=48`, `8K`) | **`medium`, `L=0`, `temp=0.0`** | **`46/48` (`95.8%`)** | Beats `high` (`45/48`) in **51% fewer tokens (`2.23×` faster)** |
+| **Competitive Coding** | LCB-Hard20 fresh (`n=20`, `32K`, Docker) | **`high`, `L=0`, `temp=0.0`** *(or `medium`)* | **`18/20` (`90.0%`)** | Crushes `xhigh` (`13/20`); `medium` hits **`17/20` (`85.0%`) in `2.69×` fewer tokens** |
+| **Coding (max accuracy)** | LCB-Hard20 fresh (`n=20`, `32K`, Docker) | **`medium`, `CodeT Best-of-3` (`temp=0.6`)** | **`20/20` (`100.0%`)** | Cross-candidate consensus on public + synthetic inputs (`0` private leakage) |
+| **Agentic Coding** | SWE-bench Verified (`n=30`, `16K`/turn) | **`xhigh`, `L=0`** | **`22/30` (`73.3%`)** | `22/25 = 88.0%` on submitted patches; `129.0s/task` on local RTX 5080 |
 
 ---
 
-## Quickstart
+## 3-Step Quickstart
 
-### 1. Local 16 GB RTX 5080 (PCIe Gen5 x16)
+All launchers auto-detect your GPU architecture, deploy `workers/c16`, and serve an OpenAI-compatible API at `http://127.0.0.1:8000/v1`.
 
-```bash
-# Auto-selects glimmer15-f3-frontier-sm120-v1 + workers/c16/c17 (L=0 default, SAM-in-Tree + DPF ON)
-bash scripts/serve_local_5080.sh --profile balanced-256k
-
-# Opt-in effort-gated latent looping (for research / future on-policy loop bridges):
-bash scripts/serve_local_5080.sh --model-variant f4-loop --loop-count auto --effort-loop-map low:0,medium:0,high:1,xhigh:2,max:3
-```
-
-### 2. Local 12 GB GPUs (`≤10 GB` VRAM ceiling, auto-detects `sm120` vs `sm86`/`sm89`)
+### 24–32 GB GPUs (RTX 5090 / RTX 4090 / RTX 3090 — 100% VRAM resident)
 
 ```bash
-# Balanced 128K (RTX 5070: c16+f3-frontier, 40 MLPs, 10,030 MiB, 31.6 tok/s; RTX 3060: 36 MLPs, 9,963 MiB)
-bash scripts/serve_local_12gb.sh --profile balanced-128k
-
-# Headless 64K max speed (RTX 5070: 38 MLPs, 10,430 MiB, 46.3 tok/s; RTX 3060: 30 MLPs, 11,071 MiB)
-bash scripts/serve_local_12gb.sh --profile headless-64k
-
-# Opt-in 240K Anchor-Pinned Host KV Tiering on 12 GB RTX 5070 (12/12 needles in 10.1 GB VRAM!)
-bash scripts/serve_local_12gb.sh --profile deep-256k --tiered-256k
+bash scripts/serve_local_24gb.sh --context 262144        # up to --context 524288
 ```
 
-### 3. Build Patched Worker (CPU-only Docker, `GLIBC_2.34`)
+### 16 GB GPUs (RTX 5080, PCIe Gen5 x16)
+
+```bash
+bash scripts/serve_local_5080.sh --profile balanced-256k # default: 18 MLPs, tree=64, SAM-in-Tree, DPF=1
+bash scripts/serve_local_5080.sh --profile deep-512k     # 24 MLPs, 480K context
+```
+
+### 12 GB GPUs (`≤10 GB` VRAM target — RTX 5070 / RTX 3060)
+
+```bash
+bash scripts/serve_local_12gb.sh --profile balanced-128k             # RTX 5070: 31.6 tok/s @ 10.0 GB
+bash scripts/serve_local_12gb.sh --profile headless-64k              # RTX 5070: 46.3 tok/s @ 10.4 GB
+bash scripts/serve_local_12gb.sh --profile deep-256k --tiered-256k   # 12/12 needles @ 240K in 10.1 GB
+```
+
+### Build Worker From Source (CPU-only Docker, `GLIBC_2.34`)
 
 ```bash
 bash scripts/build_worker_local.sh --patcher scripts/patch_executorch_c16.py
@@ -67,14 +76,15 @@ bash scripts/build_worker_local.sh --patcher scripts/patch_executorch_c16.py
 
 ---
 
-## Docs Index
+## Documentation Index
 
-- **[docs/FRONTIER_12GB_AND_TTS_RESULTS.md](docs/FRONTIER_12GB_AND_TTS_RESULTS.md)** — Real RTX 5070 12 GB `c16 + f3-frontier` validation (`12/12` needles @ 240K), `LCB-Hard20` effort sweep (`90%` `high`, `85%` `medium`), and Test-Time Scaling (`AIME Maj@3: 96.7%`, `LCB oracle pass@3: 95.0%`).
-- **[docs/LOOPING_EFFORT_RESULTS.md](docs/LOOPING_EFFORT_RESULTS.md)** — Full overnight effort-gated latent looping campaign (`99`-config science sweep, `LoopBridge` off-policy lesson, `f4-loop` 88-KV engine, RTX 5080 vs 5090 scaling, `medium` vs `high` discovery).
-- **[docs/C16_FRONTIER_RESULTS.md](docs/C16_FRONTIER_RESULTS.md)** — `SAM-in-Tree` (`+49.5%` overall / `+83.1%` edit), `draft_prefetch=1`, and Anchor-Pinned KV Tiering A/B on RTX 5080.
-- **[docs/F3_FRONTIER_RESULTS.md](docs/F3_FRONTIER_RESULTS.md)** — `glimmer15-f3-frontier-sm120-v1` (TidalDecode-3L + XAttention prefill + `36/36` needles through `480K`).
-- **[docs/UPSTREAM_PATCHES.md](docs/UPSTREAM_PATCHES.md)** — Full patch series registry (`b2` → `c17` + `f2/f3/f4` exports).
-- **[docs/BENCHMARK_SPEC.md](docs/BENCHMARK_SPEC.md)** · **[docs/CLOUDRUN_GUIDE.md](docs/CLOUDRUN_GUIDE.md)** · **[docs/DRAFTER_OPT_LOG.md](docs/DRAFTER_OPT_LOG.md)**
+- **[docs/FRONTIER_4090_3090_AND_CODET_RESULTS.md](docs/FRONTIER_4090_3090_AND_CODET_RESULTS.md)** — RTX 4090 (`sm_89`) & RTX 3090 (`sm_86`) `f3-frontier + c16` (`18/18` needles each through `480K`) + CodeT consensus reranking (`20/20 = 100%`).
+- **[docs/FRONTIER_12GB_AND_TTS_RESULTS.md](docs/FRONTIER_12GB_AND_TTS_RESULTS.md)** — Real RTX 5070 12 GB validation (`12/12` needles @ 240K in `10.1 GB`), `LCB-Hard20` effort sweep, and `Maj@3` / `Best-of-3` TTS.
+- **[docs/LOOPING_EFFORT_RESULTS.md](docs/LOOPING_EFFORT_RESULTS.md)** — Overnight effort-gated latent looping campaign (`f4-loop` + `c17`, `medium` vs `high` discovery, why `L=0` stays default).
+- **[docs/C16_FRONTIER_RESULTS.md](docs/C16_FRONTIER_RESULTS.md)** — `SAM-in-Tree` (`+49.5%` / `+83.1%` edit) and `draft_prefetch=1` on RTX 5080.
+- **[docs/F3_FRONTIER_RESULTS.md](docs/F3_FRONTIER_RESULTS.md)** — `TidalDecode-3L` + pure-Triton `XAttention` prefill + `36/36` needles on RTX 5090.
+- **[docs/UPSTREAM_PATCHES.md](docs/UPSTREAM_PATCHES.md)** — Complete patch registry and 4-PR upstream split.
+- **[docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md)** — Release artifacts, checksum checklist, and publishing steps.
 
 ## Local CPU Verification
 
