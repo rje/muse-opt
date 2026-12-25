@@ -26,8 +26,12 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import pathlib
+import statistics
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -183,6 +187,383 @@ def _public_counts_from_grade(res: dict[str, Any], total_public: int) -> tuple[i
     tot_cnt = int(res.get("n_total") or total_public)
     all_ok = bool(res.get("passed")) and tot_cnt > 0
     return passed_cnt, tot_cnt, all_ok
+
+
+def _mutate_json_value(val: Any, variant: int) -> Any:
+    """Create a small schema-preserving deterministic mutation of a JSON argument."""
+    if isinstance(val, bool):
+        return (not val) if (variant % 2 == 1) else val
+    if isinstance(val, int):
+        deltas = (1, -1, 0, 2, -2, 3)
+        nv = val + deltas[variant % len(deltas)]
+        if val >= 0 and nv < 0:
+            nv = abs(nv) + 1
+        return nv
+    if isinstance(val, float):
+        return round(val + (0.5 if variant % 2 == 0 else -0.5), 4)
+    if isinstance(val, str):
+        if not val:
+            return val
+        if variant % 3 == 0:
+            return val[::-1]
+        if variant % 3 == 1:
+            return val[1:] + val[:1]
+        return val + val[-1]
+    if isinstance(val, list):
+        if not val:
+            return val
+        if variant % 4 == 0:
+            return list(reversed(val))
+        if variant % 4 == 1:
+            return val[1:] + val[:1]
+        if variant % 4 == 2:
+            if all(isinstance(x, (int, float, bool)) for x in val):
+                return [_mutate_json_value(val[0], variant)] + val[1:]
+            return list(val)
+        return val[:-1] if len(val) > 1 else [_mutate_json_value(val[0], variant)]
+    return val
+
+
+def generate_deterministic_synthetic_inputs(
+    problem: dict[str, Any],
+    *,
+    max_inputs: int = 6,
+) -> list[str]:
+    """Derive deterministic valid input variants from `public_test_cases` ONLY.
+
+    Never reads `private_test_cases`.
+    """
+    pubs = problem.get("public_test_cases") or []
+    if not pubs or max_inputs <= 0:
+        return []
+    fn_name = (problem.get("fn_name") or "").strip()
+    seen: set[str] = {str(tc.get("input") or "").strip() for tc in pubs}
+    out: list[str] = []
+
+    if fn_name:
+        for tc in pubs:
+            lines = [ln.strip() for ln in str(tc.get("input") or "").splitlines() if ln.strip() != ""]
+            try:
+                args = [json.loads(ln) for ln in lines]
+            except Exception:
+                continue
+            for v in range(6):
+                mut_args = [_mutate_json_value(a, v + i) for i, a in enumerate(args)]
+                cand = "\n".join(json.dumps(a) for a in mut_args)
+                if cand in seen:
+                    continue
+                seen.add(cand)
+                out.append(cand)
+                if len(out) >= max_inputs:
+                    return out
+    else:
+        for tc in pubs:
+            raw = str(tc.get("input") or "").replace("\r\n", "\n").strip()
+            lines = raw.splitlines()
+            if not lines:
+                continue
+            # Generate simple whitespace-preserving numeric perturbations on single lines
+            for v in range(1, 4):
+                mut_lines = list(lines)
+                changed = False
+                for li in range(len(mut_lines) - 1, -1, -1):
+                    toks = mut_lines[li].split()
+                    if toks and all(t.lstrip("-").isdigit() for t in toks):
+                        idx = (v - 1) % len(toks)
+                        num = int(toks[idx])
+                        # Avoid changing array-length header lines (single small integer followed by array)
+                        if li == 0 and len(lines) > 1 and len(toks) == 1:
+                            continue
+                        new_num = num + (1 if v % 2 == 1 else 2)
+                        if new_num != num:
+                            toks[idx] = str(new_num)
+                            mut_lines[li] = " ".join(toks)
+                            changed = True
+                            break
+                if changed:
+                    cand = "\n".join(mut_lines)
+                    if cand not in seen:
+                        seen.add(cand)
+                        out.append(cand + "\n")
+                        if len(out) >= max_inputs:
+                            return out
+    return out
+
+
+_DOCKER_SYNTH_RUNNER_CODE = r'''
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+STD_HEADER = (
+    "from typing import *\n"
+    "import math, collections, heapq, bisect, itertools, functools, string, re, sys\n"
+    "from collections import Counter, defaultdict, deque\n"
+    "from functools import lru_cache, cache, reduce\n"
+    "from bisect import bisect_left, bisect_right\n"
+    "from heapq import heappush, heappop, heapify\n"
+    "sys.setrecursionlimit(10**6)\n"
+    "if hasattr(sys, 'set_int_max_str_digits'):\n"
+    "    sys.set_int_max_str_digits(0)\n"
+)
+
+FUNC_HARNESS = r"""
+import json as _lcb_json
+import sys as _lcb_sys
+
+def _lcb_run():
+    _cfg = _lcb_json.loads(_lcb_sys.stdin.read())
+    _fn_name = _cfg["fn_name"]
+    _raw_in = _cfg["input"]
+    _args = [_lcb_json.loads(line) for line in _raw_in.splitlines() if line.strip() != ""]
+    _sol = globals().get("Solution")
+    if _sol is not None:
+        _inst = _sol()
+        _fn = getattr(_inst, _fn_name)
+    else:
+        _fn = globals()[_fn_name]
+    _res = _fn(*_args)
+    _lcb_sys.stdout.write("__LCB_JSON__:" + _lcb_json.dumps(_res))
+
+_lcb_run()
+"""
+
+def run_one(item):
+    key = item["key"]
+    code = item["solution"] or ""
+    inputs = item["inputs"]
+    fn_name = item.get("fn_name") or ""
+    timeout_s = float(item.get("timeout_s", 3.0))
+    if not code.strip():
+        return {"key": key, "runs": [{"ok": False, "output": None, "elapsed_s": 0.0, "reason": "empty"} for _ in inputs]}
+    with tempfile.TemporaryDirectory(prefix="codet_") as td:
+        script_path = os.path.join(td, "sol.py")
+        src = STD_HEADER + "\n" + code + "\n" + (FUNC_HARNESS if fn_name else "")
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(src)
+        try:
+            compile(src, script_path, "exec")
+        except SyntaxError as exc:
+            return {"key": key, "runs": [{"ok": False, "output": None, "elapsed_s": 0.0, "reason": f"syntax_error:{exc.lineno}"} for _ in inputs]}
+        runs = []
+        for raw_in in inputs:
+            t0 = time.perf_counter()
+            try:
+                stdin_data = json.dumps({"fn_name": fn_name, "input": raw_in}) if fn_name else raw_in
+                proc = subprocess.run(
+                    [sys.executable, script_path],
+                    input=stdin_data,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    cwd=td,
+                )
+                el = round(time.perf_counter() - t0, 4)
+            except subprocess.TimeoutExpired:
+                runs.append({"ok": False, "output": None, "elapsed_s": timeout_s, "reason": "timeout"})
+                continue
+            except Exception as exc:
+                runs.append({"ok": False, "output": None, "elapsed_s": round(time.perf_counter() - t0, 4), "reason": f"exec_error:{type(exc).__name__}"})
+                continue
+            if proc.returncode != 0:
+                runs.append({"ok": False, "output": None, "elapsed_s": el, "reason": f"runtime_error:{proc.returncode}"})
+                continue
+            if fn_name:
+                marker = "__LCB_JSON__:"
+                pos = proc.stdout.rfind(marker)
+                if pos < 0:
+                    runs.append({"ok": False, "output": None, "elapsed_s": el, "reason": "missing_output"})
+                    continue
+                try:
+                    obj = json.loads(proc.stdout[pos + len(marker):])
+                except Exception:
+                    runs.append({"ok": False, "output": None, "elapsed_s": el, "reason": "json_error"})
+                    continue
+                runs.append({"ok": True, "output": obj, "elapsed_s": el, "reason": "ok"})
+            else:
+                runs.append({"ok": True, "output": proc.stdout, "elapsed_s": el, "reason": "ok"})
+        return {"key": key, "runs": runs}
+
+def main():
+    work_dir = sys.argv[1]
+    out_path = sys.argv[2]
+    workers = int(sys.argv[3]) if len(sys.argv) > 3 else 4
+    with open(os.path.join(work_dir, "payload.json"), encoding="utf-8") as f:
+        items = json.load(f)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(run_one, items))
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(results, f)
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def run_candidates_on_inputs_docker(
+    tasks: list[dict[str, Any]],
+    *,
+    use_docker: bool = True,
+    docker_image: str = "muse-lcb-sandbox:py312",
+    timeout_s: float = 3.0,
+    workers: int = 4,
+) -> dict[str, list[dict[str, Any]]]:
+    """Execute tied candidates on synthetic inputs inside isolated CPU Docker."""
+    if not tasks:
+        return {}
+    payload = [
+        {
+            "key": t["key"],
+            "solution": t["solution"],
+            "fn_name": t.get("fn_name") or "",
+            "inputs": list(t["inputs"]),
+            "timeout_s": float(timeout_s),
+        }
+        for t in tasks
+    ]
+    with tempfile.TemporaryDirectory(prefix="muse_codet_eval_") as td:
+        runner_path = os.path.join(td, "run_codet.py")
+        payload_path = os.path.join(td, "payload.json")
+        out_path = os.path.join(td, "results.json")
+        with open(runner_path, "w", encoding="utf-8") as f:
+            f.write(_DOCKER_SYNTH_RUNNER_CODE)
+        with open(payload_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        if use_docker:
+            wrapped = (
+                "import runpy, sys; "
+                "sys.argv=['run_codet.py','/work','/tmp/results.json','" + str(workers) + "']; "
+                "runpy.run_path('/work/run_codet.py', run_name='__main__'); "
+                "print('__CODET_RESULTS__:' + open('/tmp/results.json').read())"
+            )
+            cmd = [
+                "docker", "run", "--rm",
+                "--network=none",
+                "--cpus", str(workers),
+                "--memory=2g",
+                "--pids-limit=128",
+                "-e", "OPENBLAS_NUM_THREADS=1",
+                "-e", "OMP_NUM_THREADS=1",
+                "-e", "MKL_NUM_THREADS=1",
+                "-e", "NUMEXPR_NUM_THREADS=1",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+                "-v", f"{td}:/work:ro",
+                docker_image,
+                "python3", "-c", wrapped,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(120, len(payload) * 20))
+            if proc.returncode != 0:
+                raise RuntimeError(f"Docker CodeT runner failed (rc={proc.returncode}): {proc.stderr[-600:]}")
+            marker = "__CODET_RESULTS__:"
+            idx = proc.stdout.rfind(marker)
+            if idx < 0:
+                raise RuntimeError(f"Docker CodeT runner missing marker: {proc.stdout[-400:]} / {proc.stderr[-400:]}")
+            raw = json.loads(proc.stdout[idx + len(marker):])
+        else:
+            proc = subprocess.run(
+                [sys.executable, runner_path, td, out_path, str(workers)],
+                capture_output=True,
+                text=True,
+                timeout=max(60, len(payload) * 20),
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Local CodeT runner failed (rc={proc.returncode}): {proc.stderr[-600:]}")
+            with open(out_path, encoding="utf-8") as f:
+                raw = json.load(f)
+    return {item["key"]: item["runs"] for item in raw}
+
+
+def select_best_consensus_candidate(
+    tied_candidates: list[dict[str, Any]],
+    synth_runs_by_idx: dict[int, list[dict[str, Any]]],
+    *,
+    is_functional: bool,
+    compare_functional_fn: Any = None,
+    compare_stdin_fn: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    """Break public-test ties by CodeT-style cross-candidate output consensus.
+
+    For each synthetic input `t`:
+      - Cluster all tied candidates that executed cleanly (`ok == True`) by equal output.
+      - Every member of a cluster of size `c >= 2` receives `c - 1` consensus votes.
+    Ranking (highest wins):
+      1. `consensus_score` (total pairwise agreement votes across all synthetic inputs)
+      2. `clean_ok` (number of synthetic inputs completed cleanly without crash/timeout)
+      3. `-median_elapsed_s` (faster execution breaks remaining ties)
+      4. `-idx` (earliest candidate index)
+    """
+    if not tied_candidates:
+        raise ValueError("tied_candidates must be non-empty")
+    if compare_functional_fn is None or compare_stdin_fn is None:
+        elcb = _load_sibling("eval_livecodebench")
+        compare_functional_fn = compare_functional_fn or elcb.compare_functional_output
+        compare_stdin_fn = compare_stdin_fn or elcb.compare_stdin_output
+    eq_fn = compare_functional_fn if is_functional else compare_stdin_fn
+
+    idxs = [int(c["idx"]) for c in tied_candidates]
+    n_inputs = max((len(synth_runs_by_idx.get(i) or []) for i in idxs), default=0)
+    votes: dict[int, int] = {i: 0 for i in idxs}
+    clean_ok: dict[int, int] = {i: 0 for i in idxs}
+    elapsed_lists: dict[int, list[float]] = {i: [] for i in idxs}
+    disagreeing_inputs = 0
+
+    for ti in range(n_inputs):
+        clusters: list[tuple[Any, list[int]]] = []
+        for i in idxs:
+            runs = synth_runs_by_idx.get(i) or []
+            if ti >= len(runs):
+                continue
+            r = runs[ti]
+            if not r.get("ok"):
+                continue
+            clean_ok[i] += 1
+            elapsed_lists[i].append(float(r.get("elapsed_s") or 0.0))
+            out_val = r.get("output")
+            placed = False
+            for rep, members in clusters:
+                try:
+                    same = bool(eq_fn(out_val, rep))
+                except Exception:
+                    same = False
+                if same:
+                    members.append(i)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append((out_val, [i]))
+        if len(clusters) > 1:
+            disagreeing_inputs += 1
+        for _, members in clusters:
+            if len(members) >= 2:
+                pts = len(members) - 1
+                for m in members:
+                    votes[m] += pts
+
+    def _rank(c: dict[str, Any]) -> tuple[int, int, float, int]:
+        i = int(c["idx"])
+        med_t = statistics.median(elapsed_lists[i]) if elapsed_lists[i] else float("inf")
+        return (votes[i], clean_ok[i], -med_t, -i)
+
+    winner = max(tied_candidates, key=_rank)
+    win_idx = int(winner["idx"])
+    details = {
+        "tied_indices": idxs,
+        "n_synth_inputs": n_inputs,
+        "n_disagreeing_inputs": disagreeing_inputs,
+        "votes_by_idx": {str(i): votes[i] for i in idxs},
+        "clean_ok_by_idx": {str(i): clean_ok[i] for i in idxs},
+        "median_elapsed_by_idx": {
+            str(i): round(statistics.median(elapsed_lists[i]), 4) if elapsed_lists[i] else None
+            for i in idxs
+        },
+        "winner_idx": win_idx,
+    }
+    return win_idx, details
 
 
 def run_math_tts(args: argparse.Namespace) -> int:
@@ -428,9 +809,21 @@ def run_lcb_rerank(args: argparse.Namespace) -> int:
         )
         public_grades.append({r["question_id"]: r for r in gres})
 
-    # Select best candidate per problem using public tests only
-    selected_solutions: dict[str, str] = {}
-    selection_log: list[dict[str, Any]] = []
+    # Optional synthetic inputs JSONL (strictly derived without private_test_cases)
+    synth_by_qid: dict[str, list[str]] = {}
+    if getattr(args, "synthetic_inputs_file", None):
+        sf_path = pathlib.Path(args.synthetic_inputs_file)
+        if sf_path.exists():
+            for row in elcb.load_jsonl(str(sf_path)):
+                if row.get("question_id") and isinstance(row.get("synthetic_inputs"), list):
+                    synth_by_qid[str(row["question_id"])] = [str(x) for x in row["synthetic_inputs"] if str(x).strip()]
+
+    tie_break = getattr(args, "tie_break", "first")
+
+    # Identify top public-score group per problem (public tests ONLY!)
+    prelim_by_qid: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    codet_tasks: list[dict[str, Any]] = []
+    synth_inputs_used: dict[str, list[str]] = {}
     for prob in problems:
         qid = prob["question_id"]
         n_pub = len(prob.get("public_test_cases") or [])
@@ -447,13 +840,82 @@ def run_lcb_rerank(args: argparse.Namespace) -> int:
                     "all_public_passed": all_ok,
                 }
             )
-        win_idx, win = select_best_public_candidate(cands_pub)
+        def _pub_key(c: dict[str, Any]) -> tuple[int, float, int]:
+            tot = int(c.get("total_public") or 0)
+            psd = int(c.get("passed_public") or 0)
+            ratio = (psd / tot) if tot > 0 else 0.0
+            has_sol = 1 if (c.get("solution") or "").strip() else 0
+            all_ok = 1 if c.get("all_public_passed") else 0
+            return (all_ok, ratio, has_sol)
+        best_score = max(_pub_key(c) for c in cands_pub)
+        tied = [c for c in cands_pub if _pub_key(c) == best_score and (c.get("solution") or "").strip()]
+        prelim_by_qid[qid] = (cands_pub, tied)
+
+        if tie_break == "consensus" and len(tied) >= 2:
+            # Prefer LLM-generated synthetic inputs; supplement with deterministic mutators if sparse
+            inputs = list(synth_by_qid.get(qid) or [])
+            if len(inputs) < 6:
+                pub_set = {str(tc.get("input") or "").strip() for tc in (prob.get("public_test_cases") or [])}
+                seen = set(x.strip() for x in inputs) | pub_set
+                for m_in in generate_deterministic_synthetic_inputs(prob, max_inputs=6):
+                    if m_in.strip() not in seen:
+                        inputs.append(m_in)
+                        seen.add(m_in.strip())
+            synth_inputs_used[qid] = inputs
+            if inputs:
+                fn_name = prob.get("fn_name") or ""
+                for c in tied:
+                    codet_tasks.append(
+                        {
+                            "key": f"{qid}::{c['idx']}",
+                            "solution": c["solution"],
+                            "fn_name": fn_name,
+                            "inputs": inputs,
+                        }
+                    )
+
+    codet_runs: dict[str, list[dict[str, Any]]] = {}
+    if tie_break == "consensus" and codet_tasks:
+        print(
+            f"[eval_tts/lcb] running CodeT consensus on {len(codet_tasks)} tied candidate tasks "
+            f"(docker={use_docker}, timeout={args.synth_timeout}s)...",
+            flush=True,
+        )
+        codet_runs = run_candidates_on_inputs_docker(
+            codet_tasks,
+            use_docker=use_docker,
+            docker_image=args.docker_image,
+            timeout_s=args.synth_timeout,
+            workers=args.workers,
+        )
+
+    # Select best candidate per problem using public tests (+ CodeT consensus for ties)
+    selected_solutions: dict[str, str] = {}
+    selection_log: list[dict[str, Any]] = []
+    for prob in problems:
+        qid = prob["question_id"]
+        n_pub = len(prob.get("public_test_cases") or [])
+        cands_pub, tied = prelim_by_qid[qid]
+        consensus_details = None
+        if tie_break == "consensus" and len(tied) >= 2 and synth_inputs_used.get(qid):
+            runs_by_idx = {c["idx"]: codet_runs.get(f"{qid}::{c['idx']}", []) for c in tied}
+            win_idx, consensus_details = select_best_consensus_candidate(
+                tied,
+                runs_by_idx,
+                is_functional=bool((prob.get("fn_name") or "").strip()),
+                compare_functional_fn=elcb.compare_functional_output,
+                compare_stdin_fn=elcb.compare_stdin_output,
+            )
+            win = next(c for c in cands_pub if c["idx"] == win_idx)
+        else:
+            win_idx, win = select_best_public_candidate(cands_pub)
         selected_solutions[qid] = win["solution"]
         selection_log.append(
             {
                 "question_id": qid,
                 "selected_idx": win_idx,
                 "n_public_tests": n_pub,
+                "tie_break_mode": tie_break,
                 "public_by_candidate": [
                     {
                         "idx": c["idx"],
@@ -464,6 +926,7 @@ def run_lcb_rerank(args: argparse.Namespace) -> int:
                     }
                     for c in cands_pub
                 ],
+                "consensus_details": consensus_details,
             }
         )
 
@@ -525,6 +988,8 @@ def run_lcb_rerank(args: argparse.Namespace) -> int:
 
     summary = {
         "mode": "lcb-rerank",
+        "tie_break_mode": tie_break,
+        "synthetic_inputs_file": str(args.synthetic_inputs_file) if getattr(args, "synthetic_inputs_file", None) else None,
         "dataset": str(args.dataset),
         "k": k,
         "total": n,
@@ -566,6 +1031,9 @@ def main() -> int:
     # LCB rerank args
     ap.add_argument("--samples-files", nargs="*", default=[])
     ap.add_argument("--raw-files", nargs="*", default=[])
+    ap.add_argument("--tie-break", choices=["first", "consensus"], default="first")
+    ap.add_argument("--synthetic-inputs-file", default="")
+    ap.add_argument("--synth-timeout", type=float, default=3.0)
     ap.add_argument("--docker-image", default="muse-lcb-sandbox:py312")
     ap.add_argument("--timeout-per-test", type=float, default=6.0)
     ap.add_argument("--workers", type=int, default=4)

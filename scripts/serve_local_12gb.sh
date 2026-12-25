@@ -296,16 +296,24 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
   elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
     ACTIVE_VARIANT="f3-frontier"
+  elif { [ "$ARCH" = "sm86" ] || [ "$ARCH" = "sm89" ]; } && [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
   else
     ACTIVE_VARIANT="stock"
   fi
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
-  if [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
+  if [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte"
+  elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
   else
-    echo "[serve_local_12gb] ERROR: --model-variant f3-frontier requested but no local glimmer15-f3-frontier-sm120-v1/model.pte found" >&2
+    echo "[serve_local_12gb] ERROR: --model-variant f3-frontier requested but no local glimmer15-f3-frontier-${ARCH}-v1/model.pte found" >&2
     exit 1
   fi
+fi
+if [ "$TIERED_256K" = "1" ] && [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ "$PROFILE" = "deep-256k" ]; then
+  CONTEXT=262144
 fi
 [ -n "$MODEL_PATH" ] && MODEL_ARGS=(--model "$MODEL_PATH")
 
