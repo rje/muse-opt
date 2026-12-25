@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Turnkey 24-32 GB consumer GPU launcher for Muse Glimmer 1.5 (100% VRAM resident, zero DMA offloading).
+# Auto-detects GPU architecture (or pass --arch sm120|sm89|sm86):
+#   - sm_120 (RTX 5090 32 GB): glimmer15-f3-frontier-sm120-v1 + workers/c16 (L=0, tree=64, SAM-in-Tree)
+#   - sm_89  (RTX 4090 24 GB): glimmer15-f3-frontier-sm89-v1  + workers/c16 (L=0, tree=64, SAM-in-Tree)
+#   - sm_86  (RTX 3090 24 GB): glimmer15-f3-frontier-sm86-v1  + workers/c16 (L=0, tree=64, SAM-in-Tree)
+#
+# Usage:
+#   bash scripts/serve_local_24gb.sh [--context 262144]
+#                                    [--arch auto|sm120|sm89|sm86]
+#                                    [--port 8000]
+#                                    [--model /path/to/model.pte]
+#                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
+#                                    [--venv /mnt/data/muse-opt/venvs/muse]
+#                                    [--tree-verify 64|0]
+#                                    [--no-sam]
+#                                    [--skip-deploy]
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CONTEXT=262144
+ARCH="auto"
+PORT=8000
+MODEL_PATH=""
+WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
+TREE_VERIFY=64
+USE_SAM_IN_TREE=1
+SKIP_DEPLOY=0
+
+MUSE_VENV=""
+for _cand_venv in /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
+  if [ -x "$_cand_venv/bin/python" ]; then
+    MUSE_VENV="$_cand_venv"
+    break
+  fi
+done
+[ -z "$MUSE_VENV" ] && MUSE_VENV="/mnt/data/muse-opt/venvs/muse"
+if [ -z "${HF_HOME:-}" ] && [ -d /mnt/data/muse-opt/cache/hf ]; then
+  export HF_HOME="/mnt/data/muse-opt/cache/hf"
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --context) CONTEXT="${2:?--context requires an integer}"; shift 2 ;;
+    --arch) ARCH="${2:?--arch requires auto|sm120|sm89|sm86}"; shift 2 ;;
+    --port) PORT="${2:?--port requires a value}"; shift 2 ;;
+    --model) MODEL_PATH="${2:?--model requires a path}"; shift 2 ;;
+    --worker-dir) WORKER_DIR="${2:?--worker-dir requires a path}"; shift 2 ;;
+    --venv) MUSE_VENV="${2:?--venv requires a path}"; shift 2 ;;
+    --tree-verify) TREE_VERIFY="${2:?--tree-verify requires 64|0}"; shift 2 ;;
+    --no-sam) USE_SAM_IN_TREE=0; shift ;;
+    --skip-deploy) SKIP_DEPLOY=1; shift ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+MUSE_PY="$MUSE_VENV/bin/python"
+if [ ! -x "$MUSE_PY" ]; then
+  echo "[serve_local_24gb] ERROR: Python not found at $MUSE_PY (pass --venv)" >&2
+  exit 1
+fi
+
+nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv,noheader || true
+
+if [ "$ARCH" = "auto" ]; then
+  CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sed -n '1p' | tr -d ' ' || echo "8.9")
+  ARCH=$(python3 - "$CC" <<'PY'
+import sys
+v = float(sys.argv[1])
+if v >= 10.0:
+    print("sm120")
+elif v >= 8.9:
+    print("sm89")
+else:
+    print("sm86")
+PY
+)
+  echo "[serve_local_24gb] Auto-detected arch=$ARCH (compute_cap=$CC)"
+fi
+
+if [ -z "$MODEL_PATH" ]; then
+  for cand in \
+    "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" \
+    "/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"; do
+    if [ -f "$cand" ]; then
+      MODEL_PATH="$cand"
+      break
+    fi
+  done
+fi
+MODEL_ARGS=()
+[ -n "$MODEL_PATH" ] && MODEL_ARGS=(--model "$MODEL_PATH")
+
+INSTALLED_BIN=$("$MUSE_PY" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')))")
+INSTALLED_DIR="$(dirname "$INSTALLED_BIN")"
+
+if [ "$SKIP_DEPLOY" != "1" ]; then
+  if [ ! -f "$WORKER_DIR/muse_glimmer_batching_worker" ]; then
+    echo "[serve_local_24gb] ERROR: worker binary not found in $WORKER_DIR" >&2
+    exit 1
+  fi
+  cp -p "$WORKER_DIR/muse_glimmer_batching_worker" "$INSTALLED_BIN"
+  chmod +x "$INSTALLED_BIN"
+  for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
+    [ -f "$WORKER_DIR/$so" ] && cp -p "$WORKER_DIR/$so" "$INSTALLED_DIR/$so" || true
+  done
+fi
+
+export LD_LIBRARY_PATH="$INSTALLED_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | sed -n '1p' || true)
+[ -n "${CUDART_DIR:-}" ] && export LD_LIBRARY_PATH="$CUDART_DIR:$LD_LIBRARY_PATH"
+[ -z "${GLIBC_TUNABLES:-}" ] && export GLIBC_TUNABLES="glibc.rtld.execstack=2"
+
+SAM_ENV=()
+if [ "$TREE_VERIFY" -gt 1 ] && [ "$USE_SAM_IN_TREE" = "1" ]; then
+  SAM_ENV=(
+    MUSE_OPT_SAM_IN_TREE=1
+    MUSE_OPT_SAM_DECODING=0
+    MUSE_OPT_SAM_SHARED_POOL=1
+    MUSE_OPT_SAM_TREE_BRANCH=15
+    MUSE_OPT_SAM_MIN_MATCH=6
+    MUSE_OPT_SAM_MAX_PROPOSALS=31
+  )
+fi
+
+echo "[serve_local_24gb] Launching arch=$ARCH context=$CONTEXT port=$PORT tree=$TREE_VERIFY sam_in_tree=$USE_SAM_IN_TREE model=${MODEL_PATH:-auto}"
+exec env \
+  "${SAM_ENV[@]}" \
+  MUSE_OPT_TREE_VERIFY="$TREE_VERIFY" \
+  MUSE_OPT_TREE_TEMP=1.0 \
+  MUSE_OPT_TREE_MAX_FRONTIER=0 \
+  MUSE_OPT_ASYNC_GRAPH_EXEC=1 \
+  MUSE_OPT_INPLACE_REWIND=1 \
+  MUSE_OPT_PROMPT_LOOKUP=1 \
+  MUSE_OPT_LOOKUP_PROPOSALS=15 \
+  MUSE_OPT_MAX_PREFILL_CHUNK=512 \
+  MUSE_OPT_MAX_DRAFT_CHUNK=512 \
+  MUSE_OPT_KV_MAX_COLUMNS=2 \
+  MUSE_OPT_KV_SINGLE_COL=1 \
+  MUSE_OPT_KV_SINGLE_COL_PAD=1 \
+  MUSE_OPT_MEMPOOL_RELEASE_MB=128 \
+  MALLOC_ARENA_MAX=2 \
+  "$MUSE_PY" "$REPO_ROOT/scripts/serve_muse.py" \
+    "${MODEL_ARGS[@]}" \
+    --port "$PORT" \
+    --dflash \
+    --context "$CONTEXT" \
+    --concurrency 1 \
+    --prefix-cache-entries 0

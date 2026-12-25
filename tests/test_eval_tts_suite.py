@@ -98,3 +98,100 @@ def test_eval_livecodebench_supports_temperature_and_seed():
     assert sig.parameters["temperature"].default == 0.0
     assert "seed" in sig.parameters
     assert sig.parameters["seed"].default is None
+
+
+def test_codet_consensus_two_vs_one_beats_earliest_index():
+    tts = _load("eval_tts_suite")
+    tied = [{"idx": 0}, {"idx": 1}, {"idx": 2}]
+    runs = {
+        0: [{"ok": True, "output": 99, "elapsed_s": 0.01}, {"ok": True, "output": 100, "elapsed_s": 0.01}],
+        1: [{"ok": True, "output": 42, "elapsed_s": 0.02}, {"ok": True, "output": 7, "elapsed_s": 0.02}],
+        2: [{"ok": True, "output": 42, "elapsed_s": 0.01}, {"ok": True, "output": 7, "elapsed_s": 0.01}],
+    }
+    win_idx, details = tts.select_best_consensus_candidate(tied, runs, is_functional=True)
+    # Both idx=1 and idx=2 get 2 votes (idx=0 gets 0); idx=2 is faster so wins the tie.
+    assert win_idx == 2
+    assert details["votes_by_idx"] == {"0": 0, "1": 2, "2": 2}
+    assert details["n_disagreeing_inputs"] == 2
+
+
+def test_codet_consensus_prefers_clean_runs_when_first_crashes():
+    tts = _load("eval_tts_suite")
+    tied = [{"idx": 0}, {"idx": 1}, {"idx": 2}]
+    runs = {
+        0: [{"ok": False, "output": None, "elapsed_s": 3.0}, {"ok": False, "output": None, "elapsed_s": 3.0}],
+        1: [{"ok": True, "output": [1, 2], "elapsed_s": 0.03}, {"ok": True, "output": [3], "elapsed_s": 0.03}],
+        2: [{"ok": True, "output": [1, 2], "elapsed_s": 0.04}, {"ok": True, "output": [3], "elapsed_s": 0.04}],
+    }
+    win_idx, details = tts.select_best_consensus_candidate(tied, runs, is_functional=True)
+    assert win_idx == 1
+    assert details["clean_ok_by_idx"] == {"0": 0, "1": 2, "2": 2}
+
+
+def test_codet_consensus_stdin_whitespace_and_float_equivalence():
+    tts = _load("eval_tts_suite")
+    tied = [{"idx": 0}, {"idx": 1}, {"idx": 2}]
+    runs = {
+        0: [{"ok": True, "output": "5.0\n", "elapsed_s": 0.01}],
+        1: [{"ok": True, "output": "3.0000001\n", "elapsed_s": 0.02}],
+        2: [{"ok": True, "output": "  3.0  ", "elapsed_s": 0.02}],
+    }
+    win_idx, details = tts.select_best_consensus_candidate(tied, runs, is_functional=False)
+    assert win_idx == 1
+    assert details["votes_by_idx"] == {"0": 0, "1": 1, "2": 1}
+
+
+def test_codet_consensus_all_agree_falls_back_to_earliest_same_speed():
+    tts = _load("eval_tts_suite")
+    tied = [{"idx": 0}, {"idx": 1}, {"idx": 2}]
+    runs = {
+        0: [{"ok": True, "output": "ok\n", "elapsed_s": 0.01}],
+        1: [{"ok": True, "output": "ok\n", "elapsed_s": 0.01}],
+        2: [{"ok": True, "output": "ok\n", "elapsed_s": 0.01}],
+    }
+    win_idx, details = tts.select_best_consensus_candidate(tied, runs, is_functional=False)
+    assert win_idx == 0
+    assert details["n_disagreeing_inputs"] == 0
+
+
+def test_deterministic_mutator_never_reads_private_tests():
+    tts = _load("eval_tts_suite")
+    func_prob = {
+        "question_id": "f1",
+        "fn_name": "solve",
+        "public_test_cases": [{"input": "[1, 2, 3]\n5", "output": "6"}],
+        "private_test_cases": [{"input": "SECRET_PRIVATE", "output": "999"}],
+    }
+    muts = tts.generate_deterministic_synthetic_inputs(func_prob, max_inputs=5)
+    assert muts
+    assert all("SECRET_PRIVATE" not in m for m in muts)
+    assert all(m.strip() != "[1, 2, 3]\n5" for m in muts)
+
+    stdin_prob = {
+        "question_id": "s1",
+        "fn_name": "",
+        "public_test_cases": [{"input": "3\n1 2 3\n", "output": "6\n"}],
+        "private_test_cases": [{"input": "999\nSECRET\n", "output": "0\n"}],
+    }
+    smuts = tts.generate_deterministic_synthetic_inputs(stdin_prob, max_inputs=4)
+    assert smuts
+    assert all("SECRET" not in m for m in smuts)
+
+
+def test_generate_lcb_synthetic_inputs_validation():
+    gs = _load("generate_lcb_synthetic_inputs")
+    prob = {
+        "question_id": "f1",
+        "fn_name": "foo",
+        "question_content": "desc",
+        "public_test_cases": [{"input": "[1, 2]\n3", "output": "1"}],
+        "private_test_cases": [{"input": "[9, 9]\n9", "output": "9"}],
+    }
+    msgs = gs.build_input_gen_messages(prob, n_inputs=4)
+    assert "private" not in msgs[1]["content"].lower()
+    assert "[9, 9]" not in msgs[1]["content"]
+
+    raw = gs._extract_json_list('Here:\n```json\n["[1, 2]\\n3", "[4, 5]\\n6", "[7]\\n", "[8, 9]\\n0"]\n```')
+    assert raw is not None
+    valid = gs.validate_synthetic_inputs(raw, prob, max_inputs=4)
+    assert valid == ["[4, 5]\n6", "[8, 9]\n0"]
