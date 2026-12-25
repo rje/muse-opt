@@ -1,0 +1,54 @@
+# RTX 4090 (24 GB, sm_89) validation of glimmer15-f3-frontier-sm89-v1 + workers/c16 (v2 after reasoning_cold fix):
+#   - Parity p1..p5 SHA-256 match (SAM=0 vs SAM=1)
+#   - 32K->40K coding agent (SAM=0 vs SAM=1) + bench_muse
+#   - 128K + 240K (+ optional 480K) needle recall
+#   - Generates LCB-Hard20 synthetic edge-case inputs (~30s) for CodeT consensus tie-breaking
+[job]
+name = "exp-4090-c16-f3-frontier-v2"
+command = "if [ ! -f \"$RUN_DIR/summary.json\" ]; then GEN_LCB_SYNTH_INPUTS=1 bash scripts/run_exp_c16_frontier_24gb.sh \"$RUN_DIR\"; fi && test -f \"$RUN_DIR/summary.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 4090"]
+max_price_per_gpu = 0.50
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.80
+download_gb = 30.0
+upload_gb = 0.5
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming", "CZ", "Czechia"]
+min_reliability = 0.97
+min_disk_gb = 100
+min_gpu_ram_gb = 22
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 500
+
+[budget]
+max_spend = 0.85
+max_hours = 1.10
+
+[watch]
+boot_min = 18
+setup_grace_min = 25
+stall_min = 30
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c16"
+local = "worker"
+
+[[data]]
+remote = "artifacts/glimmer15-f3-frontier-sm89-v1"
+local = "model"
+
+[[data]]
+remote = "datasets/lcb_hard20_fresh"
+local = "lcb_hard20_fresh"
