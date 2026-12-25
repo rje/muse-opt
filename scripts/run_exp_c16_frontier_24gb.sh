@@ -219,7 +219,7 @@ run_parity "sam0_131k"
   --out "$RUN_DIR/agent/sam0_32k.json"
 "$MUSE_PY" scripts/bench_muse.py \
   --base-url "http://127.0.0.1:$PORT" \
-  --cases "short_cold,reasoning,med_code" --reps 2 --warmup 1 --temperature 0.0 \
+  --cases "short_cold,reasoning_cold,med_code" --reps 2 --warmup 1 --temperature 0.0 \
   --tag "sam0_bench" --out "$RUN_DIR/bench/sam0_bench.json"
 stop_server
 
@@ -232,7 +232,7 @@ run_parity "sam1_131k"
   --out "$RUN_DIR/agent/sam1_32k.json"
 "$MUSE_PY" scripts/bench_muse.py \
   --base-url "http://127.0.0.1:$PORT" \
-  --cases "short_cold,reasoning,med_code" --reps 2 --warmup 1 --temperature 0.0 \
+  --cases "short_cold,reasoning_cold,med_code" --reps 2 --warmup 1 --temperature 0.0 \
   --tag "sam1_bench" --out "$RUN_DIR/bench/sam1_bench.json"
 
 if [ "$GEN_LCB_SYNTH" = "1" ]; then
