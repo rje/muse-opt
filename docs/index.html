@@ -247,22 +247,22 @@
 
 <section id="problem">
   <div class="wrap">
-    <h2>New to “AI inference”? Here’s the problem in 30 seconds.</h2>
+    <h2>New to LLM inference? The 3 bottlenecks in plain English.</h2>
     <p class="sec-sub">
-      Running an AI model on your own computer is called <strong>inference</strong>. Think of your GPU’s memory (VRAM) like a chef’s countertop — and tokens like words.
+      Running an AI model on your own computer is called <strong>inference</strong>. Fast local inference on a 30B model comes down to memory size, long-context overhead, and memory bandwidth.
     </p>
     <div class="grid-3">
       <div class="card">
-        <h3>1. Too big for the countertop</h3>
-        <p>A 30-billion-parameter model takes ~18–20 GB of memory just to load. If you own a 12 GB or 16 GB GPU (like an RTX 5070, 3060, or 5080), it simply crashes with an out-of-memory error.</p>
+        <h3>1. Too big for GPU memory (VRAM)</h3>
+        <p>A 30-billion-parameter 4-bit model takes ~17–19 GB just to load its weights. On a 12 GB or 16 GB card (RTX 5070, 3060, or 5080), it simply runs out of memory without careful offloading.</p>
       </div>
       <div class="card">
-        <h3>2. Long chats slow to a crawl</h3>
-        <p>Every time you ask a follow-up question in a huge codebase or document, the model normally has to re-read everything you ever sent it — burning seconds or minutes per reply.</p>
+        <h3>2. Long conversations get slow</h3>
+        <p>As a chat grows to 128K–480K tokens, the model’s cached conversation state (the KV cache) grows linearly and every new word has to attend over more history — driving latency way up.</p>
       </div>
       <div class="card">
-        <h3>3. One word at a time is wasteful</h3>
-        <p>Normally a big AI writes one word, waits, then writes the next. Even a fast GPU spends most of its time shuffling numbers back and forth instead of doing real thinking.</p>
+        <h3>3. One token at a time wastes bandwidth</h3>
+        <p>Standard decoding reads the entire 17+ GB model from GPU memory just to produce one single word, leaving the GPU’s compute cores mostly idle.</p>
       </div>
     </div>
 
@@ -277,38 +277,38 @@
 
 <section id="how">
   <div class="wrap">
-    <h2>How we fixed it — without making the AI dumber</h2>
+    <h2>How we fixed it — without losing accuracy</h2>
     <p class="sec-sub">
-      We didn’t lobotomize the model with aggressive compression. Every trick below keeps the model’s exact accuracy intact.
+      Instead of shrinking the model to lower-quality 2–3 bit weights, every optimization below preserves full 4-bit accuracy.
     </p>
     <div class="grid-2">
       <div class="card">
-        <h3><span class="step-pill">1</span> Smart Pantry Streaming (for 12–16 GB GPUs)</h3>
-        <p>Instead of dumping half the model onto slow system RAM, we keep the critical parts on the GPU and quietly slide unused layers in and out over PCIe <em>while</em> the GPU is busy working on the current layer — like a sous-chef handing you the next pan right before you need it.</p>
+        <h3><span class="step-pill">1</span> Overlapped PCIe Weight Streaming (12–16 GB GPUs)</h3>
+        <p>We keep as many layers in VRAM as fit and stream the remaining layers from system RAM over PCIe in the background <em>while</em> the GPU computes the current layer — hiding transfer latency so 30B runs smoothly on 12–16 GB GPUs.</p>
         <details>
           <summary>Under the hood (for engineers)</summary>
-          <p><code>libmuse_dma_stage.so</code> async double-buffered DMA staging ring with early graph-start fork and <code>draft_prefetch=1</code>, interleaved full-MLP placement, single-column KV cache, and opt-in Anchor-Pinned Host KV Tiering for 240K context inside 10.1 GB VRAM on RTX 5070.</p>
+          <p><code>libmuse_dma_stage.so</code> async double-buffered DMA staging ring with early graph-start fork and <code>draft_prefetch=1</code> (reaching 57.7 GB/s pinned H2D on PCIe Gen5 x16), interleaved full-MLP placement, single-column KV cache, and opt-in Anchor-Pinned Host KV Tiering for 240K context inside 10.1 GB VRAM on RTX 5070.</p>
         </details>
       </div>
       <div class="card">
-        <h3><span class="step-pill">2</span> Skim-Then-Focus Long Memory (128K–480K)</h3>
-        <p>When reading a 300-page codebase, humans don’t stare equally hard at every comma. A few “anchor” layers read the whole thing carefully and hand a shortlist of the most relevant sections to the remaining layers — cutting long-document work drastically while still finding <strong>100% of hidden needles</strong>.</p>
+        <h3><span class="step-pill">2</span> Anchor-Guided Sparse Attention (128K–480K Context)</h3>
+        <p>Three full-attention “anchor” layers read the entire history and shortlist the most relevant blocks for the remaining global layers. This cuts long-context compute sharply while keeping <strong>100% needle recall</strong> all the way to 480K tokens.</p>
         <details>
           <summary>Under the hood (for engineers)</summary>
-          <p><code>TidalDecode-3L</code> (exact dense anchors at global layers 3/19/35; top-128 block-64 sparse attend on remaining 10 global layers past 16K) + pure-Triton antidiagonal stride-8 <code>XAttention</code> prefill. Exact dense attention whenever context ≤ 16K.</p>
+          <p><code>TidalDecode-3L</code> (exact dense anchors at global layers 3/19/35; vectorized <code>TOP_B=192</code> block-64 sparse attend with <code>NUM_SPLITS=32</code> and all-<code>m_tile</code> scoring on the other 10 global layers past 16K) + vectorized pure-Triton <code>XAttention</code> prefill. Exact dense attention whenever context ≤ 16K.</p>
         </details>
       </div>
       <div class="card">
-        <h3><span class="step-pill">3</span> Parallel Guess-and-Check</h3>
-        <p>A tiny fast assistant drafts a branching tree of possible next words — and whenever you’re editing existing code, a fast copy-matcher proposes reused snippets directly. The big 30B model checks <strong>64 possibilities in one pass</strong>, accepting whole chunks of exact words at once.</p>
+        <h3><span class="step-pill">3</span> Parallel Tree Speculative Decoding + Suffix Matching</h3>
+        <p>A small fast draft model proposes a branching tree of likely next tokens — and during code edits, a fast suffix matcher catches repeated lines directly. The 30B model checks <strong>32 to 64 candidates in one pass</strong>, accepting whole chunks of exact tokens at once.</p>
         <details>
           <summary>Under the hood (for engineers)</summary>
-          <p>Static CUDA-graph-captured <code>forward_tree_64</code> + widened <code>forward_32</code> verifiers pairing DFlash-2 with Hybrid <code>SAM-in-Tree</code> (branch=15, min_match=6, max_proposals=31), lifting 32K edit speed by +83.1% on RTX 5080 and +33.7% on RTX 4090.</p>
+          <p>Static CUDA-graph-captured <code>forward_tree_32</code> (default on <code>sm_120</code>, parallel sliding-window split-K <code>num_splits=8</code>) and <code>forward_tree_64</code> verifiers pairing DFlash-2 with Hybrid <code>SAM-in-Tree</code> (branch=15, min_match=6, preempt=6, max_proposals=31) in <code>workers/c20</code>.</p>
         </details>
       </div>
       <div class="card">
-        <h3><span class="step-pill">4</span> Right-Sized Thinking &amp; Self-Checking</h3>
-        <p>More “thinking” isn’t always better — we found letting the model overthink actually <em>lowers</em> accuracy and doubles wait time. Setting effort to <code>medium</code> beat <code>high</code> on both AIME and MATH-500 in half the tokens. And for hard coding problems, running 3 drafts and picking the answer they agree on hit <strong>20/20 (100%)</strong>.</p>
+        <h3><span class="step-pill">4</span> Right-Sized Reasoning Effort &amp; Consensus Checking</h3>
+        <p>More “thinking” isn’t always better — letting the model overthink can lower accuracy and double latency. Setting effort to <code>medium</code> beat <code>high</code> on both AIME and MATH-500 in half the tokens. For hard coding tasks, picking the consensus across 3 drafts hit <strong>20/20 (100%)</strong>.</p>
         <details>
           <summary>Under the hood (for engineers)</summary>
           <p>Controlled effort sweep across AIME 24+25, MATH-500 L5, and LiveCodeBench-Hard20 fresh (isolated CPU Docker). Plus CodeT-style cross-candidate consensus tie-breaking using strictly public-only + LLM-generated synthetic edge-case inputs.</p>
@@ -466,11 +466,11 @@
           </tr>
           <tr>
             <td><strong>RTX 5080</strong> (16 GB)</td>
-            <td class="hl">99.6 tok/s <span class="tag">+49.5%</span></td>
-            <td>36.7s read · 97–125 tok/s</td>
+            <td class="hl">105.1 tok/s <span class="tag">48.3s · 129 edit</span></td>
+            <td>36.2s read · 84–115 tok/s</td>
             <td>75–94 / 58–62 tok/s</td>
-            <td>15.0 GB</td>
-            <td>SWE-bench Verified 30: 73.3%</td>
+            <td>15.2 GB</td>
+            <td>6/6 needles (128K) · SWE-bench 30: 73.3%</td>
           </tr>
           <tr>
             <td><strong>RTX 5070</strong> (12 GB)</td>
