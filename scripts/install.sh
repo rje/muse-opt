@@ -237,7 +237,7 @@ echo "[install] DONE! Recommended launch command:"
 if [ "$GPU_VRAM_MIB" -ge 22000 ] 2>/dev/null; then
   echo "  bash scripts/serve_local_24gb.sh --context 262144"
 elif [ "$GPU_VRAM_MIB" -ge 14000 ] 2>/dev/null; then
-  echo "  bash scripts/serve_local_5080.sh --profile balanced-256k"
+  echo "  bash scripts/serve_local_16gb.sh --profile balanced-256k"
 else
   echo "  bash scripts/serve_local_12gb.sh --profile balanced-128k"
 fi

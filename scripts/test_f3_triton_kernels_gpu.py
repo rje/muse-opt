@@ -33,6 +33,25 @@ def _make_nvfp4_kv(rows: int, h_kv: int = 2, d: int = 128, device: str = "cuda")
     return k, v
 
 
+def _make_q4_kv(rows: int, h_kv: int = 2, d: int = 128, device: str = "cuda"):
+    row_width = d // 2 + d // 8  # 80 bytes at D=128
+    k = torch.empty((rows, 1, h_kv, row_width), device=device, dtype=torch.uint8)
+    v = torch.empty((rows, 1, h_kv, row_width), device=device, dtype=torch.uint8)
+    k[..., : d // 2] = torch.randint(0, 4, (rows, 1, h_kv, d // 2), device=device, dtype=torch.uint8) * 0x11
+    v[..., : d // 2] = torch.randint(0, 4, (rows, 1, h_kv, d // 2), device=device, dtype=torch.uint8) * 0x11
+    # (fp16 scale=0.5 -> 0x3800, fp16 offset=0.0 -> 0x0000) little-endian per 32 dims
+    pair = torch.tensor([0x00, 0x38, 0x00, 0x00], device=device, dtype=torch.uint8).repeat(d // 32)
+    k[..., d // 2 :] = pair
+    v[..., d // 2 :] = pair
+    return k, v
+
+
+def _make_kv(rows: int, kv_dtype: str, h_kv: int = 2, d: int = 128, device: str = "cuda"):
+    if kv_dtype == "q4_gs32_zpf16":
+        return _make_q4_kv(rows, h_kv, d, device)
+    return _make_nvfp4_kv(rows, h_kv, d, device)
+
+
 def _time_graph(fn, warmup: int = 5, iters: int = 25) -> float:
     for _ in range(warmup):
         fn()
@@ -75,12 +94,14 @@ def main() -> int:
     device = "cuda"
     H_q, H_kv, D = 32, 2, 128
     scale = 1.0 / math.sqrt(D)
-    fmt = kv_format_id("nvfp4")
+    kv_dtype = os.environ.get("MUSE_OPT_PREFLIGHT_KV_DTYPE", "nvfp4")
+    fmt = kv_format_id(kv_dtype)
+    print(f"[f3_test] kv_dtype={kv_dtype} (fmt={fmt})", flush=True)
 
     # 1. Tree TidalDecode-3L parity at kv_end=4096 (must be exact dense!)
     print("[f3_test] 1/4 testing sdpa_varlen_tidal (M=64 tree) parity @ 4096...", flush=True)
     rows = 4096
-    k, v = _make_nvfp4_kv(rows, H_kv, D, device)
+    k, v = _make_kv(rows, kv_dtype, H_kv, D, device)
     q = torch.randn((1, H_q, 64, D), device=device, dtype=torch.bfloat16) * 0.5
     rope_pos = torch.arange(rows - 64, rows, device=device, dtype=torch.int64)
     tmask = torch.tril(torch.ones((64, 64), device=device, dtype=torch.uint8))
@@ -112,7 +133,7 @@ def main() -> int:
     # 2. Tree + Linear TidalDecode-3L CUDA-graph speedup @ 65536
     print("[f3_test] 2/4 testing sdpa_varlen_tidal (M=64 & M=16) CUDA Graph @ 65536...", flush=True)
     rows = 65536
-    k, v = _make_nvfp4_kv(rows, H_kv, D, device)
+    k, v = _make_kv(rows, kv_dtype, H_kv, D, device)
     info64 = torch.tensor([[0, 64, 0, rows, 1]], device=device, dtype=torch.int32)
     t_dense = _time_graph(lambda: sdpa_varlen_tree(q, k, v, info64, rope_pos, tmask, scale, 0, 0, fmt))
     t_anc = _time_graph(lambda: sdpa_varlen_tidal(q, k, v, info64, tb_in, scale, 1, fmt, tmask))
@@ -140,7 +161,7 @@ def main() -> int:
     # 3. XAttention Prefill parity @ 4096 and speedup @ 65536
     print("[f3_test] 3/4 testing XAttention prefill parity @ 4096 & speedup @ 65536...", flush=True)
     rows_p = 4096
-    k, v = _make_nvfp4_kv(rows_p, H_kv, D, device)
+    k, v = _make_kv(rows_p, kv_dtype, H_kv, D, device)
     qp = torch.randn((1, H_q, 512, D), device=device, dtype=torch.bfloat16) * 0.5
     infop = torch.tensor([[0, 512, 0, rows_p, 1]], device=device, dtype=torch.int32)
     os.environ["MUSE_OPT_XATTN_PREFILL"] = "0"
@@ -152,7 +173,7 @@ def main() -> int:
     assert torch.isfinite(x_p).all() and dp < 2e-2, f"xattn@4096 parity failed: {dp}"
 
     rows_p2 = 65536
-    k2, v2 = _make_nvfp4_kv(rows_p2, H_kv, D, device)
+    k2, v2 = _make_kv(rows_p2, kv_dtype, H_kv, D, device)
     infop2 = torch.tensor([[0, 512, 0, rows_p2, 1]], device=device, dtype=torch.int32)
     os.environ["MUSE_OPT_XATTN_PREFILL"] = "0"
     tp_dense = _time_eager(lambda: sdpa_varlen(qp, k2, v2, infop2, scale, True, 0, 0, -1, False, False, fmt))
@@ -183,7 +204,7 @@ def main() -> int:
     torch._dynamo.mark_dynamic(qp_dyn, 2)
     c_xattn = torch.compile(
         lambda q_t, k_t, v_t, info_t: sdpa_varlen(
-            q_t, k_t, v_t, info_t, float(scale), True, 0, 0, -1, False, False, 3
+            q_t, k_t, v_t, info_t, float(scale), True, 0, 0, -1, False, False, int(fmt)
         ),
         backend="inductor",
     )
@@ -195,13 +216,13 @@ def main() -> int:
 
     c_tidal1 = torch.compile(
         lambda q_t, k_t, v_t, info_t, tb_t, tm_t: sdpa_varlen_tidal(
-            q_t, k_t, v_t, info_t, tb_t, float(scale), 1, 3, tm_t
+            q_t, k_t, v_t, info_t, tb_t, float(scale), 1, int(fmt), tm_t
         ),
         backend="inductor",
     )
     c_tidal2 = torch.compile(
         lambda q_t, k_t, v_t, info_t, tb_t, tm_t: sdpa_varlen_tidal(
-            q_t, k_t, v_t, info_t, tb_t, float(scale), 2, 3, tm_t
+            q_t, k_t, v_t, info_t, tb_t, float(scale), 2, int(fmt), tm_t
         ),
         backend="inductor",
     )
@@ -211,15 +232,35 @@ def main() -> int:
     assert ct2_tb.shape == tb_in.shape and ct2_tb.dtype == torch.int32
     print("  inductor TidalDecode mode=1 & mode=2 OK", flush=True)
 
-    # 5. F5 checks: fused PTX _load_nvfp4_tile bit-exactness, M=32 tidal (64 splits + SUB_M=8),
-    #    sliding-window tree num_stages=3, and nvfp4_mxfp8(split_k=1) folded-mult parity.
-    print("[f3_test] 5/5 testing F5 kernels (native FP4 KV, M=32 ns=64, SUB_M=8, mxfp8 split_k=1)...", flush=True)
-    import triton
-    import triton.language as tl
+    # 5. F5 checks: always test M=32 tidal (ns=64/16, SUB_M=8) + sliding-window tree num_stages=3
+    #    for active kv_dtype; test Blackwell native FP4 KV & nvfp4_mxfp8 only on nvfp4 + sm >= 10.
+    print(f"[f3_test] 5/5 testing F5 kernels ({kv_dtype}, M=32 ns=64, SUB_M=8, num_stages=3)...", flush=True)
+    rows_kv32 = 128
+    k32, v32 = _make_kv(rows_kv32, kv_dtype, H_kv, D, device)
+    q_chk32 = torch.randn((1, H_q, 32, D), device=device, dtype=torch.bfloat16) * 0.25
+    rpos_chk32 = torch.arange(rows_kv32 - 32, rows_kv32, device=device, dtype=torch.int64)
+    tm_chk32 = torch.tril(torch.ones((32, 32), device=device, dtype=torch.uint8))
+    info_chk32 = torch.tensor([[0, 32, 0, rows_kv32, 1]], device=device, dtype=torch.int32)
+    ref_t32 = sdpa_varlen_tree(q_chk32, k32, v32, info_chk32, rpos_chk32, tm_chk32, scale, 0, 0, fmt)
+    tb32_in = torch.zeros((H_kv, _TIDAL_TOP_B), device=device, dtype=torch.int32)
+    out_t32_anc, tb32 = sdpa_varlen_tidal(q_chk32, k32, v32, info_chk32, tb32_in, scale, 1, fmt, tm_chk32)
+    out_t32_sp, _ = sdpa_varlen_tidal(q_chk32, k32, v32, info_chk32, tb32, scale, 2, fmt, tm_chk32)
+    d32a = (out_t32_anc.float() - ref_t32.float()).abs().max().item()
+    d32s = (out_t32_sp.float() - ref_t32.float()).abs().max().item()
+    print(f"  f5 tidal M=32 ({kv_dtype}, ns=64/16, SUB_M=8) max_diff anchor={d32a:.6f} sparse_fb={d32s:.6f}", flush=True)
+    assert torch.isfinite(out_t32_anc).all() and d32a < 2e-2 and d32s < 2e-2
+    if kv_dtype == "q4_gs32_zpf16":
+        rows_sw = 4096
+        ksw, vsw = _make_kv(rows_sw, kv_dtype, H_kv, D, device)
+        rpos_sw = torch.arange(rows_sw - 32, rows_sw, device=device, dtype=torch.int64)
+        info_sw = torch.tensor([[0, 32, 0, rows_sw, 1]], device=device, dtype=torch.int32)
+        t_sw = _time_graph(lambda: sdpa_varlen_tree(q_chk32, ksw, vsw, info_sw, rpos_sw, tm_chk32, scale, 2048, 2048, fmt))
+        print(f"  f5 q4 sliding-window tree=32 W=2048 num_stages=3 CUDA graph: {t_sw:.3f}ms", flush=True)
+
     from executorch.backends.cuda.triton.kernels import quant_kv as qkv_mod
     from executorch.backends.cuda.triton.kernels.nvfp4_mxfp8 import nvfp4_mxfp8
 
-    if getattr(qkv_mod, "_NATIVE_FP4_KV", False):
+    if kv_dtype == "nvfp4" and getattr(qkv_mod, "_NATIVE_FP4_KV", False):
         # Verify HW _load_nvfp4_tile vs PyTorch reference dequant inside sdpa_varlen_tree (exact 0 diff vs bf16).
         rows_kv = 128
         kk, vv = _make_nvfp4_kv(rows_kv, H_kv, D, device)

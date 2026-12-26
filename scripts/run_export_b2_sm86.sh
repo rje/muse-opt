@@ -171,10 +171,21 @@ mkdir -p "$SDK_PY" "$SDK_EGG"
 export PYTHONPATH="$SDK_PY:$ET_DIR/src"
 "$EXP_PY" -c "import torch; from executorch.exir import to_edge; p = to_edge(torch.export.export(torch.nn.ReLU(), (torch.randn(2, 3),))).to_executorch(); assert len(p.buffer) > 8; print('ExecuTorch serialization preflight passed')"
 
+echo '[bench] {"step": 30, "stage": "f3_triton_preflight"}'
+if [ "${MUSE_OPT_F3_PREFLIGHT_TEST:-0}" = "1" ]; then
+  MUSE_OPT_PREFLIGHT_KV_DTYPE=q4_gs32_zpf16 "$EXP_PY" scripts/test_f3_triton_kernels_gpu.py > "$RUN_DIR/f3_preflight.log" 2>&1 || {
+    echo "[export_b2] ERROR: f3_triton_preflight failed:" >&2
+    cat "$RUN_DIR/f3_preflight.log" >&2 || true
+    exit 1
+  }
+  cat "$RUN_DIR/f3_preflight.log"
+fi
+
 # ==============================================================================
 # Stage 3: Download official QAT fractional_q4 target + assistant
 # ==============================================================================
 echo '[bench] {"step": 35, "stage": "download_hf_checkpoints"}'
+unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN
 "$EXP_PY" - <<PY
 from huggingface_hub import snapshot_download
 for repo, dst in [
