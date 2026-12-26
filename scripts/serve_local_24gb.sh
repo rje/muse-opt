@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Turnkey 24-32 GB consumer GPU launcher for Muse Glimmer 1.5 (100% VRAM resident, zero DMA offloading).
 # Auto-detects GPU architecture (or pass --arch sm120|sm89|sm86):
-#   - sm_120 (RTX 5090 32 GB): glimmer15-f4-frontier-sm120-v2 + workers/c20 (chunk=4096, tree=32 <=64K -> M=16 >64K, SAM-31 preempt=6, coalesce=1)
+#   - sm_120 (RTX 5090 32 GB): glimmer15-f5-frontier-sm120-v1 + workers/c20 (chunk=4096, tree=32 <=64K -> M=16 >64K, SAM-31 preempt=6, coalesce=1)
 #   - sm_89  (RTX 4090 24 GB): glimmer15-f3-frontier-sm89-v1  + workers/c20 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt=6, coalesce=1)
 #   - sm_86  (RTX 3090 24 GB): glimmer15-f3-frontier-sm86-v1  + workers/c20 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt=6, coalesce=1)
 #
@@ -117,9 +117,11 @@ fi
 if [ -z "$MODEL_PATH" ]; then
   for cand in \
     "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" \
+    "/mnt/data/muse-opt/models/glimmer15-f5-frontier-${ARCH}-v1/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f4-frontier-${ARCH}-v2/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" \
     "$GLIMMER_OPT_HOME/models/sm120/model.pte" \
+    "/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"; do
     if [ -f "$cand" ]; then

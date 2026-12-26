@@ -118,6 +118,37 @@ Following `v1.1-frontier`, a cold-L2 RTX 5090 roofline microbenchmark (`exp-5090
 | **`480K` decode (`t1 / t2 / t3`)** | `133 / 83 / 63` | `195 / 201 / 205` | **`270 / 370 / 385`** *(`22.27 ms`, **`2.0–6.1×`**)* | **`300 / 245 / 245`** *(`22.65 ms`, **`2.3–3.9×`**)* |
 | `480K` cached TTFT · needles | **`0.61–0.86s`** · `6/6` | `1.00–1.08s` · `5/6`* | **`0.87–0.98s`** · **`6/6`** | `1.03–1.13s` · **`6/6`** |
 | **Quality (`GSM8K n=50`)** | — | — | `96.0%` (`48/50`) | **`98.0%` (`49/50`)**, `5/5` content parity |
+
+---
+
+## 7. `v1.3-frontier` (`glimmer15-f5-frontier-sm120-v1` + `workers/c20`) Exact-Shape Kernel Upgrade
+
+Based on `nsys` profiling of `v1.2-frontier` (`exp-5090-v12-nsys`) and exact-shape RTX 5080 microbenchmarking (`bench_f5_exact_shapes_sm120.py`, `D=128, H_q=32, H_kv=2, lm_head N=201088`), `v1.3-frontier` ships four verified upgrades (keeping `workers/c20` unchanged and excluding dynamic-W4A4 draft `gate_up` because `cos=0.99095 < 0.992`):
+
+1. **Bit-exact fused PTX NVFP4 KV decode (`quant_kv.py`):** `cvt.rn.f16x2.e2m1x2` + `mul.rn.f16x2` + `cvt.rn.bf16.f16` keeping `tl.reduce(q[:, :, None], 2, _first)` (`0` value / `0` bit diffs across `256 × 127` byte/scale pairs and inside `D=128` SDPA; gated on `sm >= 10`).
+2. **High-occupancy `SUB_M=8` `_sdpa_varlen_tree_merge_kernel` (`sdpa_varlen.py`):** `1.62–2.29×` faster on `D=128` microbench, **`2.16×`** faster in live RTX 5090 `nsys` (`7.26 → 3.36 µs`, `max_abs=0.0`).
+3. **`TidalDecode-3L` & sliding-window split/stage tuning (`sdpa_varlen.py`):** `num_splits=64` on anchor layers (`M <= 32`, `num_warps=4` — `45%` faster than `nw=8` on `D=128`), `num_splits=32` (`M <= 16`) / `16` (`M >= 32`) on sparse layers, and `num_stages=3` on sliding-window BF16 `sdpa_varlen_tree`.
+4. **Folded scale multiply + pinned `split_k=1` on `nvfp4_mxfp8` `lm_head` (`nvfp4_mxfp8.py`, `nvfp4_dispatch.py`):** `mult = c * (p * 0.5)` (`max_abs=0.0`, `cos=1.0000000`, `1.27–1.32×` at `M=32`, `1.06×` at `M=16`).
+
+### RTX 5090 (`exp-5090-f5-val`, `$0.38`) vs `v1.2-frontier` (`exp-5090-f4v2-val`)
+
+| Metric (RTX 5090, `workers/c20`) | `v1.2-frontier` (`f4-v2`) | **`v1.3-frontier` (`f5`)** | Delta |
+|---|---:|---:|---:|
+| `short_cold` (`tree=32`) | `332.6 tok/s` / `18.83 ms` | **`415.4 tok/s` / `18.03 ms`** | **`+24.9%` / `-4.2% vstep`** |
+| `reasoning_cold` (`tree=32`) | `372.5 tok/s` / `18.97 ms` | **`408.2 tok/s` / `18.11 ms`** | **`+9.6%` / `-4.5% vstep`** |
+| `med_code` (`tree=32`) | `250.6 tok/s` / `20.08 ms` / `321 ms` | **`301.2 tok/s` / `19.10 ms` / `300 ms`** | **`+20.2%` / `-4.9% vstep`** |
+| `agent_32k` `vstep` (`tree=32` / `lin16`) | `21.35 ms` / `16.87 ms` | **`19.98 ms` / `15.99 ms`** | **`-6.4%` / `-5.2% vstep`** |
+| `128K` prefill / `vstep` | `6,603 tok/s` / `17.61–18.21 ms` | **`7,404 tok/s` / `16.90–17.00 ms`** | **`+12.1%` / `-6.6% vstep`** |
+| `240K` prefill / decode / `vstep` | `5,357 tok/s` / `311–479` / `19.15–19.92 ms` | **`6,157 tok/s` / `349–508` / `17.21–18.16 ms`** | **`+14.9%` / `-9.0% vstep`** |
+| **`480K` prefill / decode / `vstep`** | `3,831 tok/s` / `245–300` / `22.65–23.40 ms` | **`4,518 tok/s` / `312–404` / `19.94–20.25 ms`** | **`+17.9%` pref / `+35.0%` dec / `-13.5% vstep`** |
+| Needles (`128K/240K/480K`) / `GSM8K n=50` | `18/18` / `98.0%` (`49/50`) | **`18/18` / `98.0%` (`49/50`)** | Exact parity (`5/5` content) |
+
+*(In the fixed append-only `480K` `nsys` capture — `cached_tokens = 491,658 / 491,704`, GPU `97.34%` busy — `_sdpa_varlen_tidal_split_kernel` averaged `4.53 ms/step` total across all 13 global layers (`39.2 µs` median sparse), `_sdpa_varlen_tree_merge_kernel` dropped to `12.4 µs` median (`0.9%`), and `_tidal_select_topb_kernel` was `63.8 µs` median (`0.8%`). On `5090_f5_tree32_med`, `_sdpa_varlen_tidal_split_kernel` dropped from `46.6 → 28.7 µs` (`1.62×`) and `_sdpa_varlen_tree_merge_kernel` from `7.26 → 3.36 µs` (`2.16×`).)*
+
+### Local RTX 5080 (16 GB, PCIe Gen5 x16) Validation (`$0`)
+
+- `18mlp` (`tree=32`, default): `32K` `vstep=74.88 ms`, `128K` `vstep=76.02–76.87 ms`, **`6/6` needles**, **`0` `kv_fb` / `0` `alloc_fb` / `0` OOM**, `15,530 MiB` peak VRAM.
+- `16mlp` (`tree=32`, speed probe): `32K` `vstep=66.90 ms` (`-10.7%`), `128K` `69.07–70.62 ms` (`6/6`), `240K` `83.15–83.98 ms` (`6/6`), `221` `kv_fb` fallbacks starting at `129,045` tokens (`240K` cold prefill `180s`). `18mlp` remains the `balanced-256k` default on RTX 5080 because it is ~94% PCIe wire-bound (`70.0 ms` floor).
 | **Peak VRAM (`32K` / `480K`)** | `18.9 / 20.6 GB` | `23.0 / 24.1 GB` | `23.0 / 24.2 GB` | `23.0 / 24.2 GB` |
 
 *(Host note: CA ran ~0.7–1.0 ms slower raw clocks than ES, explaining the slight prefill/480K vstep delta between `f4-v1` and `f4-v2`. Both achieved `18/18 = 100%` exact needles across `128K / 240K / 480K`, resolving `f3`'s Turn-1 `5/6` miss at `480K`.)*

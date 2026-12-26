@@ -301,11 +301,14 @@ ACTIVE_VARIANT="$MODEL_VARIANT"
 if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
-      *f4-frontier*|*f3-frontier*|*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
+      *f5-frontier*|*f4-frontier*|*f3-frontier*|*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
   elif [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
     MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
+  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte"
     ACTIVE_VARIANT="f3-frontier"
   elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
@@ -322,10 +325,14 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
   if [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
     MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
+  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte"
   elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
   elif [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte"
+  elif [ -f /mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte"
   elif [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
   elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then

@@ -45,6 +45,7 @@ def test_launchers_discover_glimmer_opt_home_and_f3_variant():
         assert "libcudart.so.13" in src
         assert "/usr/local/cuda-13.2/lib64" in src
         assert "MUSE_OPT_SAM_PREEMPT_LEN=6" in src
+        assert "glimmer15-f5-frontier-sm120-v1" in src
         assert "glimmer15-f4-frontier-sm120-v2" in src
 
     s24 = (REPO_ROOT / "scripts/serve_local_24gb.sh").read_text(encoding="utf-8")
@@ -56,11 +57,15 @@ def test_launchers_discover_glimmer_opt_home_and_f3_variant():
     assert "TREE_MAX_FRONTIER=2048" in s24
 
     s5080 = (REPO_ROOT / "scripts/serve_local_5080.sh").read_text(encoding="utf-8")
+    assert "*f5-frontier*" in s5080
     assert "*f4-frontier*" in s5080
+    assert 'RESOLVED_TREE="32"' in s5080
+    assert 'TREE_MAX_FRONTIER="65536"' in s5080
     assert "*/sm120/model.pte" in s5080
     assert "$GLIMMER_OPT_HOME/models/sm120/model.pte" in s5080
 
     s12 = (REPO_ROOT / "scripts/serve_local_12gb.sh").read_text(encoding="utf-8")
+    assert "*f5-frontier*" in s12
     assert "*f4-frontier*" in s12
     assert "*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte" in s12
     assert "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" in s12
