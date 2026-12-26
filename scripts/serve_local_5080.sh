@@ -223,38 +223,50 @@ if [ -n "$PCIE_GEN" ] && [ "$PCIE_GEN" != "5" ]; then
   echo "[serve_local_5080] WARNING: GPU is at PCIe Gen${PCIE_GEN} x${PCIE_WIDTH} (idle link power-save can report Gen1/2; verify under load with --check-pcie)." >&2
 fi
 
-# Auto-select best SM120 model artifact when --model is not explicitly passed.
+# Auto-detect GPU architecture for 16 GB cards (sm120 / sm89 / sm86).
+ARCH="sm120"
+if [ -n "$GPU_CC" ]; then
+  ARCH=$(python3 - "$GPU_CC" <<'PY'
+import sys
+v = float(sys.argv[1])
+if v >= 10.0:
+    print("sm120")
+elif v >= 8.9:
+    print("sm89")
+else:
+    print("sm86")
+PY
+)
+fi
+
+# Auto-select best model artifact for this GPU architecture when --model is not passed.
 ACTIVE_VARIANT="$MODEL_VARIANT"
 if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
       *f4-loop*) ACTIVE_VARIANT="f4-loop" ;;
-      *f5-frontier*|*f4-frontier*|*f3-frontier*|*/sm120/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
+      *f5-frontier*|*f4-frontier*|*f3-frontier*|*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
       *f2-tree-sm120*|*f2-sm120*) ACTIVE_VARIANT="f2-sm120" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
-  elif [ "$GPU_CC" = "12.0" ]; then
-    if [ -f "$GLIMMER_OPT_HOME/models/sm120/model.pte" ]; then
-      MODEL_PATH="$GLIMMER_OPT_HOME/models/sm120/model.pte"
-      ACTIVE_VARIANT="f3-frontier"
-    elif [ -f /mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte ]; then
-      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte"
-      ACTIVE_VARIANT="f3-frontier"
-    elif [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
-      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
-      ACTIVE_VARIANT="f3-frontier"
-    elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
-      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
-      ACTIVE_VARIANT="f3-frontier"
-    elif [ -f /mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte ]; then
-      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte"
-      ACTIVE_VARIANT="f2-sm120"
-    elif [ -f /mnt/data/muse-opt/models/glimmer15-f2-sm120-v4/model.pte ]; then
-      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f2-sm120-v4/model.pte"
-      ACTIVE_VARIANT="f2-sm120"
-    else
-      ACTIVE_VARIANT="stock"
-    fi
+  elif [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
+    MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
+  elif [ -f "/mnt/data/muse-opt/models/glimmer15-f5-frontier-${ARCH}-v1/model.pte" ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-${ARCH}-v1/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
+  elif [ -f "/mnt/data/muse-opt/models/glimmer15-f4-frontier-${ARCH}-v2/model.pte" ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-${ARCH}-v2/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
+  elif [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
+  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte"
+    ACTIVE_VARIANT="f2-sm120"
+  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f2-sm120-v4/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f2-sm120-v4/model.pte"
+    ACTIVE_VARIANT="f2-sm120"
   else
     ACTIVE_VARIANT="stock"
   fi
@@ -293,7 +305,7 @@ echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<defa
 # Resolve tree verification width, frontier gate, SAM cap, and default temperature.
 RESOLVED_TREE="$TREE_VERIFY"
 if [ "$RESOLVED_TREE" = "auto" ]; then
-  if { [[ "$MODEL_PATH" == *f5-frontier* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
+  if { [[ "$MODEL_PATH" == *f5-frontier* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]] || [[ "$MODEL_PATH" == */sm89/model.pte ]] || [[ "$MODEL_PATH" == */sm86/model.pte ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="32"
   elif { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="64"
@@ -403,13 +415,21 @@ case "$PROFILE" in
       DMA_EARLY_FORK=1
       HM_PATTERNS="layers.1.mlp.,layers.3.mlp.,layers.5.mlp.,layers.7.mlp.,layers.9.mlp.,layers.11.mlp.,layers.13.mlp.,layers.15.mlp.,layers.28.mlp.,layers.30.mlp.,layers.32.mlp.,layers.34.mlp.,layers.36.mlp.,layers.38.mlp.,layers.40.mlp.,layers.42.mlp.,layers.44.mlp.,layers.46.mlp.,layers.48.mlp.,layers.50.mlp.,layers.51.mlp."
     elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] || [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
-      # Verified on Vast RTX 5080 (workers/c15 f3-frontier un-gated; c13 f2-tree gated 160K): 18 full MLPs strictly beat d52
-      # at both 128K (96.5-124.6 tok/s f3) and 240K (74.8-93.8 tok/s f3, 6/6 needles, 0 alloc_fb, 0 IMA/OOM).
-      VRAM_RESERVE_MB=2400
-      DMA_SLOT_MB=144
-      DMA_RING_SLOTS=2
-      DMA_EARLY_FORK=1
-      HM_PATTERNS="layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp.,layers.49.mlp.,layers.51.mlp."
+      if [ "$ARCH" = "sm89" ] || [ "$ARCH" = "sm86" ]; then
+        # sm89/sm86 INT4 .ptd is 16.0 GB (~1.4 GB smaller than sm120's 17.4 GB): 14 interleaved MLPs, 134 MiB ring.
+        VRAM_RESERVE_MB=2400
+        DMA_SLOT_MB=134
+        DMA_RING_SLOTS=2
+        DMA_EARLY_FORK=1
+        HM_PATTERNS="layers.2.mlp.,layers.6.mlp.,layers.10.mlp.,layers.14.mlp.,layers.18.mlp.,layers.21.mlp.,layers.25.mlp.,layers.29.mlp.,layers.33.mlp.,layers.37.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp.,layers.50.mlp."
+      else
+        # Verified on RTX 5080 (f5+c20 & f3+c15): 18 full MLPs keep 0 kv_fb through 128K (0 alloc_fb, 0 OOM).
+        VRAM_RESERVE_MB=2400
+        DMA_SLOT_MB=144
+        DMA_RING_SLOTS=2
+        DMA_EARLY_FORK=1
+        HM_PATTERNS="layers.2.mlp.,layers.5.mlp.,layers.8.mlp.,layers.11.mlp.,layers.14.mlp.,layers.17.mlp.,layers.20.mlp.,layers.23.mlp.,layers.26.mlp.,layers.29.mlp.,layers.32.mlp.,layers.35.mlp.,layers.38.mlp.,layers.41.mlp.,layers.44.mlp.,layers.47.mlp.,layers.49.mlp.,layers.51.mlp."
+      fi
     else
       VRAM_RESERVE_MB=1200
       DMA_SLOT_MB=76

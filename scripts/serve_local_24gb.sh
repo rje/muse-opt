@@ -99,21 +99,6 @@ PY
   echo "[serve_local_24gb] Auto-detected arch=$ARCH (compute_cap=$CC)"
 fi
 
-if [ "$TREE_VERIFY" = "auto" ]; then
-  if [ "$ARCH" = "sm120" ]; then
-    TREE_VERIFY=32
-  else
-    TREE_VERIFY=64
-  fi
-fi
-if [ "$TREE_MAX_FRONTIER" = "auto" ]; then
-  if [ "$ARCH" = "sm120" ] && [ "$TREE_VERIFY" = "32" ]; then
-    TREE_MAX_FRONTIER=65536
-  else
-    TREE_MAX_FRONTIER=2048
-  fi
-fi
-
 if [ -z "$MODEL_PATH" ]; then
   for cand in \
     "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" \
@@ -129,6 +114,20 @@ if [ -z "$MODEL_PATH" ]; then
       break
     fi
   done
+fi
+if [ "$TREE_VERIFY" = "auto" ]; then
+  if [ "$ARCH" = "sm120" ] || [[ "$MODEL_PATH" == *f5-frontier* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]]; then
+    TREE_VERIFY=32
+  else
+    TREE_VERIFY=64
+  fi
+fi
+if [ "$TREE_MAX_FRONTIER" = "auto" ]; then
+  if [ "$TREE_VERIFY" = "32" ]; then
+    TREE_MAX_FRONTIER=65536
+  else
+    TREE_MAX_FRONTIER=2048
+  fi
 fi
 MODEL_ARGS=()
 [ -n "$MODEL_PATH" ] && MODEL_ARGS=(--model "$MODEL_PATH")

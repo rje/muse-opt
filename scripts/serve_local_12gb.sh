@@ -45,6 +45,7 @@ GLIMMER_OPT_HOME="${GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt}"
 PROFILE="balanced-128k"
 ARCH="auto"
 MODEL_VARIANT="auto"
+TREE_VERIFY="auto"
 TIERED_256K=0
 PORT=8000
 MODEL_PATH=""
@@ -89,6 +90,10 @@ while [ $# -gt 0 ]; do
       ;;
     --model-variant)
       MODEL_VARIANT="${2:?--model-variant requires auto|f3-frontier|stock}"
+      shift 2
+      ;;
+    --tree-verify)
+      TREE_VERIFY="${2:?--tree-verify requires auto|0|32|64}"
       shift 2
       ;;
     --tiered-256k)
@@ -349,10 +354,20 @@ fi
 
 C16_ENV=()
 if [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
+  RESOLVED_TREE="$TREE_VERIFY"
+  if [ "$RESOLVED_TREE" = "auto" ]; then
+    if [[ "$MODEL_PATH" == *f5-frontier* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]]; then
+      RESOLVED_TREE=32
+    else
+      RESOLVED_TREE=64
+    fi
+  fi
+  RESOLVED_GATE=0
+  [ "$RESOLVED_TREE" = "32" ] && RESOLVED_GATE=65536
   C16_ENV=(
-    MUSE_OPT_TREE_VERIFY=64
+    MUSE_OPT_TREE_VERIFY="$RESOLVED_TREE"
     MUSE_OPT_TREE_TEMP=1.0
-    MUSE_OPT_TREE_MAX_FRONTIER=0
+    MUSE_OPT_TREE_MAX_FRONTIER="$RESOLVED_GATE"
     MUSE_OPT_SAM_IN_TREE=1
     MUSE_OPT_SAM_DECODING=0
     MUSE_OPT_SAM_SHARED_POOL=1

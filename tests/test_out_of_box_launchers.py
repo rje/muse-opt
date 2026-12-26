@@ -10,6 +10,7 @@ SCRIPTS = [
     "scripts/install.sh",
     "scripts/serve_local_24gb.sh",
     "scripts/serve_local_5080.sh",
+    "scripts/serve_local_16gb.sh",
     "scripts/serve_local_12gb.sh",
     "scripts/run_test_clean_hf_oob.sh",
 ]
@@ -61,11 +62,14 @@ def test_launchers_discover_glimmer_opt_home_and_f3_variant():
     assert "*f4-frontier*" in s5080
     assert 'RESOLVED_TREE="32"' in s5080
     assert 'TREE_MAX_FRONTIER="65536"' in s5080
+    assert "*/sm89/model.pte" in s5080
+    assert "*/sm86/model.pte" in s5080
     assert "*/sm120/model.pte" in s5080
-    assert "$GLIMMER_OPT_HOME/models/sm120/model.pte" in s5080
+    assert "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" in s5080
 
     s12 = (REPO_ROOT / "scripts/serve_local_12gb.sh").read_text(encoding="utf-8")
     assert "*f5-frontier*" in s12
     assert "*f4-frontier*" in s12
+    assert "--tree-verify" in s12
     assert "*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte" in s12
     assert "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" in s12
