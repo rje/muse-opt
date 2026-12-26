@@ -309,10 +309,11 @@ def run_benchmark(args: argparse.Namespace) -> dict:
             "turns": records,
         }
 
-    session_id = f"agent-{nonce}"
+    use_sessions = not getattr(args, "no_session_id", False)
+    session_id = f"agent-{nonce}" if use_sessions else None
     history: list[dict] = []
     records: list[dict] = []
-    print(f"[agent] tag={args.tag} source={source} initial_tokens~{args.initial_tokens} turns={len(turns)} session={session_id}", flush=True)
+    print(f"[agent] tag={args.tag} source={source} initial_tokens~{args.initial_tokens} turns={len(turns)} session={session_id or 'none'}", flush=True)
     gpu_before = query_gpu_info()
     try:
         with PeakVramSampler() as sampler:
@@ -367,7 +368,8 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 )
         peak_vram = sampler.peak_mib
     finally:
-        close_session(args.base_url, session_id)
+        if session_id:
+            close_session(args.base_url, session_id)
 
     return {
         "tag": args.tag,
@@ -393,6 +395,7 @@ def main() -> int:
     ap.add_argument("--turns", type=int, default=6)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--timeout", type=float, default=300.0)
+    ap.add_argument("--no-session-id", action="store_true", help="Do not send session_id or DELETE /v1/sessions")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out", default="")
     ap.add_argument("--compare", nargs=2, metavar=("BASELINE_JSON", "CANDIDATE_JSON"))
