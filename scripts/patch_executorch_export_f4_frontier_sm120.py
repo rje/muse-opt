@@ -1076,6 +1076,14 @@ def _tidal_select_topb_kernel(
         )""",
         "sdpa_varlen.f4_xattn_select_warps",
     )
+
+    src = _replace_exact(
+        src,
+        "    num_splits = 1 if window > 0 else 8",
+        """    # [muse-opt F4.1-SM120] parallelize sliding-window tree attention (fixes +7ms at M=32/64 >2K!)
+    num_splits = (8 if M <= 32 else 4) if window > 0 else 8""",
+        "sdpa_varlen.f4_tree_window_splits",
+    )
     return src
 
 

@@ -89,6 +89,8 @@ def test_f4_frontier_patcher_applies_idempotently_and_compiles(tmp_path: pathlib
     sdpa = (tmp_path / "backends/cuda/triton/kernels/sdpa_varlen.py").read_text()
     assert "_TIDAL_TOP_B = 192" in sdpa
     assert "num_splits = 32 if M <= 32 else 16" in sdpa
+    assert "num_splits = (8 if M <= 32 else 4) if window > 0 else 8" in sdpa
+    assert "num_splits = 1 if window > 0 else 8" not in sdpa
     assert "N_M_TILES=n_m_tiles" in sdpa
     assert "if TIDAL_MODE == 1 and m_tile == 0:" not in sdpa
     assert "tl.cumsum(take.to(tl.int32), axis=0)" in sdpa

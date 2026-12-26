@@ -96,6 +96,19 @@ def main() -> int:
     assert torch.isfinite(out_anc).all() and torch.isfinite(out_sp).all()
     assert d_anc < 2e-2 and d_sp < 2e-2, f"tree@4096 parity failed: anc={d_anc}, sp={d_sp}"
 
+    # 1b. Sliding-window tree attention parity (window=4096, ring=4096) with split-K > 1
+    print("[f3_test] 1b/4 testing sdpa_varlen_tree sliding-window (window=4096, ring=4096) M=32 & M=64...", flush=True)
+    for mw in (32, 64):
+        qw = torch.randn((1, H_q, mw, D), device=device, dtype=torch.bfloat16) * 0.5
+        rpos_w = torch.arange(rows - mw, rows, device=device, dtype=torch.int64)
+        tmask_w = torch.tril(torch.ones((mw, mw), device=device, dtype=torch.uint8))
+        info_w = torch.tensor([[0, mw, 0, rows, 1]], device=device, dtype=torch.int32)
+        out_w = sdpa_varlen_tree(qw, k, v, info_w, rpos_w, tmask_w, scale, 4096, 4096, fmt)
+        ref_w = sdpa_varlen_tree(qw, k, v, info_w, rpos_w, tmask_w, scale, 0, 0, fmt)
+        dw = (ref_w - out_w).abs().max().item()
+        print(f"  tree_win4k M={mw} max_diff={dw:.6f}", flush=True)
+        assert torch.isfinite(out_w).all() and dw < 2e-2, f"tree_win4k M={mw} failed: {dw}"
+
     # 2. Tree + Linear TidalDecode-3L CUDA-graph speedup @ 65536
     print("[f3_test] 2/4 testing sdpa_varlen_tidal (M=64 & M=16) CUDA Graph @ 65536...", flush=True)
     rows = 65536
