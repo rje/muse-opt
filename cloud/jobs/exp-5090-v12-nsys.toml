@@ -27,6 +27,7 @@ min_gpu_ram_gb = 30
 min_cpu_cores = 12
 min_ram_gb = 48
 min_inet_down_mbps = 1000
+max_inet_cost_per_gb = 0.020
 
 [budget]
 max_spend = 1.00

@@ -143,6 +143,8 @@ def eligible(offers: list[dict], m: Machine) -> list[dict]:
             continue
         if (o.get("inet_down") or 0) < m.min_inet_down_mbps:
             continue
+        if m.max_inet_cost_per_gb > 0 and max(o.get("inet_down_cost") or 0, o.get("inet_up_cost") or 0) > m.max_inet_cost_per_gb:
+            continue
         if (o.get("cuda_max_good") or 0) < m.min_cuda:
             continue
         geo = str(o.get("geolocation") or "")
