@@ -25,6 +25,27 @@ for f in muse_glimmer_batching_worker libaoti_cuda_shims.so libextension_cuda.so
     cp -p "$WORKER_DIR/$f" "$STAGE/glimmer-serve/workers/$f"
   fi
 done
+# Bundle libcudart.so.13 (2.1 MB) so users need zero CUDA toolkit installed!
+CUDART_SRC="${CUDART_SRC:-}"
+if [ -z "$CUDART_SRC" ]; then
+  for cand in \
+    "$WORKER_DIR/libcudart.so.13" \
+    /mnt/data/muse-opt/venvs/muse/lib/python*/site-packages/muse_inference/_native/libcudart.so.13 \
+    /usr/local/cuda-13.2/lib64/libcudart.so.13 \
+    /usr/local/cuda-13.0/lib64/libcudart.so.13; do
+    if [ -f "$cand" ]; then
+      CUDART_SRC="$cand"
+      break
+    fi
+  done
+fi
+if [ -n "$CUDART_SRC" ]; then
+  cp -L "$CUDART_SRC" "$STAGE/glimmer-serve/workers/libcudart.so.13"
+  chmod 755 "$STAGE/glimmer-serve/workers/libcudart.so.13"
+  echo "[package] bundled libcudart.so.13 from $CUDART_SRC"
+else
+  echo "[package] WARNING: libcudart.so.13 not found; target host must provide CUDA 13 runtime" >&2
+fi
 chmod 755 "$STAGE/glimmer-serve/workers/muse_glimmer_batching_worker"
 
 (cd "$STAGE/glimmer-serve" && sha256sum glimmer-serve workers/* > SHA256SUMS)
