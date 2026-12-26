@@ -229,8 +229,11 @@ fi
 
 echo '[bench] {"step": 40, "stage": "engine2_stock_et_256k"}'
 stop_server
+STOCK_NATIVE_DIR=$("$STOCK_VENV/bin/python" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')).parent)")
+STOCK_CUDART_DIR=$(find "$STOCK_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | sed -n '1p' || true)
+STOCK_LD="$STOCK_NATIVE_DIR${STOCK_CUDART_DIR:+:$STOCK_CUDART_DIR}:/usr/local/cuda-13.2/lib64:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 start_vram_logger "$RUN_DIR/vram_stock_et_256k.csv"
-"$STOCK_VENV/bin/python" scripts/serve_muse.py --port "$PORT" --dflash --context 262144 --concurrency 1 --prefix-cache-entries 0 \
+LD_LIBRARY_PATH="$STOCK_LD" "$STOCK_VENV/bin/python" scripts/serve_muse.py --port "$PORT" --dflash --context 262144 --concurrency 1 --prefix-cache-entries 0 \
   > "$RUN_DIR/serve_stock_et_256k.log" 2>&1 &
 SERVER_PID=$!
 if MID=$(wait_ready_and_model "stock_et_256k" "$RUN_DIR/serve_stock_et_256k.log" 240); then
@@ -240,7 +243,7 @@ stop_server
 
 echo '[bench] {"step": 48, "stage": "engine2_stock_et_480k"}'
 start_vram_logger "$RUN_DIR/vram_stock_et_480k.csv"
-"$STOCK_VENV/bin/python" scripts/serve_muse.py --port "$PORT" --dflash --context 524288 --concurrency 1 --prefix-cache-entries 0 \
+LD_LIBRARY_PATH="$STOCK_LD" "$STOCK_VENV/bin/python" scripts/serve_muse.py --port "$PORT" --dflash --context 524288 --concurrency 1 --prefix-cache-entries 0 \
   > "$RUN_DIR/serve_stock_et_480k.log" 2>&1 &
 SERVER_PID=$!
 if MID=$(wait_ready_and_model "stock_et_480k" "$RUN_DIR/serve_stock_et_480k.log" 240); then
@@ -263,8 +266,20 @@ if [ ! -x /opt/basalt/bin/basalt ]; then
   rm -f /tmp/basalt.tar.gz
   (cd /opt/basalt && uv sync) > "$RUN_DIR/basalt_uv_sync.log" 2>&1 || true
 fi
-/opt/basalt/bin/basalt --version > "$RUN_DIR/basalt_version.txt" 2>&1 || true
-/opt/basalt/bin/basalt doctor > "$RUN_DIR/basalt_doctor.txt" 2>&1 || true
+# Ensure CUDA 13 cuBLAS runtime (libcublasLt.so.13) is available for Basalt
+if ! find /opt/basalt /usr/local "$HOME/.cache" -name "libcublasLt.so.13*" 2>/dev/null | grep -q .; then
+  uv pip install --python "$OPT_PY" nvidia-cublas-cu13 >/dev/null 2>&1 \
+    || (
+      UBU_VER=$(. /etc/os-release && echo "${VERSION_ID:-24.04}" | tr -d '.')
+      python3 -c "import urllib.request; urllib.request.urlretrieve('https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${UBU_VER}/x86_64/cuda-keyring_1.1-1_all.deb', '/tmp/cuda-keyring.deb')" \
+        && dpkg -i /tmp/cuda-keyring.deb >/dev/null 2>&1 && rm -f /tmp/cuda-keyring.deb
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends libcublas-13-2
+    ) || true
+fi
+BASALT_CUDA_DIRS=$(find /opt/venvs "$HOME/.cache/glimmer-opt/venv" /usr/local/cuda* -name "libcublasLt.so.13*" -printf "%h:" 2>/dev/null | sed 's/:$//' || true)
+[ -n "${BASALT_CUDA_DIRS:-}" ] && echo "[cmp] Basalt cuBLAS 13 dirs: $BASALT_CUDA_DIRS"
+LD_LIBRARY_PATH="${BASALT_CUDA_DIRS:+$BASALT_CUDA_DIRS:}${LD_LIBRARY_PATH:-}" /opt/basalt/bin/basalt --version > "$RUN_DIR/basalt_version.txt" 2>&1 || true
+LD_LIBRARY_PATH="${BASALT_CUDA_DIRS:+$BASALT_CUDA_DIRS:}${LD_LIBRARY_PATH:-}" /opt/basalt/bin/basalt doctor > "$RUN_DIR/basalt_doctor.txt" 2>&1 || true
 cat "$RUN_DIR/basalt_version.txt" "$RUN_DIR/basalt_doctor.txt" || true
 
 BASALT_MODEL="/opt/models/basalt/Muse-Glimmer-1.5-30B-NVFP4.basalt"
@@ -283,7 +298,7 @@ fi
 echo '[bench] {"step": 65, "stage": "engine3_basalt_256k"}'
 stop_server
 start_vram_logger "$RUN_DIR/vram_basalt_256k.csv"
-(cd /opt/basalt && bin/basalt serve "$BASALT_MODEL" --port "$PORT" --kv int8 --spec 16 --max-context 262144) \
+(cd /opt/basalt && LD_LIBRARY_PATH="${BASALT_CUDA_DIRS:+$BASALT_CUDA_DIRS:}${LD_LIBRARY_PATH:-}" bin/basalt serve "$BASALT_MODEL" --port "$PORT" --kv int8 --spec 16 --max-context 262144) \
   > "$RUN_DIR/serve_basalt_256k.log" 2>&1 &
 SERVER_PID=$!
 if MID=$(wait_ready_and_model "basalt_256k" "$RUN_DIR/serve_basalt_256k.log" 300); then
@@ -293,7 +308,7 @@ stop_server
 
 echo '[bench] {"step": 73, "stage": "engine3_basalt_480k"}'
 start_vram_logger "$RUN_DIR/vram_basalt_480k.csv"
-(cd /opt/basalt && bin/basalt serve "$BASALT_MODEL" --port "$PORT" --kv nvfp4 --spec 16 --max-context 524288) \
+(cd /opt/basalt && LD_LIBRARY_PATH="${BASALT_CUDA_DIRS:+$BASALT_CUDA_DIRS:}${LD_LIBRARY_PATH:-}" bin/basalt serve "$BASALT_MODEL" --port "$PORT" --kv nvfp4 --spec 16 --max-context 524288) \
   > "$RUN_DIR/serve_basalt_480k.log" 2>&1 &
 SERVER_PID=$!
 if MID=$(wait_ready_and_model "basalt_480k" "$RUN_DIR/serve_basalt_480k.log" 300); then
@@ -345,9 +360,9 @@ launch_llama() {
   start_vram_logger "$RUN_DIR/vram_llamacpp_${tag}.csv"
   local kv_args=()
   if [ "$ctk" = "q4_1" ]; then
-    kv_args=(-ctk q4_1 -ctv q4_1 --cache-type-k-swa f16 --cache-type-v-swa f16)
+    kv_args=(-ctk q4_1 -ctv q4_1)
   elif [ "$ctk" = "q8_0" ]; then
-    kv_args=(-ctk q8_0 -ctv q8_0 --cache-type-k-swa f16 --cache-type-v-swa f16)
+    kv_args=(-ctk q8_0 -ctv q8_0)
   fi
   LD_LIBRARY_PATH="/opt/llamacpp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     /opt/llamacpp/llama-server \
