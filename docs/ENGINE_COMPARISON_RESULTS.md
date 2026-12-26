@@ -94,7 +94,37 @@ After diagnosing the `v1.0-frontier` (`c16`) gap against Basalt `v0.11.0`, we fi
 
 ---
 
-## 6. Artifacts & Vast.ai Spend
+## 6. `v1.2-frontier` (`glimmer15-f4-frontier-sm120-v2` + `workers/c20`) Blackwell Kernel & 480K Upgrade
 
-- Local pulled artifacts: `/mnt/data/muse-opt/runs/frontier_release/vast_5090_engine_comparison{,_v2}/`, `vast_5090_basalt_vs_opt/`, `vast_5090_opt_v2/` (`c18`), and `vast_5090_c19/` (`c19`).
-- Run spend: v1 (`$0.35`) + v2 (`$0.29`) + Basalt (`$0.34`) + `c18` A/B (`$0.27`) + `c19` A/B (`$0.22`) = **`~$1.47` total**; ending live credit **`$15.63`** (`0` active instances, hard floor `$6.00`).
+Following `v1.1-frontier`, a cold-L2 RTX 5090 roofline microbenchmark (`exp-5090-f4-roofline`, `$0.16`) identified six Blackwell (`sm_120`) and sparse-attention bottlenecks inside the `.pte` kernels — zero weight changes required:
+1. **1-pass fused SwiGLU → NVFP4 quant:** `down_proj` (`fc2`) carries calibrated static FP32 `act_per_tensor_scale`, eliminating 52 `_fused_activation` kernel launches (`q_eq=1.0, s_eq=1.0`, `-215 µs/step`).
+2. **Tuned `gate_up` `M=32` (`BM=16, bn128, bk256, sk1, w4, s2`):** `159.7 → 106.5 µs` (`1,404 GB/s`, `-2.77 ms/step`).
+3. **Clamped-FP16 native `cvt.rn.f16x2.e2m1x2` (`cos=0.999994`):** `qkv` `43.0 → 36.9 µs` (`M=32`: `65.5 → 49.2 µs`), `o_proj` `26.6 → 24.6 µs` (`M=32`: `34.8 → 28.7 µs`).
+4. **Built-in `nvfp4_mxfp8` `lm_head` (`cos=1.00000`):** `594 → 528.4 µs` (`M=16`, `1,436 GB/s`), `1,103.8 → 550.9 µs` (`M=32`, `2.0×`).
+5. **Upgraded `TidalDecode-3L` & vectorized `XAttention`:** `_tidal_select` `309 → 41 µs` (`7.55×`, `TOP_B=192`, `recall=1.0`), `_xattn_select` `1,200 → 53.3 µs` (`22.54×`, `recall=0.9979`), anchor SDPA `ns8_mt0 5,340 → ns64_all 2,157 µs` (`2.48×`, scores all `m_tiles`).
+6. **Parallel sliding-window split-K in `sdpa_varlen_tree` (`f4-v2`):** In `f4-v1`, `sdpa_varlen_tree` had `num_splits = 1 if window > 0` (`16` CTAs on `170` SMs = `9.4%` GPU utilization across all 39 sliding-window layers), making `tree=32` `7 ms` slower than linear `M=16` past `2K`. Setting `num_splits = (8 if M <= 32 else 4) if window > 0 else 8` cut `tree=32` `avg_verify` (`19.51 ms` at cycle 1150 → `16.61 ms` at cycle 950) and lifted `med_code` **`175.5 → 250.6 tok/s` (`+42.8%`)**. Paired with `workers/c20` (`MUSE_OPT_SAM_PREEMPT_LEN=6` honored on both `SAM-in-Tree` and linear fallback).
+
+| Metric (RTX 5090, 32 GB) | **Basalt `v0.11.0`** *(BC)* | **`opt_et v1.1` (`f3 + c19`)** *(RS / ES)* | **`opt_et v1.2` (`f4-v1 + c19` `lin16`)** *(ES)* | **`opt_et v1.2` (`f4-v2 + c20` `tree32`)** *(CA)* |
+|---|---|---|---|---|
+| `short_cold` (`tok/s` / TTFT) | **`512.2`** / `54.8 ms` | `317.2` *(ES: `287.6`)* / `59.1 ms` | `244.5` / **`54.1 ms`** *(`14.88 ms`)* | **`332.6`** / `56.3 ms` *(`lin16`: `54.1 ms`)* |
+| `reasoning_cold` (`tok/s` / TTFT) | **`585.6`** / `55.0 ms` | `323.1` *(ES: `377.3`)* / `60.8 ms` | **`410.7`** / **`54.4 ms`** *(`14.92 ms`)* | `372.5` / `60.6 ms` *(`lin16`: `360.7`)* |
+| `med_code` (`tok/s` / TTFT) | **`351.2`** / `234 ms` | `212.8` *(ES: `205.8`)* / `273 ms` | `241.1` / `279 ms` *(`15.35 ms`)* | **`250.6`** / `321 ms` *(`+42.8%` vs `f4-v1` `tree32`)* |
+| **`32K` agent wall time (6 turns)** | **`11.35s`** | `16.49s` *(ES: `21.53s`)* | `16.26s` (`350.8 tok/s`, T4 `1,210`) | **`14.87s` (`430.1 tok/s`, T2/T4 `1,739`/`1,722`)** |
+| **`128K` cold TTFT / prefill** | `19.90s` (`6,439 tok/s`) | **`15.95s` (`8,032 tok/s`)** | `17.19s` (`7,457 tok/s`) | `19.41s` (`6,603 tok/s`) |
+| `128K` decode (`t1 / t2 / t3`) · needles | `510 / 208 / 356` · `6/6` | `341–394` · `6/6` | **`442 / 324 / 407`** *(`17.28 ms`)* · **`6/6`** | `390 / 356 / 393` *(`17.61 ms`)* · **`6/6`** |
+| **`240K` cold TTFT / prefill** | `53.91s` (`4,455 tok/s`) | **`37.13s` (`6,468 tok/s`)** | `39.75s` (`6,042 tok/s`) | `44.83s` (`5,357 tok/s`) |
+| `240K` decode (`t1 / t2 / t3`) · needles | `357 / 144 / 130` · `6/6` | `218–394` · `6/6` | `400 / 392 / 422` *(`18.87 ms`)* · **`6/6`** | **`411 / 311 / 479`** *(`19.15 ms`)* · **`6/6`** |
+| **`480K` cold TTFT / prefill** | `172.38s` (`2,786 tok/s`) | **`105.70s` (`4,543 tok/s`)** | `111.92s` (`4,291 tok/s`) | `125.35s` (`3,831 tok/s`) |
+| **`480K` decode (`t1 / t2 / t3`)** | `133 / 83 / 63` | `195 / 201 / 205` | **`270 / 370 / 385`** *(`22.27 ms`, **`2.0–6.1×`**)* | **`300 / 245 / 245`** *(`22.65 ms`, **`2.3–3.9×`**)* |
+| `480K` cached TTFT · needles | **`0.61–0.86s`** · `6/6` | `1.00–1.08s` · `5/6`* | **`0.87–0.98s`** · **`6/6`** | `1.03–1.13s` · **`6/6`** |
+| **Quality (`GSM8K n=50`)** | — | — | `96.0%` (`48/50`) | **`98.0%` (`49/50`)**, `5/5` content parity |
+| **Peak VRAM (`32K` / `480K`)** | `18.9 / 20.6 GB` | `23.0 / 24.1 GB` | `23.0 / 24.2 GB` | `23.0 / 24.2 GB` |
+
+*(Host note: CA ran ~0.7–1.0 ms slower raw clocks than ES, explaining the slight prefill/480K vstep delta between `f4-v1` and `f4-v2`. Both achieved `18/18 = 100%` exact needles across `128K / 240K / 480K`, resolving `f3`'s Turn-1 `5/6` miss at `480K`.)*
+
+---
+
+## 7. Artifacts & Vast.ai Spend
+
+- Local pulled artifacts: `/mnt/data/muse-opt/runs/frontier_release/vast_5090_engine_comparison{,_v2}/`, `vast_5090_basalt_vs_opt/`, `vast_5090_opt_v2/` (`c18`), `vast_5090_c19/` (`c19`), `exp-5090-f4-roofline/`, `exp-5090-f4-frontier-val/`, and `exp-5090-f4v2-val/`.
+- Campaign spend: `v1.0`/`v1.1` comparisons (`~$1.47`) + F4 roofline/exports/validations (`exp-5090-f4-roofline $0.16`, `f4` exports & `exp-5090-f4-frontier-val`, `export-sm120-f4-frontier-v3 $0.89`, `exp-5090-f4v2-val $0.46`; total `~$3.18` this wave); ending live credit **`$12.41`** (`0` active instances, hard floor `$6.00`).

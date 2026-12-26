@@ -49,7 +49,7 @@ TIERED_256K=0
 PORT=8000
 MODEL_PATH=""
 WORKER_DIR=""
-for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers; do
+for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers_c20 /mnt/data/muse-opt/artifacts/workers_c19 /mnt/data/muse-opt/artifacts/workers; do
   if [ -f "$_cand_worker/muse_glimmer_batching_worker" ]; then
     WORKER_DIR="$_cand_worker"
     break
@@ -301,11 +301,14 @@ ACTIVE_VARIANT="$MODEL_VARIANT"
 if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
-      *f3-frontier*|*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
+      *f4-frontier*|*f3-frontier*|*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
   elif [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
     MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
+  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
     ACTIVE_VARIANT="f3-frontier"
   elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
@@ -319,8 +322,12 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
   if [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
     MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
+  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
   elif [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte"
+  elif [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
   elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
   else
@@ -344,6 +351,7 @@ if [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
     MUSE_OPT_SAM_SHARED_POOL=1
     MUSE_OPT_SAM_TREE_BRANCH=15
     MUSE_OPT_SAM_MIN_MATCH=6
+    MUSE_OPT_SAM_PREEMPT_LEN=6
     MUSE_OPT_SAM_MAX_PROPOSALS=31
     MUSE_OPT_DMA_STAGE_DRAFT_PREFETCH=1
   )

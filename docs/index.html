@@ -329,7 +329,8 @@
       <div class="chart-title">32K Coding Agent — Total Time for 6 Turns (lower is better)</div>
       <div class="chart-sub">Real multi-turn coding session with prefix caching on RTX 5090 (32 GB). Same prompts, same temperature (0.0).</div>
       <div class="bar-row"><span><strong>Basalt v0.11.0</strong></span><div class="bar-track"><div class="bar-fill basalt" style="width:22%"></div></div><span class="bar-val">11.4 s</span></div>
-      <div class="bar-row"><span><strong>This project (v1.1 / c18–c19)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:28%"></div></div><span class="bar-val">14.1–16.5 s</span></div>
+      <div class="bar-row"><span><strong>This project (v1.2 / c20)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:29%"></div></div><span class="bar-val">14.9 s</span></div>
+      <div class="bar-row"><span>This project (v1.1 / c18–c19)</span><div class="bar-track"><div class="bar-fill opt" style="width:30%; opacity:0.75"></div></div><span class="bar-val">14.1–16.5 s</span></div>
       <div class="bar-row"><span>This project (v1.0 / c16)</span><div class="bar-track"><div class="bar-fill stock" style="width:49%"></div></div><span class="bar-val">25.2 s</span></div>
       <div class="bar-row"><span>llama.cpp b13714</span><div class="bar-track"><div class="bar-fill llama" style="width:76%"></div></div><span class="bar-val">39.0 s</span></div>
       <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:100%"></div></div><span class="bar-val">51.4 s</span></div>
@@ -337,11 +338,12 @@
 
     <div class="chart-box">
       <div class="chart-title">480K Ultra-Long Context — Sustained Decode Speed (turns 2–3, higher is better)</div>
-      <div class="chart-sub">Writing answers after reading ~360,000 words on the same RTX 5090 (32 GB). Sparse attention keeps speed flat!</div>
-      <div class="bar-row"><span><strong>This project (v1.1 / c19)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">203 tok/s</span></div>
-      <div class="bar-row"><span>This project (v1.0 / c16)</span><div class="bar-track"><div class="bar-fill opt" style="width:76%; opacity:0.65"></div></div><span class="bar-val">154 tok/s</span></div>
-      <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:60%"></div></div><span class="bar-val">121 tok/s</span></div>
-      <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:36%"></div></div><span class="bar-val">73 tok/s</span></div>
+      <div class="chart-sub">Writing answers after reading ~360,000 words on the same RTX 5090 (32 GB). Sparse attention keeps speed flat — with 100% needle recall!</div>
+      <div class="bar-row"><span><strong>This project (v1.2 / f4-v1–v2)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">245–385 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.1 / c19)</span><div class="bar-track"><div class="bar-fill opt" style="width:53%; opacity:0.75"></div></div><span class="bar-val">203 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.0 / c16)</span><div class="bar-track"><div class="bar-fill opt" style="width:40%; opacity:0.55"></div></div><span class="bar-val">154 tok/s</span></div>
+      <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:31%"></div></div><span class="bar-val">121 tok/s</span></div>
+      <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:19%"></div></div><span class="bar-val">73 tok/s</span></div>
     </div>
 
     <div class="table-wrap">
@@ -368,11 +370,20 @@
             <td><strong>6/6 · 6/6 · 6/6</strong></td>
           </tr>
           <tr>
+            <td><strong>This project (v1.2 / c20)</strong></td>
+            <td>333 / 373 tok/s <span class="tag">411 lin</span></td>
+            <td><strong>14.9 s</strong> <span class="tag">1,739 burst</span></td>
+            <td>6,603–7,457 / 5,357–6,042 / 3,831–4,291 tok/s</td>
+            <td class="hl">245–385 tok/s</td>
+            <td>23.5 / 24.2 GB</td>
+            <td class="hl">6/6 · 6/6 · 6/6</td>
+          </tr>
+          <tr>
             <td><strong>This project (v1.1 / c19)</strong></td>
             <td>317 / 323 tok/s <span class="tag">c18: 377/379</span></td>
-            <td><strong>14.1–16.5 s</strong> <span class="tag">1,992 edit</span></td>
+            <td>14.1–16.5 s <span class="tag">1,992 edit</span></td>
             <td class="hl">8,032 / 6,468 / 4,543 tok/s</td>
-            <td class="hl">195–205 tok/s</td>
+            <td>195–205 tok/s</td>
             <td>23.4 / 24.1 GB</td>
             <td>6/6 · 6/6 · 5/6*</td>
           </tr>
@@ -447,11 +458,11 @@
         <tbody>
           <tr>
             <td><strong>RTX 5090</strong> (32 GB)</td>
-            <td class="hl">240.9 tok/s <span class="tag">305 edit</span></td>
-            <td>20.3s read · 252–309 tok/s</td>
-            <td>195–258 / 182–193 tok/s</td>
-            <td>20.1–21.6 GB</td>
-            <td>36/36 needles · AIME Maj@3 96.7%</td>
+            <td class="hl">430.1 tok/s <span class="tag">14.9s wall</span></td>
+            <td>17.2–19.4s · 356–442 tok/s</td>
+            <td>311–479 / 245–385 tok/s</td>
+            <td>23.0–24.2 GB</td>
+            <td>18/18 needles · GSM8K 98.0%</td>
           </tr>
           <tr>
             <td><strong>RTX 5080</strong> (16 GB)</td>
@@ -522,7 +533,7 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (RTX 5070 
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/muse-opt">GitHub Repository</a>
-      <a href="https://github.com/rje/muse-opt/releases/tag/v1.1-frontier">Release v1.1-frontier</a>
+      <a href="https://github.com/rje/muse-opt/releases/tag/v1.2-frontier">Release v1.2-frontier</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
       <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">Technical Patch Log</a>
       <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4">Meta Upstream Model</a>

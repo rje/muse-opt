@@ -55,7 +55,7 @@ TREE_VERIFY="auto"
 TREE_TEMP=""
 TREE_MAX_FRONTIER=""
 WORKER_DIR=""
-for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers; do
+for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers_c20 /mnt/data/muse-opt/artifacts/workers_c19 /mnt/data/muse-opt/artifacts/workers; do
   if [ -f "$_cand_worker/muse_glimmer_batching_worker" ]; then
     WORKER_DIR="$_cand_worker"
     break
@@ -229,13 +229,16 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
       *f4-loop*) ACTIVE_VARIANT="f4-loop" ;;
-      *f3-frontier*|*/sm120/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
+      *f4-frontier*|*f3-frontier*|*/sm120/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
       *f2-tree-sm120*|*f2-sm120*) ACTIVE_VARIANT="f2-sm120" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
   elif [ "$GPU_CC" = "12.0" ]; then
     if [ -f "$GLIMMER_OPT_HOME/models/sm120/model.pte" ]; then
       MODEL_PATH="$GLIMMER_OPT_HOME/models/sm120/model.pte"
+      ACTIVE_VARIANT="f3-frontier"
+    elif [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
+      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
       ACTIVE_VARIANT="f3-frontier"
     elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
       MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
@@ -262,6 +265,8 @@ elif [ "$ACTIVE_VARIANT" = "f4-loop" ] && [ -z "$MODEL_PATH" ]; then
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
   if [ -f "$GLIMMER_OPT_HOME/models/sm120/model.pte" ]; then
     MODEL_PATH="$GLIMMER_OPT_HOME/models/sm120/model.pte"
+  elif [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
   elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
   else
@@ -283,7 +288,7 @@ echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<defa
 # Resolve tree verification width, frontier gate, SAM cap, and default temperature.
 RESOLVED_TREE="$TREE_VERIFY"
 if [ "$RESOLVED_TREE" = "auto" ]; then
-  if { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
+  if { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="64"
   else
     RESOLVED_TREE="0"
@@ -505,6 +510,9 @@ TREE_ENV=(MUSE_OPT_TREE_VERIFY="$RESOLVED_TREE")
 SAM_SHARED="$USE_SAM"
 [ "$USE_SAM_IN_TREE" = "1" ] && SAM_SHARED=1
 SAM_ENV=(MUSE_OPT_SAM_DECODING="$USE_SAM" MUSE_OPT_SAM_IN_TREE="$USE_SAM_IN_TREE" MUSE_OPT_SAM_TREE_BRANCH="$SAM_TREE_BRANCH" MUSE_OPT_SAM_SHARED_POOL="$SAM_SHARED" MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS")
+if [ "$USE_SAM_IN_TREE" = "1" ] || [ "$USE_SAM" = "1" ]; then
+  SAM_ENV+=(MUSE_OPT_SAM_PREEMPT_LEN=6)
+fi
 [ -n "$SAM_MIN_MATCH" ] && SAM_ENV+=(MUSE_OPT_SAM_MIN_MATCH="$SAM_MIN_MATCH")
 
 LOOP_ENV=(MUSE_OPT_EFFORT_LOOP_MAP="$EFFORT_LOOP_MAP")

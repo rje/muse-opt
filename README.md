@@ -19,16 +19,17 @@
 
 Honest head-to-head against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and **unmodified Meta `muse-inference`** ([full report](docs/ENGINE_COMPARISON_RESULTS.md)):
 
-| Engine | Short / Reason | 32K Agent Wall | 240K / 480K Prefill | 480K Decode (t2–t3) | Peak VRAM (480K) |
+| Engine | Short / Reason | 32K Agent Wall | 240K / 480K Prefill | 480K Decode (t1–t3) | Peak VRAM (480K) |
 |---|---|---|---|---|---|
-| **Basalt `v0.11.0`** (`--kv int8`, NVFP4) | **`512` / `586 tok/s`** | **`11.4 s`** | `4,455` / `2,786 tok/s` | `63–83 tok/s` | **`20.6 GB`** |
-| **`v1.1-frontier` (`c18` / `c19`)** | `317–377` / `323–379 tok/s` | `14.1–16.5 s` *(`1,992` edit)* | **`6,468` / `4,543 tok/s`** | **`201–205 tok/s` (`2.8×` Basalt)** | `24.1 GB` *(`chunk=4096`)* |
-| **`v1.0-frontier` (`c16`)** | `281` / `326 tok/s` | `25.2 s` | `4,702` / `3,354 tok/s` | `153–155 tok/s` | `21.0 GB` |
+| **Basalt `v0.11.0`** (`--kv int8`, NVFP4) | **`512` / `586 tok/s`** | **`11.4 s`** | `4,455` / `2,786 tok/s` | `63–133 tok/s` | **`20.6 GB`** |
+| **`v1.2-frontier` (`f4-v2 + c20`)** | `333` / `373 tok/s` *(`411` lin)* | `14.9 s` *(`430 tok/s`, `1,739` burst)* | **`5,357–6,042` / `3,831–4,291 tok/s`** | **`245–385 tok/s` (`2.0–6.1×` Basalt)** | `24.2 GB` *(`18/18` needles)* |
+| **`v1.1-frontier` (`c18` / `c19`)** | `317–377` / `323–379 tok/s` | `14.1–16.5 s` *(`1,992` edit)* | **`6,468` / `4,543 tok/s`** | `195–205 tok/s` (`1.5–3.3×` Basalt) | `24.1 GB` *(`chunk=4096`)* |
+| **`v1.0-frontier` (`c16`)** | `281` / `326 tok/s` | `25.2 s` | `4,702` / `3,354 tok/s` | `151–155 tok/s` | `21.0 GB` |
 | **`llama.cpp` `b13714`** (`Q4_K`, `q4_1` KV) | `317` / `290 tok/s` | `39.0 s` | `2,208` / — `tok/s` | — | `19.0 GB` *(256K)* |
-| **Meta stock `0.1.0rc7`** | `221` / `314 tok/s` | `51.4 s` | `3,768` / `2,423 tok/s` | `116–126 tok/s` | `25.6 GB` |
+| **Meta stock `0.1.0rc7`** | `221` / `314 tok/s` | `51.4 s` | `3,768` / `2,423 tok/s` | `105–126 tok/s` | `25.6 GB` |
 
-- **Short-to-32K on RTX 5090?** **Basalt** is still fastest (`512–586 tok/s`, `11.4s` 32K agent, built-in UI/Windows/vision); **`v1.1-frontier`** cuts our 32K agent gap from `+13.9s` down to **`+2.8s`** (`14.1–16.5s`, up to **`1,992 tok/s`** on code edits) and eliminates Python/IPC overhead (`itl_p50 == vstep`).
-- **12–16 GB lossless 4-bit, RTX 4090/3090/3060, or 128K–480K throughput?** **This repo** wins decisively (`25%` faster 128K prefill, `45%` faster 240K prefill, `63%` faster 480K prefill & **`2.8×` faster 480K decode** than Basalt; runs in `≤10 GB` on RTX 5070 12 GB).
+- **Short-to-32K on RTX 5090?** **Basalt** is still fastest (`512–586 tok/s`, `11.4s` 32K agent, built-in UI/Windows/vision); **`v1.2-frontier`** matches Basalt's cold TTFT (`54.1 ms` vs `54.8 ms`), reaches **`14.9s` (`430 tok/s` overall, `1,739 tok/s` burst)** on the 32K agent, and eliminates Python/IPC overhead (`itl_p50 == vstep`).
+- **12–16 GB lossless 4-bit, RTX 4090/3090/3060, or 128K–480K throughput?** **This repo** wins decisively (`24–36%` faster 240K prefill, `38–54%` faster 480K prefill, **`2.0–6.1×` faster 480K decode** with **`18/18` (`100%`) needles** vs Basalt `v0.11.0`; runs in `≤10 GB` on RTX 5070 12 GB).
 - **Apple Silicon, CPU, or AMD?** **`llama.cpp`** is the universal choice.
 
 ---
@@ -39,7 +40,7 @@ All numbers below come directly from saved benchmark artifacts (no projections o
 
 | GPU | Stack | Before → After (Headline Speed) | Long Context & Recall | Peak VRAM | Quality |
 |---|---|---|---|---|---|
-| **RTX 5090** (32 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`L=0`) | 32K agent **`240.9 tok/s`** (`305.3` edit; `SAM=1` peak **`999 tok/s`**) · 128K prefill **`6,330 tok/s` (`20.3s`)** | **128K:** `252–309 tok/s` · **240K:** `195–258` · **480K:** `182–193` · **`36/36` needles** | `20.1–21.6 GB` | `LCB-Hard20 high: 90.0%` · **`AIME Maj@3: 96.7%`** · **`LCB CodeT@3: 100%`** |
+| **RTX 5090** (32 GB, `sm_120`) | `f4-frontier-sm120-v2` + `c20` (`tree=32`, `L=0`) | 32K agent **`14.87s` / `430.1 tok/s`** (`T2/T4` **`1,739`**) · `short 332.6`, `med_code 250.6` | **128K:** `356–442 tok/s` · **240K:** `311–479` · **480K:** **`245–385`** · **`18/18` needles** | `23.0–24.2 GB` | **`GSM8K: 98.0%`** (`49/50`) · `AIME Maj@3: 96.7%` · `LCB CodeT@3: 100%` |
 | **RTX 5080** (16 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`18` MLPs, `SAM-in-Tree` + `DPF`) | 32K agent **`66.6 → 99.6 tok/s` (`+49.5%`)**, edit **`65.4 → 119.7 tok/s` (`+83.1%`)**, wall `70.7 → 50.6s` | **128K:** `36.7s / 97–125 tok/s` · **240K:** `95.1s / 75–94` · **480K (`24` MLPs):** `297s / 58–62` | `15.0 GB` | **`SWE-bench Verified 30: 73.3%`** (`22/30`, `88.0%` submitted) · `AIME med: 95.0%` · `MATH-500 L5 med: 95.8%` |
 | **RTX 5070** (12 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`144,72` ring, `40`/`38` MLPs) | `bal128k`: **`20.96 → 31.55 tok/s` (`+50.5%`)**, edit **`31.00` (`+62.7%`)** · `headless-64k`: **`46.31 tok/s` (`+74.8%`)** | **Tiered `128K/240K`:** `37.7–54.0 tok/s`, cached TTFT `1.44–2.46s`, **`12/12` needles** | **`9.8–10.4 GB`** | `5/5` parity content · `0` OOM/IMA |
 | **RTX 4090** (24 GB, `sm_89`) | `f3-frontier-sm89-v1` + `c16` (`L=0`) | 32K agent **`172.1 → 236.3 tok/s` (`+37.3%`)**, edit **`218.9` (`+33.7%`)** · `short 263.3`, `reason 324.9 tok/s` | **128K:** `26.8s / 210–332 tok/s` · **240K:** `58.0s / 169–260` · **480K:** `151.1s / 180–275` · **`18/18` needles** | **`17.9–19.7 GB`** | `5/5` parity content · `0` OOM/errors |
@@ -65,7 +66,7 @@ We benchmarked `reasoning_effort`, zero-shot latent looping, and test-time scali
 
 ## Quickstart (Out of the Box)
 
-Pre-compiled weights (`sm120/`, `sm89/`, `sm86/`) are hosted on HuggingFace at **[rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)** (Apache-2.0) and runtime binaries (`c19`, `GLIBC_2.34`) on **[GitHub Releases `v1.1-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.1-frontier)**.
+Pre-compiled weights (`sm120/`, `sm89/`, `sm86/`) are hosted on HuggingFace at **[rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)** (Apache-2.0) and runtime binaries (`c20`, `GLIBC_2.34`) on **[GitHub Releases `v1.2-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.2-frontier)**.
 
 ```bash
 git clone https://github.com/rje/muse-opt.git && cd muse-opt
@@ -98,7 +99,7 @@ bash scripts/serve_local_12gb.sh --profile deep-256k --tiered-256k   # 12/12 nee
 ### Build Worker From Source (CPU-only Docker, `GLIBC_2.34`)
 
 ```bash
-bash scripts/build_worker_local.sh --patcher scripts/patch_executorch_c19.py
+bash scripts/build_worker_local.sh --patcher scripts/patch_executorch_c20.py
 ```
 
 ---
