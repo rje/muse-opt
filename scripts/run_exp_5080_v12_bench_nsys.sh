@@ -92,7 +92,7 @@ done
 export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 
 echo "[5080-v12] Pinned H2D/D2H bandwidth check:" | tee "$RUN_DIR/pcie_bw.txt"
-"$OPT_PY" - <<'PY' | tee -a "$RUN_DIR/pcie_bw.txt"
+python3 - <<'PY' | tee -a "$RUN_DIR/pcie_bw.txt" || echo "[5080-v12] NOTE: PCIe bw check skipped"
 import time, torch
 print("GPU:", torch.cuda.get_device_name(0))
 for mb in (16, 64, 144, 256):
@@ -250,23 +250,31 @@ base = f"http://127.0.0.1:{os.environ['PORT']}"
 turn = int(os.environ["TURN"])
 max_toks = int(os.environ["MAX_TOKS"])
 sid = os.environ["SID"]
+parts, cur, idx = [], 0, 0
+while cur < int(32000 * 3.6):
+    c = b256._code_module_chunk(idx)
+    parts.append(c)
+    cur += len(c)
+    idx += 1
+t1_user = "\n".join(parts) + "\n\nSummarize the retry and batching constants in 2 concise sentences."
+t1_reply_path = Path("/tmp/t1_reply.txt")
 if turn == 1:
-    parts, cur, idx = [], 0, 0
-    while cur < int(32000 * 3.6):
-        c = b256._code_module_chunk(idx)
-        parts.append(c)
-        cur += len(c)
-        idx += 1
     msgs = [
         {"role": "system", "content": b256.SYSTEM_PROMPT},
-        {"role": "user", "content": "\n".join(parts) + "\n\nSummarize the retry and batching constants in 2 concise sentences."},
+        {"role": "user", "content": t1_user},
     ]
 else:
+    t1_reply = t1_reply_path.read_text(encoding="utf-8") if t1_reply_path.exists() else ""
     msgs = [
+        {"role": "system", "content": b256.SYSTEM_PROMPT},
+        {"role": "user", "content": t1_user},
+        {"role": "assistant", "content": t1_reply},
         {"role": "user", "content": "Write a clean Python utility module implementing a retry scheduler with exponential backoff, jitter, and metrics counters using the patterns from the files above. Output detailed code and docstrings."},
     ]
 res = b256._post_chat_sse(base, "glimmer_1_5", msgs, max_tokens=max_toks, reasoning_effort="low", timeout=600, session_id=sid)
-summary = {k: res.get(k) for k in ("ttft_s", "total_s", "completion_tokens", "decode_tok_s", "prompt_tokens", "cached_tokens", "itl_p50_ms", "vstep_ms_p50")}
+if turn == 1:
+    t1_reply_path.write_text(res.get("content") or "", encoding="utf-8")
+summary = {k: res.get(k) for k in ("ttft_s", "total_s", "completion_tokens", "decode_tok_s", "prompt_tokens", "cached_tokens", "cache_hit_ratio", "vstep_ms", "acc_per_step")}
 Path(os.environ["OUT_JSON"]).write_text(json.dumps(summary, indent=2) + "\n")
 print(f"[turn] {os.environ['OUT_JSON']}:", summary, flush=True)
 PY
