@@ -41,21 +41,29 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GLIMMER_OPT_HOME="${GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt}"
 PROFILE="balanced-128k"
 ARCH="auto"
 MODEL_VARIANT="auto"
 TIERED_256K=0
 PORT=8000
 MODEL_PATH=""
-WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
+WORKER_DIR=""
+for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers; do
+  if [ -f "$_cand_worker/muse_glimmer_batching_worker" ]; then
+    WORKER_DIR="$_cand_worker"
+    break
+  fi
+done
+[ -z "$WORKER_DIR" ] && WORKER_DIR="$GLIMMER_OPT_HOME/workers"
 MUSE_VENV=""
-for _cand_venv in /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
+for _cand_venv in "$GLIMMER_OPT_HOME/venv" /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
   if [ -x "$_cand_venv/bin/python" ]; then
     MUSE_VENV="$_cand_venv"
     break
   fi
 done
-[ -z "$MUSE_VENV" ] && MUSE_VENV="/mnt/data/muse-opt/venvs/muse"
+[ -z "$MUSE_VENV" ] && MUSE_VENV="$GLIMMER_OPT_HOME/venv"
 if [ -z "${HF_HOME:-}" ] && [ -d /mnt/data/muse-opt/cache/hf ]; then
   export HF_HOME="/mnt/data/muse-opt/cache/hf"
 fi
@@ -277,6 +285,9 @@ DMA_SO="$INSTALLED_DIR/libmuse_dma_stage.so"
 export LD_LIBRARY_PATH="$INSTALLED_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | sed -n '1p' || true)
 [ -n "${CUDART_DIR:-}" ] && export LD_LIBRARY_PATH="$CUDART_DIR:$LD_LIBRARY_PATH"
+for _cuda_dir in /usr/local/cuda-13.2/lib64 /usr/local/cuda-13.0/lib64 /usr/local/cuda/lib64; do
+  [ -d "$_cuda_dir" ] && export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$_cuda_dir"
+done
 
 PRELOAD_ENV=()
 if [ "$USE_DMA" = "1" ] && [ -f "$DMA_SO" ]; then
@@ -290,9 +301,12 @@ ACTIVE_VARIANT="$MODEL_VARIANT"
 if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
-      *f3-frontier*) ACTIVE_VARIANT="f3-frontier" ;;
+      *f3-frontier*|*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
+  elif [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
+    MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
   elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
     ACTIVE_VARIANT="f3-frontier"
@@ -303,12 +317,14 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
     ACTIVE_VARIANT="stock"
   fi
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
-  if [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
+  if [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
+    MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
+  elif [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte"
   elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
   else
-    echo "[serve_local_12gb] ERROR: --model-variant f3-frontier requested but no local glimmer15-f3-frontier-${ARCH}-v1/model.pte found" >&2
+    echo "[serve_local_12gb] ERROR: --model-variant f3-frontier requested but no local ${ARCH} model.pte found (run 'bash scripts/install.sh')" >&2
     exit 1
   fi
 fi

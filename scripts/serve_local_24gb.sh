@@ -18,23 +18,31 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GLIMMER_OPT_HOME="${GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt}"
 CONTEXT=262144
 ARCH="auto"
 PORT=8000
 MODEL_PATH=""
-WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
+WORKER_DIR=""
+for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers; do
+  if [ -f "$_cand_worker/muse_glimmer_batching_worker" ]; then
+    WORKER_DIR="$_cand_worker"
+    break
+  fi
+done
+[ -z "$WORKER_DIR" ] && WORKER_DIR="$GLIMMER_OPT_HOME/workers"
 TREE_VERIFY=64
 USE_SAM_IN_TREE=1
 SKIP_DEPLOY=0
 
 MUSE_VENV=""
-for _cand_venv in /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
+for _cand_venv in "$GLIMMER_OPT_HOME/venv" /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
   if [ -x "$_cand_venv/bin/python" ]; then
     MUSE_VENV="$_cand_venv"
     break
   fi
 done
-[ -z "$MUSE_VENV" ] && MUSE_VENV="/mnt/data/muse-opt/venvs/muse"
+[ -z "$MUSE_VENV" ] && MUSE_VENV="$GLIMMER_OPT_HOME/venv"
 if [ -z "${HF_HOME:-}" ] && [ -d /mnt/data/muse-opt/cache/hf ]; then
   export HF_HOME="/mnt/data/muse-opt/cache/hf"
 fi
@@ -81,7 +89,9 @@ fi
 
 if [ -z "$MODEL_PATH" ]; then
   for cand in \
+    "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" \
+    "$GLIMMER_OPT_HOME/models/sm120/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"; do
     if [ -f "$cand" ]; then
       MODEL_PATH="$cand"
@@ -110,6 +120,9 @@ fi
 export LD_LIBRARY_PATH="$INSTALLED_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | sed -n '1p' || true)
 [ -n "${CUDART_DIR:-}" ] && export LD_LIBRARY_PATH="$CUDART_DIR:$LD_LIBRARY_PATH"
+for _cuda_dir in /usr/local/cuda-13.2/lib64 /usr/local/cuda-13.0/lib64 /usr/local/cuda/lib64; do
+  [ -d "$_cuda_dir" ] && export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$_cuda_dir"
+done
 [ -z "${GLIBC_TUNABLES:-}" ] && export GLIBC_TUNABLES="glibc.rtld.execstack=2"
 
 SAM_ENV=()

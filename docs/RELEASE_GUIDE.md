@@ -4,12 +4,16 @@ Checklist for publishing a clean community release of **`muse-opt`** (GitHub Rel
 
 ## 1. Release Artifacts
 
-| Artifact | Arch | B2 Path (`s3://microlab-checkpoints/muse-opt/...`) | Target GPUs |
+Published publicly:
+- **GitHub Release (`v1.0-frontier`):** https://github.com/rje/muse-opt/releases/tag/v1.0-frontier (`workers/c16` binaries, `executorch_c16.patch`, `SHA256SUMS`)
+- **HuggingFace Models (Apache-2.0):** https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA (`sm120/`, `sm89/`, `sm86/`, `SHA256SUMS`, `LICENSE`, `USAGE_POLICY.md`)
+
+| Artifact | Arch | HF Path / B2 Path | Target GPUs |
 |---|---|---|---|
-| `workers/c16` (`muse_glimmer_batching_worker`, `libmuse_dma_stage.so`, shims, `GLIBC_2.34`) | x86_64 Linux | `workers/c16/` | All GPUs (default `L=0`, `SAM-in-Tree`, `draft_prefetch=1`, Anchor-Pinned KV Tiering) |
-| `glimmer15-f3-frontier-sm120-v1` | `sm_120` (Blackwell) | `artifacts/glimmer15-f3-frontier-sm120-v1/` | RTX 5090, RTX 5080 16 GB, RTX 5070 12 GB |
-| `glimmer15-f3-frontier-sm89-v1` | `sm_89` (Ada) | `artifacts/glimmer15-f3-frontier-sm89-v1/` | RTX 4090, RTX 4070 / 4070 Ti 12 GB |
-| `glimmer15-f3-frontier-sm86-v1` | `sm_86` (Ampere) | `artifacts/glimmer15-f3-frontier-sm86-v1/` | RTX 3090, RTX 3060 12 GB |
+| `workers/c16` (`muse_glimmer_batching_worker`, `libmuse_dma_stage.so`, shims, `GLIBC_2.34`) | x86_64 Linux | GitHub Release `v1.0-frontier` · B2 `workers/c16/` | All GPUs (default `L=0`, `SAM-in-Tree`, `draft_prefetch=1`, Anchor-Pinned KV Tiering) |
+| `glimmer15-f3-frontier-sm120-v1` | `sm_120` (Blackwell) | HF `sm120/` · B2 `artifacts/glimmer15-f3-frontier-sm120-v1/` | RTX 5090, RTX 5080 16 GB, RTX 5070 12 GB |
+| `glimmer15-f3-frontier-sm89-v1` | `sm_89` (Ada) | HF `sm89/` · B2 `artifacts/glimmer15-f3-frontier-sm89-v1/` | RTX 4090, RTX 4070 / 4070 Ti 12 GB |
+| `glimmer15-f3-frontier-sm86-v1` | `sm_86` (Ampere) | HF `sm86/` · B2 `artifacts/glimmer15-f3-frontier-sm86-v1/` | RTX 3090, RTX 3060 12 GB |
 
 > [!NOTE]
 > Exported `.pte` / `.ptd` artifacts derive from Meta's `meta-models/Muse-Glimmer-1.5-30B-INT4` and `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`. Review the upstream model license terms before mirroring derived weights publicly on HuggingFace.

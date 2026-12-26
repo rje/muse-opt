@@ -43,9 +43,16 @@ We benchmarked `reasoning_effort`, zero-shot latent looping, and test-time scali
 
 ---
 
-## 3-Step Quickstart
+## Quickstart (Out of the Box)
 
-All launchers auto-detect your GPU architecture, deploy `workers/c16`, and serve an OpenAI-compatible API at `http://127.0.0.1:8000/v1`.
+Pre-compiled weights (`sm120/`, `sm89/`, `sm86/`) are hosted on HuggingFace at **[rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)** (Apache-2.0) and runtime binaries (`c16`, `GLIBC_2.34`) on **[GitHub Releases `v1.0-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.0-frontier)**.
+
+```bash
+git clone https://github.com/rje/muse-opt.git && cd muse-opt
+bash scripts/install.sh
+```
+
+`install.sh` auto-detects your GPU architecture, downloads **only** the matching folder (`sm120/`, `sm89/`, or `sm86/`) + runtime binaries into `${GLIMMER_OPT_HOME:-~/.cache/glimmer-opt}`, and verifies SHA-256 checksums. Then launch the script matching your GPU VRAM (`http://127.0.0.1:8000/v1`):
 
 ### 24–32 GB GPUs (RTX 5090 / RTX 4090 / RTX 3090 — 100% VRAM resident)
 
