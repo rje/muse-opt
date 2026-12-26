@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Turnkey 24-32 GB consumer GPU launcher for Muse Glimmer 1.5 (100% VRAM resident, zero DMA offloading).
 # Auto-detects GPU architecture (or pass --arch sm120|sm89|sm86):
-#   - sm_120 (RTX 5090 32 GB): glimmer15-f3-frontier-sm120-v1 + workers/c19 (chunk=4096, tree=64 <=2K -> M=16 >2K, SAM-31 preempt, coalesce=1)
-#   - sm_89  (RTX 4090 24 GB): glimmer15-f3-frontier-sm89-v1  + workers/c19 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt, coalesce=1)
-#   - sm_86  (RTX 3090 24 GB): glimmer15-f3-frontier-sm86-v1  + workers/c19 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt, coalesce=1)
+#   - sm_120 (RTX 5090 32 GB): glimmer15-f4-frontier-sm120-v2 + workers/c20 (chunk=4096, tree=32 <=64K -> M=16 >64K, SAM-31 preempt=6, coalesce=1)
+#   - sm_89  (RTX 4090 24 GB): glimmer15-f3-frontier-sm89-v1  + workers/c20 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt=6, coalesce=1)
+#   - sm_86  (RTX 3090 24 GB): glimmer15-f3-frontier-sm86-v1  + workers/c20 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt=6, coalesce=1)
 #
 # Usage:
 #   bash scripts/serve_local_24gb.sh [--context 262144]
 #                                    [--arch auto|sm120|sm89|sm86]
 #                                    [--port 8000]
 #                                    [--model /path/to/model.pte]
-#                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers_c19]
+#                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers_c20]
 #                                    [--venv /mnt/data/muse-opt/venvs/muse]
-#                                    [--tree-verify 64|0]
-#                                    [--tree-max-frontier 2048]
+#                                    [--tree-verify auto|32|64|0]
+#                                    [--tree-max-frontier auto|65536|2048]
 #                                    [--prefill-chunk auto|4096|2048|512]
 #                                    [--sam-63]
 #                                    [--no-sam]
@@ -28,15 +28,15 @@ ARCH="auto"
 PORT=8000
 MODEL_PATH=""
 WORKER_DIR=""
-for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers_c19 /mnt/data/muse-opt/artifacts/workers; do
+for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers_c20 /mnt/data/muse-opt/artifacts/workers_c19 /mnt/data/muse-opt/artifacts/workers; do
   if [ -f "$_cand_worker/muse_glimmer_batching_worker" ]; then
     WORKER_DIR="$_cand_worker"
     break
   fi
 done
 [ -z "$WORKER_DIR" ] && WORKER_DIR="$GLIMMER_OPT_HOME/workers"
-TREE_VERIFY=64
-TREE_MAX_FRONTIER=2048
+TREE_VERIFY="auto"
+TREE_MAX_FRONTIER="auto"
 PREFILL_CHUNK="auto"
 USE_SAM_IN_TREE=1
 SAM_MAX_PROPOSALS=31
@@ -63,8 +63,8 @@ while [ $# -gt 0 ]; do
     --model) MODEL_PATH="${2:?--model requires a path}"; shift 2 ;;
     --worker-dir) WORKER_DIR="${2:?--worker-dir requires a path}"; shift 2 ;;
     --venv) MUSE_VENV="${2:?--venv requires a path}"; shift 2 ;;
-    --tree-verify) TREE_VERIFY="${2:?--tree-verify requires 64|0}"; shift 2 ;;
-    --tree-max-frontier) TREE_MAX_FRONTIER="${2:?--tree-max-frontier requires an integer}"; shift 2 ;;
+    --tree-verify) TREE_VERIFY="${2:?--tree-verify requires auto|32|64|0}"; shift 2 ;;
+    --tree-max-frontier) TREE_MAX_FRONTIER="${2:?--tree-max-frontier requires auto or an integer}"; shift 2 ;;
     --prefill-chunk) PREFILL_CHUNK="${2:?--prefill-chunk requires auto or an integer}"; shift 2 ;;
     --sam-63) SAM_MAX_PROPOSALS=63; shift ;;
     --no-sam) USE_SAM_IN_TREE=0; shift ;;
@@ -99,11 +99,28 @@ PY
   echo "[serve_local_24gb] Auto-detected arch=$ARCH (compute_cap=$CC)"
 fi
 
+if [ "$TREE_VERIFY" = "auto" ]; then
+  if [ "$ARCH" = "sm120" ]; then
+    TREE_VERIFY=32
+  else
+    TREE_VERIFY=64
+  fi
+fi
+if [ "$TREE_MAX_FRONTIER" = "auto" ]; then
+  if [ "$ARCH" = "sm120" ] && [ "$TREE_VERIFY" = "32" ]; then
+    TREE_MAX_FRONTIER=65536
+  else
+    TREE_MAX_FRONTIER=2048
+  fi
+fi
+
 if [ -z "$MODEL_PATH" ]; then
   for cand in \
     "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" \
+    "/mnt/data/muse-opt/models/glimmer15-f4-frontier-${ARCH}-v2/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" \
     "$GLIMMER_OPT_HOME/models/sm120/model.pte" \
+    "/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte" \
     "/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"; do
     if [ -f "$cand" ]; then
       MODEL_PATH="$cand"
@@ -145,7 +162,7 @@ if [ "$TREE_VERIFY" -gt 1 ] && [ "$USE_SAM_IN_TREE" = "1" ]; then
     MUSE_OPT_SAM_SHARED_POOL=1
     MUSE_OPT_SAM_TREE_BRANCH=15
     MUSE_OPT_SAM_MIN_MATCH=6
-    MUSE_OPT_SAM_PREEMPT_LEN=8
+    MUSE_OPT_SAM_PREEMPT_LEN=6
     MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS"
   )
 elif [ "$USE_SAM_IN_TREE" = "1" ]; then
@@ -154,6 +171,7 @@ elif [ "$USE_SAM_IN_TREE" = "1" ]; then
     MUSE_OPT_SAM_DECODING=1
     MUSE_OPT_SAM_SHARED_POOL=1
     MUSE_OPT_SAM_MIN_MATCH=6
+    MUSE_OPT_SAM_PREEMPT_LEN=6
     MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS"
   )
 fi
