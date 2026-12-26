@@ -96,6 +96,7 @@ fi
 
 EXPORT_PATCHER="${MUSE_OPT_EXPORT_PATCHER:-scripts/patch_executorch_export_nvfp4_d1.py}"
 git -C "$ET_DIR" checkout -- \
+  backends/cuda/triton/kernels/quant_kv.py \
   backends/cuda/triton/kernels/nvfp4_small_m_gemm.py \
   backends/cuda/triton/kernels/nvfp4_gated_gemm.py \
   backends/cuda/triton/kernels/nvfp4_quantized_gemm.py \
