@@ -109,7 +109,8 @@ docker run --rm \
       extension/llm/batching/executor.h \
       extension/llm/batching/runner.h \
       extension/llm/batching/runner.cpp \
-      extension/llm/serving/serving_runtime.cpp
+      extension/llm/serving/serving_runtime.cpp \
+      extension/llm/serving/detail/text_output.h
     python "/repo/$PATCHER_REL" "$ET_DIR"
     git -C "$ET_DIR" diff > "/out/$PATCH_NAME"
 
