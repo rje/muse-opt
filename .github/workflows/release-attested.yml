@@ -89,6 +89,7 @@ jobs:
             cuda-nvcc-13-2 cuda-cudart-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2 cuda-cccl-13-2 cuda-nvml-dev-13-2
           python3 -m pip install --upgrade pip
           python3 -m pip install --no-cache-dir "cmake>=3.28" ninja pyyaml
+          python3 -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
           echo "CUDACXX=/usr/local/cuda-13.2/bin/nvcc" >> "$GITHUB_ENV"
           echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
