@@ -65,7 +65,36 @@
 
 ---
 
-## 5. Artifacts & Vast.ai Spend
+## 5. `v1.1-frontier` (`workers/c18` & `workers/c19`) Follow-Up on RTX 5090
 
-- Local pulled artifacts: `/mnt/data/muse-opt/runs/frontier_release/vast_5090_engine_comparison{,_v2}/` and `/mnt/data/muse-opt/runs/frontier_release/vast_5090_basalt_vs_opt/`
-- Run spend: v1 (`$0.35`) + v2 (`$0.29`) + Basalt head-to-head (`$0.34`) = **`~$0.98` total**; ending live credit **`$16.14`** (`0` active instances, hard floor `$6.00`).
+After diagnosing the `v1.0-frontier` (`c16`) gap against Basalt `v0.11.0`, we fixed three root causes without touching the model weights or rewriting the HTTP server:
+1. **Per-step text coalescing (`MUSE_OPT_COALESCE_TEXT=1` in `c18`):** Eliminated `~1.0–2.4 ms/token` Python/IPC/SSE overhead (bringing client `itl_p50_ms == verify_step_ms_p50` to `0.01 ms`, `~99%` efficiency) and fixed `worker token mailbox overflow` during 31-token SAM bursts. Host/Python overhead is now `~0.0–0.1 ms/step`, so a Rust/C++ HTTP server rewrite is unnecessary for speed.
+2. **VRAM-aware prefill chunking (`4096` on 32 GB RTX 5090, `2048` on 24 GB):** Replaced the leftover `512` cap copied from the 16 GB RTX 5080 launcher.
+3. **Frontier-gated tree (`TREE_MAX_FRONTIER=2048`) + Hybrid `SAM-31` preempt (`SAM_PREEMPT_LEN=8`):** Uses `forward_tree_64` at `≤2K` context and switches to linear `M=16` (`16.6 ms/step`) above `2K`, while skipping `draft_forward` on `SAM-31` hits (`forward_32`, **`1,901–1,992 tok/s`** on code-edit turns).
+4. **`workers/c19` dual-shape CUDA graphs + CPU greedy draft sample (`5/5` exact SHA-256 parity vs `c18`):** Adds `MUSE_OPT_CPU_DRAFT_SAMPLE=1`, `MUSE_OPT_DRAFT_GRAPH_32=1` (`s2=[48]` `alt` slot), and `MUSE_OPT_GRAPH_VERIFIER=1` (`dflash_verify_argmax` / `dflash_verify_gumbel`), plus opt-in `--sam-63` (64-token linear causal chain on `forward_tree_64`, **`1.91×`** faster on verbatim code edit `p5_edit_repeat`: `0.810s → 0.425s`).
+
+| Metric (RTX 5090, 32 GB) | **Basalt `v0.11.0`** *(BC)* | **`opt_et v1.0` (`c16`)** *(BC)* | **`opt_et v1.1` (`c18` `gated2k`)** *(ES)* | **`opt_et v1.1` (`c19` `fast_draft`)** *(RS)* |
+|---|---|---|---|---|
+| `short_cold` / `reasoning_cold` (`tok/s`) | **`512.2` / `585.6`** | `281.5` / `326.5` | `256.2` / `364.5` *(`tree64`: `377/379`)* | `317.2` / `323.1` *(`sam63`: `322/392`)* |
+| `med_code` (`tok/s` / TTFT) | **`351.2`** / `234 ms` | `208.1` / `377 ms` | **`318.7`** / `310 ms` | `212.8` / `259 ms` *(`vstep 15.39 ms`)* |
+| **`32K` agent wall time (6 turns)** | **`11.35s`** | `25.22s` | **`14.13s`** (`468.1 tok/s`, T5 **`1,991.8`**) | **`16.49s`** (`337.1 tok/s`, T3 **`1,900.6`**) |
+| `32K` cold TTFT / cached TTFT | **`3.08s` / `0.27s`** | `4.64s` / `0.51s` | `3.57s` / `0.43s` | `3.28s` / **`0.29s`** |
+| **`128K` cold TTFT / prefill** | `19.90s` (`6,439 tok/s`) | `22.15s` (`5,787 tok/s`) | `16.53s` (`7,752 tok/s`) | **`15.95s` (`8,032 tok/s`, `+24.8%` vs Basalt)** |
+| `128K` decode / cached TTFT | `208–510` / **`0.22–0.30s`** | `239–284` / `0.62–0.66s` | `330–381` / `0.58–0.65s` | **`341–394`** / `0.35–0.36s` (**`6/6`**) |
+| **`240K` cold TTFT / prefill** | `53.91s` (`4,455 tok/s`) | `51.07s` (`4,702 tok/s`) | `37.89s` (`6,338 tok/s`) | **`37.13s` (`6,468 tok/s`, `+45.2%` vs Basalt)** |
+| `240K` decode / cached TTFT | `130–357` / **`0.34–0.42s`** | `224–274` / `1.01–1.06s` | `216–359` / `0.97–1.08s` | **`218–394`** / `0.55–0.62s` (**`6/6`**) |
+| **`480K` cold TTFT / prefill** | `172.38s` (`2,786 tok/s`) | `143.19s` (`3,354 tok/s`) | `106.83s` (`4,495 tok/s`) | **`105.70s` (`4,543 tok/s`, `+63.1%` vs Basalt)** |
+| **`480K` decode (`t1 / t2 / t3`)** | `133 / 83 / 63` | `151 / 153 / 155` | `193 / 195 / 196` | **`195 / 201 / 205` (`1.5–3.3×` Basalt)** |
+| `480K` cached TTFT / needles | **`0.61–0.86s`** · **`6/6`** | `2.03s` · `5/6`* | `1.94–1.95s` · `5/6`* | `1.00–1.08s` · `5/6`* |
+| **Peak VRAM (`256K` / `480K`)** | `20.2 / 20.6 GB` | `20.3 / 21.0 GB` | `23.4 / 24.1 GB` | `23.4 / 24.1 GB` *(`chunk=4096`)* |
+
+**C++ phase timing floor (`MUSE_OPT_STEP_TIMING=1` at `32K–40K`):**
+- `c18_equiv` vs `c19_fast_draft` steady-state linear `M=16`: `draft_forward` `~2.7–2.9 ms` + `forward_16` `~13.7–14.0 ms` + `commit` `0.02 ms` = **`16.62 ms/step`** (`0.00 ms` host/IPC gap).
+- Because `dflash2_sample` and `dflash_verify_argmax` are already hidden behind `MUSE_OPT_ASYNC_GRAPH_EXEC=1`, the remaining short/32K gap vs Basalt is 100% inside the GPU kernels (ExecuTorch AOTInductor `.pte` vs Basalt's custom fused NVFP4/MoE kernels).
+
+---
+
+## 6. Artifacts & Vast.ai Spend
+
+- Local pulled artifacts: `/mnt/data/muse-opt/runs/frontier_release/vast_5090_engine_comparison{,_v2}/`, `vast_5090_basalt_vs_opt/`, `vast_5090_opt_v2/` (`c18`), and `vast_5090_c19/` (`c19`).
+- Run spend: v1 (`$0.35`) + v2 (`$0.29`) + Basalt (`$0.34`) + `c18` A/B (`$0.27`) + `c19` A/B (`$0.22`) = **`~$1.47` total**; ending live credit **`$15.63`** (`0` active instances, hard floor `$6.00`).

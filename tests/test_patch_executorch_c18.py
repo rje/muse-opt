@@ -26,9 +26,8 @@ def _load_c18():
 def test_c18_patches_apply_and_are_idempotent():
     c18 = _load_c18()
 
-    # 1. text_output.h
+    # 1. text_output.h (cached tree may already have c18/c19 applied)
     to_src = (ET_CACHE / "extension/llm/serving/detail/text_output.h").read_text(encoding="utf-8")
-    assert "MUSE_OPT_COALESCE_TEXT" not in to_src
     to_patched = c18.patch_text_output_h(to_src)
     assert "MUSE_OPT_COALESCE_TEXT" in to_patched
     assert "FlushGuard" in to_patched

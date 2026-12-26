@@ -26,7 +26,7 @@ def test_shell_scripts_syntax_valid():
 def test_install_script_defaults_and_naming():
     src = (REPO_ROOT / "scripts/install.sh").read_text(encoding="utf-8")
     assert 'HF_REPO="rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"' in src
-    assert 'RELEASE_TAG="v1.0-frontier"' in src
+    assert 'RELEASE_TAG="v1.1-frontier"' in src
     assert 'GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt' in src
     assert "museopt" not in src.lower()
 
