@@ -339,11 +339,12 @@
     <div class="chart-box">
       <div class="chart-title">480K Ultra-Long Context — Sustained Decode Speed (turns 2–3, higher is better)</div>
       <div class="chart-sub">Writing answers after reading ~360,000 words on the same RTX 5090 (32 GB). Sparse attention keeps speed flat — with 100% needle recall!</div>
-      <div class="bar-row"><span><strong>This project (v1.2 / f4-v1–v2)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">245–385 tok/s</span></div>
-      <div class="bar-row"><span>This project (v1.1 / c19)</span><div class="bar-track"><div class="bar-fill opt" style="width:53%; opacity:0.75"></div></div><span class="bar-val">203 tok/s</span></div>
-      <div class="bar-row"><span>This project (v1.0 / c16)</span><div class="bar-track"><div class="bar-fill opt" style="width:40%; opacity:0.55"></div></div><span class="bar-val">154 tok/s</span></div>
-      <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:31%"></div></div><span class="bar-val">121 tok/s</span></div>
-      <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:19%"></div></div><span class="bar-val">73 tok/s</span></div>
+      <div class="bar-row"><span><strong>This project (v1.3 / f5)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">312–404 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.2 / f4-v2)</span><div class="bar-track"><div class="bar-fill opt" style="width:85%; opacity:0.75"></div></div><span class="bar-val">245–385 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.1 / c19)</span><div class="bar-track"><div class="bar-fill opt" style="width:50%; opacity:0.65"></div></div><span class="bar-val">203 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.0 / c16)</span><div class="bar-track"><div class="bar-fill opt" style="width:38%; opacity:0.55"></div></div><span class="bar-val">154 tok/s</span></div>
+      <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:30%"></div></div><span class="bar-val">121 tok/s</span></div>
+      <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:18%"></div></div><span class="bar-val">73 tok/s</span></div>
     </div>
 
     <div class="table-wrap">
@@ -368,6 +369,15 @@
             <td>63–133 tok/s</td>
             <td>20.2 / <strong>20.6 GB</strong></td>
             <td><strong>6/6 · 6/6 · 6/6</strong></td>
+          </tr>
+          <tr>
+            <td><strong>This project (v1.3 / f5 + c20)</strong></td>
+            <td>415 / 408 tok/s <span class="tag">301 med</span></td>
+            <td>17.0 s <span class="tag">19.98 ms step</span></td>
+            <td>7,404 / 6,157 / <strong>4,518</strong> tok/s</td>
+            <td class="hl">312–404 tok/s</td>
+            <td>23.2 GB</td>
+            <td class="hl">6/6 · 6/6 · 6/6</td>
           </tr>
           <tr>
             <td><strong>This project (v1.2 / c20)</strong></td>
@@ -458,10 +468,10 @@
         <tbody>
           <tr>
             <td><strong>RTX 5090</strong> (32 GB)</td>
-            <td class="hl">430.1 tok/s <span class="tag">14.9s wall</span></td>
-            <td>17.2–19.4s · 356–442 tok/s</td>
-            <td>311–479 / 245–385 tok/s</td>
-            <td>23.0–24.2 GB</td>
+            <td class="hl">415 / 301 med <span class="tag">v1.3 · 19.98ms</span></td>
+            <td>17.3s read · 277–456 tok/s</td>
+            <td><strong>349–508</strong> / <strong>312–404 tok/s</strong></td>
+            <td>23.2 GB</td>
             <td>18/18 needles · GSM8K 98.0%</td>
           </tr>
           <tr>

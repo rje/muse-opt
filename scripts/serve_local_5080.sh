@@ -229,13 +229,16 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
       *f4-loop*) ACTIVE_VARIANT="f4-loop" ;;
-      *f4-frontier*|*f3-frontier*|*/sm120/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
+      *f5-frontier*|*f4-frontier*|*f3-frontier*|*/sm120/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
       *f2-tree-sm120*|*f2-sm120*) ACTIVE_VARIANT="f2-sm120" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
   elif [ "$GPU_CC" = "12.0" ]; then
     if [ -f "$GLIMMER_OPT_HOME/models/sm120/model.pte" ]; then
       MODEL_PATH="$GLIMMER_OPT_HOME/models/sm120/model.pte"
+      ACTIVE_VARIANT="f3-frontier"
+    elif [ -f /mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte ]; then
+      MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte"
       ACTIVE_VARIANT="f3-frontier"
     elif [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
       MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
@@ -265,6 +268,8 @@ elif [ "$ACTIVE_VARIANT" = "f4-loop" ] && [ -z "$MODEL_PATH" ]; then
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
   if [ -f "$GLIMMER_OPT_HOME/models/sm120/model.pte" ]; then
     MODEL_PATH="$GLIMMER_OPT_HOME/models/sm120/model.pte"
+  elif [ -f /mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte"
   elif [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
   elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
@@ -288,16 +293,20 @@ echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<defa
 # Resolve tree verification width, frontier gate, SAM cap, and default temperature.
 RESOLVED_TREE="$TREE_VERIFY"
 if [ "$RESOLVED_TREE" = "auto" ]; then
-  if { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
+  if { [[ "$MODEL_PATH" == *f5-frontier* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
+    RESOLVED_TREE="32"
+  elif { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="64"
   else
     RESOLVED_TREE="0"
   fi
 fi
 if [ -z "$TREE_MAX_FRONTIER" ] && { [ "$ACTIVE_VARIANT" = "f3-frontier" ] || [ "$ACTIVE_VARIANT" = "f4-loop" ]; }; then
-  # Verified on Vast RTX 5080 & RTX 5090 (glimmer15-f3-frontier-sm120-v1 + workers/c15):
-  # TidalDecode-3L + XAttention prefill unlock un-gated tree=64 through 480K (36/36 needles, 0 IMA/OOM).
-  TREE_MAX_FRONTIER="0"
+  if [ "$RESOLVED_TREE" = "32" ]; then
+    TREE_MAX_FRONTIER="65536"
+  else
+    TREE_MAX_FRONTIER="0"
+  fi
 fi
 if [ -z "$SAM_MAX_PROPOSALS" ]; then
   if [ "$ACTIVE_VARIANT" = "f3-frontier" ] || [ "$ACTIVE_VARIANT" = "f4-loop" ]; then
@@ -310,26 +319,26 @@ fi
 #   SAM-in-Tree (branch=15, min_match=6) lifts 32K coding agent +49.5% overall (+83.1% edit, peak 183 tok/s)
 #   with 5/5 bit-exact parity and 0 regressions!
 if [ "$USE_SAM_IN_TREE" = "auto" ]; then
-  if [ "$NO_SAM_FLAG" = "0" ] && [ "$USE_SAM" = "0" ] && { [ "$ACTIVE_VARIANT" = "f3-frontier" ] || [ "$ACTIVE_VARIANT" = "f4-loop" ]; } && [ "$RESOLVED_TREE" = "64" ]; then
+  if [ "$NO_SAM_FLAG" = "0" ] && [ "$USE_SAM" = "0" ] && { [ "$ACTIVE_VARIANT" = "f3-frontier" ] || [ "$ACTIVE_VARIANT" = "f4-loop" ]; } && { [ "$RESOLVED_TREE" = "32" ] || [ "$RESOLVED_TREE" = "64" ]; }; then
     USE_SAM_IN_TREE=1
     [ -z "$SAM_MIN_MATCH" ] && SAM_MIN_MATCH=6
   else
     USE_SAM_IN_TREE=0
   fi
 fi
-# Keep C16 draft-overlapped early DMA prefetch ON only when DMA + tree=64 are active.
-if [ "$USE_DMA" != "1" ] || [ "$RESOLVED_TREE" != "64" ]; then
+# Keep C16 draft-overlapped early DMA prefetch ON only when DMA + tree=32/64 are active.
+if [ "$USE_DMA" != "1" ] || { [ "$RESOLVED_TREE" != "32" ] && [ "$RESOLVED_TREE" != "64" ]; }; then
   USE_DRAFT_PF=0
 fi
 case "$RESOLVED_TREE" in
-  0|64|128) ;;
+  0|32|64|128) ;;
   *)
-    echo "[serve_local_5080] ERROR: invalid --tree-verify '$TREE_VERIFY' (expected auto|0|64|128)" >&2
+    echo "[serve_local_5080] ERROR: invalid --tree-verify '$TREE_VERIFY' (expected auto|0|32|64|128)" >&2
     exit 2
     ;;
 esac
 if [ -z "$TREE_TEMP" ]; then
-  if [ "$RESOLVED_TREE" = "64" ]; then
+  if [ "$RESOLVED_TREE" = "32" ] || [ "$RESOLVED_TREE" = "64" ]; then
     TREE_TEMP="1.0"
   elif [ "$RESOLVED_TREE" = "128" ]; then
     TREE_TEMP="2.0"
