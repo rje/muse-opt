@@ -66,6 +66,7 @@ def _time_eager(fn, warmup: int = 3, iters: int = 10) -> float:
 def main() -> int:
     from executorch.backends.cuda.triton.kernels.quant_kv import kv_format_id
     from executorch.backends.cuda.triton.kernels.sdpa_varlen import (
+        _TIDAL_TOP_B,
         sdpa_varlen,
         sdpa_varlen_tidal,
         sdpa_varlen_tree,
@@ -84,7 +85,7 @@ def main() -> int:
     rope_pos = torch.arange(rows - 64, rows, device=device, dtype=torch.int64)
     tmask = torch.tril(torch.ones((64, 64), device=device, dtype=torch.uint8))
     info = torch.tensor([[0, 64, 0, rows, 1]], device=device, dtype=torch.int32)
-    tb_in = torch.zeros((H_kv, 128), device=device, dtype=torch.int32)
+    tb_in = torch.zeros((H_kv, _TIDAL_TOP_B), device=device, dtype=torch.int32)
 
     ref = sdpa_varlen_tree(q, k, v, info, rope_pos, tmask, scale, 0, 0, fmt)
     out_anc, tb_out = sdpa_varlen_tidal(q, k, v, info, tb_in, scale, 1, fmt, tmask)
@@ -103,10 +104,10 @@ def main() -> int:
     t_dense = _time_graph(lambda: sdpa_varlen_tree(q, k, v, info64, rope_pos, tmask, scale, 0, 0, fmt))
     t_anc = _time_graph(lambda: sdpa_varlen_tidal(q, k, v, info64, tb_in, scale, 1, fmt, tmask))
     _, tb64 = sdpa_varlen_tidal(q, k, v, info64, tb_in, scale, 1, fmt, tmask)
-    assert tb64.shape == (H_kv, 128) and tb64.dtype == torch.int32
+    assert tb64.shape == (H_kv, _TIDAL_TOP_B) and tb64.dtype == torch.int32
     for h in range(H_kv):
         row = tb64[h].tolist()
-        assert len(set(row)) == 128, f"head {h} expected 128 unique blocks, got {len(set(row))}"
+        assert len(set(row)) == _TIDAL_TOP_B, f"head {h} expected {_TIDAL_TOP_B} unique blocks, got {len(set(row))}"
         assert min(row) >= 0 and max(row) < 1023, f"head {h} out-of-range block: [{min(row)}, {max(row)}]"
         assert {0, 1, 2, 3}.issubset(row), f"head {h} missing sink blocks"
         assert set(range(1023 - 8, 1023)).issubset(row), f"head {h} missing local blocks"
