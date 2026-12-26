@@ -1,0 +1,45 @@
+# DRAFT — Blackwell (sm_120) F5 Frontier + Vision export (v1.4).
+# Adds --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --vision-pos-emb-ij
+# on top of export-sm120-f5-frontier-v1. DO NOT LAUNCH until approved.
+[job]
+name = "export-sm120-f5-vision-v1"
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then B2_ARTIFACT_NAME=glimmer15-f5-frontier-vision-sm120-v1 MUSE_OPT_MMPROJ_REPO=meta-models/Muse-Glimmer-1.5-30B-GGUF MUSE_OPT_MMPROJ_FILE=mmproj-Muse-Glimmer-1.5-30B-INT4.gguf MUSE_OPT_VISION_POS_EMB_IJ=1 MUSE_OPT_MAX_VISION_PATCHES=4096 MUSE_OPT_DRAFT_QUANT=fq4_w4a16 MUSE_OPT_INT8_CONV=1 MUSE_OPT_TREE_SIZES=32,64 MUSE_OPT_TIDAL_DECODE=1 MUSE_OPT_XATTN_PREFILL=1 MUSE_OPT_F3_PREFLIGHT_TEST=1 MUSE_OPT_MAX_SEQ_LEN=524288 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_f5_frontier_sm120.py bash scripts/run_export_b2_sm86.sh \"$RUN_DIR\" export-sm120-f5-vision-v1; fi && test -f \"$RUN_DIR/export_manifest.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.85
+max_inet_cost_per_gb = 0.020
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.5
+download_gb = 45.0
+upload_gb = 22.0
+interruptible = false
+exclude_geo = ["CN", "China", "Alberta", "TH", "Thailand", "WY", "Wyoming"]
+min_reliability = 0.97
+min_disk_gb = 180
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 64
+min_inet_down_mbps = 300
+
+[budget]
+max_spend = 1.60
+max_hours = 2.0
+
+[watch]
+boot_min = 18
+setup_grace_min = 25
+stall_min = 60
+poll_s = 60
+max_failures = 0
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c20"
+local = "worker"
