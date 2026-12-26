@@ -127,6 +127,7 @@ def _compute_stats(
                 "kernel_count": 0,
                 "compute_union_ms": 0.0,
                 "all_gpu_union_ms": 0.0,
+                "gpu_busy_pct": 0.0,
                 "gpu_idle_gap_ms": 0.0,
                 "h2d_memcpy_union_ms": 0.0,
                 "d2h_memcpy_union_ms": 0.0,
