@@ -1,0 +1,95 @@
+# Short-Window Kernel Levers, Vision Readiness & Native Serving (`glimmer-serve`)
+
+**Date:** 2026-12-26  
+**Scope:** Parallel investigation following the `v1.3-frontier` 14-GPU hardware sweep:
+1. **Track B1 (`exp-5090-short-levers`):** Live RTX 5090 (`sm_120`) microbenchmark testing Blackwell `torch._scaled_mm` (`cuBLASLt`) NVFP4/FP8 vs our tuned `v1.3` Triton kernels, plus fused `RMSNorm+NVFP4 quant` and `lm_head+argmax`.
+2. **Track B2 (Vision & `.ptn` audit):** Read-only audit of upstream ExecuTorch `--mmproj` vision export and Meta's `native-int4` (`.ptn`) backend.
+3. **Track A (`native/glimmer-serve/`):** Zero-Python, zero-CUDA-toolkit native Rust OpenAI-compatible serving binary (`14 MB` executable, **`16 MB` total bundle** with `workers/c20` + `libcudart.so.13`).
+
+---
+
+## 1. Track B1 — RTX 5090 (`sm_120`) Short-Window Kernel Levers (`$0.09`, 2m45s)
+
+Raw artifact: `/mnt/data/muse-opt/runs/exp-5090-short-levers/short_levers_sm120.json`  
+Environment: `torch 2.10.0+cu130`, `CUDA 13.0`, RTX 5090 (`32,607 MiB`, `1,792 GB/s` HBM3p), 128 MiB L2 flush between every iteration.
+
+### Exact Shape Comparison (`M=16` & `M=32`, Cold-L2)
+
+| Op (`K × N`) | `M` | Layers | BF16 cuBLAS | FP8 `_scaled_mm` | **`NVFP4` `_scaled_mm` (`cuBLASLt`)** | Effective BW (`cuBLASLt`) | HBM Floor (`1,792 GB/s`) | `v1.3` Triton (`nsys`) | `sim_w4a4_cos` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`gate_up`** (`6656 × 39936`) | 16 | 52 | `346.1 µs` | `186.4 µs` | `122.9 µs` | `1,217 GB/s` | **`83.4 µs`** | — | `0.99096` |
+| **`gate_up`** (`6656 × 39936`) | 32 | 52 | `350.2 µs` | `188.4 µs` | `116.7 µs` | `1,281 GB/s` | **`83.4 µs`** | **`107.0 µs`** *(Triton wins!)* | `0.99096` |
+| **`down_proj`** (`19968 × 6656`) | 16 | 52 | `215.0 µs` | `94.2 µs` | `84.0 µs` | `890 GB/s` | **`41.7 µs`** | — | `0.99098` |
+| **`down_proj`** (`19968 × 6656`) | 32 | 52 | `180.2 µs` | `147.5 µs` | `84.0 µs` | `890 GB/s` | **`41.7 µs`** | **`54.9 med / 71.2 avg µs`** *(Triton wins!)* | `0.99098` |
+| **`qkv`** (`6656 × 5120`) | 16 | 52 | `71.7 µs` | `47.1 µs` | `34.8 µs` | `551 GB/s` | **`10.7 µs`** | — | `0.99102` |
+| **`qkv`** (`6656 × 5120`) | 32 | 52 | `51.2 µs` | `49.2 µs` | `34.8 µs` | `551 GB/s` | **`10.7 µs`** | `23.1 med / 35.5 avg µs` (`w4a16`) | `0.99093` |
+| **`o_proj`** (`4096 × 6656`) | 16 | 52 | `47.1 µs` | `32.8 µs` | `24.6 µs` | `624 GB/s` | **`8.6 µs`** | — | `0.99100` |
+| **`o_proj`** (`4096 × 6656`) | 32 | 52 | `43.0 µs` | `34.8 µs` | `24.6 µs` | `624 GB/s` | **`8.6 µs`** | `23.1 med / 35.5 avg µs` (`w4a16`) | `0.99097` |
+| **`lm_head`** (`6656 × 201088`) | 16 | 1 | `1,640.5 µs` | `989.2 µs` | `645.1 µs` | `1,167 GB/s` | **`420.1 µs`** | **`528.4 µs`** (`mxfp8`) | `0.99095` |
+| **`lm_head`** (`6656 × 201088`) | 32 | 1 | `1,749.0 µs` | `888.8 µs` | **`618.5 µs`** | `1,217 GB/s` | **`420.1 µs`** | `819.8 µs` (`mxfp8`) | `0.99096` |
+| **`draft_gate_up`** (`6656 × 39936`) | 16 | 5 | `352.3 µs` | `186.4 µs` | `122.9 µs` | `1,217 GB/s` | **`83.4 µs`** | — | `0.99099` |
+| **`draft_qkv`** (`6656 × 5120`) | 16 | 5 | `71.7 µs` | `45.1 µs` | `34.8 µs` | `551 GB/s` | **`10.7 µs`** | — | `0.99101` |
+
+*(Accuracy note: `cos_vs_deq = 0.999993–0.999996` confirms the cuBLASLt NVFP4 numerics match the reference quantized math identically; `max_abs_vs_bf16` in the raw JSON reflects unapplied scalar `ga * gb` global factor since PyTorch's `nvfp4_scale_ab` variant does not accept `scale_result`.)*
+
+### Fused RMSNorm + NVFP4 Quant & `lm_head` Argmax
+
+- **Fused `RMSNorm + NVFP4 quant` (`K=6656`, `M=16/32`):**
+  - Unfused PyTorch RMSNorm: `24.6–25.6 µs`
+  - Triton RMSNorm alone: **`6.14 µs`**
+  - **Fused Triton `RMSNorm + NVFP4 quant`: `6.14 µs`** (**`0.00 µs` extra for NVFP4 quantization** — saves **`~0.32 ms/step`** across `104` calls/step with **zero quality loss**!)
+- **`lm_head` `argmax` (`N=201,088`):** `12.3 µs` (`M=15/16`, `524 GB/s`), `20.5 µs` (`M=32`, `628 GB/s`) — small enough to fold into `lm_head` epilogue as a bonus (`~0.02 ms/step`), not a headline lever.
+
+### Key Takeaway & `v1.4` Go/No-Go Roadmap
+
+**Do NOT switch MLPs to PyTorch `torch._scaled_mm` NVFP4 (`cuBLASLt`)!** At `M=16/32`, generic `cuBLASLt` hits only `551–1,281 GB/s` (`30–70%` of HBM3p left unused) and would **regress** `gate_up` (`+0.51 ms/step`) and `down_proj` (`+0.66 ms/step`) vs our tuned Triton `f5` kernels!
+
+| Candidate `v1.4` Lever | Decision | Expected Win / Step (RTX 5090) | Notes |
+|---|---|---|---|
+| **1. Generic `cuBLASLt` `torch._scaled_mm` NVFP4 swap** | **NO-GO** | `-1.17 ms` *(slower)* on MLPs | Slower than `f5` Triton at `M=16/32`; `qkv`/`o_proj` `cos=0.991 < 0.992` |
+| **2. Fused `RMSNorm + NVFP4 quant` (Triton/CUDA)** | **GO (low risk)** | **`-0.32 ms/step`** | Zero extra latency over RMSNorm alone (`6.14 µs`), lossless |
+| **3. Custom Blackwell `tcgen05` persistent TMA NVFP4 GEMM (CUTLASS 3.x / PTX)** | **GO (headline lever)** | **`-2.0 to -2.5 ms/step`** | Target `≥1,600 GB/s` (vs `890–1,281` `cuBLASLt` / `1,400` Triton): `gate_up 107→93 µs`, `down 71→47 µs`, `lm_head 820→470 µs` |
+| **4. Fused `W4A16` persistent `qkv`/`o_proj` (eliminate `_reduce_partials`)** | **GO** | **`-0.8 to -1.2 ms/step`** | Keeps BF16 activations (`cos >= 0.999`), removes 6,472 split-K epilogue launches |
+| **5. Blind W4A4 swap on `qkv`, `o_proj`, `lm_head`** | **NO-GO** *(without eval)* | — | `sim_w4a4_cos = 0.9909–0.9910 < 0.992` threshold |
+
+**Total realistic `v1.4` short-window gain:** **`-3.1 to -4.0 ms/step`**, moving RTX 5090 from `15.0–18.0 ms` → **`~11.0–14.2 ms/step` (`~480–560 tok/s`)** — closing nearly the entire short-window gap vs Basalt `v0.11.0` while preserving our **`2.4–6.4×` `480K` lead** and **12–16 GB support**.
+
+---
+
+## 2. Track B2 — Vision Export Audit & `.ptn` Backend Finding
+
+### Vision (`--mmproj`) Compatibility
+- **Upstream artifact exists:** `meta-models/Muse-Glimmer-1.5-30B-GGUF` ships `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`.
+- **Clean export path:** `examples/models/muse-glimmer/export/export_dflash.py` accepts `--mmproj <gguf> --vision-pos-emb-ij` directly and passes `vision_model` + `pos_embed_table` into `export_cuda_batching`, emitting `vision_encoder`, `embed_text`, and `pos_embed.bin` alongside all existing text + DFlash methods.
+- **Zero conflict with `f5` patchers:** Neither `patch_executorch_export_f5_frontier_sm120.py` nor `patch_executorch_export_f5_frontier_sm89.py` modifies `vision_encoder`, `embed_text`, or `mmproj` paths.
+- **VRAM impact:** Adds `~0.6–1.0 GB` for the vision encoder (negligible on 24–32 GB GPUs; zero impact on text-only decode speed). On 12–16 GB cards, vision weights can be host-mapped/DMA-streamed since the vision encoder executes only once per image during prefill.
+- **Draft job ready (not launched):** [cloud/jobs/export-sm120-f5-vision-v1.toml](../cloud/jobs/export-sm120-f5-vision-v1.toml).
+
+### Meta's `.ptn` ("Native") Backend
+- Inspected `examples/models/muse-glimmer/runtime/runners/batching_bootstrap.cpp`: the `.ptn` backend is **`ggml`** (`dflash_n_draft=7`, `q4_1` KV, ROCm/CPU portable format), **not** Blackwell NVFP4. It is useful for CPU/ROCm portability, not for closing the RTX 5090 short-window gap against Basalt.
+
+---
+
+## 3. Track A — Native Zero-Python Serving Binary (`glimmer-serve`)
+
+Built under [native/glimmer-serve/](../native/glimmer-serve/) (`cargo 1.99.0`):
+- **Single `14 MB` Rust executable** linking only `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` (**zero Python, zero OpenSSL**; current host build uses `GLIBC_2.39` / Ubuntu 24.04+, can be built in Ubuntu 22.04 Docker if `GLIBC_2.34` is needed).
+- **Packaged with `workers/c20` + `libcudart.so.13` (`2.1 MB`)** via [scripts/package_native_release.sh](../scripts/package_native_release.sh) → **`16 MB` total tarball (`glimmer-serve-c20-linux-x86_64-glibc234.tar.gz`)**, requiring **no Python venv and no CUDA toolkit install**.
+- **Modules:**
+  - `src/hw.rs` — `nvidia-smi` detection, exact `v1.3-frontier` profiles for all 3 arches (`sm120`, `sm89`, `sm86`) and 3 VRAM tiers (`24gb`, `16gb`, `12gb`), `LD_PRELOAD=libmuse_dma_stage.so`, `tree=32, gate=65536`, `SAM-in-Tree`, `MUSE_OPT_COALESCE_TEXT=1`, `--tiered-256k`.
+  - `src/pull.rs` — Native HTTPS (`rustls`) downloader & SHA-256 verifier for HuggingFace model weights (`SHA256SUMS`), `tokenizer.json`, optional `pos_embed.bin`, and worker tarball.
+  - `src/worker.rs` — Async multiplexed JSONL stdio client (`ready`, `generate`, `cancel`, `open`/`close`/`reset`).
+  - `src/template.rs` — Official embedded `chat_template.jinja` rendered via `minijinja` (with Python-compatible `.get()`/`.items()`/`.keys()`/`.values()`/`.append()` and `raise_exception`), historical tool call JSON parsing, and multimodal `image_url` data URI splitting into exact `prompt_segments`.
+  - `src/parser.rs` — Streaming `to=self` / `to=user` / Markdown code-fence / ATEM `<atem:function_calls>` parser with JSON schema type coercion, safe across 1-char chunk boundaries.
+  - `src/server.rs` — Axum HTTP server: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (SSE + non-streaming, `stream_options.include_usage`, `session_id` / `X-ExecuTorch-Session-ID`, `Semaphore` queueing, synchronous `try_lock` LRU idle-session eviction, cancel-on-drop), `DELETE /v1/sessions/:id`.
+- **CLI:**
+  ```bash
+  ./glimmer-serve info
+  ./glimmer-serve pull
+  ./glimmer-serve serve --port 8000 --concurrency 1
+  ```
+- **Tests:** `cargo test` **`11/11` passing** (`10` unit tests + `1` full `e2e_mock_worker` Axum SSE/non-stream/session-reuse/LRU-eviction/tool-call test).
+- **Live Vast.ai zero-Python OOB test (`test-native-serve-oob`, RTX 4060 Ti 16 GB, `$0.17`):**
+  - `glimmer-serve pull` downloaded and SHA-256 verified the full `16.1 GB` `sm89/` model + `tokenizer.json` with **zero Python** (`b41fb97253c1` / `3ed47328d375`).
+  - `glimmer-serve serve` booted in **9s** with **zero Python and zero CUDA toolkit** (bundled `libcudart.so.13`), auto-selected `sm89 / 16gb / 14mlp / 134,134 MiB DMA / tree=32 / SAM-in-Tree`, passed `/health`, `/v1/models`, `nonstream_t1` (`"391"` for `17 * 23`), and `nonstream_t2` (**`cached_tokens=60`**, `inplace_rewind hit #1`).
+  - Caught one real bug: anonymous requests (`session_id=None`) following a named session at `max_sessions=1` didn't trigger LRU idle-session eviction, causing `session_capacity_exhausted` on `stream.sse` and `tool_call`. Fixed in `src/server.rs` (`evict_idle_for_anonymous`) and covered by `e2e_mock_worker.rs`.

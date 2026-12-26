@@ -235,5 +235,47 @@ async fn e2e_health_models_nonstream_stream_tools_and_eviction() {
     assert_eq!(v["deleted"], true);
     assert_eq!(v["existed"], true);
 
+    // Named session followed by anonymous request (no session_id) must evict idle session cleanly.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"session_id": "s3", "messages": [{"role": "user", "content": "Hi"}]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"messages": [{"role": "user", "content": "Anon"}]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/sessions/s3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["existed"], false, "s3 should have been evicted by anonymous request");
+
     worker.shutdown().await;
 }

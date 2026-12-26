@@ -96,6 +96,23 @@ impl SessionTable {
         }
     }
 
+    /// Evict an idle LRU named session when an anonymous request needs a slot at capacity.
+    pub fn evict_idle_for_anonymous(&mut self) -> Option<String> {
+        if self.entries.len() < self.max_sessions {
+            return None;
+        }
+        let lru = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.active)
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = lru.as_ref() {
+            self.entries.remove(key);
+        }
+        lru
+    }
+
     pub fn remove(&mut self, sid: &str) {
         self.entries.remove(sid);
     }
@@ -326,16 +343,19 @@ async fn chat_completions(
         Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "shutting_down", "server shutting down"),
     };
 
-    // Acquire session slot and evict LRU idle session if at capacity.
-    if let Some(sid) = session_id.as_deref() {
-        let evicted = match state.sessions.lock().await.acquire(sid) {
+    // Acquire session slot and evict LRU idle session if at capacity
+    // (including for anonymous requests following a named session).
+    let evicted = if let Some(sid) = session_id.as_deref() {
+        match state.sessions.lock().await.acquire(sid) {
             Ok(ev) => ev,
             Err(msg) => return api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "session_busy", msg),
-        };
-        if let Some(old_sid) = evicted {
-            if let Err(e) = state.worker.close_session(&old_sid).await {
-                warn!("failed to evict idle session '{old_sid}': {e}");
-            }
+        }
+    } else {
+        state.sessions.lock().await.evict_idle_for_anonymous()
+    };
+    if let Some(old_sid) = evicted {
+        if let Err(e) = state.worker.close_session(&old_sid).await {
+            warn!("failed to evict idle session '{old_sid}': {e}");
         }
     }
 
