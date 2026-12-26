@@ -33,11 +33,11 @@ max_spend = 1.80
 max_hours = 1.8
 
 [watch]
-boot_min = 18
+boot_min = 8
 setup_grace_min = 30
 stall_min = 45
 poll_s = 60
-max_failures = 0
+max_failures = 1
 min_steps_per_min = 0
 
 [[data]]
