@@ -4,7 +4,7 @@
 
 > **New to LLM inference?** Read the plain-English visual guide at **[https://rje.github.io/muse-opt/](https://rje.github.io/muse-opt/)** (simple analogies, engine comparison charts, and 2-command setup).
 
-`muse-opt` is an open optimization stack for Meta's `muse-inference` / ExecuTorch runtime and DFlash-2 speculative decoding, validated across **RTX 5090, RTX 5080 (16 GB), RTX 5070 (12 GB), RTX 4090 (24 GB), RTX 3090 (24 GB), and RTX 3060 (12 GB)**.
+`muse-opt` is an open optimization stack for Meta's `muse-inference` / ExecuTorch runtime and DFlash-2 speculative decoding, validated on **`RTX 3060+` GPUs (`12–32 GB`)** across Blackwell (`sm_120`), Ada (`sm_89`), and Ampere (`sm_86`) — including **RTX 5090, 5080, 5070 Ti, 5060 Ti 16 GB, 5070, 4090, 4080, 4070 Ti SUPER, 4060 Ti 16 GB, 4070/SUPER, 3090, 3080 Ti, and 3060 12 GB** ([full per-card guide & PCIe scaling](docs/HARDWARE_MATRIX_V13.md)).
 
 ### Why you should care
 
@@ -35,18 +35,26 @@ Honest head-to-head against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and 
 
 ---
 
-## Verified Results Across All 6 Consumer GPUs
+## Verified `v1.3-frontier` Results Across RTX 3060+ GPUs
 
-All numbers below come directly from saved benchmark artifacts (no projections or estimates):
+Every architecture (`sm120/`, `sm89/`, `sm86/`) is live on HuggingFace with **`f5-frontier-v1` + `workers/c20`**. On 12–16 GB cards, decode speed tracks **PCIe H2D bandwidth** — see **[docs/HARDWARE_MATRIX_V13.md](docs/HARDWARE_MATRIX_V13.md)** for the full 14-card table, `x8` vs `x16` notes, and desktop Gen4/Gen5 expectations.
 
-| GPU | Stack | Before → After (Headline Speed) | Long Context & Recall | Peak VRAM | Quality |
-|---|---|---|---|---|---|
-| **RTX 5090** (32 GB, `sm_120`) | `f5-frontier-sm120-v1` + `c20` (`tree=32`, `L=0`) | `short` **`415.4`**, `reason` **`408.2`**, `med_code` **`301.2 tok/s`** · 32K `vstep` **`19.98 ms`** (`lin16` **`15.99 ms`**) | **128K:** `277–456 tok/s` (`7,404` pref) · **240K:** **`349–508`** (`6,157` pref) · **480K:** **`312–404`** (`4,518` pref) · **`18/18` needles** | `23.2 GB` | **`GSM8K: 98.0%`** (`49/50`) · `AIME Maj@3: 96.7%` · `LCB CodeT@3: 100%` |
-| **RTX 5080** (16 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`18` MLPs, `SAM-in-Tree` + `DPF`) | 32K agent **`66.6 → 99.6 tok/s` (`+49.5%`)**, edit **`65.4 → 119.7 tok/s` (`+83.1%`)**, wall `70.7 → 50.6s` | **128K:** `36.7s / 97–125 tok/s` · **240K:** `95.1s / 75–94` · **480K (`24` MLPs):** `297s / 58–62` | `15.0 GB` | **`SWE-bench Verified 30: 73.3%`** (`22/30`, `88.0%` submitted) · `AIME med: 95.0%` · `MATH-500 L5 med: 95.8%` |
-| **RTX 5070** (12 GB, `sm_120`) | `f3-frontier-sm120-v1` + `c16` (`144,72` ring, `40`/`38` MLPs) | `bal128k`: **`20.96 → 31.55 tok/s` (`+50.5%`)**, edit **`31.00` (`+62.7%`)** · `headless-64k`: **`46.31 tok/s` (`+74.8%`)** | **Tiered `128K/240K`:** `37.7–54.0 tok/s`, cached TTFT `1.44–2.46s`, **`12/12` needles** | **`9.8–10.4 GB`** | `5/5` parity content · `0` OOM/IMA |
-| **RTX 4090** (24 GB, `sm_89`) | `f3-frontier-sm89-v1` + `c16` (`L=0`) | 32K agent **`172.1 → 236.3 tok/s` (`+37.3%`)**, edit **`218.9` (`+33.7%`)** · `short 263.3`, `reason 324.9 tok/s` | **128K:** `26.8s / 210–332 tok/s` · **240K:** `58.0s / 169–260` · **480K:** `151.1s / 180–275` · **`18/18` needles** | **`17.9–19.7 GB`** | `5/5` parity content · `0` OOM/errors |
-| **RTX 3090** (24 GB, `sm_86`) | `f3-frontier-sm86-v1` + `c16` (`L=0`) | 32K agent `110.7 → 112.2 tok/s` · `short 182.0`, `reason 220.6`, `med_code 163.9 tok/s` | **128K:** `62.8s / 155–179 tok/s` · **240K:** `139.8s / 106–164` · **480K:** `374.7s / 108–132` · **`18/18` needles** | **`17.7–19.5 GB`** | `0` OOM/errors · `p4/p5` exact SHA-256 |
-| **RTX 3060** (12 GB, `sm_86`) | `d1-sm86-v7` + `c11` (`134,68` ring, `36`/`32`/`30` MLPs) | `bal128k`: **`36.2 tok/s` edit**, `7.8 GiB` RSS · `fast-64k`: **`19.2 tok/s` agent** · `headless-64k`: **`42.0 tok/s` edit** | `ctx ≤ 131K` *(now `f3-frontier-sm86-v1` compatible via `--tiered-256k`)* | **`9.7–10.8 GB`** | `GSM8K 98.0%` *(model)* |
+| GPU | Arch | Stack / Host PCIe | Headline Speed (`short` / `32K` agent) | Long Context & Recall | Peak VRAM | Quality |
+|---|---|---|---|---|---|---|
+| **RTX 5090** (32 GB) | `sm_120` | `f5` + `c20` (VRAM-resident) | **`415.4` / `335.7 tok/s`** (`19.98 ms` `vstep`, `15.99` lin) | `128K`: `277–456` · `240K`: **`349–508`** · `480K`: **`312–404`** · **`18/18`** | `24.1 GB` | **`GSM8K: 98.0%`** · `5/5` parity |
+| **RTX 4090** (24 GB) | `sm_89` | `f5` + `c20` (VRAM-resident) | **`286.6` / `217.9 tok/s`** (edit **`225.7`**, `25.1 ms` `vstep`) | `128K`: `212–379` · `240K`: **`249–339`** · `480K`: **`197–285`** · **`18/18`** | `20.0 GB` | **`GSM8K: 98.0%`** · `5/5` parity |
+| **RTX 3090** (24 GB) | `sm_86` | `f5` + `c20` (VRAM-resident) | **`223.4` / `189.9 tok/s`** (**`+69.2%`**, edit **`226.5`**) | `128K`: `184–279` · `240K`: **`170–215`** · `480K`: **`151–234`** · **`18/18`** | `19.9 GB` | **`GSM8K: 98.0%`** · `5/5` parity |
+| **RTX 5080** (16 GB) | `sm_120` | `18mlp` (Gen5 x16, `57.7 GB/s`) | **`68.8 tok/s`** (`74.9 ms` `vstep`; `16mlp`: `161.5` / `66.9 ms`) | `128K`: `33.9s / 69–106 tok/s` · **`6/6`** (`16mlp`: `240K 6/6`) | `15.5 GB` | `0` OOM/fb · SWE-bench 30: `73.3%` |
+| **RTX 5070 Ti** (16 GB) | `sm_120` | `18mlp` (Gen3 x16 Xeon, `13.1 GB/s`) | `21.2` / `18.6 tok/s` (`313 ms`; **Gen5 ~65–120**) | `128K`: `81.8s / 16–26 tok/s` · **`6/6`** | `15.8 GB` | `0` OOM (`10 kv_fb` tail of T3) |
+| **RTX 5060 Ti 16G** | `sm_120` | `18mlp` (Gen4 x8, `13.7 GB/s`) | `23.4` / **`35.8 tok/s`** (`47.0` edit, `294 ms`; Gen5 x8 ~2×) | `128K`: `81.6s / 17–27 tok/s` · **`6/6`** | `15.8 GB` | `0` OOM / `0` fb |
+| **RTX 4080** (16 GB) | `sm_89` | `14mlp` (Gen3 x16, `13.1 GB/s`) | `31.9` / **`28.0 tok/s`** (`225 ms`; **Gen4 ~50–90+**) | `128K`: `57.9s / 23–36 tok/s` · **`6/6`** | `15.3 GB` | `0` OOM / `0` fb |
+| **RTX 4070 Ti S** (16 GB) | `sm_89` | `14mlp` (Gen3 x16 Xeon, `10.9 GB/s`) | `25.0` / `17.3 tok/s` (`271 ms`; **Gen4 ~45–85+**) | `128K`: `71.0s / 19–30 tok/s` · **`6/6`** | `15.3 GB` | `0` OOM / `0` fb |
+| **RTX 4060 Ti 16G** | `sm_89` | `14mlp` (Gen4 x8, `13.3 GB/s`) | `27.2` / **`25.4 tok/s`** (`224 ms`, T4 `75.5`) | `128K`: `88.1s / 22–35 tok/s` · **`6/6`** | `15.2 GB` | `0` OOM / `0` fb |
+| **RTX 5070** (12 GB) | `sm_120` | `40mlp` (Gen4 x16, `28.4 GB/s`) | `20.1` / **`32.9 tok/s`** (**`57.5` edit**, `321 ms`) | `128K`: **`6/6`** · `240K`: **`6/6` incl_r** (`14–27 tok/s`) | `9.8–10.7 GB` | `0` OOM / `0` fb |
+| **RTX 4070** (12 GB) | `sm_89` | `36mlp` (Gen4 x8, `13.4 GB/s`) | `10.3` / `12.1 tok/s` (`562 ms`; **Gen4 x16 ~25–50**) | `128K`: `350s / 9–13 tok/s` · **`6/6`** | `9.4–10.4 GB` | `0` OOM / `0` fb |
+| **RTX 4070 SUPER** (12 GB) | `sm_89` | `36mlp` (Gen3 x8 riser, `5.9 GB/s`) | `5.3` / `3–6 tok/s` (`1,299 ms`; **Gen4 x16 ~25–55**) | *(partial — slow x8 riser)* | — | PCIe wire-law verified |
+| **RTX 3080 Ti** (12 GB) | `sm_86` | `36mlp` (Gen3 x16 Xeon, `12.0 GB/s`) | `9.5` / `9.1 tok/s` (`644 ms`; **Gen4 x16 ~20–45**) | `128K`: `534s / 7–11 tok/s` · **`6/6`** | `9.5–10.2 GB` | `0` OOM / `0` fb |
+| **RTX 3060** (12 GB) | `sm_86` | `36mlp` (Gen3 x16 Xeon, `11.8 GB/s`) | `9.7` / `7.1 tok/s` (`721 ms`; **Gen4 x16 ~12–42 edit**) | `128K`: `575s / 7–11 tok/s` · **`6/6`** | `9.3–10.0 GB` | `0` OOM / `0` fb |
 
 ---
 
@@ -82,14 +90,14 @@ bash scripts/install.sh
 bash scripts/serve_local_24gb.sh --context 262144        # up to --context 524288 (--sam-63 opt-in)
 ```
 
-### 16 GB GPUs (RTX 5080, PCIe Gen5 x16)
+### 16 GB GPUs (RTX 5080, 5070 Ti, 5060 Ti 16G, 4080/S, 4070 Ti S, 4060 Ti 16G)
 
 ```bash
-bash scripts/serve_local_5080.sh --profile balanced-256k # default: 18 MLPs, tree=64, SAM-in-Tree, DPF=1
-bash scripts/serve_local_5080.sh --profile deep-512k     # 24 MLPs, 480K context
+bash scripts/serve_local_16gb.sh --profile balanced-256k # auto-detects sm120 (18mlp) / sm89 & sm86 (14mlp)
+bash scripts/serve_local_16gb.sh --profile deep-512k     # 24 MLPs, 480K context
 ```
 
-### 12 GB GPUs (`≤10 GB` VRAM target — RTX 5070 / RTX 3060)
+### 12 GB GPUs (`≤10.7 GB` VRAM — RTX 5070, 4070/S, 3080 Ti, 3060)
 
 ```bash
 bash scripts/serve_local_12gb.sh --profile balanced-128k             # RTX 5070: 31.6 tok/s @ 10.0 GB
@@ -107,6 +115,7 @@ bash scripts/build_worker_local.sh --patcher scripts/patch_executorch_c20.py
 
 ## Documentation Index
 
+- **[docs/HARDWARE_MATRIX_V13.md](docs/HARDWARE_MATRIX_V13.md)** — Complete `v1.3-frontier` hardware matrix across **14 consumer GPUs (`RTX 3060+`)**, PCIe Gen3/4/5 × `x8`/`x16` wire-speed law, and per-card expectations.
 - **[docs/ENGINE_COMPARISON_RESULTS.md](docs/ENGINE_COMPARISON_RESULTS.md)** — Same-host RTX 5090 shootout: Basalt `v0.11.0`, `llama.cpp` `b13714`, Meta stock `muse-inference`, and `c16`.
 - **[docs/FRONTIER_4090_3090_AND_CODET_RESULTS.md](docs/FRONTIER_4090_3090_AND_CODET_RESULTS.md)** — RTX 4090 (`sm_89`) & RTX 3090 (`sm_86`) `f3-frontier + c16` (`18/18` needles each through `480K`) + CodeT consensus reranking (`20/20 = 100%`).
 - **[docs/FRONTIER_12GB_AND_TTS_RESULTS.md](docs/FRONTIER_12GB_AND_TTS_RESULTS.md)** — Real RTX 5070 12 GB validation (`12/12` needles @ 240K in `10.1 GB`), `LCB-Hard20` effort sweep, and `Maj@3` / `Best-of-3` TTS.

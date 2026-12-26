@@ -73,3 +73,8 @@ def test_launchers_discover_glimmer_opt_home_and_f3_variant():
     assert "--tree-verify" in s12
     assert "*/sm120/model.pte|*/sm89/model.pte|*/sm86/model.pte" in s12
     assert "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" in s12
+    assert "glimmer15-f5-frontier-${ARCH}-v1" in s12
+    assert 'elif v >= 8.9:' in s12
+    assert 'print("sm89")' in s12
+    assert 'if [[ "$MODEL_PATH" == *f3-frontier* ]]; then' in s12
+    assert 'if [[ "$MODEL_PATH" == *f3-frontier* ]]; then' in s24
