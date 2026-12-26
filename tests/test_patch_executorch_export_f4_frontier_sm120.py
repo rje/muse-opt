@@ -70,6 +70,7 @@ def test_f4_frontier_patcher_applies_idempotently_and_compiles(tmp_path: pathlib
     gg = (tmp_path / "backends/cuda/triton/kernels/nvfp4_gated_gemm.py").read_text()
     assert "def _gate_up_to_nvfp4(" in gg
     assert "def nvfp4_nvfp4_gate_up_prequant_to_nvfp4(" in gg
+    assert "(a, sa, g, qdata, scale, per_tensor_scale, static_out_scale, q_out, s_out, g_out, m, n, k),\n        10," in gg
 
     disp = (tmp_path / "backends/cuda/quantize_op_dispatch/nvfp4_dispatch.py").read_text()
     assert "MUSE_OPT_LM_HEAD_MXFP8" in disp

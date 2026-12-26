@@ -329,7 +329,7 @@ def nvfp4_nvfp4_gate_up_prequant_to_nvfp4(
         _gate_up_to_nvfp4,
         grid,
         (a, sa, g, qdata, scale, per_tensor_scale, static_out_scale, q_out, s_out, g_out, m, n, k),
-        7,
+        10,
         ROW_PTS=per_tensor_scale.numel() != 1,
         TRAINING=_nvfp4_training_scale_convention(),
     )
