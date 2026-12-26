@@ -1,0 +1,267 @@
+name: Attested Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag name when publishing a GitHub Release (leave empty for dry-run attestation)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release with attested tarballs"
+        required: false
+        default: false
+        type: boolean
+      worker_patcher:
+        description: "Repo-relative path to the ExecuTorch worker patcher script"
+        required: false
+        default: "scripts/patch_executorch_c20.py"
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  ET_SHA: "3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574"
+  TORCH_CUDA_ARCH_LIST: "8.0 8.6 8.9 12.0"
+
+jobs:
+  build-glimmer-serve:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/glimmer-serve
+      - name: Build glimmer-serve (release, ubuntu-22.04 / glibc 2.35)
+        run: cargo build --release --manifest-path native/glimmer-serve/Cargo.toml
+      - name: Verify GLIBC compatibility (<= 2.35)
+        run: |
+          BIN="native/glimmer-serve/target/release/glimmer-serve"
+          ls -lh "$BIN"
+          MAX_GLIBC="$(readelf -V "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+          echo "Max GLIBC symbol: ${MAX_GLIBC:-none}"
+          python3 -c '
+          import sys
+          v = sys.argv[1]
+          if v:
+              parts = tuple(int(x) for x in v.split("_")[1].split("."))
+              assert parts <= (2, 35), f"GLIBC {v} exceeds 2.35!"
+          print("GLIBC check OK:", v or "none")
+          ' "$MAX_GLIBC"
+          ldd "$BIN"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glimmer-serve-bin
+          path: native/glimmer-serve/target/release/glimmer-serve
+          retention-days: 7
+
+  build-worker-c20:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free disk space for CUDA 13.2 + ExecuTorch build
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: false
+      - uses: actions/checkout@v4
+      - name: Install CUDA 13.2 build toolchain (CPU-only)
+        run: |
+          set -euxo pipefail
+          df -h /
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config python3-dev \
+            cuda-nvcc-13-2 cuda-cudart-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2 cuda-cccl-13-2 cuda-nvml-dev-13-2
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --no-cache-dir "cmake>=3.28" ninja pyyaml
+          echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
+          echo "CUDACXX=/usr/local/cuda-13.2/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
+      - name: Clone ExecuTorch & muse-inference and apply worker patcher
+        env:
+          WORKER_PATCHER: ${{ inputs.worker_patcher || 'scripts/patch_executorch_c20.py' }}
+        run: |
+          set -euxo pipefail
+          WORK="/tmp/worker-build"
+          ET_DIR="$WORK/executorch"
+          MUSE_SRC="$WORK/muse-inference-src"
+          mkdir -p "$WORK"
+
+          git init "$ET_DIR"
+          git -C "$ET_DIR" remote add origin https://github.com/pytorch/executorch.git
+          git -C "$ET_DIR" fetch --depth 1 origin "$ET_SHA"
+          git -C "$ET_DIR" checkout FETCH_HEAD
+
+          REQ_SUBMODULES=(
+            third-party/flatbuffers
+            third-party/flatcc
+            third-party/gflags
+            third-party/json
+            third-party/pocketfft
+            extension/llm/tokenizers
+            kernels/optimized/third-party/eigen
+            backends/xnnpack/third-party/FP16
+            backends/xnnpack/third-party/FXdiv
+            backends/xnnpack/third-party/cpuinfo
+            backends/xnnpack/third-party/pthreadpool
+          )
+          git -C "$ET_DIR" submodule update --init --depth 1 --jobs 8 "${REQ_SUBMODULES[@]}"
+          git -C "$ET_DIR/extension/llm/tokenizers" submodule update --init --depth 1 --recursive --jobs 8
+
+          git clone --depth 1 https://github.com/meta-models/muse-inference.git "$MUSE_SRC"
+          python3 "$WORKER_PATCHER" "$ET_DIR"
+          mkdir -p "$GITHUB_WORKSPACE/workers_out"
+          git -C "$ET_DIR" diff > "$GITHUB_WORKSPACE/workers_out/executorch_worker.patch"
+      - name: Configure and build muse_glimmer_batching_worker
+        run: |
+          set -euxo pipefail
+          WORK="/tmp/worker-build"
+          ET_DIR="$WORK/executorch"
+          MUSE_SRC="$WORK/muse-inference-src"
+          BUILD_DIR="$WORK/build"
+          OUT_DIR="$GITHUB_WORKSPACE/workers_out"
+
+          cmake -S "$MUSE_SRC/packaging/native" -B "$BUILD_DIR" -G Ninja \
+            -DEXECUTORCH_SOURCE_DIR="$ET_DIR" \
+            -DEXECUTORCH_BUILD_PRESET_FILE="$ET_DIR/tools/cmake/preset/linux.cmake" \
+            -DEXECUTORCH_BUILD_CUDA=ON \
+            -DEXECUTORCH_BUILD_MLX=OFF \
+            -DEXECUTORCH_BUILD_XNNPACK=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-13.2 \
+            -DEXECUTORCH_BUILD_PYBIND=OFF \
+            -DEXECUTORCH_BUILD_EXECUTOR_RUNNER=OFF \
+            -DEXECUTORCH_BUILD_EXTENSION_ASR_RUNNER=OFF \
+            -DEXECUTORCH_BUILD_KERNELS_LLM=ON \
+            -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON \
+            -DEXECUTORCH_ENABLE_LOGGING=ON \
+            -DET_MLX_ENABLE_OP_LOGGING=OFF \
+            -DET_MIN_LOG_LEVEL=Error \
+            -DBUILD_TESTING=OFF \
+            -DMUSE_GLIMMER_BUILD_BATCHING=ON \
+            -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=OFF \
+            -DPython3_EXECUTABLE="$(command -v python3)"
+
+          cmake --build "$BUILD_DIR" --target muse_glimmer_batching_worker --parallel "$(nproc)"
+
+          cp -p "$BUILD_DIR/examples/models/muse-glimmer-batching/muse_glimmer_batching_worker" "$OUT_DIR/muse_glimmer_batching_worker"
+          cp -p "$BUILD_DIR/executorch/backends/cuda/libaoti_cuda_shims.so" "$OUT_DIR/libaoti_cuda_shims.so"
+          cp -p "$BUILD_DIR/executorch/extension/cuda/libextension_cuda.so" "$OUT_DIR/libextension_cuda.so"
+          if [ -f scripts/muse_dma_stage.cpp ]; then
+            g++ -O3 -std=c++17 -shared -fPIC -I/usr/local/cuda-13.2/include \
+              scripts/muse_dma_stage.cpp -o "$OUT_DIR/libmuse_dma_stage.so" -ldl
+          fi
+          cp -L /usr/local/cuda-13.2/lib64/libcudart.so.13 "$OUT_DIR/libcudart.so.13"
+          chmod 755 "$OUT_DIR/muse_glimmer_batching_worker" "$OUT_DIR/libcudart.so.13"
+
+          echo "=== ARTIFACT INFO ==="
+          ls -lh "$OUT_DIR"
+          for f in muse_glimmer_batching_worker libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
+            if [ -f "$OUT_DIR/$f" ]; then
+              MAX_GLIBC="$(readelf -V "$OUT_DIR/$f" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+              echo "$f max GLIBC: ${MAX_GLIBC:-none}"
+              python3 -c '
+          import sys
+          v = sys.argv[1]
+          if v:
+              parts = tuple(int(x) for x in v.split("_")[1].split("."))
+              assert parts <= (2, 35), f"GLIBC {v} exceeds 2.35!"
+          ' "$MAX_GLIBC"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-c20-bundle
+          path: workers_out/
+          retention-days: 7
+
+  package-and-attest:
+    runs-on: ubuntu-22.04
+    needs: [build-glimmer-serve, build-worker-c20]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: glimmer-serve-bin
+          path: native/glimmer-serve/target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker-c20-bundle
+          path: workers_c20
+      - name: Package release tarballs & SHA256SUMS
+        run: |
+          set -euxo pipefail
+          chmod 755 native/glimmer-serve/target/release/glimmer-serve
+          chmod 755 workers_c20/muse_glimmer_batching_worker workers_c20/libcudart.so.13
+          WORKER_DIR="$PWD/workers_c20" CUDART_SRC="$PWD/workers_c20/libcudart.so.13" \
+            bash scripts/package_native_release.sh dist
+
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/glimmer-opt-worker-c20"
+          for f in muse_glimmer_batching_worker libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so libcudart.so.13 executorch_worker.patch; do
+            if [ -f "workers_c20/$f" ]; then
+              cp -p "workers_c20/$f" "$STAGE/glimmer-opt-worker-c20/$f"
+            fi
+          done
+          (cd "$STAGE/glimmer-opt-worker-c20" && sha256sum * > SHA256SUMS)
+          tar -C "$STAGE" -czf dist/glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz glimmer-opt-worker-c20
+          (cd dist && sha256sum glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz > glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz.sha256)
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          ls -lh dist
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: attested-release-dist
+          path: dist/*
+          retention-days: 30
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          set -euxo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${TAG_INPUT:?release_tag is required when publish_release=true}"
+          fi
+          cat > /tmp/release-notes.md <<EOF
+          ## Attested Release \`${TAG}\`
+
+          Zero-Python native serving bundle (\`glimmer-serve\` + \`workers/c20\` + \`libcudart.so.13\`) and standalone worker bundle, built cleanly on GitHub Actions \`ubuntu-22.04\` (\`GLIBC <= 2.35\`).
+
+          ### Verify Provenance
+          \`\`\`bash
+          gh attestation verify glimmer-serve-c20-linux-x86_64-glibc234.tar.gz --owner rje
+          gh attestation verify glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz --owner rje
+          sha256sum -c SHA256SUMS
+          \`\`\`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --notes-file /tmp/release-notes.md
+          fi

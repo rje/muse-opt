@@ -381,12 +381,10 @@ fn is_potential_prefix(s: &str) -> bool {
         if rest.is_empty() {
             return true;
         }
-        if rest.len() < 128 && !rest.contains('\n') {
-            if !rest.contains("<|message|>") {
-                return rest.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ' | '=' | '<' | '|' | '>')
-                });
-            }
+        if rest.len() < 128 && !rest.contains('\n') && !rest.contains("<|message|>") {
+            return rest.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ' | '=' | '<' | '|' | '>')
+            });
         }
     }
     false
