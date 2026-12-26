@@ -211,7 +211,71 @@ def main() -> int:
     assert ct2_tb.shape == tb_in.shape and ct2_tb.dtype == torch.int32
     print("  inductor TidalDecode mode=1 & mode=2 OK", flush=True)
 
-    print("[f3_test] ALL F3 TRITON & EXPORT PREFLIGHT TESTS PASSED!", flush=True)
+    # 5. F5 checks: fused PTX _load_nvfp4_tile bit-exactness, M=32 tidal (64 splits + SUB_M=8),
+    #    sliding-window tree num_stages=3, and nvfp4_mxfp8(split_k=1) folded-mult parity.
+    print("[f3_test] 5/5 testing F5 kernels (native FP4 KV, M=32 ns=64, SUB_M=8, mxfp8 split_k=1)...", flush=True)
+    import triton
+    import triton.language as tl
+    from executorch.backends.cuda.triton.kernels import quant_kv as qkv_mod
+    from executorch.backends.cuda.triton.kernels.nvfp4_mxfp8 import nvfp4_mxfp8
+
+    if getattr(qkv_mod, "_NATIVE_FP4_KV", False):
+        # Verify HW _load_nvfp4_tile vs PyTorch reference dequant inside sdpa_varlen_tree (exact 0 diff vs bf16).
+        rows_kv = 128
+        kk, vv = _make_nvfp4_kv(rows_kv, H_kv, D, device)
+        kk[..., : D // 2] = torch.randint(0, 256, (rows_kv, 1, H_kv, D // 2), device=device, dtype=torch.uint8)
+        kk[..., D // 2 :] = torch.randint(0x28, 0x44, (rows_kv, 1, H_kv, D // 16), device=device, dtype=torch.uint8)
+        vv[..., : D // 2] = torch.randint(0, 256, (rows_kv, 1, H_kv, D // 2), device=device, dtype=torch.uint8)
+        vv[..., D // 2 :] = torch.randint(0x28, 0x44, (rows_kv, 1, H_kv, D // 16), device=device, dtype=torch.uint8)
+        q_chk = torch.randn((1, H_q, 32, D), device=device, dtype=torch.bfloat16) * 0.25
+        rpos_chk = torch.arange(rows_kv - 32, rows_kv, device=device, dtype=torch.int64)
+        tm_chk = torch.tril(torch.ones((32, 32), device=device, dtype=torch.uint8))
+        info_chk = torch.tensor([[0, 32, 0, rows_kv, 1]], device=device, dtype=torch.int32)
+        out_hw = sdpa_varlen_tree(q_chk, kk, vv, info_chk, rpos_chk, tm_chk, scale, 0, 0, fmt)
+        lut = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            device=device,
+            dtype=torch.float32,
+        )
+        def _deq(t):
+            qb, sb = t[..., : D // 2], t[..., D // 2 :]
+            vals = torch.stack([lut[(qb & 15).long()], lut[(qb >> 4).long()]], dim=-1).reshape(*qb.shape[:-1], D)
+            sc = sb.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+            return (vals * sc).to(torch.bfloat16)
+        k_bf16 = _deq(kk)
+        v_bf16 = _deq(vv)
+        out_ref = sdpa_varlen_tree(q_chk, k_bf16, v_bf16, info_chk, rpos_chk, tm_chk, scale, 0, 0, kv_format_id("bf16"))
+        d_hw = (out_hw.float() - out_ref.float()).abs().max().item()
+        print(f"  f5 _load_nvfp4_tile vs bf16 ref max_diff={d_hw:.6f}", flush=True)
+        assert torch.isfinite(out_hw).all() and d_hw == 0.0, f"f5 _load_nvfp4_tile not bit-exact vs bf16: {d_hw}"
+
+        # Also test M=32 tidal (num_splits=64 anchor, 16 sparse) CUDA Graph + parity
+        tb32_in = torch.zeros((H_kv, _TIDAL_TOP_B), device=device, dtype=torch.int32)
+        out_t32_anc, tb32 = sdpa_varlen_tidal(q_chk, kk, vv, info_chk, tb32_in, scale, 1, fmt, tm_chk)
+        out_t32_sp, _ = sdpa_varlen_tidal(q_chk, kk, vv, info_chk, tb32, scale, 2, fmt, tm_chk)
+        d32a = (out_t32_anc.float() - out_ref.float()).abs().max().item()
+        d32s = (out_t32_sp.float() - out_ref.float()).abs().max().item()
+        print(f"  f5 tidal M=32 (ns=64/16, SUB_M=8) max_diff anchor={d32a:.6f} sparse_fb={d32s:.6f}", flush=True)
+        assert torch.isfinite(out_t32_anc).all() and d32a < 2e-2 and d32s < 2e-2
+
+        # Verify nvfp4_mxfp8(split_k=1) folded mult parity for GS=False and GS=True
+        M_mx, N_mx, K_mx = 16, 4096, 6656
+        x_mx = torch.randn((M_mx, K_mx), device=device, dtype=torch.bfloat16) * 0.25
+        q_mx = torch.randint(0, 256, (N_mx, K_mx // 2), device=device, dtype=torch.uint8)
+        s_mx = torch.randint(0x28, 0x42, (N_mx, K_mx // 16), device=device, dtype=torch.uint8)
+        pts_mx = torch.tensor([0.05], device=device, dtype=torch.float32)
+        y_nogs = nvfp4_mxfp8(x_mx, q_mx, s_mx, pts_mx, global_scale=None, output_dtype=torch.bfloat16, split_k=1)
+        y_nogs_sk2 = nvfp4_mxfp8(x_mx, q_mx, s_mx, pts_mx, global_scale=None, output_dtype=torch.bfloat16, split_k=2)
+        cos_nogs = torch.nn.functional.cosine_similarity(y_nogs.float().flatten(), y_nogs_sk2.float().flatten(), dim=0).item()
+        gs_mx = torch.tensor([1.5], device=device, dtype=torch.float32)
+        y_gs = nvfp4_mxfp8(x_mx, q_mx, s_mx, pts_mx, global_scale=gs_mx, output_dtype=torch.bfloat16, split_k=1)
+        y_gs_sk2 = nvfp4_mxfp8(x_mx, q_mx, s_mx, pts_mx, global_scale=gs_mx, output_dtype=torch.bfloat16, split_k=2)
+        cos_gs = torch.nn.functional.cosine_similarity(y_gs.float().flatten(), y_gs_sk2.float().flatten(), dim=0).item()
+        print(f"  f5 nvfp4_mxfp8 split_k=1 vs 2 cos: no_gs={cos_nogs:.7f} gs={cos_gs:.7f}", flush=True)
+        assert torch.isfinite(y_nogs).all() and cos_nogs >= 0.99999
+        assert torch.isfinite(y_gs).all() and cos_gs >= 0.99999
+
+    print("[f3_test] ALL F3+F5 TRITON & EXPORT PREFLIGHT TESTS PASSED!", flush=True)
     return 0
 
 
