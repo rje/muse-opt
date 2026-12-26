@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Out-of-the-box installer for optimized Muse Glimmer 1.5 (30B) ExecuTorch CUDA runtime.
 # Auto-detects GPU compute capability, installs the Python runtime venv, downloads the
-# verified c16 runtime binaries from GitHub Releases, and downloads ONLY the matching
+# verified c19 runtime binaries from GitHub Releases, and downloads ONLY the matching
 # architecture folder (sm120/ | sm89/ | sm86/) from HuggingFace.
 #
 # Usage:
@@ -11,7 +11,7 @@
 #   --arch auto|sm120|sm89|sm86|all   Architecture to download (default: auto)
 #   --home <dir>                      Install prefix (default: ${GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt})
 #   --hf-repo <repo_id>               HuggingFace model repo (default: rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)
-#   --release-tag <tag>               GitHub Release tag for worker binaries (default: v1.0-frontier)
+#   --release-tag <tag>               GitHub Release tag for worker binaries (default: v1.1-frontier)
 #   --skip-model                      Skip downloading model weights from HuggingFace
 #   --skip-worker                     Skip downloading runtime binaries from GitHub Releases
 #   -h, --help                        Show this help message
@@ -20,9 +20,9 @@ set -euo pipefail
 ARCH="auto"
 INSTALL_HOME="${GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt}"
 HF_REPO="rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"
-RELEASE_TAG="v1.0-frontier"
+RELEASE_TAG="v1.1-frontier"
 GH_REPO="rje/muse-opt"
-WORKER_TARBALL="muse-opt-worker-c16-linux-x86_64-glibc234.tar.gz"
+WORKER_TARBALL="glimmer-opt-worker-c19-linux-x86_64-glibc234.tar.gz"
 SKIP_MODEL=0
 SKIP_WORKER=0
 

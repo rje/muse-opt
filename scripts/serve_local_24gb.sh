@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Turnkey 24-32 GB consumer GPU launcher for Muse Glimmer 1.5 (100% VRAM resident, zero DMA offloading).
 # Auto-detects GPU architecture (or pass --arch sm120|sm89|sm86):
-#   - sm_120 (RTX 5090 32 GB): glimmer15-f3-frontier-sm120-v1 + workers/c16 (L=0, tree=64, SAM-in-Tree)
-#   - sm_89  (RTX 4090 24 GB): glimmer15-f3-frontier-sm89-v1  + workers/c16 (L=0, tree=64, SAM-in-Tree)
-#   - sm_86  (RTX 3090 24 GB): glimmer15-f3-frontier-sm86-v1  + workers/c16 (L=0, tree=64, SAM-in-Tree)
+#   - sm_120 (RTX 5090 32 GB): glimmer15-f3-frontier-sm120-v1 + workers/c19 (chunk=4096, tree=64 <=2K -> M=16 >2K, SAM-31 preempt, coalesce=1)
+#   - sm_89  (RTX 4090 24 GB): glimmer15-f3-frontier-sm89-v1  + workers/c19 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt, coalesce=1)
+#   - sm_86  (RTX 3090 24 GB): glimmer15-f3-frontier-sm86-v1  + workers/c19 (chunk=2048, tree=64 <=2K -> M=16 >2K, SAM-31 preempt, coalesce=1)
 #
 # Usage:
 #   bash scripts/serve_local_24gb.sh [--context 262144]
 #                                    [--arch auto|sm120|sm89|sm86]
 #                                    [--port 8000]
 #                                    [--model /path/to/model.pte]
-#                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers]
+#                                    [--worker-dir /mnt/data/muse-opt/artifacts/workers_c19]
 #                                    [--venv /mnt/data/muse-opt/venvs/muse]
 #                                    [--tree-verify 64|0]
+#                                    [--tree-max-frontier 2048]
+#                                    [--prefill-chunk auto|4096|2048|512]
+#                                    [--sam-63]
 #                                    [--no-sam]
+#                                    [--no-coalesce]
 #                                    [--skip-deploy]
 set -euo pipefail
 
@@ -24,7 +28,7 @@ ARCH="auto"
 PORT=8000
 MODEL_PATH=""
 WORKER_DIR=""
-for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers; do
+for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers_c19 /mnt/data/muse-opt/artifacts/workers; do
   if [ -f "$_cand_worker/muse_glimmer_batching_worker" ]; then
     WORKER_DIR="$_cand_worker"
     break
@@ -32,7 +36,11 @@ for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/wor
 done
 [ -z "$WORKER_DIR" ] && WORKER_DIR="$GLIMMER_OPT_HOME/workers"
 TREE_VERIFY=64
+TREE_MAX_FRONTIER=2048
+PREFILL_CHUNK="auto"
 USE_SAM_IN_TREE=1
+SAM_MAX_PROPOSALS=31
+COALESCE_TEXT=1
 SKIP_DEPLOY=0
 
 MUSE_VENV=""
@@ -56,9 +64,13 @@ while [ $# -gt 0 ]; do
     --worker-dir) WORKER_DIR="${2:?--worker-dir requires a path}"; shift 2 ;;
     --venv) MUSE_VENV="${2:?--venv requires a path}"; shift 2 ;;
     --tree-verify) TREE_VERIFY="${2:?--tree-verify requires 64|0}"; shift 2 ;;
+    --tree-max-frontier) TREE_MAX_FRONTIER="${2:?--tree-max-frontier requires an integer}"; shift 2 ;;
+    --prefill-chunk) PREFILL_CHUNK="${2:?--prefill-chunk requires auto or an integer}"; shift 2 ;;
+    --sam-63) SAM_MAX_PROPOSALS=63; shift ;;
     --no-sam) USE_SAM_IN_TREE=0; shift ;;
+    --no-coalesce) COALESCE_TEXT=0; shift ;;
     --skip-deploy) SKIP_DEPLOY=1; shift ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -133,22 +145,45 @@ if [ "$TREE_VERIFY" -gt 1 ] && [ "$USE_SAM_IN_TREE" = "1" ]; then
     MUSE_OPT_SAM_SHARED_POOL=1
     MUSE_OPT_SAM_TREE_BRANCH=15
     MUSE_OPT_SAM_MIN_MATCH=6
-    MUSE_OPT_SAM_MAX_PROPOSALS=31
+    MUSE_OPT_SAM_PREEMPT_LEN=8
+    MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS"
+  )
+elif [ "$USE_SAM_IN_TREE" = "1" ]; then
+  SAM_ENV=(
+    MUSE_OPT_SAM_IN_TREE=0
+    MUSE_OPT_SAM_DECODING=1
+    MUSE_OPT_SAM_SHARED_POOL=1
+    MUSE_OPT_SAM_MIN_MATCH=6
+    MUSE_OPT_SAM_MAX_PROPOSALS="$SAM_MAX_PROPOSALS"
   )
 fi
 
-echo "[serve_local_24gb] Launching arch=$ARCH context=$CONTEXT port=$PORT tree=$TREE_VERIFY sam_in_tree=$USE_SAM_IN_TREE model=${MODEL_PATH:-auto}"
+if [ "$PREFILL_CHUNK" = "auto" ]; then
+  VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sed -n '1p' | tr -d ' ' || echo "24576")
+  if [ "${VRAM_MIB:-0}" -ge 28000 ]; then
+    PREFILL_CHUNK=4096
+  else
+    PREFILL_CHUNK=2048
+  fi
+fi
+
+echo "[serve_local_24gb] Launching arch=$ARCH context=$CONTEXT port=$PORT chunk=$PREFILL_CHUNK tree=$TREE_VERIFY(max_fr=$TREE_MAX_FRONTIER) sam_in_tree=$USE_SAM_IN_TREE(max=$SAM_MAX_PROPOSALS) coalesce=$COALESCE_TEXT model=${MODEL_PATH:-auto}"
 exec env \
   "${SAM_ENV[@]}" \
   MUSE_OPT_TREE_VERIFY="$TREE_VERIFY" \
   MUSE_OPT_TREE_TEMP=1.0 \
-  MUSE_OPT_TREE_MAX_FRONTIER=0 \
+  MUSE_OPT_TREE_MAX_FRONTIER="$TREE_MAX_FRONTIER" \
+  MUSE_OPT_COALESCE_TEXT="$COALESCE_TEXT" \
+  MUSE_OPT_CPU_DRAFT_SAMPLE=1 \
+  MUSE_OPT_DRAFT_GRAPH_32=1 \
+  MUSE_OPT_GRAPH_VERIFIER=1 \
+  MUSE_OPT_PINNED_IO=1 \
   MUSE_OPT_ASYNC_GRAPH_EXEC=1 \
   MUSE_OPT_INPLACE_REWIND=1 \
   MUSE_OPT_PROMPT_LOOKUP=1 \
   MUSE_OPT_LOOKUP_PROPOSALS=15 \
-  MUSE_OPT_MAX_PREFILL_CHUNK=512 \
-  MUSE_OPT_MAX_DRAFT_CHUNK=512 \
+  MUSE_OPT_MAX_PREFILL_CHUNK="$PREFILL_CHUNK" \
+  MUSE_OPT_MAX_DRAFT_CHUNK="$PREFILL_CHUNK" \
   MUSE_OPT_KV_MAX_COLUMNS=2 \
   MUSE_OPT_KV_SINGLE_COL=1 \
   MUSE_OPT_KV_SINGLE_COL_PAD=1 \
