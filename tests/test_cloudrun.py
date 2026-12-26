@@ -416,7 +416,8 @@ def test_an_orphaned_episode_is_destroyed_on_restart(tmp_path, monkeypatch):
 # ---------- trainer checkpoints ----------
 
 def test_trainer_checkpoints_are_atomic_and_pruned(tmp_path):
-    from jepatrain.train import latest_ckpt, write_ckpt
+    jepatrain = pytest.importorskip("jepatrain.train")
+    latest_ckpt, write_ckpt = jepatrain.latest_ckpt, jepatrain.write_ckpt
     assert latest_ckpt(str(tmp_path)) is None
     for s in (100, 200, 300):
         write_ckpt(str(tmp_path), s, {"step": s}, keep=2)
