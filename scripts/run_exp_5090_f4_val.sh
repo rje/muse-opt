@@ -179,6 +179,10 @@ done
 sha256sum "$INSTALLED_BIN" "$INSTALLED_DIR/libmuse_dma_stage.so" | tee "$RUN_DIR/worker_sha256.txt"
 
 echo '[bench] {"step": 12, "stage": "download_f4_b2"}'
+"$OPT_PY" -c "import boto3" >/dev/null 2>&1 || {
+  command -v uv >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages uv || python3 -m pip install -q uv
+  uv pip install --python "$OPT_PY" boto3 >/dev/null 2>&1 || "$OPT_PY" -m pip install -q boto3
+}
 F4_DIR="$F4_DIR" PYTHONPATH="$REPO_ROOT/src" "$OPT_PY" - <<'PY'
 import os, pathlib
 from cloudrun import b2
