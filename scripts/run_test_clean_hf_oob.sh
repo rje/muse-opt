@@ -97,7 +97,7 @@ import json, os, pathlib, time, urllib.request
 base = f"http://127.0.0.1:{os.environ['PORT']}/v1/chat/completions"
 checks = [
     ("arith", "Compute 17 * 23 + 19. Answer with just the number.", 256),
-    ("quicksort", "Write a concise Python function quicksort(arr) returning a sorted list. Code only.", 768),
+    ("quicksort", "Write a concise Python function quicksort(arr) returning a sorted list. Code only.", 1536),
     ("edit", (
         "Rename `timeout_s` to `deadline_s` in this class, keeping ALL other lines identical:\n\n"
         "```python\nclass RetryPolicy:\n    def __init__(self, max_attempts=5, timeout_s=30):\n"
