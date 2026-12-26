@@ -174,11 +174,17 @@ nvidia-smi --query-gpu=name,memory.total,compute_cap,pcie.link.gen.current,pcie.
 
 if [ "$ARCH" = "auto" ]; then
   CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sed -n '1p' | tr -d ' ' || echo "12.0")
-  if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) >= 10.0 else 1)" "$CC" 2>/dev/null; then
-    ARCH="sm120"
-  else
-    ARCH="sm86"
-  fi
+  ARCH=$(python3 - "$CC" <<'PY'
+import sys
+v = float(sys.argv[1])
+if v >= 10.0:
+    print("sm120")
+elif v >= 8.9:
+    print("sm89")
+else:
+    print("sm86")
+PY
+)
   echo "[serve_local_12gb] Auto-detected arch=$ARCH (compute_cap=$CC)"
 fi
 
@@ -321,6 +327,9 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
   elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
     ACTIVE_VARIANT="f3-frontier"
+  elif { [ "$ARCH" = "sm86" ] || [ "$ARCH" = "sm89" ]; } && [ -f "/mnt/data/muse-opt/models/glimmer15-f5-frontier-${ARCH}-v1/model.pte" ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-${ARCH}-v1/model.pte"
+    ACTIVE_VARIANT="f3-frontier"
   elif { [ "$ARCH" = "sm86" ] || [ "$ARCH" = "sm89" ]; } && [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte"
     ACTIVE_VARIANT="f3-frontier"
@@ -330,8 +339,8 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
   if [ -f "$GLIMMER_OPT_HOME/models/${ARCH}/model.pte" ]; then
     MODEL_PATH="$GLIMMER_OPT_HOME/models/${ARCH}/model.pte"
-  elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte ]; then
-    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-sm120-v1/model.pte"
+  elif [ -f "/mnt/data/muse-opt/models/glimmer15-f5-frontier-${ARCH}-v1/model.pte" ]; then
+    MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f5-frontier-${ARCH}-v1/model.pte"
   elif [ "$ARCH" = "sm120" ] && [ -f /mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f4-frontier-sm120-v2/model.pte"
   elif [ -f "/mnt/data/muse-opt/models/glimmer15-f3-frontier-${ARCH}-v1/model.pte" ]; then
@@ -356,10 +365,10 @@ C16_ENV=()
 if [ "$ACTIVE_VARIANT" = "f3-frontier" ]; then
   RESOLVED_TREE="$TREE_VERIFY"
   if [ "$RESOLVED_TREE" = "auto" ]; then
-    if [[ "$MODEL_PATH" == *f5-frontier* ]] || [[ "$MODEL_PATH" == *f4-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]]; then
-      RESOLVED_TREE=32
-    else
+    if [[ "$MODEL_PATH" == *f3-frontier* ]]; then
       RESOLVED_TREE=64
+    else
+      RESOLVED_TREE=32
     fi
   fi
   RESOLVED_GATE=0

@@ -451,72 +451,191 @@
 
 <section id="gpus">
   <div class="wrap">
-    <h2>Tested across 6 consumer GPUs</h2>
-    <p class="sec-sub">Every number below is measured on real hardware with exact saved benchmark artifacts.</p>
+    <h2>What to expect on your GPU (RTX 3060+)</h2>
+    <p class="sec-sub">
+      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) now ship <strong><code>v1.3-frontier</code></strong>.
+      Every number below is measured on real hardware with exact saved benchmark artifacts — including the <strong>PCIe link speed</strong>, because on 12–16 GB cards your motherboard's PCIe slot matters more than the GPU chip!
+    </p>
+
+    <div class="card" style="margin-bottom: 22px; border-left: 4px solid #3b82f6;">
+      <h3 style="margin-top: 0;">Quick PCIe rule of thumb (12 GB &amp; 16 GB cards)</h3>
+      <p style="margin-bottom: 0;">
+        On 24–32 GB cards, the whole model sits inside VRAM — PCIe speed doesn't matter at all.<br/>
+        On 12–16 GB cards, some layers stream over PCIe every step, so speed scales linearly with <strong>PCIe H2D bandwidth</strong>:
+        <strong>Gen5 x16 (~58 GB/s)</strong> is ~2× faster than <strong>Gen4 x16 (~28 GB/s)</strong>, which is ~2× faster than <strong>Gen4 x8 / Gen3 x16 (~13 GB/s)</strong>.
+        Note that <code>RTX 4060 Ti 16 GB</code> and <code>RTX 5060 Ti 16 GB</code> are physically wired <strong>x8</strong> (so a 4060 Ti caps at Gen4 x8 ~13.3 GB/s; a 5060 Ti doubles on a Gen5 motherboard).
+      </p>
+    </div>
+
+    <h3>24–32 GB GPUs (100% VRAM resident — fastest &amp; full 480K)</h3>
+    <div class="table-wrap" style="margin-bottom: 26px;">
+      <table>
+        <thead>
+          <tr>
+            <th>GPU</th>
+            <th>Short / Reason / Med</th>
+            <th>32K Coding Agent</th>
+            <th>128K / 240K / 480K Decode</th>
+            <th>Peak VRAM</th>
+            <th>Quality &amp; Recall</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RTX 5090</strong> (32 GB, <code>sm_120</code>)</td>
+            <td><strong>415 / 408 / 301 tok/s</strong></td>
+            <td class="hl">336 tok/s <span class="tag">19.98ms · lin 15.99ms</span></td>
+            <td>277–456 · <strong>349–508</strong> · <strong>312–404 tok/s</strong></td>
+            <td>24.1 GB</td>
+            <td>18/18 needles · GSM8K 98.0%</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4090</strong> (24 GB, <code>sm_89</code>)</td>
+            <td><strong>287 / 293 / 187 tok/s</strong></td>
+            <td class="hl">218 tok/s <span class="tag">226 edit · 25.1ms (-8%)</span></td>
+            <td>212–379 · <strong>249–339</strong> · <strong>197–285 tok/s</strong></td>
+            <td>20.0 GB</td>
+            <td>18/18 needles · GSM8K 98.0% · 5/5 parity</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3090</strong> (24 GB, <code>sm_86</code>)</td>
+            <td><strong>223 / 255 / 212 tok/s</strong></td>
+            <td class="hl">190 tok/s <span class="tag">+69.2% · 226 edit</span></td>
+            <td>184–279 · <strong>170–215</strong> · <strong>151–234 tok/s</strong></td>
+            <td>19.9 GB</td>
+            <td>18/18 needles · GSM8K 98.0% · 5/5 parity</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>16 GB GPUs (Hybrid VRAM + Async DMA — <code>serve_local_16gb.sh</code>)</h3>
+    <div class="table-wrap" style="margin-bottom: 26px;">
+      <table>
+        <thead>
+          <tr>
+            <th>GPU</th>
+            <th>Tested Host PCIe (H2D)</th>
+            <th>32K Agent (Measured)</th>
+            <th>128K Long Context</th>
+            <th>Peak VRAM / Fallbacks</th>
+            <th>Expected on Desktop Gen4/5 x16</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RTX 5080</strong> (<code>sm_120</code>, 18 MLP)</td>
+            <td>Gen5 x16 (<strong>57.7 GB/s</strong>)</td>
+            <td class="hl">68.8 tok/s <span class="tag">74.9ms · 16mlp: 161</span></td>
+            <td>33.9s read · <strong>69–106 tok/s</strong> (6/6)</td>
+            <td>15.5 GB · 0 OOM / 0 fb</td>
+            <td><em>As measured</em> (Gen5 desktop)</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 5070 Ti</strong> (<code>sm_120</code>, 18 MLP)</td>
+            <td>Gen3 x16 Xeon (13.1 GB/s)</td>
+            <td>18.6 tok/s (313ms)</td>
+            <td>81.8s read · 16–26 tok/s (6/6)</td>
+            <td>15.8 GB · 0 OOM*</td>
+            <td><strong>Gen5: ~65–120</strong> · Gen4: ~35–70 tok/s</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 5060 Ti 16G</strong> (<code>sm_120</code>, 18 MLP)</td>
+            <td>Gen4 <strong>x8</strong> (13.7 GB/s)</td>
+            <td class="hl">35.8 tok/s <span class="tag">47 edit · T4 102</span></td>
+            <td>81.6s read · 17–27 tok/s (6/6)</td>
+            <td>15.8 GB · 0 OOM / 0 fb</td>
+            <td>Phys. x8: <strong>Gen5 x8 ~40–90</strong> · Gen4 as measured</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4080 / 4080S</strong> (<code>sm_89</code>, 14 MLP)</td>
+            <td>Gen3 x16 (13.1 GB/s)</td>
+            <td class="hl">28.0 tok/s <span class="tag">225ms · T4 73</span></td>
+            <td>57.9s read · <strong>23–36 tok/s</strong> (6/6)</td>
+            <td>15.3 GB · 0 OOM / 0 fb</td>
+            <td><strong>Gen4 x16: ~50–90+ tok/s</strong> (~105ms)</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4070 Ti SUPER</strong> (<code>sm_89</code>, 14 MLP)</td>
+            <td>Gen3 x16 Xeon (10.9 GB/s)</td>
+            <td>17.3 tok/s (271ms)</td>
+            <td>71.0s read · 19–30 tok/s (6/6)</td>
+            <td>15.3 GB · 0 OOM / 0 fb</td>
+            <td><strong>Gen4 x16: ~45–85+ tok/s</strong> (~105ms)</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4060 Ti 16G</strong> (<code>sm_89</code>, 14 MLP)</td>
+            <td>Gen4 <strong>x8</strong> (13.3 GB/s)</td>
+            <td class="hl">25.4 tok/s <span class="tag">224ms · T4 76</span></td>
+            <td>88.1s read · <strong>22–35 tok/s</strong> (6/6)</td>
+            <td>15.2 GB · 0 OOM / 0 fb</td>
+            <td>Phys. x8 (max Gen4): <em>as measured</em></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>12 GB GPUs (&le;10.7 GB VRAM — full 4-bit weights, <code>serve_local_12gb.sh</code>)</h3>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
             <th>GPU</th>
-            <th>32K Coding Agent</th>
-            <th>128K Context</th>
-            <th>240K / 480K Context</th>
-            <th>Peak VRAM</th>
-            <th>Recall / Quality</th>
+            <th>Tested Host PCIe (H2D)</th>
+            <th>32K Agent (Measured)</th>
+            <th>128K Tiered Long Context</th>
+            <th>Peak VRAM / Fallbacks</th>
+            <th>Expected on Desktop Gen4/5 x16</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td><strong>RTX 5090</strong> (32 GB)</td>
-            <td class="hl">415 / 301 med <span class="tag">v1.3 · 19.98ms</span></td>
-            <td>17.3s read · 277–456 tok/s</td>
-            <td><strong>349–508</strong> / <strong>312–404 tok/s</strong></td>
-            <td>23.2 GB</td>
-            <td>18/18 needles · GSM8K 98.0%</td>
+            <td><strong>RTX 5070</strong> (<code>sm_120</code>, 40 MLP)</td>
+            <td>Gen4 x16 (<strong>28.4 GB/s</strong>)</td>
+            <td class="hl">32.9 tok/s <span class="tag">57.5 edit · 321ms</span></td>
+            <td>169.5s · 14–27 tok/s (6/6; 240K 6/6 incl_r)</td>
+            <td>9.8–10.7 GB · 0 OOM / 0 fb</td>
+            <td><strong>Gen5 x16: ~32–46+ tok/s</strong> (166ms)</td>
           </tr>
           <tr>
-            <td><strong>RTX 5080</strong> (16 GB)</td>
-            <td class="hl">105.1 tok/s <span class="tag">48.3s · 129 edit</span></td>
-            <td>36.2s read · 84–115 tok/s</td>
-            <td>75–94 / 58–62 tok/s</td>
-            <td>15.2 GB</td>
-            <td>6/6 needles (128K) · SWE-bench 30: 73.3%</td>
+            <td><strong>RTX 4070</strong> (<code>sm_89</code>, 36 MLP)</td>
+            <td>Gen4 <strong>x8</strong> (13.4 GB/s)</td>
+            <td>12.1 tok/s (562ms · T3 27)</td>
+            <td>350s · 9–13 tok/s (6/6)</td>
+            <td>9.4–10.4 GB · 0 OOM / 0 fb</td>
+            <td><strong>Gen4 x16: ~25–50 tok/s</strong> (~270ms)</td>
           </tr>
           <tr>
-            <td><strong>RTX 5070</strong> (12 GB)</td>
-            <td class="hl">31.6 tok/s <span class="tag">46.3 fast</span></td>
-            <td>Tiered: 37.7–54.0 tok/s</td>
-            <td>Tiered 240K: 37.7–54.0 tok/s</td>
-            <td><strong>9.8–10.4 GB</strong></td>
-            <td>12/12 needles (128K &amp; 240K)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 4090</strong> (24 GB)</td>
-            <td class="hl">236.3 tok/s <span class="tag">+37.3%</span></td>
-            <td>26.8s read · 210–332 tok/s</td>
-            <td>169–260 / 180–275 tok/s</td>
-            <td>17.9–19.7 GB</td>
-            <td>18/18 needles (128K–480K)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 3090</strong> (24 GB)</td>
-            <td class="hl">112.2 tok/s</td>
-            <td>62.8s read · 155–179 tok/s</td>
-            <td>106–164 / 108–132 tok/s</td>
-            <td>17.7–19.5 GB</td>
-            <td>18/18 needles (128K–480K)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 3060</strong> (12 GB)</td>
-            <td class="hl">36.2 tok/s edit</td>
-            <td>Up to 131K ctx</td>
+            <td><strong>RTX 4070 SUPER</strong> (<code>sm_89</code>, 36 MLP)</td>
+            <td>Gen3 <strong>x8</strong> riser (5.9 GB/s)</td>
+            <td>3.0–6.0 tok/s (1,299ms, t1–t4)</td>
+            <td><em>Stopped (slow x8 riser)</em></td>
             <td>—</td>
-            <td><strong>9.7–10.8 GB</strong></td>
-            <td>GSM8K 98.0% (model)</td>
+            <td><strong>Gen4 x16: ~25–55 tok/s</strong> (~270ms)</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3080 Ti</strong> (<code>sm_86</code>, 36 MLP)</td>
+            <td>Gen3 x16 Xeon (12.0 GB/s)</td>
+            <td>9.1 tok/s (644ms · T4 29)</td>
+            <td>534s · 7–11 tok/s (6/6)</td>
+            <td>9.5–10.2 GB · 0 OOM / 0 fb</td>
+            <td><strong>Gen4 x16: ~20–45 tok/s</strong> (~275ms)</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3060 12G</strong> (<code>sm_86</code>, 36 MLP)</td>
+            <td>Gen3 x16 Xeon (11.8 GB/s)</td>
+            <td>7.1 tok/s (721ms · T2 11)</td>
+            <td>575s · 7–11 tok/s (6/6)</td>
+            <td>9.3–10.0 GB · 0 OOM / 0 fb</td>
+            <td><strong>Gen4 x16: ~12–42 edit</strong> (~300–319ms)</td>
           </tr>
         </tbody>
       </table>
     </div>
+    <p class="sec-sub" style="margin-top: 10px; font-size: 0.85rem;">
+      *RTX 5070 Ti triggered 10 graceful host-preferred KV fallbacks at the very tail of 128K turn 3 (~129.7K tokens), 0 OOM, 6/6 exact needles.
+      Full methodology, exact JSON metrics, and PCIe wire-speed math in <a href="https://github.com/rje/muse-opt/blob/main/docs/HARDWARE_MATRIX_V13.md">HARDWARE_MATRIX_V13.md</a>.
+    </p>
   </div>
 </section>
 
@@ -530,9 +649,9 @@
 bash scripts/install.sh
 
 # Then start an OpenAI-compatible server at http://127.0.0.1:8000/v1:
-bash scripts/serve_local_24gb.sh                              # 24–32 GB (RTX 5090 / 4090 / 3090)
-bash scripts/serve_local_5080.sh --profile balanced-256k      # 16 GB (RTX 5080)
-bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (RTX 5070 / 3060)</code></pre>
+bash scripts/serve_local_24gb.sh                              # 24–32 GB (5090 / 4090 / 3090)
+bash scripts/serve_local_16gb.sh --profile balanced-256k      # 16 GB (5080 / 5070 Ti / 5060 Ti / 4080 / 4070 Ti S / 4060 Ti 16G)
+bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 4070 / 4070 S / 3080 Ti / 3060)</code></pre>
     <p class="sec-sub" style="margin-top: 12px; font-size: 0.92rem;">
       Works with any OpenAI-compatible coding tool (OpenCode, Cline, Continue, curl, Python SDK). Tested on completely clean anonymous cloud GPUs in under 2–3 minutes from clone to first token.
     </p>
