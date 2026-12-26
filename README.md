@@ -2,6 +2,8 @@
 
 **Run Meta's 30B dense Muse Glimmer 1.5 faster, longer, and on smaller consumer GPUs — with zero quality loss.**
 
+> **New to LLM inference?** Read the plain-English visual guide at **[https://rje.github.io/muse-opt/](https://rje.github.io/muse-opt/)** (simple analogies, engine comparison charts, and 2-command setup).
+
 `muse-opt` is an open optimization stack for Meta's `muse-inference` / ExecuTorch runtime and DFlash-2 speculative decoding, validated across **RTX 5090, RTX 5080 (16 GB), RTX 5070 (12 GB), RTX 4090 (24 GB), RTX 3090 (24 GB), and RTX 3060 (12 GB)**.
 
 ### Why you should care
@@ -10,6 +12,23 @@
 - **`128K–480K` context with `100%` needle recall inside `<20 GB` VRAM** — `36/36` exact needles on RTX 5090, `18/18` on RTX 4090 (`19.7 GB`), and `18/18` on RTX 3090 (`19.5 GB`).
 - **Fits a 30B dense model in `≤10 GB` VRAM on 12 GB GPUs** — real RTX 5070 12 GB reaches **`31.6 tok/s`** (balanced 128K), **`46.3 tok/s`** (headless 64K), and **`12/12` exact needles at `128K/240K`** inside `10.1 GB` VRAM via Anchor-Pinned Host KV Tiering.
 - **Better accuracy for fewer tokens** — our effort sweep found `medium` beats `high` on both AIME 24+25 (`95.0%`, `1.77×` faster) and MATH-500 L5 (`95.8%`, `2.23×` faster), and simple test-time scaling reaches **`96.7%` AIME `Maj@3`** and **`100%` (`20/20`) `LCB-Hard20 fresh` CodeT `Best-of-3`**.
+
+---
+
+## Same-Host Engine Comparison (RTX 5090, 32 GB)
+
+Honest head-to-head against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and **unmodified Meta `muse-inference`** ([full report](docs/ENGINE_COMPARISON_RESULTS.md)):
+
+| Engine | Short / Reason | 32K Agent Wall | 240K / 480K Prefill | 480K Decode (t2–t3) | Peak VRAM (480K) |
+|---|---|---|---|---|---|
+| **Basalt `v0.11.0`** (`--kv int8`, NVFP4) | **`512` / `586 tok/s`** | **`11.4 s`** | `4,455` / `2,786 tok/s` | `63–83 tok/s` | **`20.6 GB`** |
+| **`muse-opt` (`c16`)** (NVFP4 + sparse) | `281` / `326 tok/s` | `25.2 s` | **`4,702` / `3,354 tok/s`** | **`153–155 tok/s` (`2.1×` Basalt)** | `21.0 GB` |
+| **`llama.cpp` `b13714`** (`Q4_K`, `q4_1` KV) | `317` / `290 tok/s` | `39.0 s` | `2,208` / — `tok/s` | — | `19.0 GB` *(256K)* |
+| **Meta stock `0.1.0rc7`** | `221` / `314 tok/s` | `51.4 s` | `3,768` / `2,423 tok/s` | `116–126 tok/s` | `25.6 GB` |
+
+- **Short-to-128K on RTX 5090?** **Basalt** wins decisively (`512–586 tok/s`, `11.4s` 32K agent, built-in UI/Windows/vision).
+- **12–16 GB lossless 4-bit, RTX 4090/3090/3060, or 240K–480K sustained throughput?** **This repo** shines (`2.1×` faster 480K decode than Basalt, `36%` faster 480K prefill & `4.6 GB` less VRAM than stock Meta, runs in `≤10 GB` on RTX 5070 12 GB).
+- **Apple Silicon, CPU, or AMD?** **`llama.cpp`** is the universal choice.
 
 ---
 
@@ -85,6 +104,7 @@ bash scripts/build_worker_local.sh --patcher scripts/patch_executorch_c16.py
 
 ## Documentation Index
 
+- **[docs/ENGINE_COMPARISON_RESULTS.md](docs/ENGINE_COMPARISON_RESULTS.md)** — Same-host RTX 5090 shootout: Basalt `v0.11.0`, `llama.cpp` `b13714`, Meta stock `muse-inference`, and `c16`.
 - **[docs/FRONTIER_4090_3090_AND_CODET_RESULTS.md](docs/FRONTIER_4090_3090_AND_CODET_RESULTS.md)** — RTX 4090 (`sm_89`) & RTX 3090 (`sm_86`) `f3-frontier + c16` (`18/18` needles each through `480K`) + CodeT consensus reranking (`20/20 = 100%`).
 - **[docs/FRONTIER_12GB_AND_TTS_RESULTS.md](docs/FRONTIER_12GB_AND_TTS_RESULTS.md)** — Real RTX 5070 12 GB validation (`12/12` needles @ 240K in `10.1 GB`), `LCB-Hard20` effort sweep, and `Maj@3` / `Best-of-3` TTS.
 - **[docs/LOOPING_EFFORT_RESULTS.md](docs/LOOPING_EFFORT_RESULTS.md)** — Overnight effort-gated latent looping campaign (`f4-loop` + `c17`, `medium` vs `high` discovery, why `L=0` stays default).
