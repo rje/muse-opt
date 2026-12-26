@@ -3,7 +3,7 @@
 # BF16 cuBLAS and v1.3-frontier (f5) measured Triton kernel timings.
 [job]
 name = "exp-5090-short-levers"
-command = "python3 scripts/bench_short_window_levers_sm120.py --out \"$RUN_DIR/short_levers_sm120.json\" && test -f \"$RUN_DIR/short_levers_sm120.json\""
+command = "if [ ! -f \"$RUN_DIR/short_levers_sm120.json\" ]; then python3 scripts/bench_short_window_levers_sm120.py --out \"$RUN_DIR/short_levers_sm120.json\"; fi && test -f \"$RUN_DIR/short_levers_sm120.json\""
 setup = []
 progress_regex = '"step": (\d+)'
 rolling = ""

@@ -1,7 +1,7 @@
 # Zero-Python clean OOB smoke test for native Rust `glimmer-serve` + `workers/c20`.
 [job]
 name = "test-native-serve-oob"
-command = "bash scripts/run_test_native_serve_oob.sh \"$RUN_DIR\" && test -f \"$RUN_DIR/tool_call.json\""
+command = "if [ ! -f \"$RUN_DIR/tool_call.json\" ]; then bash scripts/run_test_native_serve_oob.sh \"$RUN_DIR\"; fi && test -f \"$RUN_DIR/tool_call.json\""
 setup = []
 progress_regex = '"step": (\d+)'
 rolling = ""

@@ -86,32 +86,40 @@ def pack_nvfp4_swizzled(x: torch.Tensor, block_size: int = 16) -> tuple[torch.Te
     device = x.device
     lut = _E2M1_POS.to(device)
 
-    xf = x.float()
-    max_abs = xf.abs().max().clamp_min(1e-12)
-    global_scale = max_abs / (6.0 * 448.0)
+    # Quantize in row chunks so huge matrices like lm_head (N=201088) stay well within VRAM.
+    chunk_rows = 8192
+    sb_k = K // block_size
+    packed_u8 = torch.empty((M, K // 2), dtype=torch.uint8, device=device)
+    sf_e4m3 = torch.empty((M, sb_k), dtype=torch.float8_e4m3fn, device=device)
+    deq = torch.empty((M, K), dtype=torch.bfloat16, device=device)
 
-    xb = xf.view(M, K // block_size, block_size)
-    blk_max = xb.abs().amax(dim=-1)
-    sf_f32 = (blk_max / (6.0 * global_scale)).clamp(min=0.0, max=448.0)
-    sf_e4m3 = sf_f32.to(torch.float8_e4m3fn)
-    sf_dec = sf_e4m3.float().clamp_min(1e-12) * global_scale
+    max_abs = torch.zeros((), dtype=torch.float32, device=device)
+    for r0 in range(0, M, chunk_rows):
+        r1 = min(r0 + chunk_rows, M)
+        max_abs = torch.maximum(max_abs, x[r0:r1].float().abs().max())
+    global_scale = max_abs.clamp_min(1e-12) / (6.0 * 448.0)
 
-    norm = xb / sf_dec.unsqueeze(-1)
-    signs = (norm < 0).to(torch.uint8) << 3
-    mags = norm.abs().unsqueeze(-1)
-    idx = (mags - lut).abs().argmin(dim=-1).to(torch.uint8)
-    codes = (signs | idx).view(M, K)
+    for r0 in range(0, M, chunk_rows):
+        r1 = min(r0 + chunk_rows, M)
+        xb = x[r0:r1].float().view(r1 - r0, sb_k, block_size)
+        blk_max = xb.abs().amax(dim=-1)
+        sf_f32 = (blk_max / (6.0 * global_scale)).clamp(min=0.0, max=448.0)
+        sf_c = sf_f32.to(torch.float8_e4m3fn)
+        sf_e4m3[r0:r1] = sf_c
+        sf_dec = sf_c.float().clamp_min(1e-12) * global_scale
 
-    # Pack two 4-bit codes per byte (lo nibble = even col, hi nibble = odd col)
-    packed_u8 = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
+        norm = xb / sf_dec.unsqueeze(-1)
+        signs = (norm < 0).to(torch.uint8) << 3
+        mags = norm.abs().unsqueeze(-1)
+        idx = (mags - lut).abs().argmin(dim=-1).to(torch.uint8)
+        codes = (signs | idx).view(r1 - r0, K)
 
-    # Dequantized BF16 for accuracy check
-    dec_mag = lut[idx.long()]
-    dec_sgn = torch.where((signs >> 3) == 1, -1.0, 1.0)
-    deq = (dec_mag * dec_sgn * sf_dec.unsqueeze(-1)).view(M, K).to(torch.bfloat16)
+        packed_u8[r0:r1] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        dec_mag = lut[idx.long()]
+        dec_sgn = torch.where((signs >> 3) == 1, -1.0, 1.0)
+        deq[r0:r1] = (dec_mag * dec_sgn * sf_dec.unsqueeze(-1)).view(r1 - r0, K).to(torch.bfloat16)
 
     # Pad/swizzle scales into cuBLASLt 128x4 blocked layout
-    sb_k = K // block_size
     rm = round_up(M, 128)
     rk = round_up(sb_k, 4)
     sf_pad = torch.zeros((rm, rk), dtype=torch.float8_e4m3fn, device=device)
