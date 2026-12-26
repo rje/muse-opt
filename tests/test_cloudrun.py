@@ -993,3 +993,15 @@ def test_a_slow_host_is_replaced_once_the_window_has_passed():
     early = obs(hb=hb, ep_step=20_700, t_step=10_000.0 - 30, first_step=(10_000.0 - 5 * 60, 20_600))
     assert sup.decide(early, j)[0] == "continue"                                   # window not yet passed
     assert sup.decide(slow, job(watch=Watch(stall_min=20)))[0] == "continue"       # off by default
+
+
+def test_max_inet_cost_per_gb_filter():
+    offers = [
+        offer(id=1, inet_down_cost=0.0026, inet_up_cost=0.0026),
+        offer(id=2, inet_down_cost=0.0120, inet_up_cost=0.0100),
+        offer(id=3, inet_down_cost=0.0391, inet_up_cost=0.0050),
+        offer(id=4, inet_down_cost=0.0050, inet_up_cost=0.0250),
+    ]
+    assert [o["id"] for o in eligible(offers, M)] == [1, 2, 3, 4]
+    capped = dc.replace(M, max_inet_cost_per_gb=0.015)
+    assert [o["id"] for o in eligible(offers, capped)] == [1, 2]

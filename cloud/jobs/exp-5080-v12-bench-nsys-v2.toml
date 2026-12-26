@@ -29,6 +29,7 @@ min_pcie_bw = 45
 min_cpu_cores = 8
 min_ram_gb = 28
 min_inet_down_mbps = 500
+max_inet_cost_per_gb = 0.015
 
 [budget]
 max_spend = 0.65

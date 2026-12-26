@@ -51,6 +51,7 @@ class Machine:
     min_cpu_cores: int = 8
     min_ram_gb: float = 32
     min_inet_down_mbps: float = 300
+    max_inet_cost_per_gb: float = 0.0   # 0 = no cap (skips high-ingress/egress hosts)
     min_cuda: float = 12.6              # host driver's max CUDA; the image needs at least this
     verified_only: bool = True
     image: str = "pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime"
