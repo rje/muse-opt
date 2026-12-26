@@ -46,6 +46,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GLIMMER_OPT_HOME="${GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt}"
 PROFILE="balanced-256k"
 PORT=8000
 MODEL_PATH=""
@@ -53,15 +54,22 @@ MODEL_VARIANT="auto"
 TREE_VERIFY="auto"
 TREE_TEMP=""
 TREE_MAX_FRONTIER=""
-WORKER_DIR="/mnt/data/muse-opt/artifacts/workers"
+WORKER_DIR=""
+for _cand_worker in "$GLIMMER_OPT_HOME/workers" /mnt/data/muse-opt/artifacts/workers; do
+  if [ -f "$_cand_worker/muse_glimmer_batching_worker" ]; then
+    WORKER_DIR="$_cand_worker"
+    break
+  fi
+done
+[ -z "$WORKER_DIR" ] && WORKER_DIR="$GLIMMER_OPT_HOME/workers"
 MUSE_VENV=""
-for _cand_venv in /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
+for _cand_venv in "$GLIMMER_OPT_HOME/venv" /opt/venvs/muse /mnt/data/muse-opt/venvs/muse; do
   if [ -x "$_cand_venv/bin/python" ]; then
     MUSE_VENV="$_cand_venv"
     break
   fi
 done
-[ -z "$MUSE_VENV" ] && MUSE_VENV="/mnt/data/muse-opt/venvs/muse"
+[ -z "$MUSE_VENV" ] && MUSE_VENV="$GLIMMER_OPT_HOME/venv"
 if [ -z "${HF_HOME:-}" ] && [ -d /mnt/data/muse-opt/cache/hf ]; then
   export HF_HOME="/mnt/data/muse-opt/cache/hf"
 fi
@@ -221,12 +229,15 @@ if [ "$ACTIVE_VARIANT" = "auto" ]; then
   if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
       *f4-loop*) ACTIVE_VARIANT="f4-loop" ;;
-      *f3-frontier*) ACTIVE_VARIANT="f3-frontier" ;;
+      *f3-frontier*|*/sm120/model.pte) ACTIVE_VARIANT="f3-frontier" ;;
       *f2-tree-sm120*|*f2-sm120*) ACTIVE_VARIANT="f2-sm120" ;;
       *) ACTIVE_VARIANT="stock" ;;
     esac
   elif [ "$GPU_CC" = "12.0" ]; then
-    if [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
+    if [ -f "$GLIMMER_OPT_HOME/models/sm120/model.pte" ]; then
+      MODEL_PATH="$GLIMMER_OPT_HOME/models/sm120/model.pte"
+      ACTIVE_VARIANT="f3-frontier"
+    elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
       MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
       ACTIVE_VARIANT="f3-frontier"
     elif [ -f /mnt/data/muse-opt/models/glimmer15-f2-tree-sm120-v1/model.pte ]; then
@@ -249,10 +260,12 @@ elif [ "$ACTIVE_VARIANT" = "f4-loop" ] && [ -z "$MODEL_PATH" ]; then
     exit 1
   fi
 elif [ "$ACTIVE_VARIANT" = "f3-frontier" ] && [ -z "$MODEL_PATH" ]; then
-  if [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
+  if [ -f "$GLIMMER_OPT_HOME/models/sm120/model.pte" ]; then
+    MODEL_PATH="$GLIMMER_OPT_HOME/models/sm120/model.pte"
+  elif [ -f /mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte ]; then
     MODEL_PATH="/mnt/data/muse-opt/models/glimmer15-f3-frontier-sm120-v1/model.pte"
   else
-    echo "[serve_local_5080] ERROR: --model-variant f3-frontier requested but no local glimmer15-f3-frontier-sm120-v1/model.pte found" >&2
+    echo "[serve_local_5080] ERROR: --model-variant f3-frontier requested but no local sm120 model.pte found (run 'bash scripts/install.sh')" >&2
     exit 1
   fi
 elif [ "$ACTIVE_VARIANT" = "f2-sm120" ] && [ -z "$MODEL_PATH" ]; then
@@ -270,7 +283,7 @@ echo "[serve_local_5080] Model variant=$ACTIVE_VARIANT model=${MODEL_PATH:-<defa
 # Resolve tree verification width, frontier gate, SAM cap, and default temperature.
 RESOLVED_TREE="$TREE_VERIFY"
 if [ "$RESOLVED_TREE" = "auto" ]; then
-  if { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
+  if { [[ "$MODEL_PATH" == *f4-loop* ]] || [[ "$MODEL_PATH" == *f3-frontier* ]] || [[ "$MODEL_PATH" == */sm120/model.pte ]] || [[ "$MODEL_PATH" == *f2-tree-sm120* ]]; } && { [ "$PROFILE" = "balanced-256k" ] || [ "$PROFILE" = "fast-128k" ] || [ "$PROFILE" = "deep-512k" ]; }; then
     RESOLVED_TREE="64"
   else
     RESOLVED_TREE="0"
@@ -471,6 +484,9 @@ DMA_SO="$INSTALLED_DIR/libmuse_dma_stage.so"
 export LD_LIBRARY_PATH="$INSTALLED_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 CUDART_DIR=$(find "$MUSE_VENV" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | head -n1 || true)
 [ -n "${CUDART_DIR:-}" ] && export LD_LIBRARY_PATH="$CUDART_DIR:$LD_LIBRARY_PATH"
+for _cuda_dir in /usr/local/cuda-13.2/lib64 /usr/local/cuda-13.0/lib64 /usr/local/cuda/lib64; do
+  [ -d "$_cuda_dir" ] && export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$_cuda_dir"
+done
 
 PRELOAD_ENV=()
 if [ "$USE_DMA" = "1" ] && [ -f "$DMA_SO" ]; then
