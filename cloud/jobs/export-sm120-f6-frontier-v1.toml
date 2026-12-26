@@ -1,0 +1,50 @@
+# Phase 4 Blackwell (sm_120) F6 Frontier export v1: glimmer15-f6-frontier-sm120-v1
+# Extends f5-frontier with 6 cold-L2 verified lossless RTX 5090 tile/split pins
+# from exp-5090-f6-kernel-lab (-2.44 to -2.73 ms/step @ M=32):
+#   - qkv _w4a16_permute (8704x6656): BM=32/16, BN=64, BK=128, w=4, s=3, sk=2 (-0.958 ms/step)
+#   - sdpa_varlen_tree W=2048: BM=32/16, num_splits=4 (1.75-2.00x, -0.442 ms/step)
+#   - down_proj _w4a4 (6656x19968): BM=32/16, BN=64, BK=512/256, sk=2 (-0.426 ms/step)
+#   - lm_head _mxfp8_gemm (201088x6656): BM=32/16, BN=64, BK=256, w=4, s=3, sk=1 (1.56x, -0.293 ms/step)
+#   - _gate_up_to_nvfp4 (39936x6656): BM=32, BN=128, BK=512, w=4, s=2 (-0.213 ms/step)
+#   - o_proj _w4a16_permute (6656x4096): BM=32, BN=64, BK=256, w=8, s=3, sk=1 (-0.107 ms/step, -52 reduces)
+[job]
+name = "export-sm120-f6-frontier-v1"
+command = "if [ ! -f \"$RUN_DIR/export_manifest.json\" ]; then B2_ARTIFACT_NAME=glimmer15-f6-frontier-sm120-v1 MUSE_OPT_KV_CACHE_DTYPE=nvfp4 MUSE_OPT_INT8_CONV=1 MUSE_OPT_TREE_SIZES=32,64 MUSE_OPT_TIDAL_DECODE=1 MUSE_OPT_XATTN_PREFILL=1 MUSE_OPT_LM_HEAD_MXFP8=1 MUSE_OPT_F3_PREFLIGHT_TEST=1 MUSE_OPT_EXPORT_PATCHER=scripts/patch_executorch_export_f6_frontier_sm120.py bash scripts/run_export_nvfp4_d1_sm120.sh \"$RUN_DIR\" export-sm120-f6-frontier-v1; fi && test -f \"$RUN_DIR/export_manifest.json\""
+setup = ["bash \"$WORK/code/scripts/setup_remote.sh\""]
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.80
+max_inet_cost_per_gb = 0.020
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 1.2
+upload_gb = 22.0
+interruptible = false
+exclude_geo = ["CN", "China"]
+min_reliability = 0.99
+min_disk_gb = 160
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 1000
+
+[budget]
+max_spend = 1.60
+max_hours = 1.5
+
+[watch]
+boot_min = 8
+setup_grace_min = 30
+stall_min = 45
+poll_s = 60
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "workers/c20"
+local = "worker"
