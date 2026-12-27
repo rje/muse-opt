@@ -965,41 +965,41 @@ int main(int argc, char** argv) {
             std::vector<Variant> vars;
             if (M == 16) {
                 vars = {
-                    {"w4a16_s_w4_r1_k1k",     "w4a16_stream",   launch_w4a16_s<16, 4, 1, 1024, true>},
-                    {"w4a16_s_w4_r2_k1k",     "w4a16_stream",   launch_w4a16_s<16, 4, 2, 1024, true>},
-                    {"w4a16_s_w4_r4_k1k",     "w4a16_stream",   launch_w4a16_s<16, 4, 4, 1024, true>},
-                    {"w4a16_s_w8_r1_k1k",     "w4a16_stream",   launch_w4a16_s<16, 8, 1, 1024, true>},
-                    {"w4a16_s_w8_r2_k1k",     "w4a16_stream",   launch_w4a16_s<16, 8, 2, 1024, true>},
-                    {"w4a16_s_w4_r2_ldca",    "w4a16_stream",   launch_w4a16_s<16, 4, 2, 1024, false>},
+                    {"w4a16_mma_w4_n1_k256",  "w4a16_mma",      launch_w4a16_mma<1, 4, 1, 256>},
                     {"w4a16_mma_w4_n2_k256",  "w4a16_mma",      launch_w4a16_mma<1, 4, 2, 256>},
                     {"w4a16_mma_w4_n4_k256",  "w4a16_mma",      launch_w4a16_mma<1, 4, 4, 256>},
+                    {"w4a16_mma_w8_n1_k256",  "w4a16_mma",      launch_w4a16_mma<1, 8, 1, 256>},
                     {"w4a16_mma_w8_n2_k256",  "w4a16_mma",      launch_w4a16_mma<1, 8, 2, 256>},
+                    {"w4a16_mma_w8_n4_k256",  "w4a16_mma",      launch_w4a16_mma<1, 8, 4, 256>},
+                    {"w4a16_mma_w4_n2_k512",  "w4a16_mma",      launch_w4a16_mma<1, 4, 2, 512>},
+                    {"w4a16_mma_w8_n2_k512",  "w4a16_mma",      launch_w4a16_mma<1, 8, 2, 512>},
+                    {"w4a8_fp8_w4_n1_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 4, 1, 256>},
                     {"w4a8_fp8_w4_n2_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 4, 2, 256>},
                     {"w4a8_fp8_w4_n4_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 4, 4, 256>},
+                    {"w4a8_fp8_w8_n1_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 8, 1, 256>},
                     {"w4a8_fp8_w8_n2_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 8, 2, 256>},
+                    {"w4a8_fp8_w8_n4_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 8, 4, 256>},
                     {"w4a8_fp8_w4_n2_k512",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 4, 2, 512>},
-                    {"w4a8_mx_w4_n2_k256",    "w4a8_mxf8f6f4",  launch_w4a8_mx<1, 4, 2, 256>},
-                    {"w4a8_mx_w4_n4_k256",    "w4a8_mxf8f6f4",  launch_w4a8_mx<1, 4, 4, 256>},
-                    {"w4a8_mx_w8_n2_k256",    "w4a8_mxf8f6f4",  launch_w4a8_mx<1, 8, 2, 256>},
-                    {"w4a8_mx_w4_n2_k512",    "w4a8_mxf8f6f4",  launch_w4a8_mx<1, 4, 2, 512>},
+                    {"w4a8_fp8_w8_n2_k512",   "w4a8_e4m3",      launch_w4a8_e4m3<1, 8, 2, 512>},
                 };
             } else {
                 vars = {
-                    {"w4a16_s_w4_r1_k1k",     "w4a16_stream",   launch_w4a16_s<32, 4, 1, 1024, true>},
-                    {"w4a16_s_w4_r2_k1k",     "w4a16_stream",   launch_w4a16_s<32, 4, 2, 1024, true>},
-                    {"w4a16_s_w8_r1_k1k",     "w4a16_stream",   launch_w4a16_s<32, 8, 1, 1024, true>},
-                    {"w4a16_s_w8_r2_k1k",     "w4a16_stream",   launch_w4a16_s<32, 8, 2, 1024, true>},
+                    {"w4a16_mma_w4_n1_k256",  "w4a16_mma",      launch_w4a16_mma<2, 4, 1, 256>},
                     {"w4a16_mma_w4_n2_k256",  "w4a16_mma",      launch_w4a16_mma<2, 4, 2, 256>},
                     {"w4a16_mma_w4_n4_k256",  "w4a16_mma",      launch_w4a16_mma<2, 4, 4, 256>},
+                    {"w4a16_mma_w8_n1_k256",  "w4a16_mma",      launch_w4a16_mma<2, 8, 1, 256>},
                     {"w4a16_mma_w8_n2_k256",  "w4a16_mma",      launch_w4a16_mma<2, 8, 2, 256>},
+                    {"w4a16_mma_w8_n4_k256",  "w4a16_mma",      launch_w4a16_mma<2, 8, 4, 256>},
+                    {"w4a16_mma_w4_n2_k512",  "w4a16_mma",      launch_w4a16_mma<2, 4, 2, 512>},
+                    {"w4a16_mma_w8_n2_k512",  "w4a16_mma",      launch_w4a16_mma<2, 8, 2, 512>},
+                    {"w4a8_fp8_w4_n1_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 4, 1, 256>},
                     {"w4a8_fp8_w4_n2_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 4, 2, 256>},
                     {"w4a8_fp8_w4_n4_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 4, 4, 256>},
+                    {"w4a8_fp8_w8_n1_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 8, 1, 256>},
                     {"w4a8_fp8_w8_n2_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 8, 2, 256>},
+                    {"w4a8_fp8_w8_n4_k256",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 8, 4, 256>},
                     {"w4a8_fp8_w4_n2_k512",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 4, 2, 512>},
-                    {"w4a8_mx_w4_n2_k256",    "w4a8_mxf8f6f4",  launch_w4a8_mx<2, 4, 2, 256>},
-                    {"w4a8_mx_w4_n4_k256",    "w4a8_mxf8f6f4",  launch_w4a8_mx<2, 4, 4, 256>},
-                    {"w4a8_mx_w8_n2_k256",    "w4a8_mxf8f6f4",  launch_w4a8_mx<2, 8, 2, 256>},
-                    {"w4a8_mx_w4_n2_k512",    "w4a8_mxf8f6f4",  launch_w4a8_mx<2, 4, 2, 512>},
+                    {"w4a8_fp8_w8_n2_k512",   "w4a8_e4m3",      launch_w4a8_e4m3<2, 8, 2, 512>},
                 };
             }
 
@@ -1164,6 +1164,7 @@ def _run_cuda_parity(bin_path: pathlib.Path, work_dir: pathlib.Path) -> dict[str
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--skip-cutlass", action="store_true")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -1202,10 +1203,8 @@ def main() -> int:
         patched_src = CUDA_SRC.replace(
             "CHECK_CUDA(cudaMalloc(&sink, sizeof(float)));",
             """CHECK_CUDA(cudaMalloc(&sink, sizeof(float)));
-    CHECK_CUDA(cudaFuncSetAttribute(w4a16_stream_kernel<32, 4, 1, 1024, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072));
-    CHECK_CUDA(cudaFuncSetAttribute(w4a16_stream_kernel<32, 4, 2, 1024, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072));
-    CHECK_CUDA(cudaFuncSetAttribute(w4a16_stream_kernel<32, 8, 1, 1024, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072));
-    CHECK_CUDA(cudaFuncSetAttribute(w4a16_stream_kernel<32, 8, 2, 1024, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 131072));""",
+    CHECK_CUDA(cudaFuncSetAttribute(w4a16_mma_bf16_kernel<2, 4, 2, 512>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CHECK_CUDA(cudaFuncSetAttribute(w4a16_mma_bf16_kernel<2, 8, 2, 512>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));""",
         )
         cu.write_text(patched_src)
         cb = _run([
@@ -1242,41 +1241,42 @@ def main() -> int:
                         f"mx={r['best_mx_us']:6.2f}us ({r['best_mx']})"
                     )
 
-        # 4. CUTLASS 4.x Sm120 79a (lm_head, qkv, o_proj, 120s timeout per shape)
-        print('{"step": 75, "stage": "cutlass_79a_probe"}')
-        cl_dir = tdir / "cutlass"
-        cl = _run(["git", "clone", "--depth", "1", "https://github.com/NVIDIA/cutlass.git", str(cl_dir)], timeout=120)
-        if cl.returncode == 0:
-            ex79a = cl_dir / "examples/79_blackwell_geforce_gemm/79a_blackwell_geforce_nvfp4_bf16_gemm.cu"
-            if ex79a.exists():
-                cb79 = _run([
-                    "nvcc", "-O3", "-std=c++17",
-                    "-gencode", "arch=compute_120a,code=sm_120a",
-                    "--expt-relaxed-constexpr",
-                    f"-I{cl_dir}/include",
-                    f"-I{cl_dir}/tools/util/include",
-                    f"-I{cl_dir}/examples/common",
-                    str(ex79a), "-o", str(tdir / "cutlass79a"),
-                ], timeout=240)
-                out_data["cutlass_79a_compile_rc"] = cb79.returncode
-                if cb79.returncode == 0:
-                    cutlass_res: dict[str, Any] = {}
-                    for sname, N, K, _, _, _ in SHAPES:
-                        for M in (16, 32):
-                            key = f"{sname}_M{M}"
-                            try:
-                                rr = _run([str(tdir / "cutlass79a"), f"--m={M}", f"--n={N}", f"--k={K}", "--iterations=40"], timeout=120)
-                                txt = (rr.stdout + rr.stderr).strip()
-                                cutlass_res[key] = {"rc": rr.returncode, "tail": txt[-600:]}
-                                print(f"[cutlass79a {key}]", txt.splitlines()[-1] if txt else "(empty)")
-                            except subprocess.TimeoutExpired:
-                                cutlass_res[key] = {"rc": -1, "timeout": True}
-                                print(f"[cutlass79a {key}] TIMEOUT 120s")
-                    out_data["cutlass79a"] = cutlass_res
-                else:
-                    out_data["cutlass_79a_err"] = (cb79.stderr or cb79.stdout)[-1000:]
-        else:
-            out_data["cutlass_clone_err"] = cl.stderr[-400:]
+        # 4. CUTLASS 4.x Sm120 79a skipped if --skip-cutlass passed
+        if not args.skip_cutlass:
+            print('{"step": 75, "stage": "cutlass_79a_probe"}')
+            cl_dir = tdir / "cutlass"
+            cl = _run(["git", "clone", "--depth", "1", "https://github.com/NVIDIA/cutlass.git", str(cl_dir)], timeout=120)
+            if cl.returncode == 0:
+                ex79a = cl_dir / "examples/79_blackwell_geforce_gemm/79a_blackwell_geforce_nvfp4_bf16_gemm.cu"
+                if ex79a.exists():
+                    cb79 = _run([
+                        "nvcc", "-O3", "-std=c++17",
+                        "-gencode", "arch=compute_120a,code=sm_120a",
+                        "--expt-relaxed-constexpr",
+                        f"-I{cl_dir}/include",
+                        f"-I{cl_dir}/tools/util/include",
+                        f"-I{cl_dir}/examples/common",
+                        str(ex79a), "-o", str(tdir / "cutlass79a"),
+                    ], timeout=240)
+                    out_data["cutlass_79a_compile_rc"] = cb79.returncode
+                    if cb79.returncode == 0:
+                        cutlass_res: dict[str, Any] = {}
+                        for sname, N, K, _, _, _ in SHAPES:
+                            for M in (16, 32):
+                                key = f"{sname}_M{M}"
+                                try:
+                                    rr = _run([str(tdir / "cutlass79a"), f"--m={M}", f"--n={N}", f"--k={K}", "--iterations=40"], timeout=120)
+                                    txt = (rr.stdout + rr.stderr).strip()
+                                    cutlass_res[key] = {"rc": rr.returncode, "tail": txt[-600:]}
+                                    print(f"[cutlass79a {key}]", txt.splitlines()[-1] if txt else "(empty)")
+                                except subprocess.TimeoutExpired:
+                                    cutlass_res[key] = {"rc": -1, "timeout": True}
+                                    print(f"[cutlass79a {key}] TIMEOUT 120s")
+                        out_data["cutlass79a"] = cutlass_res
+                    else:
+                        out_data["cutlass_79a_err"] = (cb79.stderr or cb79.stdout)[-1000:]
+            else:
+                out_data["cutlass_clone_err"] = cl.stderr[-400:]
 
     # Projected ms/step savings vs f5
     if "cuda_bench" in out_data:
