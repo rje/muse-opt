@@ -181,6 +181,8 @@ for arm_name, max_ctx, tree, sam, pdl in arms:
             "preview": decode_ids(gen)[:120],
         }
         print(f"  {k:11s}: {tps:6.1f} tok/s | acc={st.avg_accept:5.2f} draft={st.avg_draft_ms:4.2f}ms target={st.avg_target_ms:5.2f}ms step={st.avg_draft_ms+st.avg_target_ms:5.2f}ms", flush=True)
+    results[arm_name] = arm_out
+    lib.glimmer_engine_destroy(eng)
     if "EDIT" in prompts:
         cfg_eot = lib.glimmer_default_config(ptd)
         cfg_eot.max_ctx = max_ctx; cfg_eot.offload_mlps = offload; cfg_eot.kv_dtype = 1; cfg_eot.use_tidal = 1
@@ -200,8 +202,6 @@ for arm_name, max_ctx, tree, sam, pdl in arms:
                 }
                 print(f"  {'EDIT_eot':11s}: {tps_e:6.1f} tok/s | gen={s_eot.generated_tokens} hit_eot={s_eot.hit_eos} acc={s_eot.avg_accept:5.2f} draft={s_eot.avg_draft_ms:4.2f}ms target={s_eot.avg_target_ms:5.2f}ms step={s_eot.avg_draft_ms+s_eot.avg_target_ms:5.2f}ms", flush=True)
             lib.glimmer_engine_destroy(eng_eot)
-    results[arm_name] = arm_out
-    lib.glimmer_engine_destroy(eng)
 
 def run_needle(name, target_toks, max_ctx):
     print(f"\n=== {name} NEEDLE RECALL (offload={offload}, tree=16, tidal=1) ===", flush=True)
