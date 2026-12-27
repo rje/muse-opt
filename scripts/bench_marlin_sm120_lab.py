@@ -249,7 +249,7 @@ __device__ __forceinline__ void marlin_epilogue(
 
         __shared__ int is_last;
         if (threadIdx.x == 0) {
-            int old = atomicAdd(&locks[n_tile_idx], 1);
+            int old = atomicAdd(&locks[n_tile_idx * 32], 1);
             is_last = (old == SPLIT_K - 1) ? 1 : 0;
         }
         __syncthreads();
@@ -276,7 +276,7 @@ __device__ __forceinline__ void marlin_epilogue(
             }
         }
         __syncthreads();
-        if (threadIdx.x == 0) locks[n_tile_idx] = 0;
+        if (threadIdx.x == 0) locks[n_tile_idx * 32] = 0;
     }
 }
 
@@ -815,7 +815,7 @@ template<int MT, int WARPS, int N_REPS, int STAGES, int SK>
 static void run_w4a16_one(const std::string& out_p, __half* dA, float* dAS, uint4* dB, uint4* dS, float* dWS, int* dL, __nv_bfloat16* dC, int M, int N, int K) {
     constexpr int BN = WARPS * N_REPS * 16;
     int gn = N / BN;
-    CHECK_CUDA(cudaMemset(dL, 0, gn * sizeof(int)));
+    CHECK_CUDA(cudaMemset(dL, 0, gn * 32 * sizeof(int)));
     size_t smem = (size_t)STAGES * (((MT * 16 * 64) / 8) + WARPS * N_REPS * 32 + WARPS * N_REPS * 4) * sizeof(uint4);
     marlin_w4a16_kernel<MT, WARPS, N_REPS, STAGES, SK><<<dim3(gn, SK), WARPS * 32, smem>>>(dA, dAS, dB, dS, dWS, dL, dC, M, N, K, 1.0f);
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -828,7 +828,7 @@ template<int MT, int WARPS, int N_REPS, int STAGES, int SK>
 static void run_w4a8_one(const std::string& out_p, __nv_fp8_e4m3* dA, float* dAS, uint4* dB, uint4* dS, float* dWS, int* dL, __nv_bfloat16* dC, int M, int N, int K) {
     constexpr int BN = WARPS * N_REPS * 16;
     int gn = N / BN;
-    CHECK_CUDA(cudaMemset(dL, 0, gn * sizeof(int)));
+    CHECK_CUDA(cudaMemset(dL, 0, gn * 32 * sizeof(int)));
     size_t smem = (size_t)STAGES * (((MT * 16 * 64) / 16) + WARPS * N_REPS * 32 + WARPS * N_REPS * 4) * sizeof(uint4);
     marlin_w4a8_kernel<MT, WARPS, N_REPS, STAGES, SK><<<dim3(gn, SK), WARPS * 32, smem>>>(dA, dAS, dB, dS, dWS, dL, dC, M, N, K, 1.0f);
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -841,7 +841,7 @@ template<int MT, int WARPS, int N_REPS, int STAGES, int SK>
 static void run_w4a4_one(const std::string& out_p, uint8_t* dA, uint8_t* dAS, uint4* dB, uint4* dS, float* dWS, int* dL, __nv_bfloat16* dC, int M, int N, int K) {
     constexpr int BN = WARPS * N_REPS * 16;
     int gn = N / BN;
-    CHECK_CUDA(cudaMemset(dL, 0, gn * sizeof(int)));
+    CHECK_CUDA(cudaMemset(dL, 0, gn * 32 * sizeof(int)));
     size_t smem = (size_t)STAGES * (((MT * 16 * 32) / 16) + ((MT * 16 * 4 + 15) / 16) + WARPS * N_REPS * 32 + WARPS * N_REPS * 4) * sizeof(uint4);
     marlin_w4a4_kernel<MT, WARPS, N_REPS, STAGES, SK><<<dim3(gn, SK), WARPS * 32, smem>>>(dA, dAS, dB, dS, dWS, dL, dC, M, N, K, 1.0f);
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -875,7 +875,7 @@ static int run_parity(const std::string& dir, int M, int N, int K) {
     CHECK_CUDA(cudaMalloc(&dB4, hB4.size())); CHECK_CUDA(cudaMemcpy(dB4, hB4.data(), hB4.size(), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMalloc(&dS, hS.size())); CHECK_CUDA(cudaMemcpy(dS, hS.data(), hS.size(), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMalloc(&dWS, (size_t)4 * M * N * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&dL, (size_t)N * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&dL, (size_t)N * 32 * sizeof(int)));
     CHECK_CUDA(cudaMalloc(&dC, (size_t)M * N * 2));
 
     if (M == 16) {
@@ -903,7 +903,7 @@ static BenchStats bench_w4a16(int32_t* fl, size_t fn, __half* dA, float* dAS, ui
     if (N % BN != 0) return {1e18, 1e18};
     int gn = N / BN;
     size_t smem = (size_t)STAGES * (((MT * 16 * 64) / 8) + WARPS * N_REPS * 32 + WARPS * N_REPS * 4) * sizeof(uint4);
-    CHECK_CUDA(cudaMemset(dL, 0, gn * sizeof(int)));
+    CHECK_CUDA(cudaMemset(dL, 0, gn * 32 * sizeof(int)));
     return bench_fn(6, 25, fl, fn, [&]() {
         marlin_w4a16_kernel<MT, WARPS, N_REPS, STAGES, SK><<<dim3(gn, SK), WARPS * 32, smem>>>(dA, dAS, dB, dS, dWS, dL, dC, M, N, K, 0.01f);
     });
@@ -914,7 +914,7 @@ static BenchStats bench_w4a8(int32_t* fl, size_t fn, __nv_fp8_e4m3* dA, float* d
     if (N % BN != 0) return {1e18, 1e18};
     int gn = N / BN;
     size_t smem = (size_t)STAGES * (((MT * 16 * 64) / 16) + WARPS * N_REPS * 32 + WARPS * N_REPS * 4) * sizeof(uint4);
-    CHECK_CUDA(cudaMemset(dL, 0, gn * sizeof(int)));
+    CHECK_CUDA(cudaMemset(dL, 0, gn * 32 * sizeof(int)));
     return bench_fn(6, 25, fl, fn, [&]() {
         marlin_w4a8_kernel<MT, WARPS, N_REPS, STAGES, SK><<<dim3(gn, SK), WARPS * 32, smem>>>(dA, dAS, dB, dS, dWS, dL, dC, M, N, K, 0.01f);
     });
@@ -925,7 +925,7 @@ static BenchStats bench_w4a4(int32_t* fl, size_t fn, uint8_t* dA, uint8_t* dAS, 
     if (N % BN != 0) return {1e18, 1e18};
     int gn = N / BN;
     size_t smem = (size_t)STAGES * (((MT * 16 * 32) / 16) + ((MT * 16 * 4 + 15) / 16) + WARPS * N_REPS * 32 + WARPS * N_REPS * 4) * sizeof(uint4);
-    CHECK_CUDA(cudaMemset(dL, 0, gn * sizeof(int)));
+    CHECK_CUDA(cudaMemset(dL, 0, gn * 32 * sizeof(int)));
     return bench_fn(6, 25, fl, fn, [&]() {
         marlin_w4a4_kernel<MT, WARPS, N_REPS, STAGES, SK><<<dim3(gn, SK), WARPS * 32, smem>>>(dA, dAS, dB, dS, dWS, dL, dC, M, N, K, 0.01f);
     });
@@ -975,7 +975,7 @@ int main(int argc, char** argv) {
             CHECK_CUDA(cudaMalloc(&dAS4, (size_t)M * K / 16));
             CHECK_CUDA(cudaMalloc(&dAS,  (size_t)M * sizeof(float)));
             CHECK_CUDA(cudaMalloc(&dWS,  (size_t)8 * M * N * sizeof(float)));
-            CHECK_CUDA(cudaMalloc(&dL,   (size_t)N * sizeof(int)));
+            CHECK_CUDA(cudaMalloc(&dL,   (size_t)N * 32 * sizeof(int)));
             CHECK_CUDA(cudaMalloc(&dC,   (size_t)M * N * 2));
             CHECK_CUDA(cudaMemset(dA16, 0x3C, (size_t)M * K * 2));
             CHECK_CUDA(cudaMemset(dA8,  0x38, (size_t)M * K));
@@ -1003,30 +1003,41 @@ int main(int argc, char** argv) {
 
             auto sweep = [&](auto mt_tag) {
                 constexpr int MT = decltype(mt_tag)::value;
-                // W4A16
-                rec("w4a16_w4r1_s3_sk1", "w4a16", bench_w4a16<MT,4,1,3,1>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                // W4A16 (BN=32/64/128, STAGES=4,5,6, SK=1..12)
+                rec("w4a16_w2r1_s4_sk1", "w4a16", bench_w4a16<MT,2,1,4,1>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a16_w2r1_s6_sk2", "w4a16", bench_w4a16<MT,2,1,6,2>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
                 rec("w4a16_w4r1_s4_sk1", "w4a16", bench_w4a16<MT,4,1,4,1>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a16_w4r1_s6_sk1", "w4a16", bench_w4a16<MT,4,1,6,1>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
                 rec("w4a16_w4r2_s4_sk1", "w4a16", bench_w4a16<MT,4,2,4,1>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a16_w8r1_s4_sk1", "w4a16", bench_w4a16<MT,8,1,4,1>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
                 rec("w4a16_w4r1_s4_sk2", "w4a16", bench_w4a16<MT,4,1,4,2>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
                 rec("w4a16_w4r1_s4_sk4", "w4a16", bench_w4a16<MT,4,1,4,4>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a16_w4r1_s6_sk4", "w4a16", bench_w4a16<MT,4,1,6,4>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
                 rec("w4a16_w4r1_s4_sk8", "w4a16", bench_w4a16<MT,4,1,4,8>(flush_buf, flush_elems, dA16, dAS, dB, dS, dWS, dL, dC, M, N, K));
                 // W4A8
-                rec("w4a8_w4r1_s3_sk1", "w4a8", bench_w4a8<MT,4,1,3,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a8_w4r1_s4_sk1", "w4a8", bench_w4a8<MT,4,1,4,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a8_w4r2_s4_sk1", "w4a8", bench_w4a8<MT,4,2,4,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a8_w8r1_s4_sk1", "w4a8", bench_w4a8<MT,8,1,4,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a8_w4r1_s4_sk2", "w4a8", bench_w4a8<MT,4,1,4,2>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a8_w4r1_s4_sk4", "w4a8", bench_w4a8<MT,4,1,4,4>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a8_w4r1_s4_sk8", "w4a8", bench_w4a8<MT,4,1,4,8>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w2r1_s4_sk1",  "w4a8",  bench_w4a8<MT,2,1,4,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w2r1_s6_sk2",  "w4a8",  bench_w4a8<MT,2,1,6,2>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w2r1_s6_sk4",  "w4a8",  bench_w4a8<MT,2,1,6,4>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r1_s4_sk1",  "w4a8",  bench_w4a8<MT,4,1,4,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r1_s6_sk1",  "w4a8",  bench_w4a8<MT,4,1,6,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r2_s4_sk1",  "w4a8",  bench_w4a8<MT,4,2,4,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r2_s6_sk1",  "w4a8",  bench_w4a8<MT,4,2,6,1>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r1_s4_sk2",  "w4a8",  bench_w4a8<MT,4,1,4,2>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r1_s4_sk4",  "w4a8",  bench_w4a8<MT,4,1,4,4>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r1_s6_sk4",  "w4a8",  bench_w4a8<MT,4,1,6,4>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a8_w4r1_s4_sk8",  "w4a8",  bench_w4a8<MT,4,1,4,8>(flush_buf, flush_elems, dA8, dAS, dB, dS, dWS, dL, dC, M, N, K));
                 // W4A4
-                rec("w4a4_w4r1_s3_sk1", "w4a4", bench_w4a4<MT,4,1,3,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a4_w4r1_s4_sk1", "w4a4", bench_w4a4<MT,4,1,4,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a4_w4r2_s4_sk1", "w4a4", bench_w4a4<MT,4,2,4,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a4_w8r1_s4_sk1", "w4a4", bench_w4a4<MT,8,1,4,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a4_w4r1_s4_sk2", "w4a4", bench_w4a4<MT,4,1,4,2>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a4_w4r1_s4_sk4", "w4a4", bench_w4a4<MT,4,1,4,4>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
-                rec("w4a4_w4r1_s4_sk8", "w4a4", bench_w4a4<MT,4,1,4,8>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w2r1_s4_sk1",  "w4a4",  bench_w4a4<MT,2,1,4,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w2r1_s6_sk2",  "w4a4",  bench_w4a4<MT,2,1,6,2>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w2r1_s6_sk4",  "w4a4",  bench_w4a4<MT,2,1,6,4>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r1_s4_sk1",  "w4a4",  bench_w4a4<MT,4,1,4,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r1_s6_sk1",  "w4a4",  bench_w4a4<MT,4,1,6,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r2_s4_sk1",  "w4a4",  bench_w4a4<MT,4,2,4,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r2_s6_sk1",  "w4a4",  bench_w4a4<MT,4,2,6,1>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r1_s4_sk2",  "w4a4",  bench_w4a4<MT,4,1,4,2>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r1_s4_sk4",  "w4a4",  bench_w4a4<MT,4,1,4,4>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r1_s6_sk4",  "w4a4",  bench_w4a4<MT,4,1,6,4>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r1_s4_sk8",  "w4a4",  bench_w4a4<MT,4,1,4,8>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
+                rec("w4a4_w4r1_s6_sk8",  "w4a4",  bench_w4a4<MT,4,1,6,8>(flush_buf, flush_elems, dA4, dAS4, dB, dS, dWS, dL, dC, M, N, K));
             };
             if (M == 16) sweep(std::integral_constant<int, 1>{});
             else         sweep(std::integral_constant<int, 2>{});
@@ -1077,14 +1088,13 @@ def _pack_weights_all(w_codes: np.ndarray, w_sc_u8: np.ndarray) -> tuple[bytes, 
     assert N % 64 == 0 and K % 64 == 0
     gn = N // 64
     k_tiles = K // 64
-    wc = w_codes.reshape(gn, 4, k_tiles, 2, 8, 64)   # [gn, warp=4, kt, nt=2, group=8, k=64]
-    # Pack nibbles: helper takes even/odd arrays of shape (...,)
+    wc = w_codes.reshape(gn, 4, 2, 8, k_tiles, 64)   # [gn, warp=4, nt=2, group=8, kt, k=64]
     b16 = np.empty((gn, k_tiles, 4, 32, 16), dtype=np.uint8)
     b8  = np.empty((gn, k_tiles, 4, 32, 16), dtype=np.uint8)
     b4  = np.empty((gn, k_tiles, 4, 32, 16), dtype=np.uint8)
     sp  = np.empty((gn, k_tiles, 4, 2, 8, 4), dtype=np.uint8)
 
-    w_t = np.transpose(wc, (0, 2, 1, 3, 4, 5))  # [gn, kt, warp, nt, group, k=64]
+    w_t = np.transpose(wc, (0, 4, 1, 2, 3, 5))  # [gn, kt, warp, nt, group, k=64]
     sc_t = np.transpose(w_sc_u8.reshape(gn, 4, 2, 8, k_tiles, 4), (0, 4, 1, 2, 3, 5))
     sp[...] = sc_t
 
