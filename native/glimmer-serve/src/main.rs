@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use glimmer_serve::hw::{
     build_launch_plan, default_home, resolve_worker_dir, Arch, GpuInfo, PlanOptions, Tier,
 };
-use glimmer_serve::pull::{pull_all, DEFAULT_HF_REPO};
+use glimmer_serve::pull::{model_subdir, pull_all, DEFAULT_HF_REPO};
 use glimmer_serve::server::{build_router, AppState, SessionTable};
 use glimmer_serve::template::ChatRenderer;
 use glimmer_serve::worker::WorkerClient;
@@ -64,6 +64,8 @@ struct InfoArgs {
     tiered_256k: bool,
     #[arg(long)]
     sam_63: bool,
+    #[arg(long)]
+    vision: bool,
     #[arg(long)]
     home: Option<PathBuf>,
     #[arg(long)]
@@ -146,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tier = resolve_tier(&args.tier, &gpu)?;
             let home = args.home.unwrap_or_else(default_home);
             let worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
-            let model_dir = home.join("models").join(arch.as_str());
+            let model_dir = home.join("models").join(model_subdir(arch, args.vision));
             let plan = build_launch_plan(PlanOptions {
                 gpu: &gpu,
                 arch,
@@ -194,7 +196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let home = args.home.unwrap_or_else(default_home);
             let mut worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
 
-            let model_dir = home.join("models").join(arch.as_str());
+            let model_dir = home.join("models").join(model_subdir(arch, args.vision));
             let mut model_path = args.model.unwrap_or_else(|| model_dir.join("model.pte"));
             let mut data_path = args.data_path.unwrap_or_else(|| {
                 model_path
@@ -207,7 +209,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| home.join("tokenizer").join("tokenizer.json"));
             let mut pos_embed_path = model_path.parent().map(|p| p.join("pos_embed.bin"));
 
-            let need_model = !model_path.is_file() || !data_path.is_file();
+            let need_pos_embed = args.vision
+                && !pos_embed_path.as_ref().is_some_and(|p| p.is_file());
+            let need_model = !model_path.is_file() || !data_path.is_file() || need_pos_embed;
             let need_tok = !tokenizer_path.is_file();
             let need_worker = !worker_dir.join("muse_glimmer_batching_worker").is_file();
 

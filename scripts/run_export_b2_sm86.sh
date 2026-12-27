@@ -212,6 +212,29 @@ if [ ! -f "$CONVERTED_TARGET/model.pt" ]; then
   tail -n 15 "$RUN_DIR/convert_target.log"
 fi
 
+# Stage 4b: Optional Vision projector (--mmproj)
+MMPROJ_FLAG=""
+if [ -n "${MUSE_OPT_MMPROJ_REPO:-}" ] && [ -n "${MUSE_OPT_MMPROJ_FILE:-}" ]; then
+  MMPROJ_DIR="/opt/models/src-mmproj"
+  mkdir -p "$MMPROJ_DIR"
+  echo "[export_b2] downloading vision projector ${MUSE_OPT_MMPROJ_REPO}/${MUSE_OPT_MMPROJ_FILE}..."
+  MMPROJ_PATH=$(HF_HUB_DISABLE_XET=1 "$EXP_PY" - <<PY
+from huggingface_hub import hf_hub_download
+p = hf_hub_download(
+    repo_id="${MUSE_OPT_MMPROJ_REPO}",
+    filename="${MUSE_OPT_MMPROJ_FILE}",
+    local_dir="${MMPROJ_DIR}",
+)
+print(p)
+PY
+)
+  echo "[export_b2] mmproj=${MMPROJ_PATH}"
+  MMPROJ_FLAG="--mmproj ${MMPROJ_PATH} --max-vision-patches ${MUSE_OPT_MAX_VISION_PATCHES:-4096}"
+  if [ "${MUSE_OPT_VISION_POS_EMB_IJ:-0}" = "1" ]; then
+    MMPROJ_FLAG="${MMPROJ_FLAG} --vision-pos-emb-ij"
+  fi
+fi
+
 # ==============================================================================
 # Stage 5: Run export_dflash (target 8da4w + draft q4_zpf16_a8 + q4_gs32_zpf16 KV, native sm_86)
 # ==============================================================================
@@ -234,6 +257,7 @@ if [ ! -f "$EXPORT_DIR/model.pte" ] || [ ! -f "$EXPORT_DIR/aoti_cuda_blob.ptd" ]
       --kv-cache-dtype q4_gs32_zpf16 \
       --max-step-tokens 4096 \
       --max-draft-owners 2 \
+      ${MMPROJ_FLAG} \
       --forward-sizes 1,16,32 \
       --max-seq-len "$MAX_SEQ_LEN" \
       --output-dir "$EXPORT_DIR"
@@ -337,6 +361,11 @@ PY
   echo "[export_b2] export_dflash completed in ${EXPORT_SEC}s"
   grep -E "replaced .* 8da4w draft linears|Exported|Saved|q4_gs32" "$EXP_LOG" | tail -n 20 || true
   ls -lh "$EXPORT_DIR"
+fi
+
+if [ -n "$MMPROJ_FLAG" ] && [ ! -f "$EXPORT_DIR/pos_embed.bin" ]; then
+  echo "[export_b2] ERROR: vision export requested but pos_embed.bin is missing in $EXPORT_DIR!" >&2
+  exit 1
 fi
 
 # Verify all 36 drafter linears were replaced with the requested mode
