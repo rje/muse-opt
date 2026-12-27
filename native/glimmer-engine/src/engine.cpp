@@ -81,6 +81,7 @@ static void embed_rows_cpu(
   alignas(32) thread_local float tmp[kTargetDim];
   for (int m = 0; m < M; ++m) {
     int32_t tok = toks[m];
+    if (tok < 0 || tok >= kTargetVocab) tok = 0;
     const uint8_t* qr = q_all + static_cast<size_t>(tok) * (kTargetDim / 2);
     const uint8_t* sr = s_all + static_cast<size_t>(tok) * (kTargetDim / 16);
     __nv_bfloat16* dst = out + static_cast<size_t>(m) * kTargetDim;
@@ -585,7 +586,7 @@ static int build_tree32_cpu(
 
 struct GlimmerEngine {
   static constexpr int kMaxM = 64;
-  static constexpr int kMaxPrefillM = 1024;
+  static constexpr int kMaxPrefillM = 2048;
 
   glimmer::PtdArchive ptd;
   GlimmerEngineConfig cfg{};
@@ -708,6 +709,8 @@ struct GlimmerEngine {
   KvCompactLayerDesc* d_kv_desc = nullptr;
 
   // Pinned host staging
+  cudaEvent_t h_in_ev = nullptr;
+  bool h_in_pending = false;
   __nv_bfloat16* h_embed = nullptr;
   float* h_proj = nullptr;
   float* h_topk_vals = nullptr;
@@ -749,6 +752,7 @@ struct GlimmerEngine {
     fh(h_embed); fh(h_proj); fh(h_topk_vals); fh(h_topk_ids); fh(h_tgt_ids); fh(h_pos); fh(h_draft_ctx);
     fh(h_tgt_top_vals); fh(h_tgt_top_ids); fh(h_lo_top_vals); fh(h_lo_top_ids);
     fh(h_tree_mask); fh(h_win_nodes);
+    if (h_in_ev) cudaEventDestroy(h_in_ev);
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (stream) cudaStreamDestroy(stream);
   }
@@ -834,10 +838,18 @@ struct GlimmerEngine {
     }
   }
 
+  void wait_h_in() {
+    if (h_in_pending && h_in_ev) {
+      cudaEventSynchronize(h_in_ev);
+      h_in_pending = false;
+    }
+  }
+
   cudaError_t run_target(
       const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
       const int32_t* tree_pos_opt = nullptr, const uint64_t* tree_mask_opt = nullptr,
-      bool want_topk64 = false, bool tap_all = false) {
+      bool want_topk64 = false, bool tap_all = false, bool skip_lm_head = false) {
+    wait_h_in();
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, h_embed);
     if (tree_pos_opt) {
       std::memcpy(h_pos, tree_pos_opt, M * sizeof(int32_t));
@@ -849,6 +861,10 @@ struct GlimmerEngine {
     if (tree_mask_opt) {
       std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint64_t));
       cudaMemcpyAsync(d_tree_mask, h_tree_mask, M * sizeof(uint64_t), cudaMemcpyHostToDevice, stream);
+    }
+    if (skip_lm_head && h_in_ev) {
+      cudaEventRecord(h_in_ev, stream);
+      h_in_pending = true;
     }
     int next_off = 0, next_gu = 0;
     // Queue layer-0 gate_up before down so the DMA ring delivers weights in strict execution order.
@@ -1045,6 +1061,8 @@ struct GlimmerEngine {
         } else {
           post_norm_res_add_rmsnorm_bf16_fp32w(mlp_out, x, L.post_ffn_norm, output_norm, x, o_out, nullptr, 0, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream);
         }
+      } else if (skip_lm_head) {
+        continue;
       } else {
         post_norm_res_add_fp32w(mlp_out, x, L.post_ffn_norm, x, M, kTargetDim, kTargetPostNormEps, stream);
         if (has_w4a8) {
@@ -1054,6 +1072,7 @@ struct GlimmerEngine {
         }
       }
     }
+    if (skip_lm_head) return cudaGetLastError();
     int rows_out = need_all_logits ? M : 1;
     if (use_split_head) {
       __nv_bfloat16* logits_lo = logits + size_t(rows_out) * lm_head_hi_n;
@@ -1112,6 +1131,7 @@ struct GlimmerEngine {
   }
 
   cudaError_t run_draft_raw(int32_t anchor_tok, int n_new, int ctx_start) {
+    wait_h_in();
     embed_rows_cpu(embed_q, embed_s, &anchor_tok, 1, false, embed_w_pts, h_embed);
     h_draft_ctx[0] = ctx_start;
     h_draft_ctx[1] = ctx_start + n_new;
@@ -1546,14 +1566,20 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     }
   }
 
-  // Auto-size prefill scratch to free VRAM so tight 16GB off=12 fits PM=256 while 24-32GB & 12GB off=82 get PM=1024.
+  // Auto-size prefill scratch to free VRAM so tight 16GB off=12 fits PM=256, 16GB off=16 gets PM=1024, and 24-32GB gets PM=2048.
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
   int PM = GlimmerEngine::kMaxPrefillM;
   if (free_b < 512ULL * 1024 * 1024) PM = 256;
   else if (free_b < 768ULL * 1024 * 1024) PM = 512;
+  else if (free_b < 2560ULL * 1024 * 1024) PM = 1024;
   if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM = 256;
+  if (const char* pc = std::getenv("GLIMMER_PREFILL_CHUNK")) {
+    int v = std::atoi(pc);
+    if (v >= 128) PM = std::min(PM, (v / 64) * 64);
+  }
   E->prefill_chunk = PM;
+  cudaEventCreateWithFlags(&E->h_in_ev, cudaEventDisableTiming);
   const int MM = (E->cfg.tree_size == 64) ? 64 : 32;
   // Size tapped to PM when free VRAM permits so tail prefill stays at full chunk width.
   E->tap_cap = (free_b >= 256ULL * 1024 * 1024) ? PM : MM;
@@ -1766,7 +1792,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
       bool need_tap_all = (flush_hi > flush_lo) || last_chunk;
       cudaError_t _ce = E->run_target(
           prompt_ids + pos, ch, pos, false, false,
-          nullptr, nullptr, do_sample && last_chunk, need_tap_all);
+          nullptr, nullptr, do_sample && last_chunk, need_tap_all, !last_chunk);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
       E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
       if (flush_hi > flush_lo) {
@@ -1794,7 +1820,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
     while (pos < n_prompt) {
       if (pos < draft_start && n_prompt - pos > 16) {
         int ch = std::min(E->prefill_chunk, draft_start - pos);
-        cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false);
+        cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, false, false, true);
         if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
         E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
         pos += ch; ctx_start = pos; n_new = 0;
