@@ -247,6 +247,12 @@ __device__ __forceinline__ void cp_async_16B(void* smem_dst, const void* gmem_sr
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_src));
 }
 
+__device__ __forceinline__ void cp_async_4B_z(void* smem_dst, const void* gmem_src, int valid) {
+  uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+  int sz = valid ? 4 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(s), "l"(gmem_src), "r"(sz));
+}
+
 __device__ __forceinline__ void cp_async_commit() {
   asm volatile("cp.async.commit_group;\n" ::);
 }
@@ -673,6 +679,104 @@ __device__ __forceinline__ void marlin_epilogue_f4(
   pdl_trigger();
 }
 
+// Fast coalesced prefill W4A4 kernel specialized for M_TILES=4, WARPS=4, N_REPS=4, STAGES=3, SPLIT_K=1.
+// Unlocks 702+ TF on RTX 5080 (vs 597 TF in generic 168-reg Split-K kernel) via coalesced gB + AS_CP + 206-reg scheduling.
+__global__ void __launch_bounds__(128, 2)
+marlin_w4a4_prefill_s3_kernel(
+    const uint8_t* __restrict__ A_fp4,
+    const uint8_t* __restrict__ A_sc,
+    const float* __restrict__ a_gs_ptr,
+    const uint4* __restrict__ B_pack,
+    const uint4* __restrict__ S_pack,
+    const float* __restrict__ w_pts_ptr,
+    bool w_pts_per_row,
+    float* __restrict__ workspace,
+    int* __restrict__ locks,
+    __nv_bfloat16* __restrict__ C_out,
+    int M, int N, int K, bool swizzle) {
+  constexpr int M_TILES = 4, WARPS = 4, N_REPS = 4, STAGES = 3;
+  constexpr int M_MAX = 64, BN_WARPS = 16;
+  constexpr int AV = 128, ASV = 16, BV = 512, SV = 64;
+  extern __shared__ uint4 smem[];
+  uint4* sA = smem;
+  uint4* sAS = sA + STAGES * AV;
+  uint4* sB = sAS + STAGES * ASV;
+  uint4* sS = sB + STAGES * BV;
+  int warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2, tid = lane & 3;
+  int n_tile_idx, m_tile_idx;
+  swizzle_mn(n_tile_idx, m_tile_idx, gridDim.x, gridDim.z, swizzle);
+  int m_base = m_tile_idx * M_MAX;
+  int kt_tot = K >> 6, n_chunks = N >> 4;
+  int a_rb = K >> 1, as_rb = K >> 4;
+  pdl_wait();
+  auto issue = [&](int kt, int st) {
+    if (kt >= kt_tot) return;
+    uint4* dA = sA + st * AV;
+    uint32_t* dAS = reinterpret_cast<uint32_t*>(sAS + st * ASV);
+    uint4* dB = sB + st * BV;
+    uint4* dS = sS + st * SV;
+    int rl = threadIdx.x >> 1, h = threadIdx.x & 1, r = m_base + rl;
+    if (r < M) cp_async_16B(dA + ((rl << 1) | (h ^ ((rl >> 2) & 1))), A_fp4 + static_cast<size_t>(r) * a_rb + kt * 32 + (h << 4));
+    if (threadIdx.x < 64) {
+      int r2 = m_base + threadIdx.x;
+      cp_async_4B_z(dAS + threadIdx.x, (r2 < M) ? (A_sc + static_cast<size_t>(r2) * as_rb + kt * 4) : A_sc, r2 < M);
+    }
+    const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < BV; idx += 128) cp_async_16B_L2(dB + idx, gB + idx);
+    const uint4* gS = S_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 4;
+    if (threadIdx.x < SV) cp_async_16B_L2(dS + threadIdx.x, gS + threadIdx.x);
+  };
+  float acc[N_REPS][2][M_TILES][4] = {};
+  #pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) { issue(s, s); cp_async_commit(); }
+  for (int it = 0; it < kt_tot; ++it) {
+    int cs = it % STAGES;
+    issue(it + STAGES - 1, (it + STAGES - 1) % STAGES);
+    cp_async_commit(); cp_async_wait<STAGES - 1>(); __syncthreads();
+    const uint32_t* cA = reinterpret_cast<const uint32_t*>(sA + cs * AV);
+    const uint32_t* cAS = reinterpret_cast<const uint32_t*>(sAS + cs * ASV);
+    const uint4* cB = sB + cs * BV;
+    const uint32_t* cS = reinterpret_cast<const uint32_t*>(sS + cs * SV);
+    uint32_t af[M_TILES][4], sfa[M_TILES];
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    int rn = lane & 7, ti = lane >> 3;
+#endif
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      int r0 = mt * 16 + group, r1 = r0 + 8;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+      int rm = mt * 16 + (ti & 1) * 8 + rn;
+      uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(cA + rm * 8 + ((ti >> 1) ^ ((rm >> 2) & 1)) * 4));
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                   : "=r"(af[mt][0]), "=r"(af[mt][1]), "=r"(af[mt][2]), "=r"(af[mt][3]) : "r"(sp));
+#else
+      int swx = ((r0 >> 2) & 1) << 2;
+      af[mt][0] = cA[r0 * 8 + (tid ^ swx)]; af[mt][1] = cA[r1 * 8 + (tid ^ swx)];
+      af[mt][2] = cA[r0 * 8 + ((tid + 4) ^ swx)]; af[mt][3] = cA[r1 * 8 + ((tid + 4) ^ swx)];
+#endif
+      sfa[mt] = cAS[(tid & 1) ? r1 : r0];
+    }
+    #pragma unroll
+    for (int nr = 0; nr < N_REPS; ++nr) {
+      int wc = warp_id * N_REPS + nr;
+      uint4 bv = cB[wc * 32 + lane];
+      uint32_t sf0 = cS[wc * 16 + group], sf1 = cS[wc * 16 + 8 + group];
+      #pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        mma_nvfp4_m16n8k64(acc[nr][0][mt][0], acc[nr][0][mt][1], acc[nr][0][mt][2], acc[nr][0][mt][3], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bv.x, bv.y, sfa[mt], sf0);
+        mma_nvfp4_m16n8k64(acc[nr][1][mt][0], acc[nr][1][mt][1], acc[nr][1][mt][2], acc[nr][1][mt][3], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bv.z, bv.w, sfa[mt], sf1);
+      }
+    }
+    __syncthreads();
+  }
+  cp_async_wait<0>();
+  float inv_a_gs = a_gs_ptr ? (1.0f / a_gs_ptr[0]) : 1.0f;
+  marlin_epilogue_f4<M_TILES, WARPS, N_REPS, 1>(
+      acc, nullptr, workspace, locks, C_out, m_tile_idx, n_tile_idx, 0, M, N,
+      w_pts_ptr, w_pts_per_row, inv_a_gs, warp_id, lane);
+}
+
 // ---------------- Kernel 1: Marlin-Sm120 W4A4 ----------------
 template <int M_TILES, int WARPS, int N_REPS, int BK_STEPS, int STAGES, int SPLIT_K>
 __global__ void __launch_bounds__(WARPS * 32)
@@ -750,7 +854,7 @@ marlin_w4a4_kernel(
       }
       if (threadIdx.x < M_MAX) {
         int r = m_base + threadIdx.x;
-        dAS[threadIdx.x] = (r < M) ? *reinterpret_cast<const uint32_t*>(A_sc + static_cast<size_t>(r) * as_row_bytes + kt * 4) : 0u;
+        cp_async_4B_z(dAS + threadIdx.x, (r < M) ? (A_sc + static_cast<size_t>(r) * as_row_bytes + kt * 4) : A_sc, r < M);
       }
       const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
       #pragma unroll
@@ -904,7 +1008,7 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     }
     if (threadIdx.x < M_MAX) {
       int r = m_base + threadIdx.x;
-      dstAS[threadIdx.x] = (r < M) ? *reinterpret_cast<const uint32_t*>(A_sc + static_cast<size_t>(r) * as_row_bytes + kt * 4) : 0u;
+      cp_async_4B_z(dstAS + threadIdx.x, (r < M) ? (A_sc + static_cast<size_t>(r) * as_row_bytes + kt * 4) : A_sc, r < M);
     }
     const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + d_tile_idx * BN_WARPS) * 32;
     #pragma unroll
@@ -1429,47 +1533,51 @@ marlin_w4a16_f16_f16acc_kernel(
     const __half* curA = reinterpret_cast<const __half*>(sA + cur_s * A_VEC_STG);
     const uint4* curB = sB + cur_s * B_VEC_STG;
     const uint8_t* curS = reinterpret_cast<const uint8_t*>(sS + cur_s * S_VEC_STG);
-    uint32_t a_f[M_TILES][4][4];
     int rn = lane & 7, ti = lane >> 3;
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-      int rm = mt * 16 + (ti & 1) * 8 + rn;
-      int swm = (rm & 7) << 3;
-      #pragma unroll
-      for (int ks = 0; ks < 4; ++ks) {
-        uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(curA + rm * 64 + ((ks * 16 + (ti >> 1) * 8) ^ swm)));
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                     : "=r"(a_f[mt][ks][0]), "=r"(a_f[mt][ks][1]), "=r"(a_f[mt][ks][2]), "=r"(a_f[mt][ks][3]) : "r"(sp));
-      }
-    }
+    const __half2 kBScale16 = __float2half2_rn(1.0f / 256.0f);
+    uint4 bv_all[N_REPS];
     #pragma unroll
     for (int nr = 0; nr < N_REPS; ++nr) {
       int wc = warp_id * N_REPS + nr;
-      uint4 bv = curB[wc * 32 + lane];
-      uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
-      const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
+      bv_all[nr] = curB[wc * 32 + lane];
+    }
+    #pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      uint32_t a_f[M_TILES][2][4];
       #pragma unroll
-      for (int nt = 0; nt < 2; ++nt) {
-        uint32_t sc_u32 = sw[nt * 8 + group];
-        uint32_t sh01 = cvt_e4m3x2_to_f16x2_u32(sc_u32 & 0xFFFFu);
-        uint32_t sh23 = cvt_e4m3x2_to_f16x2_u32(sc_u32 >> 16);
-        const __half2 kBScale16 = __float2half2_rn(1.0f / 256.0f);
-        __half2 sh01h = __hmul2(*reinterpret_cast<const __half2*>(&sh01), kBScale16);
-        __half2 sh23h = __hmul2(*reinterpret_cast<const __half2*>(&sh23), kBScale16);
-        __half2 hsc[4] = {__low2half2(sh01h), __high2half2(sh01h), __low2half2(sh23h), __high2half2(sh23h)};
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        int rm = mt * 16 + (ti & 1) * 8 + rn;
+        int swm = (rm & 7) << 3;
         #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
+        for (int k2 = 0; k2 < 2; ++k2) {
+          uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(curA + rm * 64 + (((ks * 2 + k2) * 16 + (ti >> 1) * 8) ^ swm)));
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                       : "=r"(a_f[mt][k2][0]), "=r"(a_f[mt][k2][1]), "=r"(a_f[mt][k2][2]), "=r"(a_f[mt][k2][3]) : "r"(sp));
+        }
+      }
+      #pragma unroll
+      for (int nr = 0; nr < N_REPS; ++nr) {
+        int wc = warp_id * N_REPS + nr;
+        uint4 bv = bv_all[nr];
+        uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
+        const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+          uint32_t sc_u32 = sw[nt * 8 + group];
+          uint32_t sh16 = (ks == 0) ? cvt_e4m3x2_to_f16x2_u32(sc_u32 & 0xFFFFu) : cvt_e4m3x2_to_f16x2_u32(sc_u32 >> 16);
+          __half2 shh = __hmul2(*reinterpret_cast<const __half2*>(&sh16), kBScale16);
+          __half2 hsc0 = __low2half2(shh), hsc1 = __high2half2(shh);
           uint32_t w32 = bwords[nt * 2 + ks];
-          __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc[ks * 2]);
-          __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu), hsc[ks * 2]);
-          __half2 h2 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu), hsc[ks * 2 + 1]);
-          __half2 h3 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu), hsc[ks * 2 + 1]);
+          __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc0);
+          __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu), hsc0);
+          __half2 h2 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu), hsc1);
+          __half2 h3 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu), hsc1);
           uint32_t u0 = *reinterpret_cast<uint32_t*>(&h0), u1 = *reinterpret_cast<uint32_t*>(&h1);
           uint32_t u2 = *reinterpret_cast<uint32_t*>(&h2), u3 = *reinterpret_cast<uint32_t*>(&h3);
           #pragma unroll
           for (int mt = 0; mt < M_TILES; ++mt) {
-            mma_f16_m16n8k16_f16acc(acc16[nr][nt][mt][0], acc16[nr][nt][mt][1], a_f[mt][ks * 2][0], a_f[mt][ks * 2][1], a_f[mt][ks * 2][2], a_f[mt][ks * 2][3], u0, u1);
-            mma_f16_m16n8k16_f16acc(acc16[nr][nt][mt][0], acc16[nr][nt][mt][1], a_f[mt][ks * 2 + 1][0], a_f[mt][ks * 2 + 1][1], a_f[mt][ks * 2 + 1][2], a_f[mt][ks * 2 + 1][3], u2, u3);
+            mma_f16_m16n8k16_f16acc(acc16[nr][nt][mt][0], acc16[nr][nt][mt][1], a_f[mt][0][0], a_f[mt][0][1], a_f[mt][0][2], a_f[mt][0][3], u0, u1);
+            mma_f16_m16n8k16_f16acc(acc16[nr][nt][mt][0], acc16[nr][nt][mt][1], a_f[mt][1][0], a_f[mt][1][1], a_f[mt][1][2], a_f[mt][1][3], u2, u3);
           }
         }
       }
@@ -1862,11 +1970,11 @@ cudaError_t marlin_w4a4_linear(
         a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
   }
   int gn = N / 256, gm = (M + 63) / 64;
-  // STAGES=2 + ldmatrix.m8n8.x4 (23 KB smem -> 3 CTAs/SM at 168 regs; S=3 exceeds 100 KB SM limit by 1.25 KB!).
-  size_t smem = 2ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
-  ensure_max_smem(marlin_w4a4_kernel<4, 4, 4, 1, 2, 1>, smem);
+  // STAGES=3 + ldmatrix.m8n8.x4 + async 4B A_sc + coalesced gB + 206 regs (702 TF vs 597 TF!).
+  size_t smem = 3ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
+  ensure_max_smem(marlin_w4a4_prefill_s3_kernel, smem);
   return launch_marlin_kernel(
-      marlin_w4a4_kernel<4, 4, 4, 1, 2, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
+      marlin_w4a4_prefill_s3_kernel, dim3(gn, 1, gm), dim3(128), smem, stream,
       a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, M >= 128);
 }
 

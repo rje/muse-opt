@@ -138,11 +138,11 @@ if not quick:
                 if d == 0: return t[i:j]
                 d -= 1
         return ""
-    eng, err = make_eng(32768, 32, 1, 200001)
+    eng, err = make_eng(32768, 32, 1, 200008)
     ok = 0; empty = 0; rows_out = []
     for r in math_rows:
         ids = r["ids"]; g = []; s = Stats()
-        rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32*len(ids))(*ids), len(ids), 1536, 0, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
+        rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32*len(ids))(*ids), len(ids), 1536, 1, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
         assert rc == 0, err.value.decode()
         txt = decode_ids(g)
         pred = norm_ans(extract_boxed(txt))
