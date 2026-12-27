@@ -95,3 +95,111 @@ def test_f6_frontier_patcher_applies_idempotently_and_compiles(tmp_path: pathlib
     assert "[muse-opt F6-SM120]" in sdpa
     assert "block_m = (32 if M > 16 else 16) if (window > 0 and M <= 32) else 64" in sdpa
     assert "num_splits = 4 if window > 0 else 8" in sdpa
+
+    # Functional AST check: every patched module that calls _size_hint must import it,
+    # and every patched _prune_* function must execute cleanly without NameError and pin exact tiles.
+    import ast
+    import types
+
+    class _Cfg:
+        def __init__(self, kwargs, num_warps, num_stages):
+            self.kwargs = kwargs
+            self.num_warps = num_warps
+            self.num_stages = num_stages
+
+    def _imported_names(src: str) -> set[str]:
+        tree = ast.parse(src)
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for a in node.names:
+                    names.add(a.asname or a.name)
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    names.add(a.asname or a.name.split(".")[0])
+        return names
+
+    def _exec_prune(src: str, fn_name: str, extra_ns: dict):
+        tree = ast.parse(src)
+        fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name)
+        mod_ast = ast.Module(body=[fn_node], type_ignores=[])
+        ns = dict(extra_ns)
+        exec(compile(mod_ast, f"<{fn_name}>", "exec"), ns)
+        return ns[fn_name]
+
+    def _fake_size_hint(x):
+        return int(x)
+
+    def _fake_prune_stages(configs, named_args, **kwargs):
+        return list(configs)
+
+    fake_triton = types.SimpleNamespace(next_power_of_2=lambda n: 1 << (int(n) - 1).bit_length() if n > 0 else 1)
+
+    for rel, fn_name in [
+        ("backends/cuda/triton/kernels/nvfp4_gated_gemm.py", "_prune_gate_up_to_nvfp4"),
+        ("backends/cuda/triton/kernels/nvfp4_quantized_gemm.py", "_prune_w4a4"),
+        ("backends/cuda/triton/kernels/nvfp4_small_m_gemm.py", "_prune_w4a16"),
+        ("backends/cuda/triton/kernels/nvfp4_mxfp8.py", "_prune_native"),
+    ]:
+        src = (tmp_path / rel).read_text(encoding="utf-8")
+        assert "_size_hint" in _imported_names(src), f"{rel} calls _size_hint without importing it!"
+
+    # 1. _prune_gate_up_to_nvfp4
+    p_gu = _exec_prune(gu, "_prune_gate_up_to_nvfp4", {"_size_hint": _fake_size_hint})
+    gu_cfgs = [
+        _Cfg({"BM": 32, "BN": 128, "BK": 512}, 4, 2),
+        _Cfg({"BM": 16, "BN": 128, "BK": 256}, 4, 3),
+        _Cfg({"BM": 16, "BN": 64, "BK": 256}, 4, 2),
+    ]
+    assert [c.kwargs["BM"] for c in p_gu(gu_cfgs, {"M": 32, "N": 39936, "K": 6656})] == [32]
+    assert [c.kwargs["BM"] for c in p_gu(gu_cfgs, {"M": 16, "N": 39936, "K": 6656})] == [16]
+    assert len(p_gu(gu_cfgs, {"M": 128, "N": 39936, "K": 6656})) == 3
+
+    # 2. _prune_w4a4
+    dn_small = [
+        _Cfg({"BM": 32, "BN": 64, "BK": 512, "GROUP_M": 1}, 4, 2),
+        _Cfg({"BM": 16, "BN": 64, "BK": 256, "GROUP_M": 1}, 4, 3),
+    ]
+    dn_big = [_Cfg({"BM": 64, "BN": 64, "BK": 128, "GROUP_M": 1}, 4, 3)]
+    p_dn = _exec_prune(qg, "_prune_w4a4", {
+        "_size_hint": _fake_size_hint,
+        "_SMALL_M_CONFIGS": dn_small,
+        "prune_nvfp4_stages": _fake_prune_stages,
+    })
+    assert [c.kwargs["BM"] for c in p_dn(dn_small + dn_big, {"M": 32, "N": 6656, "K": 19968, "SPLIT_K": 2})] == [32]
+    assert [c.kwargs["BM"] for c in p_dn(dn_small + dn_big, {"M": 16, "N": 6656, "K": 19968, "SPLIT_K": 2})] == [16]
+    assert len(p_dn(dn_small + dn_big, {"M": 128, "N": 6656, "K": 19968, "SPLIT_K": 2})) == 1
+
+    # 3. _prune_w4a16
+    sm_cfgs = [
+        _Cfg({"BM": 32, "BN": 64, "BK": 128}, 4, 3),
+        _Cfg({"BM": 16, "BN": 64, "BK": 128}, 4, 3),
+        _Cfg({"BM": 32, "BN": 64, "BK": 256}, 8, 3),
+        _Cfg({"BM": 64, "BN": 64, "BK": 128}, 4, 3),
+    ]
+    p_sm = _exec_prune(sm, "_prune_w4a16", {
+        "_size_hint": _fake_size_hint,
+        "triton": fake_triton,
+        "prune_nvfp4_stages": _fake_prune_stages,
+    })
+    assert [c.kwargs["BM"] for c in p_sm(sm_cfgs, {"M": 32, "N": 8704, "K": 6656, "SPLIT_K": 2})] == [32]
+    assert [c.kwargs["BM"] for c in p_sm(sm_cfgs, {"M": 16, "N": 8704, "K": 6656, "SPLIT_K": 2})] == [16]
+    assert [c.num_warps for c in p_sm(sm_cfgs, {"M": 32, "N": 6656, "K": 4096, "SPLIT_K": 1})] == [8]
+    assert len(p_sm(sm_cfgs, {"M": 128, "N": 8704, "K": 6656, "SPLIT_K": 2})) == 4
+
+    # 4. _prune_native
+    mx_small = [
+        _Cfg({"BM": 32, "BN": 64, "BK": 256, "GROUP_M": 1}, 4, 3),
+        _Cfg({"BM": 16, "BN": 64, "BK": 256, "GROUP_M": 1}, 4, 3),
+    ]
+    mx_big = [_Cfg({"BM": 128, "BN": 128, "BK": 128, "GROUP_M": 8}, 8, 3)]
+    p_mx = _exec_prune(mx, "_prune_native", {
+        "_size_hint": _fake_size_hint,
+        "_NATIVE_SMALL_M_MAX_ROWS": 64,
+        "_NATIVE_SMALL_M_CONFIGS": mx_small,
+        "_NATIVE_CONFIGS": mx_big,
+        "prune_nvfp4_stages": _fake_prune_stages,
+    })
+    assert [c.kwargs["BM"] for c in p_mx(mx_small + mx_big, {"M": 32, "N": 201088, "K": 6656, "SPLIT_K": 1})] == [32]
+    assert [c.kwargs["BM"] for c in p_mx(mx_small + mx_big, {"M": 16, "N": 201088, "K": 6656, "SPLIT_K": 1})] == [16]
+    assert len(p_mx(mx_small + mx_big, {"M": 128, "N": 201088, "K": 6656, "SPLIT_K": 1})) == 1
