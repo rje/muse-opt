@@ -1,6 +1,7 @@
 #include "glimmer/dflash_sm120.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -298,6 +299,71 @@ __global__ void dflash_sdpa_noncausal_bf16_kernel(
   out[static_cast<size_t>(t) * kDraftQDim + h * kDraftHeadDim + d] = __float2bfloat16_rn(y);
 }
 
+__global__ void quant_fp8_rowwise_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_fp8_e4m3* __restrict__ out_fp8,
+    float* __restrict__ out_sc,
+    int M, int K) {
+  int m = blockIdx.x;
+  if (m >= M) return;
+  const __nv_bfloat16* xr = x + static_cast<size_t>(m) * K;
+  __nv_fp8_e4m3* out_r = out_fp8 + static_cast<size_t>(m) * K;
+  __shared__ float red[8];
+  float amax = 0.0f;
+  for (int c = threadIdx.x; c < K; c += blockDim.x) {
+    amax = fmaxf(amax, fabsf(__bfloat162float(xr[c])));
+  }
+  int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+  if (lane == 0) red[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? red[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    if (lane == 0) red[0] = fmaxf(v, 1e-12f);
+  }
+  __syncthreads();
+  float sc = red[0] / 240.0f;
+  float inv_sc = 240.0f / red[0];
+  if (threadIdx.x == 0) out_sc[m] = sc;
+  for (int c = threadIdx.x; c < K; c += blockDim.x) {
+    out_r[c] = __nv_fp8_e4m3(__bfloat162float(xr[c]) * inv_sc);
+  }
+}
+
+__global__ void bf16_linear_nt_small_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ out_f32,
+    int M, int N, int K) {
+  int wid = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int n = blockIdx.x * 4 + wid;
+  int m = blockIdx.y;
+  if (n >= N || m >= M) return;
+  const __nv_bfloat16* xr = x + static_cast<size_t>(m) * K;
+  const __nv_bfloat16* wr = w + static_cast<size_t>(n) * K;
+  float acc = 0.0f;
+  int k_vec = K >> 3;
+  for (int i = lane; i < k_vec; i += 32) {
+    int col = i << 3;
+    uint4 xv = *reinterpret_cast<const uint4*>(xr + col);
+    uint4 wv = *reinterpret_cast<const uint4*>(wr + col);
+    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 xf = __bfloat1622float2(xb[j]);
+      float2 wf = __bfloat1622float2(wb[j]);
+      acc += xf.x * wf.x + xf.y * wf.y;
+    }
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) out_f32[static_cast<size_t>(m) * N + n] = acc;
+}
+
 }  // namespace
 
 cudaError_t rmsnorm_bf16w(
@@ -385,6 +451,119 @@ cudaError_t dflash_sdpa_noncausal_bf16(
   dim3 grid(kDraftHeads, static_cast<unsigned>(T));
   dflash_sdpa_noncausal_bf16_kernel<<<grid, kDraftHeadDim, 0, stream>>>(
       q_blk, k_cache, v_cache, k_blk, v_blk, total_ctx, cache_cap, window_size, out, T);
+  return cudaGetLastError();
+}
+
+cudaError_t quant_fp8_rowwise_bf16(
+    const __nv_bfloat16* x, __nv_fp8_e4m3* out_fp8, float* out_sc,
+    int M, int K, cudaStream_t stream) {
+  if (!x || !out_fp8 || !out_sc || M <= 0 || K <= 0) return cudaErrorInvalidValue;
+  quant_fp8_rowwise_bf16_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(x, out_fp8, out_sc, M, K);
+  return cudaGetLastError();
+}
+
+cudaError_t bf16_linear_nt_small(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, float* out_f32,
+    int M, int N, int K, cudaStream_t stream) {
+  if (!x || !w || !out_f32 || M <= 0 || (N % 4) != 0 || (K % 8) != 0) return cudaErrorInvalidValue;
+  dim3 grid(static_cast<unsigned>(N / 4), static_cast<unsigned>(M));
+  bf16_linear_nt_small_kernel<<<grid, 128, 0, stream>>>(x, w, out_f32, M, N, K);
+  return cudaGetLastError();
+}
+
+__global__ void topk16_bf16_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    int M, int V, int stride_v,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids) {
+  // 1 block per row (256 threads = 8 warps). Each thread keeps local top-16?
+  // Faster: each thread keeps local top-4 (usually covers global top-16 across 256 threads),
+  // wait — for exact top-16 even when all top-16 cluster in 1 thread's stripe, do 16-pass masked
+  // warp argmax? No: 16 passes over 202K*2B = 400KB (L2 hot!) is super fast (<40 us!), OR keep
+  // local top-16 in registers? Let's do exact per-warp top-16 merge (256 threads keep top-2? No,
+  // 16 rounds of max-reduction over 202K would read L2 16x; better: each thread tracks top-16
+  // in registers (only 16 floats + 16 ints) — 1 single pass over V, then warp-merge via smem!).
+  // Actually simplest exact & fast: 1 thread/lane maintains top-4 (rarely collides) OR 256-thread
+  // single-pass top-16 in local arrays -> 8-warp tree merge in smem!
+  int m = blockIdx.x;
+  if (m >= M) return;
+  const __nv_bfloat16* row = logits + static_cast<size_t>(m) * stride_v;
+
+  // Store each thread's local top-16 in shared memory directly so registers stay tiny?
+  // 256 * 16 * 8B = 32 KB smem! Fits easily, 1 pass over global memory, 100% EXACT top-16!
+  constexpr int K = 16;
+  float lv[K];
+  int32_t li[K];
+  #pragma unroll
+  for (int k = 0; k < K; ++k) { lv[k] = -1e30f; li[k] = 0; }
+  float min_v = -1e30f;
+  int min_k = 0;
+
+  for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    float v = __bfloat162float(row[i]);
+    if (v > min_v) {
+      lv[min_k] = v;
+      li[min_k] = i;
+      min_v = lv[0];
+      min_k = 0;
+      #pragma unroll
+      for (int k = 1; k < K; ++k) {
+        if (lv[k] < min_v) { min_v = lv[k]; min_k = k; }
+      }
+    }
+  }
+
+  // Merge within each warp via shared memory (16 KB vals + 16 KB ids = 32 KB).
+  __shared__ float s_val[256 * K];
+  __shared__ int32_t s_id[256 * K];
+  int tid = threadIdx.x;
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {
+    s_val[tid * K + k] = lv[k];
+    s_id[tid * K + k] = li[k];
+  }
+  __syncthreads();
+
+  // Tree reduction: 256 -> 32 -> 4 -> 1 (each active thread merges its partner's K entries).
+  for (int stride = 128; stride >= 1; stride >>= 1) {
+    if (tid < stride) {
+      int other = tid + stride;
+      for (int k = 0; k < K; ++k) {
+        float ov = s_val[other * K + k];
+        int32_t oi = s_id[other * K + k];
+        if (ov > min_v) {
+          lv[min_k] = ov;
+          li[min_k] = oi;
+          min_v = lv[0];
+          min_k = 0;
+          #pragma unroll
+          for (int j = 1; j < K; ++j) {
+            if (lv[j] < min_v) { min_v = lv[j]; min_k = j; }
+          }
+        }
+      }
+      #pragma unroll
+      for (int k = 0; k < K; ++k) {
+        s_val[tid * K + k] = lv[k];
+        s_id[tid * K + k] = li[k];
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    for (int k = 0; k < K; ++k) {
+      out_vals[m * K + k] = s_val[k];
+      out_ids[m * K + k] = s_id[k];
+    }
+  }
+}
+
+cudaError_t topk16_bf16(
+    const __nv_bfloat16* logits, int M, int V, int stride_v,
+    float* out_vals, int32_t* out_ids, cudaStream_t stream) {
+  if (!logits || !out_vals || !out_ids || M <= 0 || V < 16) return cudaErrorInvalidValue;
+  topk16_bf16_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(
+      logits, M, V, stride_v, out_vals, out_ids);
   return cudaGetLastError();
 }
 

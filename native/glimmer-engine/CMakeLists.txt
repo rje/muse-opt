@@ -75,5 +75,8 @@ if(GLIMMER_BUILD_TOOLS)
 
         add_executable(glimmer_phase0_cli tools/glimmer_phase0_cli.cpp)
         target_link_libraries(glimmer_phase0_cli PRIVATE glimmer_cuda)
+
+        add_executable(glimmer_spec_cli tools/glimmer_spec_cli.cpp)
+        target_link_libraries(glimmer_spec_cli PRIVATE glimmer_cuda)
     endif()
 endif()
