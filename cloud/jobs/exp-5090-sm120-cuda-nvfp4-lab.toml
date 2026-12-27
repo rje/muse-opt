@@ -1,0 +1,41 @@
+# Blackwell RTX 5090 (sm_120a) custom CUDA C++ & CUTLASS NVFP4 GEMM lab.
+# Tests mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64 directly
+# + pure uint4 HBM3p ceiling + CUTLASS 4.x Sm120 79a benchmark.
+[job]
+name = "exp-5090-sm120-cuda-nvfp4-lab"
+command = "if [ ! -f \"$RUN_DIR/sm120_cuda_nvfp4.json\" ]; then python3 scripts/bench_sm120_cuda_nvfp4_lab.py --out \"$RUN_DIR/sm120_cuda_nvfp4.json\"; fi && test -f \"$RUN_DIR/sm120_cuda_nvfp4.json\""
+setup = []
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.85
+max_inet_cost_per_gb = 0.020
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-devel"
+min_cuda = 13.2
+episode_hours = 0.35
+download_gb = 1.5
+upload_gb = 0.1
+interruptible = false
+exclude_geo = ["CN", "China"]
+min_reliability = 0.97
+min_disk_gb = 50
+min_gpu_ram_gb = 30
+min_cpu_cores = 8
+min_ram_gb = 32
+min_inet_down_mbps = 300
+
+[budget]
+max_spend = 0.45
+max_hours = 0.5
+
+[watch]
+boot_min = 12
+setup_grace_min = 10
+stall_min = 12
+poll_s = 30
+max_failures = 1
+min_steps_per_min = 0

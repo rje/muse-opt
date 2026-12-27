@@ -182,6 +182,28 @@ if [ ! -f "$CONVERTED_TARGET/model.pt" ]; then
   tail -n 15 "$RUN_DIR/convert_target.log"
 fi
 
+MMPROJ_FLAG=""
+if [ -n "${MUSE_OPT_MMPROJ_REPO:-}" ] && [ -n "${MUSE_OPT_MMPROJ_FILE:-}" ]; then
+  MMPROJ_DIR="${WORK_ROOT}/src-mmproj"
+  mkdir -p "$MMPROJ_DIR"
+  echo "[export_nvfp4] downloading vision projector ${MUSE_OPT_MMPROJ_REPO}/${MUSE_OPT_MMPROJ_FILE}..."
+  MMPROJ_PATH=$(HF_HUB_DISABLE_XET=1 "$EXP_PY" - <<PY
+from huggingface_hub import hf_hub_download
+p = hf_hub_download(
+    repo_id="${MUSE_OPT_MMPROJ_REPO}",
+    filename="${MUSE_OPT_MMPROJ_FILE}",
+    local_dir="${MMPROJ_DIR}",
+)
+print(p)
+PY
+)
+  echo "[export_nvfp4] mmproj=${MMPROJ_PATH}"
+  MMPROJ_FLAG="--mmproj ${MMPROJ_PATH} --max-vision-patches ${MUSE_OPT_MAX_VISION_PATCHES:-4096}"
+  if [ "${MUSE_OPT_VISION_POS_EMB_IJ:-0}" = "1" ]; then
+    MMPROJ_FLAG="${MMPROJ_FLAG} --vision-pos-emb-ij"
+  fi
+fi
+
 KV_CACHE_DTYPE="${MUSE_OPT_KV_CACHE_DTYPE:-nvfp4}"
 echo "[export_nvfp4] kv_cache_dtype=${KV_CACHE_DTYPE}"
 echo '[bench] {"step": 60, "stage": "export_dflash_sm120"}'
@@ -201,8 +223,9 @@ rm -rf "$EXPORT_DIR" && mkdir -p "$EXPORT_DIR"
     --max-draft-owners 2 \
     --nvfp4-attn-act mxfp8_prefill \
     ${HELION_FLAG} \
+    ${MMPROJ_FLAG} \
     --forward-sizes 1,16,32 \
-    --max-seq-len 876544 \
+    --max-seq-len "${MUSE_OPT_MAX_SEQ_LEN:-876544}" \
     --output-dir "$EXPORT_DIR"
 ) > "$RUN_DIR/export_dflash_sm120.log" 2>&1 &
 EXPORT_PID=$!
