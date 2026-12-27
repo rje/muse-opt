@@ -229,9 +229,9 @@ constexpr int kConvSplitK = 4;        // SK=4 halves ws traffic/atomics (157 us 
 constexpr int kHprojSplitK = 16;      // BF16-MMA hproj (N=256 -> 8x16=128 CTAs, 4.6 us warm vs 28.9 us!)
 constexpr int kDraftWsMaxSplits = 16; // max splits sharing g_df_conv_ws (4 MB)
 
-// Tuned Split-K BN=32 K_TILE=128 STAGES=2 BF16-MMA INT8 W8A16 GEMM:
-//   4 warps share sX (4x fewer X loads than BN=8), 52 * 8 = 416 CTAs fill 84/170 SMs.
-//   Cold-L2 on RTX 5080 (M=16, N=1664, K=6656): 27.78 us -> 16.38 us (+69.6% faster!).
+// Tuned Split-K BN=16 K_TILE=128 STAGES=2 BF16-MMA INT8 W8A16 GEMM (SK=4):
+//   2 warps/CTA -> 104 * 4 = 416 CTAs (2x CTA occupancy, 0 tail imbalance since 6656/128=52 divides by 4).
+//   Cold-L2 on RTX 5080 (M=16, N=1664, K=6656): 17.6 us -> 15.3 us (+15.0% faster, 724 GB/s!).
 __global__ void int8_w8a16_conv_mm_bn32_sk8_s2_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int8_t* __restrict__ q,
@@ -240,11 +240,11 @@ __global__ void int8_w8a16_conv_mm_bn32_sk8_s2_kernel(
     int* __restrict__ locks,
     __nv_bfloat16* __restrict__ out,
     int M, int N, int K) {
-  constexpr int WARPS = 4;
-  constexpr int BN = WARPS * 8;  // 32
+  constexpr int WARPS = 2;
+  constexpr int BN = WARPS * 8;  // 16
   constexpr int K_TILE = 128;
   constexpr int STAGES = 2;
-  constexpr int THREADS = WARPS * 32;  // 128
+  constexpr int THREADS = WARPS * 32;  // 64
   __shared__ int8_t sQ[STAGES][BN][K_TILE];
   __shared__ __nv_bfloat16 sX[STAGES][16][K_TILE + 8];
   int wid = threadIdx.x >> 5;
@@ -2101,10 +2101,10 @@ cudaError_t int8_w8a16_conv_mm(
   if (!x || !q || !scale || !out || M <= 0 || (N % 4) != 0 || (K % 8) != 0) {
     return cudaErrorInvalidValue;
   }
-  if (M <= 16 && (N % 32) == 0 && (N / 32) <= kConvMaxBlocksN && (K % 128) == 0 &&
+  if (M <= 16 && (N % 16) == 0 && (N / 16) <= kConvMaxBlocksN && (K % 128) == 0 &&
       g_df_conv_ws && g_df_conv_locks) {
-    dim3 grid(static_cast<unsigned>(N / 32), kConvSplitK);
-    int8_w8a16_conv_mm_bn32_sk8_s2_kernel<<<grid, 128, 0, stream>>>(
+    dim3 grid(static_cast<unsigned>(N / 16), kConvSplitK);
+    int8_w8a16_conv_mm_bn32_sk8_s2_kernel<<<grid, 64, 0, stream>>>(
         x, q, scale, g_df_conv_ws, g_df_conv_locks, out, M, N, K);
     return cudaGetLastError();
   }

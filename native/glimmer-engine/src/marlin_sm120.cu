@@ -723,7 +723,10 @@ marlin_w4a4_prefill_s3_kernel(
     }
     const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
     #pragma unroll
-    for (int idx = threadIdx.x; idx < BV; idx += 128) cp_async_16B_L2(dB + idx, gB + idx);
+    for (int nr = 0; nr < N_REPS; ++nr) {
+      int idx = (warp_id * N_REPS + nr) * 32 + lane;
+      cp_async_16B_L2(dB + idx, gB + idx);
+    }
     const uint4* gS = S_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 4;
     if (threadIdx.x < SV) cp_async_16B_L2(dS + threadIdx.x, gS + threadIdx.x);
   };
