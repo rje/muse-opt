@@ -1554,16 +1554,26 @@ cudaError_t marlin_w4a16_linear(
 
   if (M <= 16) {
     int gn = N / 64;
-    size_t smem = 2ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
-    if (N <= 16384) {
-      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, smem);
+    if (N <= 2048) {
+      // Narrow projections (e.g. draft K/V N=1024): SPLIT_K=8 + STAGES=4 fills 128 CTAs (-30% latency).
+      size_t smem = 4ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 4, 8>, smem);
       return launch_marlin_kernel(
-          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+          marlin_w4a16_bf16_kernel<1, 4, 1, 4, 8>, dim3(gn, 8, 1), dim3(128), smem, stream,
           a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
     }
-    ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1>, smem);
+    size_t smem = 2ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
+    if (N <= 16384 && K >= 16384) {
+      // Deep-K projections (e.g. draft fc K=33280, draft down K=19968): SPLIT_K=8 hits ~804-818 GB/s.
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8>, smem);
+      return launch_marlin_kernel(
+          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8>, dim3(gn, 8, 1), dim3(128), smem, stream,
+          a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+    }
+    // Wide or mid projections (draft gate_up N=39936, target o N=6656): SPLIT_K=4 beats SPLIT_K=1 by ~14 us.
+    ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, smem);
     return launch_marlin_kernel(
-        marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1>, dim3(gn, 1, 1), dim3(128), smem, stream,
+        marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
         a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
   }
   int gn = N / 64, gm = (M + 31) / 32;
