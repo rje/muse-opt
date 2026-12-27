@@ -256,13 +256,14 @@ def pack_marlin_sm120_weights(
 
 def _normalize_w_pts(per_tensor_scale: torch.Tensor) -> torch.Tensor:
     pts = per_tensor_scale.detach().float().reshape(-1).contiguous()
-    if pts.numel() > 1 and bool((pts == pts[0]).all()):
-        pts = pts[:1].contiguous()
+    if pts.numel() == 1 or bool((pts == pts[0]).all()):
+        # Use 2-D (1, 1) so Inductor never inlines 1-D <=8-element constants as fill kernels.
+        return pts[:1].reshape(1, 1).contiguous()
     return pts
 
 
 def _inv_act_scale_gs(act_per_tensor_scale: torch.Tensor) -> torch.Tensor:
-    return (1.0 / act_per_tensor_scale.detach().float().reshape(1)).contiguous()
+    return (1.0 / act_per_tensor_scale.detach().float().reshape(1, 1)).contiguous()
 
 
 def _quant_fp8_rowwise_eager(x2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
