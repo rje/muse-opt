@@ -14,7 +14,7 @@ nvidia-smi --query-gpu=name,compute_cap,memory.total,clocks.max.graphics,clocks.
 echo '[bench] {"step": 10, "stage": "locate_artifacts"}'
 ENGINE_DIR=""
 for cand in "${DATA_DIR:-/workspace/data}/engine" "$REPO_ROOT/data/engine" "/root/data/engine" "/workspace/engine"; do
-  if [ -f "$cand/libglimmer_engine.so" ] && [ -x "$cand/glimmer-serve" ]; then
+  if [ -f "$cand/libglimmer_engine.so" ] && [ -f "$cand/glimmer-serve" ]; then
     ENGINE_DIR="$cand"
     break
   fi
