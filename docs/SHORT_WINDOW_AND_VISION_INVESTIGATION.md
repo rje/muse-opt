@@ -93,3 +93,53 @@ Built under [native/glimmer-serve/](../native/glimmer-serve/) (`cargo 1.99.0`):
   - `glimmer-serve pull` downloaded and SHA-256 verified the full `16.1 GB` `sm89/` model + `tokenizer.json` with **zero Python** (`b41fb97253c1` / `3ed47328d375`).
   - `glimmer-serve serve` booted in **9s** with **zero Python and zero CUDA toolkit** (bundled `libcudart.so.13`), auto-selected `sm89 / 16gb / 14mlp / 134,134 MiB DMA / tree=32 / SAM-in-Tree`, passed `/health`, `/v1/models`, `nonstream_t1` (`"391"` for `17 * 23`), and `nonstream_t2` (**`cached_tokens=60`**, `inplace_rewind hit #1`).
   - Caught one real bug: anonymous requests (`session_id=None`) following a named session at `max_sessions=1` didn't trigger LRU idle-session eviction, causing `session_capacity_exhausted` on `stream.sse` and `tool_call`. Fixed in `src/server.rs` (`evict_idle_for_anonymous`) and covered by `e2e_mock_worker.rs`.
+
+
+## 4. Follow-Up Verification: Zero-Python OOB, SLSA-Attested Builds & `f6` RTX 5090 Loop
+
+### A. Live Zero-Python `glimmer-serve` OOB Verification (`test-native-serve-oob`, `$0.07`, RTX 4060 Ti)
+After fixing `evict_idle_for_anonymous` (`a6deae4`), `test-native-serve-oob` passed **100%** on a clean Vast.ai RTX 4060 Ti (`3m54s`, `exit 0`, zero Python and zero CUDA toolkit installed):
+- `/health`: `{"arch":"sm89","context":262144,"max_sessions":1,"model":"glimmer_1_5","sessions":0,"status":"ok","supports_image":false,"tier":"16gb"}`
+- `/v1/models`: `glimmer_1_5` (`owned_by: glimmer-serve`, `context_length: 262144`)
+- `nonstream_t1`: exact answer `" 391"` (`finish_reason: stop`)
+- `nonstream_t2`: `cached_tokens: 60 / 76` (multi-turn session prefix reuse)
+- `stream.sse`: valid SSE chunks + `usage` + `data: [DONE]`
+- `tool_call.json`: `finish_reason: tool_calls`, ATEM `get_weather({"city":"Seattle"})` parsed into OpenAI `tool_calls`
+
+### B. GitHub Actions CI & SLSA-Attested Release Builds
+Added `.github/workflows/ci.yml` and `.github/workflows/release-attested.yml` (commits `b1e7584`, `64632a4`, `887366f`):
+- **CI run `52026824069`**: `python-tests` and `rust-tests` (`cargo clippy -- -D warnings`, `cargo test`, `cargo build --release`) both **passed**.
+- **Attested Release Build run `52027435374`**: built `glimmer-serve` and `workers/c20` + `libcudart.so.13` cleanly on `ubuntu-22.04` (CUDA 13.2 CPU-only toolchain + CPU PyTorch headers), verified:
+  - `glimmer-serve-c20-linux-x86_64-glibc234.tar.gz` (`16 MB`, `sha256: 3861b2b7358600541518ad839fb6d1df5be0005858e40e7e03e2b96c63311718`)
+  - `glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz` (`11 MB`, `sha256: b1ed7087fb4eceabe4ea90e68a20b1f690074624b94eac4e0d86bfc1f262d8bd`)
+  - Max `GLIBC` version via `readelf -V`: **`GLIBC_2.34`** on both `glimmer-serve` and `muse_glimmer_batching_worker`
+  - `sha256sum -c SHA256SUMS`: **OK**
+  - GitHub Attestations API returned valid Sigstore bundle (`application/vnd.dev.sigstore.bundle.v0.3+json`) covering both tarballs and `SHA256SUMS`.
+
+### C. RTX 5090 `f6` Short-Window Profiling & Optimization Loop
+1. **Cold-L2 Kernel Lab (`exp-5090-f6-kernel-lab`, `$0.03`, Triton `3.6.0`, `500 MB` L2 flush):**
+   - `qkv` `_w4a16_permute` (`8704×6656`, `M=32`): `63.49 → 45.06 µs` (`BM32_BN64_BK128_w4_s3_sk2`, `cos=1.0`, `-0.958 ms/step`)
+   - `sdpa_varlen_tree` `W=2048` BF16 (`36` layers, `M=32`): `28.67 → 16.38 µs` (`BM32_BN64_sp4_w4_s3`, `1.75x`, `-0.442 ms/step`); `M=16`: `28.67 → 14.34 µs` (`2.00x`)
+   - `down_proj` `_w4a4` (`6656×19968`, `M=32`): `67.58 → 59.39 µs` (`BM32_BN64_BK512_w4_s2_sk2`, `cos=1.0`, `-0.426 ms/step`)
+   - `lm_head` `_mxfp8_gemm` (`201088×6656`, `M=32`): `819.0 → 526.34 µs` (`BM32_BN64_BK256_w4_s3_sk1`, `1.56x`, `-0.293 ms/step`)
+   - `_gate_up_to_nvfp4` (`39936×6656`, `M=32`): `106.5 → 102.4 µs` (`BM32_BN128_BK512_w4_s2`, `exact_eq=1.0`, `-0.213 ms/step`)
+   - `o_proj` `_w4a16_permute` (`6656×4096`, `M=32`): `32.77 → 30.72 µs` (`BM32_BN64_BK256_w8_s3_sk1`, `cos=1.0`, `-0.107 ms/step`)
+   - Note: `MXFP8` on `qkv`/`o_proj` did **not** beat lossless `w4a16` `BM32` (`49.15` vs `45.06 µs`).
+
+2. **Full `f6` Export & Validation (`export-sm120-f6-frontier-v1`, `$0.90`, Triton `3.9` AOTI; `exp-5090-f6-val`, `$0.41`):**
+   - Quality gates passed: **`18/18` needles (`128K/240K/480K`)**, **`GSM8K n=50 = 100.0% (50/50)`** vs `f5`'s `98.0%`, `5/5` `lin16` & `4/5` `tree32` parity.
+   - `nsys` `mid80` confirmed sliding-window `W=2048` (`BM=32/16, sp=4`) won sharply even on a throttled host (`68233578`, driver `615.71.09`, `1.17–1.38x` slower on untouched kernels): `_sdpa_varlen_tree_split_kernel` `55.05 ms (37.3 µs med) → 35.35 ms (23.8 µs med)` (`-19.70 ms`, `1.57x`), `_sdpa_varlen_tree_merge_kernel` `10.28 → 9.78 ms` (`-0.50 ms`).
+
+3. **Same-Host Locked-Clock A/B (`exp-5090-f5-vs-f6-ab`, `$0.07`, `400W / ~2515 MHz / 13801 MHz`, PCIe `5.0 x16`):**
+
+   | Mode | Case | `f5` `vstep_ms` | `f6` `vstep_ms` | Delta | `f5` `tok/s` | `f6` `tok/s` |
+   |---|---|---:|---:|---:|---:|---:|
+   | `tree32` | `short_cold` | `18.25 ms` | **`17.81 ms`** | **`-0.44 ms` (`-2.4%`)** | `303.2` | **`373.1`** |
+   | `tree32` | `reasoning_cold` | `18.31 ms` | **`17.94 ms`** | **`-0.37 ms` (`-2.0%`)** | `376.1` | `374.9` |
+   | `tree32` | `med_code` | `19.23 ms` | **`18.68 ms`** | **`-0.55 ms` (`-2.9%`)** | `255.5` | **`264.0`** |
+   | `lin16` | `short_cold` | **`15.28 ms`** | `15.81 ms` | `+0.53 ms` (`+3.5%`) | **`305.5`** | `280.3` |
+   | `lin16` | `reasoning_cold` | **`15.31 ms`** | `15.88 ms` | `+0.57 ms` (`+3.7%`) | **`391.6`** | `317.5` |
+
+4. **Decision:**
+   - Reverted the Triton 3.6 GEMM tile overrides (`M=16` pins caused the `+0.55 ms` `lin16` regression under Triton 3.9) and kept **only** the verified sliding-window `W=2048` (`BM=32/16, sp=4`) win in [patch_executorch_export_f6_frontier_sm120.py](file:///home/rje/src/python/muse-opt/scripts/patch_executorch_export_f6_frontier_sm120.py) for the next major release (`v1.4` / custom CUTLASS `tcgen05` + Vision `--mmproj`).
+   - Kept `v1.3-frontier` (`f5`) live on HuggingFace; pure Triton tile-pinning has hit diminishing returns (~`-0.5 ms/step`) on RTX 5090.
