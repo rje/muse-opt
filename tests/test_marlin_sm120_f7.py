@@ -156,3 +156,41 @@ def test_aoti_codegen_all_six_marlin_shims():
             assert f"{op_name}(" in txt, f"missing generated call to {op_name}"
         assert "nullptr, nullptr" not in txt  # res_rmsnorm_to_fp8 passes (..., nullptr, 1e-06, nullptr, ...)
         assert "1e-06, nullptr," in txt
+
+
+def test_fallback_kernel_keys_and_w4a8_n64_padding():
+    ops = _load_script("marlin_sm120_ops")
+    base_names = [
+        "marlin_sm120_res_rmsnorm_to_nvfp4",
+        "marlin_sm120_res_rmsnorm_to_fp8",
+        "marlin_sm120_w4a4_linear",
+        "marlin_sm120_w4a4_gate_up_swiglu_nvfp4",
+        "marlin_sm120_w4a8_linear",
+        "marlin_sm120_w4a16_linear",
+    ]
+    assert len(ops.MARLIN_SM120_FALLBACK_KERNELS) == 12
+    for name in base_names:
+        assert f"marlin_sm120::{name}" in ops.MARLIN_SM120_FALLBACK_KERNELS
+        assert f"aoti_torch_cuda_{name}" in ops.MARLIN_SM120_FALLBACK_KERNELS
+
+    class _FakeNVFP4:
+        def __init__(self, n: int, k: int):
+            self.shape = (n, k)
+            self.qdata = torch.zeros((n, k // 2), dtype=torch.uint8)
+            self.scale = torch.ones((n, k // 16), dtype=torch.uint8)
+            self.per_tensor_scale = torch.linspace(0.01, 0.1, n, dtype=torch.float32)
+
+    class _FakeLinear(torch.nn.Module):
+        def __init__(self, n: int, k: int):
+            super().__init__()
+            self.weight = _FakeNVFP4(n, k)
+
+    mod = ops.MarlinSm120W4A8Linear(_FakeLinear(192, 128))
+    assert mod.out_features == 192
+    assert mod.padded_out_features == 256
+    assert mod.b_pack.shape == (2, 16, 32, 16)
+    assert mod.s_pack.shape == (2, 16, 64)
+    assert mod.w_pts.shape == (256,)
+    assert torch.equal(mod.w_pts[192:], torch.zeros(64))
+    y = mod(torch.randn(2, 16, 128, dtype=torch.bfloat16))
+    assert y.shape == (2, 16, 192)
