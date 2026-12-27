@@ -546,6 +546,15 @@ struct GlimmerEngine {
   int tap_slot[kTargetLayers] = {};
 
   MarlinLinear lm_head;
+  MarlinLinear lm_head_lo;
+  bool use_split_head = false;
+  bool draft_full_head_turn = false;
+  int lm_head_hi_n = 0;       // multiple of 128, all valid vocab ids (< kTargetVocab)
+  int lm_head_lo_n = 0;       // kTargetVocabPadded - lm_head_hi_n (multiple of 128)
+  int lm_head_lo_valid = 0;   // kTargetVocab - lm_head_hi_n
+  std::vector<int32_t> h_perm;
+  std::vector<int32_t> h_inv_perm;
+  int32_t* d_perm = nullptr;
   std::vector<TargetLayer> layers;
   float* output_norm = nullptr;
 
@@ -606,6 +615,8 @@ struct GlimmerEngine {
   int32_t *d_topk_ids = nullptr, *d_pos = nullptr, *d_tgt_ids = nullptr, *d_draft_ctx = nullptr;
   float* d_tgt_top_vals = nullptr;
   int32_t* d_tgt_top_ids = nullptr;
+  float* d_lo_top_vals = nullptr;
+  int32_t* d_lo_top_ids = nullptr;
   __nv_fp8_e4m3* a_fp8 = nullptr;
   uint8_t *a_fp4 = nullptr, *a_fp4_sc = nullptr, *mid_fp4 = nullptr, *mid_fp4_sc = nullptr;
   float *d_kv_tmp_acc = nullptr, *d_kv_tmp_ml = nullptr, *d_tidal_scores = nullptr;
@@ -622,6 +633,8 @@ struct GlimmerEngine {
   int32_t* h_topk_ids = nullptr;
   float* h_tgt_top_vals = nullptr;
   int32_t* h_tgt_top_ids = nullptr;
+  float* h_lo_top_vals = nullptr;
+  int32_t* h_lo_top_ids = nullptr;
   int32_t* h_tgt_ids = nullptr;
   int32_t* h_pos = nullptr;
   int32_t* h_draft_ctx = nullptr;
@@ -634,7 +647,9 @@ struct GlimmerEngine {
     for (auto& D : dlayers) D.free_all();
     for (auto& s : slots) s.free_all();
     lm_head.free_all();
+    lm_head_lo.free_all();
     draft_fc.free_all();
+    if (d_perm) cudaFree(d_perm);
     if (output_norm) cudaFree(output_norm);
     if (draft_hidden_norm) cudaFree(draft_hidden_norm);
     if (draft_out_norm) cudaFree(draft_out_norm);
@@ -644,13 +659,13 @@ struct GlimmerEngine {
     ff(dx); ff(dctx); ff(dh); ff(dc); ff(dprep); ff(dq); ff(dk); ff(dv); ff(dqr); ff(dkr);
     ff(dkctx); ff(dvctx); ff(dattn); ff(do_out); ff(dgu); ff(dmid); ff(dmlp); ff(d_draft_mask_15);
     ff(dhproj); ff(d_topk_vals); ff(a_fp8_sc); ff(d_topk_ids); ff(d_pos); ff(d_tgt_ids);
-    ff(d_tgt_top_vals); ff(d_tgt_top_ids);
+    ff(d_tgt_top_vals); ff(d_tgt_top_ids); ff(d_lo_top_vals); ff(d_lo_top_ids);
     ff(d_draft_ctx); ff(a_fp8); ff(a_fp4); ff(a_fp4_sc); ff(mid_fp4); ff(mid_fp4_sc);
     ff(d_kv_tmp_acc); ff(d_kv_tmp_ml); ff(d_tidal_scores); ff(d_tidal_sel); ff(d_tidal_cnt);
     ff(d_tree_mask); ff(d_win_nodes); ff(d_kv_desc);
     auto fh = [](void* p) { if (p) cudaFreeHost(p); };
     fh(h_embed); fh(h_proj); fh(h_topk_vals); fh(h_topk_ids); fh(h_tgt_ids); fh(h_pos); fh(h_draft_ctx);
-    fh(h_tgt_top_vals); fh(h_tgt_top_ids);
+    fh(h_tgt_top_vals); fh(h_tgt_top_ids); fh(h_lo_top_vals); fh(h_lo_top_ids);
     fh(h_tree_mask); fh(h_win_nodes);
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (stream) cudaStreamDestroy(stream);
@@ -702,12 +717,21 @@ struct GlimmerEngine {
     }
     const __nv_bfloat16* h15 = dx + kDraftDim;
     quant_fp8_rowwise_bf16(h15, a_fp8, a_fp8_sc, 15, kTargetDim, st);
-    marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, 15, kTargetVocabPadded, kTargetDim, st);
+    int head_n = use_split_head ? lm_head_hi_n : kTargetVocabPadded;
+    int head_v = use_split_head ? lm_head_hi_n : kTargetVocab;
+    marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, 15, head_n, kTargetDim, st);
     bf16_linear_nt_small(h15, draft_hproj_w, dhproj, 15, kDraftSelectorRank, kDraftDim, st);
-    topk16_bf16(logits, 15, kTargetVocab, kTargetVocabPadded, d_topk_vals, d_topk_ids, st);
+    topk16_bf16(logits, 15, head_v, head_n, d_topk_vals, d_topk_ids, st);
     cudaMemcpyAsync(h_topk_vals, d_topk_vals, 15 * 16 * sizeof(float), cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_topk_ids, d_topk_ids, 15 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_proj, dhproj, 15 * kDraftSelectorRank * sizeof(float), cudaMemcpyDeviceToHost, st);
+    if (use_split_head && draft_full_head_turn) {
+      __nv_bfloat16* logits_lo = logits + size_t(15) * lm_head_hi_n;
+      marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head_lo.b), reinterpret_cast<const uint4*>(lm_head_lo.s), lm_head_lo.w_pts, false, logits_lo, 15, lm_head_lo_n, kTargetDim, st);
+      topk16_bf16(logits_lo, 15, lm_head_lo_valid, lm_head_lo_n, d_lo_top_vals, d_lo_top_ids, st);
+      cudaMemcpyAsync(h_lo_top_vals, d_lo_top_vals, 15 * 16 * sizeof(float), cudaMemcpyDeviceToHost, st);
+      cudaMemcpyAsync(h_lo_top_ids, d_lo_top_ids, 15 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+    }
   }
 
   cudaError_t run_target(
@@ -803,6 +827,46 @@ struct GlimmerEngine {
       }
     }
     int rows_out = need_all_logits ? M : 1;
+    if (use_split_head) {
+      __nv_bfloat16* logits_lo = logits + size_t(rows_out) * lm_head_hi_n;
+      marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, lm_head_hi_n, kTargetDim, stream);
+      marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head_lo.b), reinterpret_cast<const uint4*>(lm_head_lo.s), lm_head_lo.w_pts, false, logits_lo, rows_out, lm_head_lo_n, kTargetDim, stream);
+      if (want_topk64) {
+        topk64_bf16(logits, rows_out, lm_head_hi_n, lm_head_hi_n, d_tgt_top_vals, d_tgt_top_ids, stream);
+        topk64_bf16(logits_lo, rows_out, lm_head_lo_valid, lm_head_lo_n, d_lo_top_vals, d_lo_top_ids, stream);
+        cudaMemcpyAsync(h_tgt_top_vals, d_tgt_top_vals, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_tgt_top_ids, d_tgt_top_ids, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_lo_top_vals, d_lo_top_vals, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_lo_top_ids, d_lo_top_ids, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+      } else {
+        argmax_bf16_pair_mapped(logits, lm_head_hi_n, lm_head_hi_n, logits_lo, lm_head_lo_valid, lm_head_lo_n, d_perm, rows_out, d_tgt_ids, stream);
+        cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream);
+      }
+      cudaError_t _se = cudaStreamSynchronize(stream);
+      if (_se == cudaSuccess && want_topk64) {
+        float mv[64];
+        int32_t mi[64];
+        for (int r = 0; r < rows_out; ++r) {
+          const float* hv = h_tgt_top_vals + size_t(r) * 64;
+          const int32_t* hi = h_tgt_top_ids + size_t(r) * 64;
+          const float* lv = h_lo_top_vals + size_t(r) * 64;
+          const int32_t* li = h_lo_top_ids + size_t(r) * 64;
+          int a = 0, b = 0;
+          for (int k = 0; k < 64; ++k) {
+            int32_t oi_a = h_perm[hi[a]];
+            int32_t oi_b = h_perm[lm_head_hi_n + li[b]];
+            if (hv[a] > lv[b] || (hv[a] == lv[b] && oi_a < oi_b)) {
+              mv[k] = hv[a]; mi[k] = oi_a; ++a;
+            } else {
+              mv[k] = lv[b]; mi[k] = oi_b; ++b;
+            }
+          }
+          std::memcpy(h_tgt_top_vals + size_t(r) * 64, mv, 64 * sizeof(float));
+          std::memcpy(h_tgt_top_ids + size_t(r) * 64, mi, 64 * sizeof(int32_t));
+        }
+      }
+      return _se;
+    }
     marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, kTargetVocabPadded, kTargetDim, stream);
     if (want_topk64) {
       topk64_bf16(logits, rows_out, kTargetVocab, kTargetVocabPadded, d_tgt_top_vals, d_tgt_top_ids, stream);
@@ -821,7 +885,7 @@ struct GlimmerEngine {
     h_draft_ctx[1] = ctx_start + n_new;
     cudaMemcpyAsync(dx, h_embed, kDraftDim * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(d_draft_ctx, h_draft_ctx, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    if (cfg.use_draft_graph && n_new >= 1 && n_new <= 16) {
+    if (cfg.use_draft_graph && !(use_split_head && draft_full_head_turn) && n_new >= 1 && n_new <= 16) {
       int gidx = n_new - 1;
       if (!draft_graphs[gidx]) {
         cudaGraph_t gr = nullptr;
@@ -838,7 +902,36 @@ struct GlimmerEngine {
     } else {
       emit_draft_body(n_new, stream);
     }
-    return cudaStreamSynchronize(stream);
+    cudaError_t e = cudaStreamSynchronize(stream);
+    if (e == cudaSuccess && use_split_head) {
+      if (draft_full_head_turn) {
+        float mv[16];
+        int32_t mi[16];
+        for (int p = 0; p < 15; ++p) {
+          const float* hv = h_topk_vals + p * 16;
+          const int32_t* hi = h_topk_ids + p * 16;
+          const float* lv = h_lo_top_vals + p * 16;
+          const int32_t* li = h_lo_top_ids + p * 16;
+          int a = 0, b = 0;
+          for (int k = 0; k < 16; ++k) {
+            int32_t oi_a = h_perm[hi[a]];
+            int32_t oi_b = h_perm[lm_head_hi_n + li[b]];
+            if (hv[a] > lv[b] || (hv[a] == lv[b] && oi_a < oi_b)) {
+              mv[k] = hv[a]; mi[k] = oi_a; ++a;
+            } else {
+              mv[k] = lv[b]; mi[k] = oi_b; ++b;
+            }
+          }
+          std::memcpy(h_topk_vals + p * 16, mv, 16 * sizeof(float));
+          std::memcpy(h_topk_ids + p * 16, mi, 16 * sizeof(int32_t));
+        }
+      } else {
+        for (int i = 0; i < 15 * 16; ++i) {
+          h_topk_ids[i] = h_perm[h_topk_ids[i]];
+        }
+      }
+    }
+    return e;
   }
 
   cudaError_t run_draft(int32_t anchor_tok, int n_new, int ctx_start, int32_t out_draft[16]) {
@@ -869,6 +962,12 @@ GLIMMER_API GlimmerEngineConfig glimmer_default_config(const char* ptd_path) {
 
 GLIMMER_API GlimmerEngine* glimmer_engine_create(
     const GlimmerEngineConfig* cfg, char* err_buf, size_t err_cap) {
+  return glimmer_engine_create_with_shortlist(cfg, nullptr, 0, err_buf, err_cap);
+}
+
+GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
+    const GlimmerEngineConfig* cfg, const int32_t* hi_ids, int32_t n_hi,
+    char* err_buf, size_t err_cap) {
   if (!cfg || !cfg->ptd_path) {
     set_err(err_buf, err_cap, "cfg or cfg->ptd_path is null");
     return nullptr;
@@ -930,6 +1029,77 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
   }
   if (!load_std(E->ptd, "lm_head", kTargetVocab, kTargetVocabPadded, kTargetDim, MarlinMode::W4A8, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->lm_head, err_buf, err_cap)) {
     cudaFree(sq); cudaFree(ss); return fail();
+  }
+  if (hi_ids && n_hi >= 128 && n_hi < kTargetVocab - 128) {
+    // Build zero-extra-VRAM lossless split lm_head: [0..N_hi) ASCII+special, [N_hi..kTargetVocab) rest.
+    std::vector<uint8_t> in_hi(kTargetVocab, 0);
+    E->h_perm.clear();
+    E->h_perm.reserve(kTargetVocabPadded);
+    for (int i = 0; i < n_hi; ++i) {
+      int32_t tid = hi_ids[i];
+      if (tid >= 0 && tid < kTargetVocab && !in_hi[tid]) {
+        in_hi[tid] = 1;
+        E->h_perm.push_back(tid);
+      }
+    }
+    int uniq_hi = static_cast<int>(E->h_perm.size());
+    int n_hi_pad = ((uniq_hi + 127) / 128) * 128;
+    if (n_hi_pad >= 128 && n_hi_pad <= kTargetVocab - 128) {
+      std::vector<int32_t> lo_list;
+      lo_list.reserve(kTargetVocab - uniq_hi);
+      for (int32_t tid = 0; tid < kTargetVocab; ++tid) {
+        if (!in_hi[tid]) lo_list.push_back(tid);
+      }
+      int lo_idx = 0;
+      while (static_cast<int>(E->h_perm.size()) < n_hi_pad) {
+        E->h_perm.push_back(lo_list[lo_idx++]);
+      }
+      while (lo_idx < static_cast<int>(lo_list.size())) {
+        E->h_perm.push_back(lo_list[lo_idx++]);
+      }
+      for (int32_t tid = kTargetVocab; tid < kTargetVocabPadded; ++tid) {
+        E->h_perm.push_back(tid);
+      }
+      E->h_inv_perm.assign(kTargetVocabPadded, 0);
+      for (int i = 0; i < kTargetVocabPadded; ++i) E->h_inv_perm[E->h_perm[i]] = i;
+      E->lm_head_hi_n = n_hi_pad;
+      E->lm_head_lo_n = kTargetVocabPadded - n_hi_pad;
+      E->lm_head_lo_valid = kTargetVocab - n_hi_pad;
+
+      uint64_t hi_b = uint64_t(E->lm_head_hi_n) * (kTargetDim / 2);
+      uint64_t hi_s = uint64_t(E->lm_head_hi_n) * (kTargetDim / 16);
+      uint64_t lo_b = uint64_t(E->lm_head_lo_n) * (kTargetDim / 2);
+      uint64_t lo_s = uint64_t(E->lm_head_lo_n) * (kTargetDim / 16);
+      uint8_t *hb = nullptr, *hs = nullptr, *lb = nullptr, *ls = nullptr;
+      float* lw = nullptr;
+      cudaError_t ce = cudaSuccess;
+      ce = cudaMemcpyAsync(sq, E->lm_head.b, hi_b + lo_b, cudaMemcpyDeviceToDevice, E->stream);
+      if (ce == cudaSuccess) ce = cudaMemcpyAsync(ss, E->lm_head.s, hi_s + lo_s, cudaMemcpyDeviceToDevice, E->stream);
+      if (ce == cudaSuccess) cudaStreamSynchronize(E->stream);
+      float* orig_wpts = E->lm_head.w_pts;
+      E->lm_head.w_pts = nullptr;
+      E->lm_head.free_all();
+      if (ce == cudaSuccess) ce = cudaMalloc(&E->d_perm, size_t(kTargetVocabPadded) * 4);
+      if (ce == cudaSuccess) ce = cudaMemcpyAsync(E->d_perm, E->h_perm.data(), size_t(kTargetVocabPadded) * 4, cudaMemcpyHostToDevice, E->stream);
+      if (ce == cudaSuccess) ce = cudaMalloc(&hb, hi_b);
+      if (ce == cudaSuccess) ce = cudaMalloc(&hs, hi_s);
+      if (ce == cudaSuccess) ce = cudaMalloc(&lb, lo_b);
+      if (ce == cudaSuccess) ce = cudaMalloc(&ls, lo_s);
+      if (ce == cudaSuccess) ce = cudaMalloc(&lw, 4);
+      if (ce == cudaSuccess) ce = cudaMemcpyAsync(lw, orig_wpts, 4, cudaMemcpyDeviceToDevice, E->stream);
+      if (ce == cudaSuccess) ce = marlin_w4a8_permute_rows(sq, ss, E->d_perm, hb, hs, 0, E->lm_head_hi_n, kTargetVocabPadded, kTargetDim, E->stream);
+      if (ce == cudaSuccess) ce = marlin_w4a8_permute_rows(sq, ss, E->d_perm, lb, ls, E->lm_head_hi_n, E->lm_head_lo_n, kTargetVocabPadded, kTargetDim, E->stream);
+      if (ce != cudaSuccess) {
+        if (orig_wpts) cudaFree(orig_wpts);
+        if (hb) cudaFree(hb); if (hs) cudaFree(hs); if (lb) cudaFree(lb); if (ls) cudaFree(ls); if (lw) cudaFree(lw);
+        cudaFree(sq); cudaFree(ss);
+        set_err(err_buf, err_cap, std::string("shortlist split lm_head failed: ") + cudaGetErrorString(ce));
+        return fail();
+      }
+      E->lm_head.b = hb; E->lm_head.s = hs; E->lm_head.w_pts = orig_wpts; E->lm_head.b_bytes = hi_b; E->lm_head.s_bytes = hi_s;
+      E->lm_head_lo.b = lb; E->lm_head_lo.s = ls; E->lm_head_lo.w_pts = lw; E->lm_head_lo.b_bytes = lo_b; E->lm_head_lo.s_bytes = lo_s;
+      E->use_split_head = true;
+    }
   }
   cudaStreamSynchronize(E->stream);
   cudaFree(sq); cudaFree(ss);
@@ -1075,6 +1245,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
       !ma(&E->dmlp, MM * kDraftDim * 2) || !ma(&E->dhproj, MM * kDraftSelectorRank * 4) ||
       !ma(&E->d_topk_vals, MM * 16 * 4) || !ma(&E->d_topk_ids, MM * 16 * 4) ||
       !ma(&E->d_tgt_top_vals, MM * 64 * 4) || !ma(&E->d_tgt_top_ids, MM * 64 * 4) ||
+      !ma(&E->d_lo_top_vals, MM * 64 * 4) || !ma(&E->d_lo_top_ids, MM * 64 * 4) ||
       !ma(&E->d_draft_mask_15, 15 * kDraftDim * 2) ||
       !ma(&E->d_tree_mask, MM * sizeof(uint32_t)) ||
       !ma(&E->d_win_nodes, MM * sizeof(int32_t)) ||
@@ -1110,6 +1281,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
       cudaHostAlloc(&E->h_topk_ids, MM * 16 * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_tgt_top_vals, MM * 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_tgt_top_ids, MM * 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_lo_top_vals, MM * 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_lo_top_ids, MM * 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_tgt_ids, MM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_pos, PM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_draft_ctx, 8, cudaHostAllocDefault) != cudaSuccess ||
@@ -1210,6 +1383,16 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
     return -2;
   }
   bool do_sample = (sample_opt != nullptr && sample_opt->temperature > 0.0f);
+  E->draft_full_head_turn = false;
+  if (E->use_split_head) {
+    for (int i = 0; i < n_prompt; ++i) {
+      int32_t tid = prompt_ids[i];
+      if (tid < 0 || tid >= kTargetVocab || E->h_inv_perm[tid] >= E->lm_head_hi_n) {
+        E->draft_full_head_turn = true;
+        break;
+      }
+    }
+  }
   GlimmerSampleParams sp{};
   if (do_sample) sp = *sample_opt;
   std::mt19937_64 rng(do_sample && sp.seed != 0 ? sp.seed : std::random_device{}());
@@ -1269,6 +1452,13 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
   } else {
     anchor = E->h_tgt_ids[0];
   }
+  auto mark_emitted = [&](int32_t tok) {
+    if (E->use_split_head && !E->draft_full_head_turn &&
+        (tok < 0 || tok >= kTargetVocab || E->h_inv_perm[tok] >= E->lm_head_hi_n)) {
+      E->draft_full_head_turn = true;
+    }
+  };
+  mark_emitted(anchor);
   int gen_count = 1;
   bool hit_eos = false;
   bool stop_loop = false;
@@ -1398,6 +1588,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
         }
         if (match != n_win) need_compact = true;
         win_nodes[n_win++] = match;
+        mark_emitted(pred);
         ++gen_count; ++acc;
         if (on_token && on_token(pred, user_data) != 0) { stop_loop = true; break; }
         if (stop_eos && pred == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; break; }
@@ -1417,6 +1608,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
           }
         }
         ++gen_count;
+        mark_emitted(bonus);
         if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
         if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
         anchor = bonus;
@@ -1468,6 +1660,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
           else { bonus = tgt; break; }
         }
         if (accepted) {
+          mark_emitted(tgt);
           ++gen_count; ++acc;
           if (on_token && on_token(tgt, user_data) != 0) { stop_loop = true; break; }
           if (stop_eos && tgt == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; break; }
@@ -1487,6 +1680,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
           }
         }
         ++gen_count;
+        mark_emitted(bonus);
         if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
         if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
         anchor = bonus;

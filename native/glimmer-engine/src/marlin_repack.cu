@@ -101,6 +101,63 @@ __global__ void marlin_repack_s_kernel(
   }
 }
 
+__global__ void marlin_w4a8_permute_b_kernel(
+    const uint8_t* __restrict__ src_b,
+    const int32_t* __restrict__ d_perm,
+    uint8_t* __restrict__ dst_b,
+    int dst_row_offset,
+    int dst_n_chunks,
+    int src_n_chunks,
+    int k_tiles) {
+  int nc = blockIdx.x;
+  int kt = blockIdx.y;
+  if (nc >= dst_n_chunks || kt >= k_tiles) return;
+  uint8_t* dst_tile = dst_b + (static_cast<size_t>(kt) * dst_n_chunks + nc) * 512ULL;
+  for (int idx = threadIdx.x; idx < 512; idx += blockDim.x) {
+    int lane = idx >> 4;
+    int p = idx & 15;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int nt = p >> 3;
+    int q = p & 7;
+    int dst_row = dst_row_offset + nc * 16 + nt * 8 + g;
+    int src_row = d_perm[dst_row];
+    int src_nc = src_row >> 4;
+    int src_nt = (src_row >> 3) & 1;
+    int src_g = src_row & 7;
+    int src_lane = (src_g << 2) | t;
+    int src_p = (src_nt << 3) | q;
+    const uint8_t* src_tile = src_b + (static_cast<size_t>(kt) * src_n_chunks + src_nc) * 512ULL;
+    dst_tile[idx] = src_tile[(src_lane << 4) | src_p];
+  }
+}
+
+__global__ void marlin_w4a8_permute_s_kernel(
+    const uint8_t* __restrict__ src_s,
+    const int32_t* __restrict__ d_perm,
+    uint8_t* __restrict__ dst_s,
+    int dst_row_offset,
+    int dst_n_chunks,
+    int src_n_chunks,
+    int k_tiles) {
+  int nc = blockIdx.x;
+  int kt = blockIdx.y;
+  int idx = threadIdx.x;
+  if (nc >= dst_n_chunks || kt >= k_tiles || idx >= 64) return;
+  int ks = idx & 3;
+  int g = (idx >> 2) & 7;
+  int nt = (idx >> 5) & 1;
+  int dst_row = dst_row_offset + nc * 16 + nt * 8 + g;
+  int src_row = d_perm[dst_row];
+  int src_nc = src_row >> 4;
+  int src_nt = (src_row >> 3) & 1;
+  int src_g = src_row & 7;
+  int src_idx = (src_nt << 5) | (src_g << 2) | ks;
+  const uint8_t* src_tile = src_s + (static_cast<size_t>(kt) * src_n_chunks + src_nc) * 64ULL;
+  uint8_t* dst_tile = dst_s + (static_cast<size_t>(kt) * dst_n_chunks + nc) * 64ULL;
+  dst_tile[idx] = src_tile[src_idx];
+}
+
 }  // namespace
 
 cudaError_t marlin_repack_nvfp4(
@@ -143,6 +200,33 @@ cudaError_t marlin_repack_nvfp4(
     }
     marlin_repack_s_kernel<false><<<grid, 64, 0, stream>>>(scale_n_k16, s_pack_out, n_chunks, k_tiles, k16);
   }
+  return cudaGetLastError();
+}
+
+cudaError_t marlin_w4a8_permute_rows(
+    const uint8_t* src_b_pack,
+    const uint8_t* src_s_pack,
+    const int32_t* d_perm,
+    uint8_t* dst_b_pack,
+    uint8_t* dst_s_pack,
+    int dst_row_offset,
+    int N_dst,
+    int N_src_total,
+    int K,
+    cudaStream_t stream) {
+  if (!src_b_pack || !src_s_pack || !d_perm || !dst_b_pack || !dst_s_pack ||
+      (K % 64) != 0 || (N_dst % 16) != 0 || (N_src_total % 16) != 0 ||
+      (dst_row_offset % 16) != 0 || N_dst <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  int dst_nc = N_dst / 16;
+  int src_nc = N_src_total / 16;
+  int kt = K / 64;
+  dim3 grid(static_cast<unsigned>(dst_nc), static_cast<unsigned>(kt));
+  marlin_w4a8_permute_b_kernel<<<grid, 256, 0, stream>>>(
+      src_b_pack, d_perm, dst_b_pack, dst_row_offset, dst_nc, src_nc, kt);
+  marlin_w4a8_permute_s_kernel<<<grid, 64, 0, stream>>>(
+      src_s_pack, d_perm, dst_s_pack, dst_row_offset, dst_nc, src_nc, kt);
   return cudaGetLastError();
 }
 
