@@ -152,9 +152,15 @@ __device__ __forceinline__ uint8_t ops_cvt_f32x2_to_e2m1x2(float a, float b) {
       : "f"(a), "f"(b));
   return static_cast<uint8_t>(out & 0xFFu);
 #else
-  (void)a; (void)b;
-  __trap();
-  return 0u;
+  auto enc = [](float x) -> uint8_t {
+    uint8_t s = signbit(x) ? 8u : 0u;
+    float ax = fabsf(x);
+    uint8_t m = (ax <= 0.25f) ? 0u : ((ax < 0.75f) ? 1u : ((ax <= 1.25f) ? 2u :
+                ((ax < 1.75f) ? 3u : ((ax <= 2.5f) ? 4u : ((ax < 3.5f) ? 5u :
+                ((ax <= 5.0f) ? 6u : 7u))))));
+    return s | m;
+  };
+  return static_cast<uint8_t>(enc(a) | (enc(b) << 4));
 #endif
 }
 
@@ -178,9 +184,12 @@ __device__ __forceinline__ uint32_t ops_cvt_e2m1x2_to_f16x2_u32(uint8_t b) {
       : "r"(static_cast<uint32_t>(b)));
   return h2;
 #else
-  (void)b;
-  __trap();
-  return 0u;
+  static constexpr uint16_t kE2m1F16[16] = {
+      0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600,
+      0x8000, 0xB800, 0xBC00, 0xBE00, 0xC000, 0xC200, 0xC400, 0xC600,
+  };
+  return static_cast<uint32_t>(kE2m1F16[b & 0x0Fu]) |
+         (static_cast<uint32_t>(kE2m1F16[(b >> 4) & 0x0Fu]) << 16);
 #endif
 }
 
@@ -859,13 +868,13 @@ __global__ void tidal_select_blocks_kernel(
     int32_t* __restrict__ sel_blocks,
     int32_t* __restrict__ sel_counts,
     int max_sel) {
-  // 1 block per KV head (256 threads). Keeps up to 4096 blocks (256K ctx) 100% in registers!
+  // 1 block per KV head (256 threads). Keeps up to 8192 blocks (512K ctx) 100% in registers!
   int kvh = blockIdx.x;
   int tid = threadIdx.x;
   const int32_t* row = block_scores_i + static_cast<size_t>(kvh) * max_blocks;
   int32_t* out_b = sel_blocks + static_cast<size_t>(kvh) * max_sel;
 
-  constexpr int MAX_ITEMS = 16;  // 256 * 16 = 4096 blocks = 262,144 tokens
+  constexpr int MAX_ITEMS = 32;  // 256 * 32 = 8192 blocks = 524,288 tokens
   float vals[MAX_ITEMS];
   int local_start = max(0, n_blocks - local_blocks);
 
@@ -1683,7 +1692,7 @@ cudaError_t tidal_select_blocks(
     const float* block_scores, int n_blocks, int max_blocks,
     int sink_blocks, int local_blocks, int topk_blocks,
     int32_t* sel_blocks, int32_t* sel_counts, int max_sel, cudaStream_t stream) {
-  if (!block_scores || !sel_blocks || !sel_counts || n_blocks <= 0 || max_blocks > 4096) {
+  if (!block_scores || !sel_blocks || !sel_counts || n_blocks <= 0 || max_blocks > 8192) {
     return cudaErrorInvalidValue;
   }
   tidal_select_blocks_kernel<<<kTargetKvHeads, 256, 0, stream>>>(

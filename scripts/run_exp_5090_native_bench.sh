@@ -57,7 +57,7 @@ print("PTD:", p_ptd, "TOK:", p_tok, flush=True)
 PY
 
 echo '[bench] {"step": 65, "stage": "bench_native_5090"}'
-RUN_DIR="$RUN_DIR" python3 - <<'PY'
+(set -o pipefail; RUN_DIR="$RUN_DIR" python3 -u - <<'PY' 2>&1 | tee "$RUN_DIR/bench.log"
 import ctypes, json, os, pathlib, time
 from tokenizers import Tokenizer
 
@@ -86,6 +86,19 @@ lib.glimmer_default_config.argtypes = [ctypes.c_char_p]
 lib.glimmer_default_config.restype = Cfg
 lib.glimmer_engine_create.argtypes = [ctypes.POINTER(Cfg), ctypes.c_char_p, ctypes.c_size_t]
 lib.glimmer_engine_create.restype = ctypes.c_void_p
+has_shortlist = hasattr(lib, "glimmer_engine_create_with_shortlist")
+if has_shortlist:
+    lib.glimmer_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
+    lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
+    vocab = tk.get_vocab(False)
+    allowed = {'Ġ', 'Ċ', 'ċ', 'ĉ', 'č'}
+    hi_list = sorted({i for s, i in vocab.items() if i < 200000 and all(ord(c) < 128 or c in allowed for c in s)} | set(range(200000, 202048)))
+    hi_arr = (ctypes.c_int32 * len(hi_list))(*hi_list)
+    print(f"Using split lm_head shortlist: {len(hi_list)} tokens", flush=True)
+def make_engine(cfg, err):
+    if has_shortlist:
+        return lib.glimmer_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
+    return lib.glimmer_engine_create(ctypes.byref(cfg), err, 512)
 lib.glimmer_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
 lib.glimmer_engine_generate.restype = ctypes.c_int32
 lib.glimmer_engine_vram_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
@@ -143,7 +156,7 @@ for arm_name, max_ctx, tree, sam, pdl in [
     cfg.sam_in_tree = sam
     cfg.use_pdl = pdl
     err = ctypes.create_string_buffer(512)
-    eng = lib.glimmer_engine_create(ctypes.byref(cfg), err, 512)
+    eng = make_engine(cfg, err)
     assert eng, err.value.decode()
     used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
     lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
@@ -190,7 +203,7 @@ n_ids = tk.encode(n_prompt, add_special_tokens=False).ids[:130000]
 cfg = lib.glimmer_default_config(ptd)
 cfg.max_ctx = 140000; cfg.offload_mlps = 0; cfg.kv_dtype = 1; cfg.use_tidal = 1; cfg.tree_size = 16; cfg.use_pdl = 1
 err = ctypes.create_string_buffer(512)
-eng = lib.glimmer_engine_create(ctypes.byref(cfg), err, 512)
+eng = make_engine(cfg, err)
 assert eng, err.value.decode()
 used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
 lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
@@ -225,7 +238,7 @@ n2_prompt = (
 n2_ids = tk.encode(n2_prompt, add_special_tokens=False).ids[:245760]
 cfg = lib.glimmer_default_config(ptd)
 cfg.max_ctx = 262144; cfg.offload_mlps = 0; cfg.kv_dtype = 1; cfg.use_tidal = 1; cfg.tree_size = 16; cfg.use_pdl = 1
-eng = lib.glimmer_engine_create(ctypes.byref(cfg), err, 512)
+eng = make_engine(cfg, err)
 assert eng, err.value.decode()
 used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
 lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
@@ -251,4 +264,5 @@ lib.glimmer_engine_destroy(eng)
 
 (rd / "native_5090_summary.json").write_text(json.dumps(results, indent=2) + "\n")
 PY
+)
 echo '[bench] {"step": 100, "stage": "done"}'

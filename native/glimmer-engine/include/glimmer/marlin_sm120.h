@@ -56,6 +56,17 @@ cudaError_t marlin_w4a8_permute_rows(
     int K,
     cudaStream_t stream);
 
+// Converts a pre-packed Marlin `b_pack` from `src_mode` to `dst_mode` (e.g. f7 W4A4 -> W4A8
+// on Ada sm_89, or W4A4/W4A8 -> W4A16 on Ampere sm_86). `s_pack` layout is identical across modes.
+cudaError_t marlin_repack_b_between_modes(
+    const uint8_t* src_b_pack,
+    uint8_t* dst_b_pack,
+    int N,
+    int K,
+    MarlinMode src_mode,
+    MarlinMode dst_mode,
+    cudaStream_t stream);
+
 // 1. Optional residual add + RMSNorm (BF16 or FP32 weight) + block-16 NVFP4 quant.
 cudaError_t marlin_res_rmsnorm_to_nvfp4(
     const __nv_bfloat16* x,

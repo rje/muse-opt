@@ -158,6 +158,73 @@ __global__ void marlin_w4a8_permute_s_kernel(
   dst_tile[idx] = src_tile[src_idx];
 }
 
+__device__ __forceinline__ int mode_k_lo(int mode, int q, int t) {
+  if (mode == static_cast<int>(MarlinMode::W4A16)) {
+    int ks = q >> 1;
+    int sub = q & 1;
+    return 16 * ks + t * 2 + sub * 8;
+  } else if (mode == static_cast<int>(MarlinMode::W4A8)) {
+    int ks = q >> 2;
+    int r = q & 3;
+    int off = (r >> 1) * 16 + (r & 1) * 2;
+    return 32 * ks + t * 4 + off;
+  }
+  return (q >> 2) * 32 + t * 8 + (q & 3) * 2;
+}
+
+__device__ __forceinline__ int mode_q_from_k_lo(int mode, int k_lo) {
+  if (mode == static_cast<int>(MarlinMode::W4A16)) {
+    int ks = k_lo >> 4;
+    int rem = k_lo & 15;
+    int sub = rem >> 3;
+    int t = (rem & 7) >> 1;
+    return (t << 3) | (ks << 1) | sub;
+  } else if (mode == static_cast<int>(MarlinMode::W4A8)) {
+    int ks = k_lo >> 5;
+    int rem = k_lo & 31;
+    int r_hi = rem >> 4;
+    int sub = rem & 15;
+    int t = sub >> 2;
+    int r_lo = (sub & 3) >> 1;
+    return (t << 3) | (ks << 2) | (r_hi << 1) | r_lo;
+  }
+  int hi = k_lo >> 5;
+  int rem = k_lo & 31;
+  int t = rem >> 3;
+  int j = (rem & 7) >> 1;
+  return (t << 3) | (hi << 2) | j;
+}
+
+__global__ void marlin_repack_b_convert_kernel(
+    const uint8_t* __restrict__ src_b,
+    uint8_t* __restrict__ dst_b,
+    int n_chunks,
+    int k_tiles,
+    int src_mode,
+    int dst_mode) {
+  int nc = blockIdx.x;
+  int kt = blockIdx.y;
+  if (nc >= n_chunks || kt >= k_tiles) return;
+  size_t off = (static_cast<size_t>(kt) * n_chunks + nc) * 512ULL;
+  const uint8_t* st = src_b + off;
+  uint8_t* dt = dst_b + off;
+  for (int idx = threadIdx.x; idx < 512; idx += blockDim.x) {
+    int lane = idx >> 4;
+    int p = idx & 15;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int nt = p >> 3;
+    int q = p & 7;
+    int k_lo = mode_k_lo(dst_mode, q, t);
+    int tq = mode_q_from_k_lo(src_mode, k_lo);
+    int src_t = tq >> 3;
+    int src_q = tq & 7;
+    int src_lane = (g << 2) | src_t;
+    int src_p = (nt << 3) | src_q;
+    dt[idx] = st[(src_lane << 4) | src_p];
+  }
+}
+
 }  // namespace
 
 cudaError_t marlin_repack_nvfp4(
@@ -227,6 +294,25 @@ cudaError_t marlin_w4a8_permute_rows(
       src_b_pack, d_perm, dst_b_pack, dst_row_offset, dst_nc, src_nc, kt);
   marlin_w4a8_permute_s_kernel<<<grid, 64, 0, stream>>>(
       src_s_pack, d_perm, dst_s_pack, dst_row_offset, dst_nc, src_nc, kt);
+  return cudaGetLastError();
+}
+
+cudaError_t marlin_repack_b_between_modes(
+    const uint8_t* src_b_pack,
+    uint8_t* dst_b_pack,
+    int N,
+    int K,
+    MarlinMode src_mode,
+    MarlinMode dst_mode,
+    cudaStream_t stream) {
+  if (!src_b_pack || !dst_b_pack || (K % 64) != 0 || (N % 64) != 0 || src_b_pack == dst_b_pack) {
+    return cudaErrorInvalidValue;
+  }
+  int nc = N / 16;
+  int kt = K / 64;
+  dim3 grid(static_cast<unsigned>(nc), static_cast<unsigned>(kt));
+  marlin_repack_b_convert_kernel<<<grid, 256, 0, stream>>>(
+      src_b_pack, dst_b_pack, nc, kt, static_cast<int>(src_mode), static_cast<int>(dst_mode));
   return cudaGetLastError();
 }
 

@@ -65,6 +65,39 @@ cudaError_t swiglu_split_2d_quant_fp8(
     int F,
     cudaStream_t stream);
 
+// Interleaved-16 SwiGLU (`[16 gate, 16 up]` chunks from Marlin `interleave_gate_up=true` layout)
+// for Ada `sm_89` (FP8 output -> W4A8) and Ampere `sm_86` (BF16 output -> W4A16).
+cudaError_t swiglu_interleaved16_bf16(
+    const __nv_bfloat16* gate_up,
+    __nv_bfloat16* out,
+    int M,
+    int F,
+    cudaStream_t stream);
+
+cudaError_t swiglu_interleaved16_quant_fp8(
+    const __nv_bfloat16* gate_up,
+    __nv_fp8_e4m3* out_fp8,
+    float* out_sc,
+    int M,
+    int F,
+    cudaStream_t stream);
+
+// Optional residual add + FP32-weight post-norm + FP32-weight RMSNorm -> BF16 (for sm_86 W4A16).
+cudaError_t post_norm_res_add_rmsnorm_bf16_fp32w(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* residual_opt,
+    const float* post_norm_w_opt,
+    const float* norm_w,
+    __nv_bfloat16* out_residual_opt,
+    __nv_bfloat16* out_norm,
+    __nv_bfloat16* tap_dst_opt,
+    int tap_stride,
+    int M,
+    int K,
+    float post_eps,
+    float eps,
+    cudaStream_t stream);
+
 // Fused DFlashGroupedConv (side 0 or 1, K=6656) + row-wise FP8 (e4m3fn) quant.
 cudaError_t dflash_conv_apply_quant_fp8_k6656(
     const __nv_bfloat16* x,
