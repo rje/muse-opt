@@ -600,8 +600,8 @@ __device__ __forceinline__ void marlin_epilogue_f4(
         }
       }
     }
-    __syncthreads();
     __threadfence();
+    __syncthreads();
 
     __shared__ int is_last;
     if (threadIdx.x == 0) {
@@ -619,7 +619,8 @@ __device__ __forceinline__ void marlin_epilogue_f4(
       float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
       #pragma unroll
       for (int sk = 0; sk < SPLIT_K; ++sk) {
-        float4 p = *reinterpret_cast<const float4*>(ws_base + static_cast<size_t>(sk) * M_MAX * BN + elem);
+        // Bypass L1 so the winning CTA never reads stale partial sums from an earlier kernel/CTA on the same SM.
+        float4 p = __ldcg(reinterpret_cast<const float4*>(ws_base + static_cast<size_t>(sk) * M_MAX * BN + elem));
         sum.x += p.x; sum.y += p.y; sum.z += p.z; sum.w += p.w;
       }
       int r = m_base + r_loc;

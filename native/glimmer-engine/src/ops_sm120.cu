@@ -1006,6 +1006,14 @@ sdpa_prefill_og_nvfp4_mma_kernel(
       *reinterpret_cast<uint4*>(&sK[tk][d_base + 16]) = *reinterpret_cast<const uint4*>(&dk[8]);
       *reinterpret_cast<uint4*>(&sK[tk][d_base + 24]) = *reinterpret_cast<const uint4*>(&dk[12]);
     }
+    if (tile_len < TILE_K) {
+      // Zero unused sVt tail lanes so 0.0 * uninitialized-smem-NaN cannot poison o_acc (e.g. row 0..15 first tile).
+      for (int d = threadIdx.x; d < kTargetHeadDim; d += WARPS * 32) {
+        for (int tk = tile_len; tk < TILE_K; ++tk) {
+          sVt[d][tk] = __float2half(0.0f);
+        }
+      }
+    }
     __syncthreads();
 
     float s_acc[N_TILES_K][4];

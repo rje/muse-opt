@@ -327,7 +327,7 @@ __global__ void int8_w8a16_conv_mm_bn32_sk8_s2_kernel(
     #pragma unroll
     for (int s = 0; s < kConvSplitK; ++s) {
       const float* src = ws + (static_cast<size_t>(bx) * kConvSplitK + s) * (16 * BN) + (wid * 32 + lane) * 4;
-      s0 += src[0]; s1 += src[1]; s2 += src[2]; s3 += src[3];
+      s0 += __ldcg(&src[0]); s1 += __ldcg(&src[1]); s2 += __ldcg(&src[2]); s3 += __ldcg(&src[3]);
     }
     int c0 = n_base + wid * 8 + tid * 2;
     float sc0 = __bfloat162float(scale[c0]);
@@ -2333,7 +2333,7 @@ __global__ void bf16_linear_nt_bf16mma_sk_kernel(
     #pragma unroll
     for (int s = 0; s < SK; ++s) {
       const float* src = ws + (static_cast<size_t>(bx) * SK + s) * (16 * BN) + (wid * 32 + lane) * 4;
-      s0 += src[0]; s1 += src[1]; s2 += src[2]; s3 += src[3];
+      s0 += __ldcg(&src[0]); s1 += __ldcg(&src[1]); s2 += __ldcg(&src[2]); s3 += __ldcg(&src[3]);
     }
     int c0 = n_base + wid * 8 + tid * 2;
     if (grp < M) {

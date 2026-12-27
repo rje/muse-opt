@@ -181,6 +181,25 @@ for arm_name, max_ctx, tree, sam, pdl in arms:
             "preview": decode_ids(gen)[:120],
         }
         print(f"  {k:11s}: {tps:6.1f} tok/s | acc={st.avg_accept:5.2f} draft={st.avg_draft_ms:4.2f}ms target={st.avg_target_ms:5.2f}ms step={st.avg_draft_ms+st.avg_target_ms:5.2f}ms", flush=True)
+    if "EDIT" in prompts:
+        cfg_eot = lib.glimmer_default_config(ptd)
+        cfg_eot.max_ctx = max_ctx; cfg_eot.offload_mlps = offload; cfg_eot.kv_dtype = 1; cfg_eot.use_tidal = 1
+        cfg_eot.tree_size = tree; cfg_eot.sam_in_tree = sam; cfg_eot.use_pdl = pdl; cfg_eot.eos_token_id = 200008
+        eng_eot = make_engine(cfg_eot, err)
+        if eng_eot:
+            g_eot = []; s_eot = Stats()
+            eids = prompts["EDIT"]
+            rc_e = lib.glimmer_engine_generate(eng_eot, (ctypes.c_int32 * len(eids))(*eids), len(eids), 384, 1, CB(lambda t, _: (g_eot.append(t), 0)[1]), None, ctypes.byref(s_eot), err, 512)
+            if rc_e == 0:
+                tps_e = (s_eot.generated_tokens - 1) / max(s_eot.decode_s, 1e-6)
+                arm_out["cases"]["EDIT_eot"] = {
+                    "tok_s": round(tps_e, 2), "gen": s_eot.generated_tokens, "hit_eos": s_eot.hit_eos,
+                    "acc": round(s_eot.avg_accept, 2), "draft_ms": round(s_eot.avg_draft_ms, 2),
+                    "target_ms": round(s_eot.avg_target_ms, 2),
+                    "step_ms": round(s_eot.avg_draft_ms + s_eot.avg_target_ms, 2),
+                }
+                print(f"  {'EDIT_eot':11s}: {tps_e:6.1f} tok/s | gen={s_eot.generated_tokens} hit_eot={s_eot.hit_eos} acc={s_eot.avg_accept:5.2f} draft={s_eot.avg_draft_ms:4.2f}ms target={s_eot.avg_target_ms:5.2f}ms step={s_eot.avg_draft_ms+s_eot.avg_target_ms:5.2f}ms", flush=True)
+            lib.glimmer_engine_destroy(eng_eot)
     results[arm_name] = arm_out
     lib.glimmer_engine_destroy(eng)
 
