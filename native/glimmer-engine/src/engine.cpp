@@ -318,6 +318,50 @@ static bool load_std(
     int N_src, int N_dst, int K, MarlinMode mode, bool gu, bool ags, bool off,
     uint8_t* sq, uint8_t* ss, uint8_t* tb, uint8_t* ts, cudaStream_t st,
     MarlinLinear& out, char* err_buf, size_t err_cap) {
+  // Auto-detect pre-packed Marlin-Sm120 Pro tensors (f7 / v1.4-frontier+) vs raw torchao (f5).
+  if (ptd.find(p + ".b_pack") != nullptr) {
+    std::string err;
+    uint64_t q_dst = static_cast<uint64_t>(N_dst) * (K / 2);
+    uint64_t s_dst = static_cast<uint64_t>(N_dst) * (K / 16);
+    const uint8_t* bh = ptd.require_tensor(p + ".b_pack", q_dst, &err);
+    if (!bh) { set_err(err_buf, err_cap, err); return false; }
+    const uint8_t* sh = ptd.require_tensor(p + ".s_pack", s_dst, &err);
+    if (!sh) { set_err(err_buf, err_cap, err); return false; }
+    const uint8_t* wph = ptd.require_tensor(p + ".w_pts", 4, &err);
+    if (!wph) { set_err(err_buf, err_cap, err); return false; }
+
+    out.b_bytes = q_dst;
+    out.s_bytes = s_dst;
+    out.offloaded = off;
+    auto ck = [&](cudaError_t e, const char* what) -> bool {
+      if (e != cudaSuccess) {
+        set_err(err_buf, err_cap, std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
+        return false;
+      }
+      return true;
+    };
+    if (!ck(cudaMalloc(&out.w_pts, 4), "cudaMalloc w_pts")) return false;
+    if (!ck(cudaMemcpyAsync(out.w_pts, wph, 4, cudaMemcpyHostToDevice, st), "memcpy w_pts")) return false;
+    if (ags) {
+      // f7 `.a_gs` is already inverted (1.0f / raw_original3).
+      const uint8_t* agsh = ptd.require_tensor(p + ".a_gs", 4, &err);
+      if (!agsh) { set_err(err_buf, err_cap, err); return false; }
+      if (!ck(cudaMalloc(&out.a_gs, 4), "cudaMalloc a_gs")) return false;
+      if (!ck(cudaMemcpyAsync(out.a_gs, agsh, 4, cudaMemcpyHostToDevice, st), "memcpy a_gs")) return false;
+    }
+    if (off) {
+      if (!ck(cudaHostAlloc(&out.h_b, q_dst, cudaHostAllocDefault), "cudaHostAlloc h_b")) return false;
+      if (!ck(cudaHostAlloc(&out.h_s, s_dst, cudaHostAllocDefault), "cudaHostAlloc h_s")) return false;
+      std::memcpy(out.h_b, bh, q_dst);
+      std::memcpy(out.h_s, sh, s_dst);
+    } else {
+      if (!ck(cudaMalloc(&out.b, q_dst), "cudaMalloc out.b")) return false;
+      if (!ck(cudaMalloc(&out.s, s_dst), "cudaMalloc out.s")) return false;
+      if (!ck(cudaMemcpyAsync(out.b, bh, q_dst, cudaMemcpyHostToDevice, st), "memcpy out.b")) return false;
+      if (!ck(cudaMemcpyAsync(out.s, sh, s_dst, cudaMemcpyHostToDevice, st), "memcpy out.s")) return false;
+    }
+    return true;
+  }
   return load_linear(
       ptd,
       p + ".parametrizations.weight.original0",
