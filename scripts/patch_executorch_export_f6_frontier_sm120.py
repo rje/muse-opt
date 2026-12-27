@@ -77,6 +77,13 @@ def patch_nvfp4_gated_gemm_f6(src: str) -> str:
 
     src = _replace_exact(
         src,
+        "from executorch.backends.cuda.autotune.launch_params import autotune_launch_param",
+        "from executorch.backends.cuda.autotune.launch_params import _size_hint, autotune_launch_param",
+        "nvfp4_gated_gemm.f6_import_size_hint",
+    )
+
+    src = _replace_exact(
+        src,
         """def _prune_gate_up_to_nvfp4(configs, named_args, **kwargs):
     values = {**named_args, **kwargs}
     kept = [
@@ -98,8 +105,8 @@ def patch_nvfp4_gated_gemm_f6(src: str) -> str:
 def _prune_gate_up_to_nvfp4(configs, named_args, **kwargs):
     values = {{**named_args, **kwargs}}
     _m = _size_hint(values["M"])
-    _n = int(values["N"])
-    _k = int(values["K"])
+    _n = _size_hint(values["N"])
+    _k = _size_hint(values["K"])
     if _n == 39936 and _k == 6656:
         if 16 < _m <= 32:
             _pin = [
@@ -178,8 +185,8 @@ def _prune_w4a4(configs, named_args, **kwargs):
 def _prune_w4a4(configs, named_args, **kwargs):
     values = {{**named_args, **kwargs}}
     _m = _size_hint(values["M"])
-    _n = int(values["N"])
-    _k = int(values["K"])
+    _n = _size_hint(values["N"])
+    _k = _size_hint(values["K"])
     _sk = int(values.get("SPLIT_K", 1))
     if _n == 6656 and _k == 19968 and _m <= 32 and _sk == 2:
         _target = (
@@ -246,8 +253,8 @@ def patch_nvfp4_small_m_gemm_f6(src: str) -> str:
 def _prune_w4a16(configs, named_args, **kwargs):
     values = {{**named_args, **kwargs}}
     _m = _size_hint(values["M"])
-    _n = int(values["N"])
-    _k = int(values["K"])
+    _n = _size_hint(values["N"])
+    _k = _size_hint(values["K"])
     _sk = int(values.get("SPLIT_K", 1))
     if _n == 8704 and _k == 6656 and _sk == 2 and _m <= 32:
         _bm = 32 if _m > 16 else 16
@@ -313,7 +320,7 @@ def _prune_native(configs, named_args, **kwargs):
     \"\"\"The small-M set for M <= 64 rows (the tuned M), the large tiles above.\"\"\"
     values = {{**named_args, **kwargs}}
     _m = _size_hint(values["M"])
-    _n = int(values["N"])
+    _n = _size_hint(values["N"])
     _sk = int(values.get("SPLIT_K", 1))
     if _n >= 150000 and _m <= 32 and _sk == 1:
         _bm = 32 if _m > 16 else 16
