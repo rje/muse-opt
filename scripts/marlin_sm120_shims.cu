@@ -1407,9 +1407,9 @@ AOTITorchError aoti_torch_cuda_marlin_sm120_w4a4_linear(
   if (M <= 16) {
     if (N <= 16384) {
       int gn = N / 64;
-      size_t smem = 3ULL * 2ULL * (((16 * 32) / 16) + ((16 * 4 + 15) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
-      ensure_max_smem(marlin_w4a4_kernel<1, 4, 1, 2, 3, 4>, smem);
-      marlin_w4a4_kernel<1, 4, 1, 2, 3, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
+      size_t smem = 6ULL * (((16 * 32) / 16) + ((16 * 4 + 15) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+      ensure_max_smem(marlin_w4a4_kernel<1, 4, 1, 1, 6, 4>, smem);
+      marlin_w4a4_kernel<1, 4, 1, 1, 6, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
     } else {
       int gn = N / 128;
       size_t smem = 6ULL * (((16 * 32) / 16) + ((16 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
@@ -1420,8 +1420,8 @@ AOTITorchError aoti_torch_cuda_marlin_sm120_w4a4_linear(
     if (N <= 16384) {
       int gn = N / 64;
       size_t smem = 4ULL * (((32 * 32) / 16) + ((32 * 4 + 15) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
-      ensure_max_smem(marlin_w4a4_kernel<2, 4, 1, 1, 4, 8>, smem);
-      marlin_w4a4_kernel<2, 4, 1, 1, 4, 8><<<dim3(gn, 8, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
+      ensure_max_smem(marlin_w4a4_kernel<2, 4, 1, 1, 4, 4>, smem);
+      marlin_w4a4_kernel<2, 4, 1, 1, 4, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
     } else {
       int gn = N / 128;
       size_t smem = 6ULL * (((32 * 32) / 16) + ((32 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
@@ -1471,13 +1471,13 @@ AOTITorchError aoti_torch_cuda_marlin_sm120_w4a4_gate_up_swiglu_nvfp4(
   int gn = N_OUT / 64;
 
   if (M <= 16) {
-    size_t smem = 6ULL * (((16 * 32) / 16) + ((16 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
-    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<1, 4, 6>, smem);
-    marlin_w4a4_gate_up_swiglu_nvfp4_kernel<1, 4, 6><<<dim3(gn, 1, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, ogs_p, of_p, os_p, M, N_OUT, K, false);
+    size_t smem = 3ULL * (((16 * 32) / 16) + ((16 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<1, 4, 3>, smem);
+    marlin_w4a4_gate_up_swiglu_nvfp4_kernel<1, 4, 3><<<dim3(gn, 1, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, ogs_p, of_p, os_p, M, N_OUT, K, false);
   } else if (M <= 32) {
-    size_t smem = 6ULL * (((32 * 32) / 16) + ((32 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
-    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 6>, smem);
-    marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 6><<<dim3(gn, 1, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, ogs_p, of_p, os_p, M, N_OUT, K, false);
+    size_t smem = 3ULL * (((32 * 32) / 16) + ((32 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 3>, smem);
+    marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 3><<<dim3(gn, 1, 1), 128, smem, stream>>>(a_p, as_p, ag_p, b_p, s_p, wp_p, w_pts_per_row, ogs_p, of_p, os_p, M, N_OUT, K, false);
   } else {
     int gm = (M + 63) / 64;
     size_t smem = 4ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
@@ -1518,9 +1518,9 @@ AOTITorchError aoti_torch_cuda_marlin_sm120_w4a8_linear(
   if (M <= 16) {
     if (N <= 16384) {
       int gn = N / 64;
-      size_t smem = 3ULL * 2ULL * (((16 * 64) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
-      ensure_max_smem(marlin_w4a8_kernel<1, 4, 1, 2, 3, 4>, smem);
-      marlin_w4a8_kernel<1, 4, 1, 2, 3, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, as_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
+      size_t smem = 2ULL * (((16 * 64) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+      ensure_max_smem(marlin_w4a8_kernel<1, 4, 1, 1, 2, 4>, smem);
+      marlin_w4a8_kernel<1, 4, 1, 1, 2, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, as_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
     } else {
       int gn = N / 128;
       size_t smem = 4ULL * (((16 * 64) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
@@ -1530,9 +1530,9 @@ AOTITorchError aoti_torch_cuda_marlin_sm120_w4a8_linear(
   } else if (M <= 32) {
     if (N <= 16384) {
       int gn = N / 64;
-      size_t smem = 3ULL * 2ULL * (((32 * 64) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
-      ensure_max_smem(marlin_w4a8_kernel<2, 4, 1, 2, 3, 4>, smem);
-      marlin_w4a8_kernel<2, 4, 1, 2, 3, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, as_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
+      size_t smem = 2ULL * (((32 * 64) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+      ensure_max_smem(marlin_w4a8_kernel<2, 4, 1, 1, 2, 4>, smem);
+      marlin_w4a8_kernel<2, 4, 1, 1, 2, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, as_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K, false);
     } else {
       int gn = N / 128;
       size_t smem = 6ULL * (((32 * 64) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
@@ -1576,19 +1576,24 @@ AOTITorchError aoti_torch_cuda_marlin_sm120_w4a16_linear(
 
   if (M <= 16) {
     int gn = N / 64;
-    size_t smem = 4ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
+    size_t smem = 2ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
     if (N <= 16384) {
-      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 4, 4>, smem);
-      marlin_w4a16_bf16_kernel<1, 4, 1, 4, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K);
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, smem);
+      marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K);
     } else {
-      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 4, 1>, smem);
-      marlin_w4a16_bf16_kernel<1, 4, 1, 4, 1><<<dim3(gn, 1, 1), 128, smem, stream>>>(a_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K);
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1>, smem);
+      marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1><<<dim3(gn, 1, 1), 128, smem, stream>>>(a_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K);
     }
   } else {
     int gn = N / 64, gm = (M + 31) / 32;
-    size_t smem = 4ULL * (((32 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
-    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 4, 1>, smem);
-    marlin_w4a16_bf16_kernel<2, 4, 1, 4, 1><<<dim3(gn, 1, gm), 128, smem, stream>>>(a_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K);
+    size_t smem = 2ULL * (((32 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
+    if (N <= 16384 && gm == 1) {
+      ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4>, smem);
+      marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4><<<dim3(gn, 4, 1), 128, smem, stream>>>(a_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K);
+    } else {
+      ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1>, smem);
+      marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1><<<dim3(gn, 1, gm), 128, smem, stream>>>(a_p, b_p, s_p, wp_p, w_pts_per_row, sc->workspace, sc->locks, o_p, M, N, K);
+    }
   }
   ET_CUDA_KERNEL_LAUNCH_CHECK_OR_RETURN_ERROR();
   return Error::Ok;
