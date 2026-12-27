@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tar::Archive;
@@ -188,6 +189,7 @@ fn extract_worker_tarball(tarball: &Path, worker_dir: &Path) -> Result<(), PullE
         let out_path = worker_dir.join(fname);
         if entry.header().entry_type().is_file() {
             entry.unpack(&out_path)?;
+            #[cfg(unix)]
             if fname == "muse_glimmer_batching_worker" {
                 let mut perms = fs::metadata(&out_path)?.permissions();
                 perms.set_mode(0o755);

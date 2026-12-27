@@ -131,7 +131,7 @@ for k, msg in prompts.items():
     body = json.dumps({
         "model": "glimmer_1_5",
         "messages": [{"role": "user", "content": msg}],
-        "max_tokens": 256,
+        "max_tokens": 512,
         "temperature": 0.0,
     }).encode()
     req = urllib.request.Request(base, data=body, headers={"Content-Type": "application/json"})
@@ -141,11 +141,14 @@ for k, msg in prompts.items():
     el = time.perf_counter() - t0
     m = d["choices"][0]["message"]
     content = m.get("content") or ""
+    reasoning = m.get("reasoning_content") or ""
+    combined = content + "\n<R>\n" + reasoning
     out[k] = {
-        "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16],
+        "sha256": hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16],
+        "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16],
         "completion_tokens": (d.get("usage") or {}).get("completion_tokens"),
         "elapsed_s": round(el, 3),
-        "preview": content[:200],
+        "preview": (content or reasoning)[:200],
     }
 Path(os.environ["OUT_JSON"]).write_text(json.dumps(out, indent=2) + "\n")
 print(f"[parity] {os.environ['OUT_JSON']}:", {k: v["sha256"] for k, v in out.items()}, flush=True)
