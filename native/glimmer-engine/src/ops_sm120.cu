@@ -177,7 +177,7 @@ __device__ __forceinline__ float ops_ue4m3_to_f32(uint8_t u) {
 __device__ __forceinline__ uint32_t ops_cvt_e2m1x2_to_f16x2_u32(uint8_t b) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint32_t h2;
-  asm volatile(
+  asm(
       "{ .reg .b8 x; cvt.u8.u32 x, %1; cvt.rn.f16x2.e2m1x2 %0, x; }\n"
       : "=r"(h2)
       : "r"(static_cast<uint32_t>(b)));
@@ -192,9 +192,9 @@ __device__ __forceinline__ uint32_t ops_cvt_e2m1x2_to_f16x2_u32(uint8_t b) {
 }
 
 __device__ __forceinline__ uint32_t ops_cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   uint32_t h2;
-  asm volatile(
+  asm(
       "{ .reg .b16 t; cvt.u16.u32 t, %1; cvt.rn.f16x2.e4m3x2 %0, t; }\n"
       : "=r"(h2)
       : "r"(b2));

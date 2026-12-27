@@ -153,7 +153,7 @@ MarlinScratch* get_or_init_scratch(int device, cudaStream_t stream) {
 __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint32_t h2;
-  asm volatile(
+  asm(
       "{ .reg .b8 x; cvt.u8.u32 x, %1; cvt.rn.f16x2.e2m1x2 %0, x; }\n"
       : "=r"(h2)
       : "r"(b));
@@ -167,9 +167,9 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
 }
 
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   uint32_t h2;
-  asm volatile(
+  asm(
       "{ .reg .b16 x; cvt.u16.u32 x, %1; cvt.rn.f16x2.e4m3x2 %0, x; }\n"
       : "=r"(h2)
       : "r"(b2));
@@ -187,9 +187,9 @@ __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
 }
 
 __device__ __forceinline__ uint16_t cvt_f16x2_to_e4m3x2(uint32_t h2) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   uint16_t out;
-  asm volatile("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(out) : "r"(h2));
+  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(out) : "r"(h2));
   return out;
 #else
   __half2_raw hr;
@@ -201,7 +201,7 @@ __device__ __forceinline__ uint16_t cvt_f16x2_to_e4m3x2(uint32_t h2) {
 __device__ __forceinline__ uint8_t cvt_f32x2_to_e2m1x2(float a, float b) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint32_t out;
-  asm volatile(
+  asm(
       "{\n.reg .b8 r;\ncvt.rn.satfinite.e2m1x2.f32 r, %2, %1;\ncvt.u32.u8 %0, r;\n}\n"
       : "=r"(out)
       : "f"(a), "f"(b));
@@ -1502,10 +1502,10 @@ cudaError_t marlin_w4a4_linear(
         a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
   }
   int gn = N / 256, gm = (M + 63) / 64;
-  size_t smem = 3ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
-  ensure_max_smem(marlin_w4a4_kernel<4, 4, 4, 1, 3, 1>, smem);
+  size_t smem = 2ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
+  ensure_max_smem(marlin_w4a4_kernel<4, 4, 4, 1, 2, 1>, smem);
   return launch_marlin_kernel(
-      marlin_w4a4_kernel<4, 4, 4, 1, 3, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
+      marlin_w4a4_kernel<4, 4, 4, 1, 2, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
       a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, M >= 128);
 }
 
@@ -1544,11 +1544,11 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
   }
   int gm = (M + 63) / 64;
   if (M >= 128 && (N_out % 128) == 0) {
-    // Wide prefill (BN_OUT=128, BN_TOTAL=256, STAGES=3): matches W4A4 down tile (~590 TF vs ~493 TF).
-    size_t smem4 = 3ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
-    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 3, 2>, smem4);
+    // Wide prefill (BN_OUT=128, BN_TOTAL=256, STAGES=2 -> 22.5 KB smem, 4 CTAs/SM): hits 615 TF vs 590 TF.
+    size_t smem4 = 2ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 2, 2>, smem4);
     return launch_marlin_kernel(
-        marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 3, 2>, dim3(N_out / 128, 1, gm), dim3(128), smem4, stream,
+        marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 2, 2>, dim3(N_out / 128, 1, gm), dim3(128), smem4, stream,
         a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, true);
   }
   size_t smem = 4ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
@@ -1639,10 +1639,11 @@ cudaError_t marlin_w4a8_linear(
         marlin_w4a8_kernel<4, 4, 4, 1, 2, 1>, dim3(N / 256, 1, gm), dim3(128), smem4, stream,
         a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, true);
   }
-  size_t smem = 3ULL * (((64 * 64) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
-  ensure_max_smem(marlin_w4a8_kernel<4, 4, 2, 1, 3, 1>, smem);
+  // STAGES=2 (17 KB smem, 5 CTAs/SM vs 3 at S=3): qkv M=1024 0.550 -> 0.529 ms (+4.0%, 224 TF) on RTX 5080.
+  size_t smem = 2ULL * (((64 * 64) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
+  ensure_max_smem(marlin_w4a8_kernel<4, 4, 2, 1, 2, 1>, smem);
   return launch_marlin_kernel(
-      marlin_w4a8_kernel<4, 4, 2, 1, 3, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
+      marlin_w4a8_kernel<4, 4, 2, 1, 2, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
       a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, M >= 128);
 }
 
