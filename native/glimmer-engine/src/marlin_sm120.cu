@@ -805,7 +805,7 @@ marlin_w4a4_kernel(
 }
 
 // ---------------- Kernel 2: Fused W4A4 gate_up + SwiGLU -> NVFP4 ----------------
-template <int M_TILES, int WARPS, int STAGES>
+template <int M_TILES, int WARPS, int STAGES, int OUT_REPS = 1>
 __global__ void __launch_bounds__(WARPS * 32)
 marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     const uint8_t* __restrict__ A_fp4,
@@ -819,7 +819,7 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     uint8_t* __restrict__ out_fp4,
     uint8_t* __restrict__ out_sc,
     int M, int N_OUT, int K, bool swizzle) {
-  constexpr int N_REPS = 2;
+  constexpr int N_REPS = 2 * OUT_REPS;
   constexpr int M_MAX = M_TILES * 16;
   constexpr int BN_WARPS = WARPS * N_REPS;
   constexpr int A_VEC_STG = (M_MAX * 32) / 16;
@@ -876,9 +876,9 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     if (threadIdx.x < S_VEC_STG) cp_async_16B_L2(dstS + threadIdx.x, gS + threadIdx.x);
   };
 
-  float acc[2][2][M_TILES][4];
+  float acc[N_REPS][2][M_TILES][4];
   #pragma unroll
-  for (int nr = 0; nr < 2; ++nr)
+  for (int nr = 0; nr < N_REPS; ++nr)
     #pragma unroll
     for (int nt = 0; nt < 2; ++nt)
       #pragma unroll
@@ -917,8 +917,8 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
       sfa[mt] = curAS[(tid & 1) ? r1 : r0];
     }
     #pragma unroll
-    for (int nr = 0; nr < 2; ++nr) {
-      int wc = warp_id * 2 + nr;
+    for (int nr = 0; nr < N_REPS; ++nr) {
+      int wc = warp_id * N_REPS + nr;
       uint4 bv = curB[wc * 32 + lane];
       uint32_t sfb0 = curS[wc * 16 + group];
       uint32_t sfb1 = curS[wc * 16 + 8 + group];
@@ -938,40 +938,46 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
 
   float inv_a_gs = a_gs_ptr ? (1.0f / a_gs_ptr[0]) : 1.0f;
   float act_gs = act_gs_ptr ? act_gs_ptr[0] : 1.0f;
-  int d_base = (d_tile_idx * WARPS + warp_id) * 16;
-  int d0 = d_base + tid * 2;
-  int d1 = d_base + 8 + tid * 2;
-  float gs_g0 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d0] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
-  float gs_g1 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d0 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
-  float gs_g2 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
-  float gs_g3 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d1 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
-  float gs_u0 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d0] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
-  float gs_u1 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d0 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
-  float gs_u2 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
-  float gs_u3 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d1 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
   int out_fp4_stride = N_OUT >> 1;
   int out_sc_stride = N_OUT >> 4;
   auto silu = [](float x) -> float { return x / (1.0f + __expf(-x)); };
 
   #pragma unroll
-  for (int mt = 0; mt < M_TILES; ++mt) {
+  for (int or_i = 0; or_i < OUT_REPS; ++or_i) {
+    int d_base = ((d_tile_idx * WARPS + warp_id) * OUT_REPS + or_i) * 16;
+    int d0 = d_base + tid * 2;
+    int d1 = d_base + 8 + tid * 2;
+    float gs_g0 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d0] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    float gs_g1 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d0 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    float gs_g2 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    float gs_g3 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[d1 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    float gs_u0 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d0] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    float gs_u1 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d0 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    float gs_u2 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    float gs_u3 = (w_pts_ptr ? (w_pts_per_row ? w_pts_ptr[N_OUT + d1 + 1] : w_pts_ptr[0]) : 1.0f) * inv_a_gs;
+    int gr = or_i * 2;
+    int ur = or_i * 2 + 1;
+
     #pragma unroll
-    for (int rh = 0; rh < 2; ++rh) {
-      int r = m_base + mt * 16 + group + rh * 8;
-      float v0 = silu(acc[0][0][mt][rh * 2 + 0] * gs_g0) * (acc[1][0][mt][rh * 2 + 0] * gs_u0);
-      float v1 = silu(acc[0][0][mt][rh * 2 + 1] * gs_g1) * (acc[1][0][mt][rh * 2 + 1] * gs_u1);
-      float v2 = silu(acc[0][1][mt][rh * 2 + 0] * gs_g2) * (acc[1][1][mt][rh * 2 + 0] * gs_u2);
-      float v3 = silu(acc[0][1][mt][rh * 2 + 1] * gs_g3) * (acc[1][1][mt][rh * 2 + 1] * gs_u3);
-      float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-      uint8_t sc_u8 = f32_to_ue4m3((amax * (1.0f / 6.0f)) * act_gs);
-      float sc_f = ue4m3_to_f32(sc_u8);
-      float inv_sc = (sc_f > 0.0f) ? (act_gs / sc_f) : 0.0f;
-      if (r < M) {
-        out_fp4[static_cast<size_t>(r) * out_fp4_stride + (d_base >> 1) + tid] = cvt_f32x2_to_e2m1x2(v0 * inv_sc, v1 * inv_sc);
-        out_fp4[static_cast<size_t>(r) * out_fp4_stride + (d_base >> 1) + 4 + tid] = cvt_f32x2_to_e2m1x2(v2 * inv_sc, v3 * inv_sc);
-        if (tid == 0) out_sc[static_cast<size_t>(r) * out_sc_stride + (d_base >> 4)] = sc_u8;
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      #pragma unroll
+      for (int rh = 0; rh < 2; ++rh) {
+        int r = m_base + mt * 16 + group + rh * 8;
+        float v0 = silu(acc[gr][0][mt][rh * 2 + 0] * gs_g0) * (acc[ur][0][mt][rh * 2 + 0] * gs_u0);
+        float v1 = silu(acc[gr][0][mt][rh * 2 + 1] * gs_g1) * (acc[ur][0][mt][rh * 2 + 1] * gs_u1);
+        float v2 = silu(acc[gr][1][mt][rh * 2 + 0] * gs_g2) * (acc[ur][1][mt][rh * 2 + 0] * gs_u2);
+        float v3 = silu(acc[gr][1][mt][rh * 2 + 1] * gs_g3) * (acc[ur][1][mt][rh * 2 + 1] * gs_u3);
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        uint8_t sc_u8 = f32_to_ue4m3((amax * (1.0f / 6.0f)) * act_gs);
+        float sc_f = ue4m3_to_f32(sc_u8);
+        float inv_sc = (sc_f > 0.0f) ? (act_gs / sc_f) : 0.0f;
+        if (r < M) {
+          out_fp4[static_cast<size_t>(r) * out_fp4_stride + (d_base >> 1) + tid] = cvt_f32x2_to_e2m1x2(v0 * inv_sc, v1 * inv_sc);
+          out_fp4[static_cast<size_t>(r) * out_fp4_stride + (d_base >> 1) + 4 + tid] = cvt_f32x2_to_e2m1x2(v2 * inv_sc, v3 * inv_sc);
+          if (tid == 0) out_sc[static_cast<size_t>(r) * out_sc_stride + (d_base >> 4)] = sc_u8;
+        }
       }
     }
   }
@@ -1537,6 +1543,14 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
         a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, false);
   }
   int gm = (M + 63) / 64;
+  if (M >= 128 && (N_out % 128) == 0) {
+    // Wide prefill (BN_OUT=128, BN_TOTAL=256, STAGES=3): matches W4A4 down tile (~590 TF vs ~493 TF).
+    size_t smem4 = 3ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 3, 2>, smem4);
+    return launch_marlin_kernel(
+        marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 3, 2>, dim3(N_out / 128, 1, gm), dim3(128), smem4, stream,
+        a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, true);
+  }
   size_t smem = 4ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
   ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 4>, smem);
   return launch_marlin_kernel(

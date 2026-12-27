@@ -1,0 +1,102 @@
+# Benchmark universal zero-Python native engine v15 (v14 tail prefill + W4A4 gate_up OUT_REPS=2/STAGES=3 + v11/v12 swizzles)
+# on full-power RTX 5090: 32K coding agent (tree32+SAM & lin16+SAM), bench_muse, EDIT v13-vs-v15 diagnostic, and full CLI + 128K/240K/480K needles.
+[job]
+name = "exp-5090-native-32k-agent-v15"
+command = """
+if [ ! -f "$RUN_DIR/agent_32k_lin16.json" ]; then
+  NATIVE_TAG=native_v15 bash scripts/run_exp_native_32k_agent.sh "$RUN_DIR"
+fi && \
+if [ ! -f "$RUN_DIR/native_5090_summary.json" ]; then
+  GLIMMER_PTD_PATH=/opt/models/hf-sm120/sm120/aoti_cuda_blob.ptd GLIMMER_TOK_PATH=/opt/models/hf-sm120/tokenizer.json bash scripts/run_exp_5090_native_bench.sh "$RUN_DIR"
+fi && \
+python3 - <<'PY' | tee "$RUN_DIR/edit_diag.txt"
+import ctypes, json, pathlib
+ptd = b"/opt/models/hf-sm120/sm120/aoti_cuda_blob.ptd"
+tok_json = json.loads(pathlib.Path("/opt/models/hf-sm120/tokenizer.json").read_text())
+vocab = tok_json["model"]["vocab"]
+id2 = {i: s for s, i in vocab.items()}
+for a in tok_json.get("added_tokens", []): id2[a["id"]] = a["content"]
+dec = lambda ids: "".join(id2.get(t, f"<{t}>") for t in ids).replace("Ġ"," ").replace("Ċ","\n")
+allowed = {'Ġ', 'Ċ', 'ċ', 'ĉ', 'č'}
+hi_list = sorted({i for s, i in vocab.items() if i < 200000 and all(ord(c) < 128 or c in allowed for c in s)} | set(range(200000, 202048)))
+hi_arr = (ctypes.c_int32 * len(hi_list))(*hi_list)
+prompts = json.loads(pathlib.Path("scripts/native_5090_prompts.json").read_text())["prompts"]
+class Cfg(ctypes.Structure):
+    _fields_ = [("ptd_path", ctypes.c_char_p), ("max_ctx", ctypes.c_int32), ("offload_mlps", ctypes.c_int32),
+                ("kv_dtype", ctypes.c_int32), ("use_tidal", ctypes.c_int32), ("tidal_topk", ctypes.c_int32),
+                ("use_draft_graph", ctypes.c_int32), ("eos_token_id", ctypes.c_int32), ("sam_in_tree", ctypes.c_int32),
+                ("tree_size", ctypes.c_int32), ("use_pdl", ctypes.c_int32), ("_reserved", ctypes.c_int32 * 1)]
+class Stats(ctypes.Structure):
+    _fields_ = [("prompt_tokens", ctypes.c_int32), ("generated_tokens", ctypes.c_int32), ("draft_steps", ctypes.c_int32),
+                ("hit_eos", ctypes.c_int32), ("load_s", ctypes.c_double), ("prefill_s", ctypes.c_double),
+                ("decode_s", ctypes.c_double), ("avg_accept", ctypes.c_double), ("avg_draft_ms", ctypes.c_double),
+                ("avg_target_ms", ctypes.c_double), ("reused_prompt_tokens", ctypes.c_int32), ("_reserved", ctypes.c_int32)]
+CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p)
+for label, so, off in [("v15_off0", "/workspace/data/engine/libglimmer_engine.so", 0), ("v15_off24", "/workspace/data/engine/libglimmer_engine.so", 24), ("v13_off0", "/workspace/data/engine_v13/libglimmer_engine.so", 0)]:
+    if not pathlib.Path(so).exists(): continue
+    lib = ctypes.CDLL(so)
+    lib.glimmer_default_config.argtypes = [ctypes.c_char_p]; lib.glimmer_default_config.restype = Cfg
+    lib.glimmer_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
+    lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
+    lib.glimmer_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
+    lib.glimmer_engine_generate.restype = ctypes.c_int32
+    lib.glimmer_engine_destroy.argtypes = [ctypes.c_void_p]
+    cfg = lib.glimmer_default_config(ptd); cfg.max_ctx = 262144; cfg.offload_mlps = off; cfg.kv_dtype = 1; cfg.use_tidal = 1; cfg.tree_size = 16; cfg.sam_in_tree = 0; cfg.use_pdl = 1
+    err = ctypes.create_string_buffer(512)
+    eng = lib.glimmer_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
+    assert eng, err.value.decode()
+    ids_p = prompts["PROSE"]; st = Stats()
+    lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(ids_p))(*ids_p), len(ids_p), 160, 1, CB(lambda t,_:0), None, ctypes.byref(st), err, 512)
+    ids_e = prompts["EDIT"]; gen = []; st = Stats()
+    lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(ids_e))(*ids_e), len(ids_e), 384, 1, CB(lambda t,_:(gen.append(t),0)[1]), None, ctypes.byref(st), err, 512)
+    print(f"=== {label} warm EDIT acc={st.avg_accept:.2f} reused={st.reused_prompt_tokens} d={st.avg_draft_ms:.2f} t={st.avg_target_ms:.2f} ===")
+    print(dec(gen)[:450])
+    ids_e = prompts["EDIT"]; gen2 = []; st2 = Stats()
+    lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(ids_e))(*ids_e), len(ids_e), 384, 1, CB(lambda t,_:(gen2.append(t),0)[1]), None, ctypes.byref(st2), err, 512)
+    print(f"=== {label} repeat EDIT acc={st2.avg_accept:.2f} reused={st2.reused_prompt_tokens} ===")
+    lib.glimmer_engine_destroy(eng)
+PY
+test -f "$RUN_DIR/agent_32k_lin16.json" && test -f "$RUN_DIR/native_5090_summary.json" && test -f "$RUN_DIR/edit_diag.txt"
+"""
+setup = []
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.85
+max_inet_cost_per_gb = 0.008
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.35
+upload_gb = 0.25
+interruptible = false
+exclude_geo = ["CN", "China", "ES", "Spain", "JP", "Japan"]
+min_reliability = 0.99
+min_disk_gb = 80
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 1200
+
+[budget]
+max_spend = 0.45
+max_hours = 0.45
+
+[watch]
+boot_min = 6
+setup_grace_min = 12
+stall_min = 15
+poll_s = 30
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "artifacts/glimmer_engine_all_v15"
+local = "engine"
+
+[[data]]
+remote = "artifacts/glimmer_engine_all_v13"
+local = "engine_v13"
