@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -148,7 +149,7 @@ MarlinScratch* get_or_init_scratch(int device, cudaStream_t stream) {
   return &sc;
 }
 
-// ---------------- PTX helpers (sm_120a guarded) ----------------
+// ---------------- PTX helpers (sm_120a hardware, bit-exact fallback on sm_86/sm_89) ----------------
 __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint32_t h2;
@@ -158,9 +159,12 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
       : "r"(b));
   return h2;
 #else
-  (void)b;
-  __trap();
-  return 0u;
+  static constexpr uint16_t kE2m1F16[16] = {
+      0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600,
+      0x8000, 0xB800, 0xBC00, 0xBE00, 0xC000, 0xC200, 0xC400, 0xC600,
+  };
+  return static_cast<uint32_t>(kE2m1F16[b & 0x0Fu]) |
+         (static_cast<uint32_t>(kE2m1F16[(b >> 4) & 0x0Fu]) << 16);
 #endif
 }
 
@@ -173,9 +177,8 @@ __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
       : "r"(b2));
   return h2;
 #else
-  (void)b2;
-  __trap();
-  return 0u;
+  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(b2 & 0xFFFFu), __NV_E4M3);
+  return *reinterpret_cast<const uint32_t*>(&h);
 #endif
 }
 
@@ -185,9 +188,9 @@ __device__ __forceinline__ uint16_t cvt_f16x2_to_e4m3x2(uint32_t h2) {
   asm volatile("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(out) : "r"(h2));
   return out;
 #else
-  (void)h2;
-  __trap();
-  return 0u;
+  __half2_raw hr;
+  std::memcpy(&hr, &h2, sizeof(hr));
+  return static_cast<uint16_t>(__nv_cvt_halfraw2_to_fp8x2(hr, __NV_SATFINITE, __NV_E4M3));
 #endif
 }
 
@@ -200,10 +203,15 @@ __device__ __forceinline__ uint8_t cvt_f32x2_to_e2m1x2(float a, float b) {
       : "f"(a), "f"(b));
   return static_cast<uint8_t>(out & 0xFFu);
 #else
-  (void)a;
-  (void)b;
-  __trap();
-  return 0u;
+  auto enc = [](float x) -> uint8_t {
+    uint8_t s = signbit(x) ? 8u : 0u;
+    float ax = fabsf(x);
+    uint8_t m = (ax <= 0.25f) ? 0u : ((ax < 0.75f) ? 1u : ((ax <= 1.25f) ? 2u :
+                ((ax < 1.75f) ? 3u : ((ax <= 2.5f) ? 4u : ((ax < 3.5f) ? 5u :
+                ((ax <= 5.0f) ? 6u : 7u))))));
+    return s | m;
+  };
+  return static_cast<uint8_t>(enc(a) | (enc(b) << 4));
 #endif
 }
 
@@ -1582,10 +1590,17 @@ cudaError_t marlin_w4a16_linear(
           marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8>, dim3(gn, 8, 1), dim3(128), smem, stream,
           a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
     }
-    // Wide or mid projections (draft gate_up N=39936, target o N=6656): SPLIT_K=4 beats SPLIT_K=1 by ~14 us.
-    ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, smem);
+    if (N <= 16384) {
+      // Mid projections (e.g. target o N=6656, draft q N=4096): SPLIT_K=4 beats SPLIT_K=1 by ~14 us.
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, smem);
+      return launch_marlin_kernel(
+          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+          a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+    }
+    // Wide projections (e.g. draft gate_up N=39936, lm_head N=202112): SPLIT_K=1 avoids workspace/lock overflow.
+    ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1>, smem);
     return launch_marlin_kernel(
-        marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+        marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1>, dim3(gn, 1, 1), dim3(128), smem, stream,
         a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
   }
   int gn = N / 64, gm = (M + 31) / 32;
