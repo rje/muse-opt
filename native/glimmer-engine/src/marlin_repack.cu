@@ -339,7 +339,6 @@ bool marlin_try_pack_s6b_host(
     uint8_t min_nz = 255;
     size_t n_chunks = src_bytes >> 6;
     for (size_t c = 0; c < n_chunks; ++c) {
-      const uint64_t* sc64 = reinterpret_cast<const uint64_t*>(src_s_pack + (c << 6));
       bool any_zero = false;
       bool all_zero = true;
       for (int i = 0; i < 64; ++i) {
@@ -354,7 +353,6 @@ bool marlin_try_pack_s6b_host(
           if (bp64[j] != 0ULL) return false;
         }
       }
-      (void)sc64;
     }
     if (min_nz > max_u || static_cast<int>(max_u) - static_cast<int>(min_nz) >= 64) {
       return false;
