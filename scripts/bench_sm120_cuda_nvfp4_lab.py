@@ -831,7 +831,7 @@ def main() -> int:
         p_cu = tdir / "parity.cu"
         p_bin = tdir / "parity"
         p_cu.write_text(PARITY_SRC)
-        cp = _run(["nvcc", "-O3", "-arch=sm_120a", str(p_cu), "-o", str(p_bin)])
+        cp = _run(["nvcc", "-O3", "-gencode", "arch=compute_120a,code=sm_120a", str(p_cu), "-o", str(p_bin)])
         out_data["ptx_parity_compile_rc"] = cp.returncode
         if cp.returncode == 0:
             rp = _run([str(p_bin)])
@@ -846,7 +846,7 @@ def main() -> int:
         b_cu = tdir / "bench.cu"
         b_bin = tdir / "bench"
         b_cu.write_text(CUDA_SRC)
-        cb = _run(["nvcc", "-O3", "-arch=sm_120a", "--use_fast_math", "-Xptxas=-v", str(b_cu), "-o", str(b_bin)], timeout=240)
+        cb = _run(["nvcc", "-O3", "-gencode", "arch=compute_120a,code=sm_120a", "--use_fast_math", "-Xptxas=-v", str(b_cu), "-o", str(b_bin)], timeout=240)
         out_data["cuda_compile_rc"] = cb.returncode
         out_data["ptxas_tail"] = "\n".join(cb.stderr.splitlines()[-40:])
         if cb.returncode == 0:
@@ -874,10 +874,10 @@ def main() -> int:
             ex79a = cl_dir / "examples/79_blackwell_geforce_gemm/79a_blackwell_geforce_nvfp4_bf16_gemm.cu"
             if ex79a.exists():
                 cb79 = _run([
-                    "nvcc", "-O3", "-std=c++17", "-arch=sm_120a", "--expt-relaxed-constexpr",
-                    f"-I{cl_dir}/include", f"-I{cl_dir}/tools/util/include",
+                    "nvcc", "-O3", "-std=c++17", "-gencode", "arch=compute_120a,code=sm_120a", "--expt-relaxed-constexpr",
+                    f"-I{cl_dir}/include", f"-I{cl_dir}/tools/util/include", f"-I{cl_dir}/examples/common",
                     str(ex79a), "-o", str(tdir / "cutlass79a"),
-                ], timeout=180)
+                ], timeout=240)
                 out_data["cutlass_79a_compile_rc"] = cb79.returncode
                 if cb79.returncode == 0:
                     for sname, N, K, _, _ in SHAPES[:3]:
