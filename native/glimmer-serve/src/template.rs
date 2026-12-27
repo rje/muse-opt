@@ -104,6 +104,32 @@ impl ChatRenderer {
                     _ => {}
                 }
             }
+            if value.kind() == minijinja::value::ValueKind::String {
+                if let Some(s) = value.as_str() {
+                    match method {
+                        "splitlines" => {
+                            let lines: Vec<MjValue> = s.lines().map(MjValue::from).collect();
+                            return Ok(MjValue::from(lines));
+                        }
+                        "startswith" => {
+                            let (prefix,): (String,) = minijinja::value::from_args(args)?;
+                            return Ok(MjValue::from(s.starts_with(&prefix)));
+                        }
+                        "split" => {
+                            let (sep, maxsplit): (Option<String>, Option<usize>) =
+                                minijinja::value::from_args(args)?;
+                            let parts: Vec<MjValue> = match (sep.as_deref(), maxsplit) {
+                                (Some(sp), Some(ms)) => s.splitn(ms + 1, sp).map(MjValue::from).collect(),
+                                (Some(sp), None) => s.split(sp).map(MjValue::from).collect(),
+                                (None, Some(ms)) => s.splitn(ms + 1, char::is_whitespace).filter(|p| !p.is_empty()).map(MjValue::from).collect(),
+                                (None, None) => s.split_whitespace().map(MjValue::from).collect(),
+                            };
+                            return Ok(MjValue::from(parts));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if method == "append" && value.kind() == minijinja::value::ValueKind::Seq {
                 let (item,): (MjValue,) = minijinja::value::from_args(args)?;
                 let mut seq: Vec<MjValue> = value.try_iter().map(|it| it.collect()).unwrap_or_default();
@@ -392,5 +418,42 @@ mod tests {
         assert_eq!(img_segs.len(), 1);
         assert_eq!(img_segs[0]["image"]["mime_type"], "image/png");
         assert_eq!(img_segs[0]["image"]["data"], "iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn renders_multiline_system_message_and_dotted_tool() {
+        let r = ChatRenderer::new();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "env.bash",
+                "description": "Run shell",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(Value::String("You are a helpful software engineer.\nReasoning strength: medium.\nSolve the bug carefully.".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Fix the issue".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let out = r.render(&msgs, Some(&tools), Some("xhigh"), None).unwrap();
+        let p = out.prompt.unwrap();
+        assert!(p.contains("You are a helpful software engineer."), "{p}");
+        assert!(p.contains("Reasoning strength: xhigh."), "{p}");
+        assert!(p.contains("\"env.*\""), "{p}");
+        assert!(p.contains("Solve the bug carefully."), "{p}");
     }
 }
