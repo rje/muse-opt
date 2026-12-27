@@ -84,11 +84,35 @@ python3 "$REPO_ROOT/scripts/bench_coding_agent.py" \
   --tag "native_v10_agent32k" --initial-tokens 32768 --turns 6 --temperature 0.0 --timeout 600 \
   --out "$RUN_DIR/agent_32k.json"
 
-echo '[bench] {"step": 85, "stage": "bench_muse_short"}'
+echo '[bench] {"step": 80, "stage": "bench_muse_short"}'
 python3 "$REPO_ROOT/scripts/bench_muse.py" \
   --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
   --cases "short_cold,reasoning_cold,med_code" --reps 2 --warmup 1 --temperature 0.0 \
-  --tag "native_v10_bench" --out "$RUN_DIR/bench_muse.json"
+  --tag "native_v13_tree32_bench" --out "$RUN_DIR/bench_muse.json"
+
+echo '[bench] {"step": 88, "stage": "start_glimmer_serve_native_lin16"}'
+stop_server
+"$ENGINE_DIR/glimmer-serve" serve \
+  --backend native \
+  --engine-lib "$ENGINE_DIR/libglimmer_engine.so" \
+  --data-path "$PTD_PATH" \
+  --tokenizer "$TOK_PATH" \
+  --no-auto-pull \
+  --context 262144 \
+  --tree-verify 16 \
+  --host 127.0.0.1 \
+  --port "$PORT" \
+  > "$RUN_DIR/serve_native_lin16.log" 2>&1 &
+SERVER_PID=$!
+for i in $(seq 1 120); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then cat "$RUN_DIR/serve_native_lin16.log" >&2; exit 1; fi
+  if curl -fsS "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then echo "lin16 ready in ${i}s"; break; fi
+  sleep 1
+done
+python3 "$REPO_ROOT/scripts/bench_coding_agent.py" \
+  --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
+  --tag "native_v13_lin16_agent32k" --initial-tokens 32768 --turns 6 --temperature 0.0 --timeout 600 \
+  --out "$RUN_DIR/agent_32k_lin16.json"
 
 echo '[bench] {"step": 95, "stage": "done_summary"}'
 python3 - "$RUN_DIR" <<'PY'
