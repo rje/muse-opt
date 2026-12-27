@@ -159,12 +159,10 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
       : "r"(b));
   return h2;
 #else
-  static constexpr uint16_t kE2m1F16[16] = {
-      0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600,
-      0x8000, 0xB800, 0xBC00, 0xBE00, 0xC000, 0xC200, 0xC400, 0xC600,
-  };
-  return static_cast<uint32_t>(kE2m1F16[b & 0x0Fu]) |
-         (static_cast<uint32_t>(kE2m1F16[(b >> 4) & 0x0Fu]) << 16);
+  // Bit-exact register-only E2M1x2 -> FP16x2 via prmt.b32 (zero .global LUT loads, zero FTZ hazard).
+  uint32_t mag = __byte_perm(0x3E3C3800u, 0x46444240u, ((b & 0x07u) << 4) | ((b & 0x70u) << 8));
+  uint32_t sgn = ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+  return mag | sgn;
 #endif
 }
 

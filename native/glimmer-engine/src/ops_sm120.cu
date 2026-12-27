@@ -12,11 +12,10 @@ namespace glimmer::cuda {
 namespace {
 
 __device__ __forceinline__ float decode_e2m1(uint8_t nibble) {
-  static constexpr float kLut[16] = {
-      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-  };
-  return kLut[nibble & 0x0Fu];
+  uint32_t b = static_cast<uint32_t>(nibble & 0x0Fu);
+  uint32_t h_lo = __byte_perm(0x3E3C3800u, 0x46444240u, ((b & 0x07u) << 4)) | ((b & 0x08u) << 12);
+  __half h = *reinterpret_cast<const __half*>(&h_lo);
+  return __half2float(h);
 }
 
 __device__ __forceinline__ float decode_ue4m3(uint8_t b) {
@@ -184,12 +183,11 @@ __device__ __forceinline__ uint32_t ops_cvt_e2m1x2_to_f16x2_u32(uint8_t b) {
       : "r"(static_cast<uint32_t>(b)));
   return h2;
 #else
-  static constexpr uint16_t kE2m1F16[16] = {
-      0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600,
-      0x8000, 0xB800, 0xBC00, 0xBE00, 0xC000, 0xC200, 0xC400, 0xC600,
-  };
-  return static_cast<uint32_t>(kE2m1F16[b & 0x0Fu]) |
-         (static_cast<uint32_t>(kE2m1F16[(b >> 4) & 0x0Fu]) << 16);
+  // Bit-exact register-only E2M1x2 -> FP16x2 via prmt.b32 (zero .global LUT loads, zero FTZ hazard).
+  uint32_t bu = static_cast<uint32_t>(b);
+  uint32_t mag = __byte_perm(0x3E3C3800u, 0x46444240u, ((bu & 0x07u) << 4) | ((bu & 0x70u) << 8));
+  uint32_t sgn = ((bu & 0x08u) << 12) | ((bu & 0x80u) << 24);
+  return mag | sgn;
 #endif
 }
 
@@ -849,8 +847,25 @@ __global__ void sdpa_dense_og_nvfp4_kernel(
       *reinterpret_cast<const uint2*>(out2);
 }
 
+__device__ __forceinline__ int32_t float_to_ordered_int(float f) {
+  int32_t i = __float_as_int(f);
+  return (i >= 0) ? i : (i ^ 0x7FFFFFFF);
+}
+
+__device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
+  int32_t* iaddr = reinterpret_cast<int32_t*>(addr);
+  int32_t old = *iaddr, assumed;
+  int32_t nval = float_to_ordered_int(val);
+  while (nval > old) {
+    assumed = old;
+    old = atomicCAS(iaddr, assumed, nval);
+    if (assumed == old) break;
+  }
+}
+
 // Tensor-Core NVFP4 FlashAttention prefill (11.7x faster than scalar dense @ 120K, exact rms_err ~8e-5).
 // Uses portable mma.m16n8k16.f16 + vectorized 16B KV loads + Q kept in registers (18.5 KB smem, no attr needed).
+// Optional TidalPrefill-3L: anchor layers pass `block_scores_out != nullptr`; follower layers pass `sel_blocks != nullptr`.
 // Grid: (kTargetKvHeads * (16 / WARPS), ceil(M / 16)), Block: WARPS * 32.
 template <int WARPS, int TILE_K>
 __global__ void __launch_bounds__(WARPS * 32)
@@ -865,6 +880,11 @@ sdpa_prefill_og_nvfp4_mma_kernel(
     bool is_ring,
     int cache_cap,
     int window_size,
+    float* __restrict__ block_scores_out,
+    int max_blocks,
+    const int32_t* __restrict__ sel_blocks,
+    const int32_t* __restrict__ sel_counts,
+    int max_sel,
     __nv_bfloat16* __restrict__ out,
     int M) {
   constexpr float kLog2E = 1.4426950408889634f;
@@ -931,7 +951,7 @@ sdpa_prefill_og_nvfp4_mma_kernel(
   #pragma unroll
   for (int dt = 0; dt < 16; ++dt) o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
 
-  for (int tile_start = blk_min; tile_start <= blk_max; tile_start += TILE_K) {
+  auto run_tile = [&](int tile_start) {
     int tile_len = min(TILE_K, blk_max - tile_start + 1);
     int total_u4 = tile_len * 4;
     for (int idx = threadIdx.x; idx < total_u4; idx += WARPS * 32) {
@@ -1009,6 +1029,18 @@ sdpa_prefill_og_nvfp4_mma_kernel(
     rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 2));
     rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 1));
     rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 2));
+    if (block_scores_out) {
+      float wbm = fmaxf(rmax0, rmax1);
+      wbm = fmaxf(wbm, __shfl_xor_sync(0xFFFFFFFFu, wbm, 4));
+      wbm = fmaxf(wbm, __shfl_xor_sync(0xFFFFFFFFu, wbm, 8));
+      wbm = fmaxf(wbm, __shfl_xor_sync(0xFFFFFFFFu, wbm, 16));
+      if (lane == 0 && wbm > -1e29f) {
+        int blk_id = tile_start >> 6;
+        if (blk_id >= 0 && blk_id < max_blocks) {
+          atomicMaxFloat(&block_scores_out[static_cast<size_t>(kvh) * max_blocks + blk_id], wbm);
+        }
+      }
+    }
     float mn0 = fmaxf(m0, rmax0), mn1 = fmaxf(m1, rmax1);
     float al0 = (m0 > -1e29f) ? exp2f(m0 - mn0) : 0.0f;
     float al1 = (m1 > -1e29f) ? exp2f(m1 - mn1) : 0.0f;
@@ -1051,6 +1083,20 @@ sdpa_prefill_og_nvfp4_mma_kernel(
       }
     }
     __syncthreads();
+  };
+
+  if (sel_blocks) {
+    int n_sel = sel_counts[kvh];
+    const int32_t* sel_row = sel_blocks + static_cast<size_t>(kvh) * max_sel;
+    for (int si = 0; si < n_sel; ++si) {
+      int base_p = sel_row[si] << 6;
+      if (base_p <= blk_max) run_tile(base_p);
+      if (base_p + TILE_K <= blk_max) run_tile(base_p + TILE_K);
+    }
+  } else {
+    for (int tile_start = blk_min; tile_start <= blk_max; tile_start += TILE_K) {
+      run_tile(tile_start);
+    }
   }
 
   float il0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
@@ -1070,22 +1116,6 @@ sdpa_prefill_og_nvfp4_mma_kernel(
       *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r1) * kTargetQDim + h * kTargetHeadDim + c) =
           __floats2bfloat162_rn(o_acc[dt][2] * il1 / (1.0f + expf(-g.x)), o_acc[dt][3] * il1 / (1.0f + expf(-g.y)));
     }
-  }
-}
-
-__device__ __forceinline__ int32_t float_to_ordered_int(float f) {
-  int32_t i = __float_as_int(f);
-  return (i >= 0) ? i : (i ^ 0x7FFFFFFF);
-}
-
-__device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
-  int32_t* iaddr = reinterpret_cast<int32_t*>(addr);
-  int32_t old = *iaddr, assumed;
-  int32_t nval = float_to_ordered_int(val);
-  while (nval > old) {
-    assumed = old;
-    old = atomicCAS(iaddr, assumed, nval);
-    if (assumed == old) break;
   }
 }
 
@@ -1902,7 +1932,8 @@ cudaError_t sdpa_og_nvfp4(
     dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>((M + 15) / 16));
     sdpa_prefill_og_nvfp4_mma_kernel<4, 32><<<grid, 128, 0, stream>>>(
         q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
-        positions, is_ring, cache_cap, window_size, out, M);
+        positions, is_ring, cache_cap, window_size,
+        nullptr, 0, nullptr, nullptr, 0, out, M);
     return cudaGetLastError();
   }
   if (!tmp_acc || !tmp_ml) {
@@ -1981,6 +2012,35 @@ cudaError_t sdpa_og_nvfp4_tidal(
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
       tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+  return cudaGetLastError();
+}
+
+cudaError_t sdpa_prefill_og_nvfp4_tidal(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* qkv_out,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    const uint8_t* v_q_cache,
+    const uint8_t* v_s_cache,
+    const int32_t* positions,
+    int cache_cap,
+    float* block_scores_out,
+    int max_blocks,
+    const int32_t* sel_blocks,
+    const int32_t* sel_counts,
+    int max_sel,
+    __nv_bfloat16* out,
+    int M,
+    cudaStream_t stream) {
+  if (!q || !qkv_out || !k_q_cache || !k_s_cache || !v_q_cache || !v_s_cache ||
+      !positions || !out || M <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>((M + 15) / 16));
+  sdpa_prefill_og_nvfp4_mma_kernel<4, 32><<<grid, 128, 0, stream>>>(
+      q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
+      positions, false, cache_cap, 0,
+      block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, out, M);
   return cudaGetLastError();
 }
 

@@ -590,6 +590,7 @@ struct GlimmerEngine {
   double load_s = 0.0;
   bool has_w4a4 = true;   // sm_120+
   bool has_w4a8 = true;   // sm_89+
+  bool tidal_prefill = true;
   int prefill_chunk = 256;
 
   const uint8_t* embed_q = nullptr;
@@ -840,31 +841,45 @@ struct GlimmerEngine {
       }
       if (nvfp4_kv) {
         int win = L.is_global ? 0 : kTargetWindow;
-        qk_norm_rope_kv_write_nvfp4(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream, kv_slot_base);
-        bool tidal_active = cfg.use_tidal && L.is_global && d_tidal_scores && (M <= kMaxM) && ((start_pos + M) > 16384);
+        cudaError_t ae = qk_norm_rope_kv_write_nvfp4(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream, kv_slot_base);
+        if (ae != cudaSuccess) return ae;
+        bool use_tidal_here = cfg.use_tidal && L.is_global && d_tidal_scores && ((start_pos + M) > 16384);
         if (tree_mask_opt) {
           int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
-          if (tidal_active && is_tidal_anchor_layer(i)) {
+          if (use_tidal_here && is_tidal_anchor_layer(i)) {
             int n_blks = (start_pos + M + 63) / 64;
-            tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
-            sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
-            tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
-          } else if (tidal_active) {
-            sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+            ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
+            if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
+            if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+          } else if (use_tidal_here) {
+            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
           } else {
-            sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, attn_out, M, stream);
+            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, attn_out, M, stream);
           }
-        } else if (tidal_active && is_tidal_anchor_layer(i)) {
+        } else if (M > 16) {
+          if (use_tidal_here && tidal_prefill && is_tidal_anchor_layer(i)) {
+            int n_blks = (start_pos + M + 63) / 64;
+            ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
+            if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
+            if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 20, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+          } else if (use_tidal_here && tidal_prefill) {
+            ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+          } else {
+            int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
+            ae = sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream);
+          }
+        } else if (use_tidal_here && is_tidal_anchor_layer(i)) {
           int n_blks = (start_pos + M + 63) / 64;
-          tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
-          sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
-          tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
-        } else if (tidal_active) {
-          sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+          ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
+          if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
+          if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+        } else if (use_tidal_here) {
+          ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
         } else {
           int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
-          sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream);
+          ae = sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream);
         }
+        if (ae != cudaSuccess) return ae;
       } else {
         qk_norm_rope_kv_write_bf16(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_cache, L.v_cache, M, stream);
         sdpa_dense_og_bf16(q_rot, qkv_out, L.k_cache, L.v_cache, d_pos, !L.is_global, L.cache_cap, L.is_global ? 0 : kTargetWindow, attn_out, M, stream);
@@ -1101,7 +1116,11 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     }
     E->has_w4a4 = (cc >= 120);
     E->has_w4a8 = (cc >= 89);
-    E->prefill_chunk = E->has_w4a4 ? GlimmerEngine::kMaxPrefillM : GlimmerEngine::kMaxM;
+    // Unlock full M=256 Tensor-Core prefill on sm_86/sm_89/sm_120 (fixes silent sdpa_tidal M>16 bug on 3090/4090!).
+    E->prefill_chunk = GlimmerEngine::kMaxPrefillM;
+    if (const char* tp = std::getenv("GLIMMER_TIDAL_PREFILL")) {
+      E->tidal_prefill = (std::atoi(tp) != 0);
+    }
   }
   const MarlinMode qkv_mode = E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16;
   const MarlinMode tgt_mlp_mode = E->has_w4a4 ? MarlinMode::W4A4 : (E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16);
@@ -1368,7 +1387,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       !ma(&E->q_rot, PM * kTargetQDim * 2) || !ma(&E->attn_out, PM * kTargetQDim * 2) ||
       !ma(&E->o_out, PM * kTargetDim * 2) || !ma(&E->mlp_out, PM * kTargetDim * 2) ||
       !ma(&E->logits, MM * kTargetVocabPadded * 2) || !ma(&E->tapped, MM * 5 * kTargetDim * 2) ||
-      !ma(&E->a_fp8, PM * kTargetDim) || !ma(&E->a_fp8_sc, PM * 4) ||
+      !ma(&E->a_fp8, size_t(PM) * (E->has_w4a4 ? kTargetDim : kTargetFfnDim)) || !ma(&E->a_fp8_sc, PM * 4) ||
       !ma(&E->a_fp4, PM * (kTargetDim / 2)) || !ma(&E->a_fp4_sc, PM * (kTargetDim / 16)) ||
       !ma(&E->mid_fp4, PM * (kTargetFfnDim / 2)) || !ma(&E->mid_fp4_sc, PM * (kTargetFfnDim / 16)) ||
       !ma(&E->d_pos, PM * 4) || !ma(&E->d_tgt_ids, MM * 4) || !ma(&E->d_draft_ctx, 8) ||
@@ -1379,7 +1398,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       !ma(&E->dqr, MM * kDraftQDim * 2) || !ma(&E->dkr, MM * kDraftKvDim * 2) ||
       !ma(&E->dkctx, MM * kDraftKvDim * 2) || !ma(&E->dvctx, MM * kDraftKvDim * 2) ||
       !ma(&E->dattn, MM * kDraftQDim * 2) || !ma(&E->do_out, MM * kDraftDim * 2) ||
-      !ma(&E->dgu, MM * 2 * kDraftFfnDim * 2) || !ma(&E->dmid, MM * kDraftFfnDim * 2) ||
+      !ma(&E->dgu, size_t(E->has_w4a4 ? MM : PM) * 2 * kDraftFfnDim * 2) ||
+      !ma(&E->dmid, size_t(E->has_w4a8 ? MM : PM) * kDraftFfnDim * 2) ||
       !ma(&E->dmlp, MM * kDraftDim * 2) || !ma(&E->dhproj, MM * kDraftSelectorRank * 4) ||
       !ma(&E->d_topk_vals, MM * 16 * 4) || !ma(&E->d_topk_ids, MM * 16 * 4) ||
       !ma(&E->d_tgt_top_vals, MM * 64 * 4) || !ma(&E->d_tgt_top_ids, MM * 64 * 4) ||
@@ -1400,7 +1420,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   }
   if (nvfp4_kv && cfg->max_ctx > 1024) {
     E->tidal_max_blocks = (cfg->max_ctx + 64) / 64 + 1;
-    E->tidal_max_sel = std::min(E->tidal_max_blocks, 4 + 16 + E->cfg.tidal_topk);
+    E->tidal_max_sel = std::min(E->tidal_max_blocks, 4 + 20 + E->cfg.tidal_topk);
     if (!ma(&E->d_kv_tmp_acc, size_t(MM) * kTargetHeads * 32 * kTargetHeadDim * 4) ||
         !ma(&E->d_kv_tmp_ml, size_t(MM) * kTargetHeads * 32 * 2 * 4)) {
       return fail();
