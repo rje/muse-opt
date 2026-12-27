@@ -214,7 +214,7 @@ struct DraftLayer {
   __nv_bfloat16* mlp_conv_base = nullptr;
   int8_t* mlp_conv_q = nullptr;
   __nv_bfloat16* mlp_conv_sc = nullptr;
-  MarlinLinear q, k, v, o, gate_up, down;
+  MarlinLinear q, kv, o, gate_up, down;
   __nv_bfloat16* k_cache = nullptr;
   __nv_bfloat16* v_cache = nullptr;
   int cache_cap = 0;
@@ -230,7 +230,7 @@ struct DraftLayer {
     if (mlp_conv_base) cudaFree(mlp_conv_base);
     if (mlp_conv_q) cudaFree(mlp_conv_q);
     if (mlp_conv_sc) cudaFree(mlp_conv_sc);
-    q.free_all(); k.free_all(); v.free_all(); o.free_all(); gate_up.free_all(); down.free_all();
+    q.free_all(); kv.free_all(); o.free_all(); gate_up.free_all(); down.free_all();
     if (k_cache) cudaFree(k_cache);
     if (v_cache) cudaFree(v_cache);
   }
@@ -384,6 +384,47 @@ static bool load_std(
       p + ".parametrizations.weight.original2",
       ags ? (p + ".parametrizations.weight.original3") : "",
       N_src, N_dst, K, mode, gu, ags, off, sq, ss, tb, ts, st, out, err_buf, err_cap);
+}
+
+static bool load_draft_kv(
+    const glimmer::PtdArchive& ptd, const std::string& p,
+    MarlinMode mode, uint8_t* sq, uint8_t* ss, cudaStream_t st,
+    MarlinLinear& ml, char* err_buf, size_t err_cap) {
+  std::string err;
+  constexpr int N_half = kDraftKvDim;
+  constexpr int N_dst = 2 * kDraftKvDim;
+  constexpr int K = kDraftDim;
+  uint64_t q_half = static_cast<uint64_t>(N_half) * (K / 2);
+  uint64_t s_half = static_cast<uint64_t>(N_half) * (K / 16);
+  std::string kp = p + ".self_attn.k_proj.parametrizations.weight.original";
+  std::string vp = p + ".self_attn.v_proj.parametrizations.weight.original";
+  const uint8_t* kq = ptd.require_tensor(kp + "0", q_half, &err); if (!kq) { set_err(err_buf, err_cap, err); return false; }
+  const uint8_t* ks = ptd.require_tensor(kp + "1", s_half, &err); if (!ks) { set_err(err_buf, err_cap, err); return false; }
+  const uint8_t* kw = ptd.require_tensor(kp + "2", 4, &err); if (!kw) { set_err(err_buf, err_cap, err); return false; }
+  const uint8_t* vq = ptd.require_tensor(vp + "0", q_half, &err); if (!vq) { set_err(err_buf, err_cap, err); return false; }
+  const uint8_t* vs = ptd.require_tensor(vp + "1", s_half, &err); if (!vs) { set_err(err_buf, err_cap, err); return false; }
+  const uint8_t* vw = ptd.require_tensor(vp + "2", 4, &err); if (!vw) { set_err(err_buf, err_cap, err); return false; }
+  float k_wp = 0.0f, v_wp = 0.0f;
+  std::memcpy(&k_wp, kw, 4);
+  std::memcpy(&v_wp, vw, 4);
+  std::vector<float> wp(N_dst);
+  for (int i = 0; i < N_half; ++i) wp[i] = k_wp;
+  for (int i = N_half; i < N_dst; ++i) wp[i] = v_wp;
+  ml.b_bytes = q_half * 2;
+  ml.s_bytes = s_half * 2;
+  if (cudaMalloc(&ml.w_pts, size_t(N_dst) * 4) != cudaSuccess ||
+      cudaMemcpyAsync(ml.w_pts, wp.data(), size_t(N_dst) * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaMemcpyAsync(sq, kq, q_half, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaMemcpyAsync(sq + q_half, vq, q_half, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaMemcpyAsync(ss, ks, s_half, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaMemcpyAsync(ss + s_half, vs, s_half, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaMalloc(&ml.b, ml.b_bytes) != cudaSuccess ||
+      cudaMalloc(&ml.s, ml.s_bytes) != cudaSuccess ||
+      marlin_repack_nvfp4(sq, ss, ml.b, ml.s, N_dst, K, mode, false, st) != cudaSuccess) {
+    set_err(err_buf, err_cap, "load_draft_kv failed for " + p);
+    return false;
+  }
+  return true;
 }
 
 static void* load_raw(
@@ -615,9 +656,8 @@ struct GlimmerEngine {
     rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, n_new, kDraftDim, kDraftNormEps, stream);
     for (int i = 0; i < kDraftLayers; ++i) {
       const auto& D = dlayers[i];
-      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dkctx, n_new, kDraftKvDim, kDraftDim, stream);
-      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dvctx, n_new, kDraftKvDim, kDraftDim, stream);
-      dflash_k_norm_rope_write_bf16_dptr(dkctx, dvctx, D.k_norm, D.inv_freq, d_draft_ctx, D.cache_cap, D.k_cache, D.v_cache, n_new, stream);
+      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, dgu, n_new, 2 * kDraftKvDim, kDraftDim, stream);
+      dflash_k_norm_rope_write_bf16_dptr(dgu, dgu + kDraftKvDim, D.k_norm, D.inv_freq, d_draft_ctx, D.cache_cap, D.k_cache, D.v_cache, n_new, stream, 2 * kDraftKvDim);
     }
     return sync_after ? cudaStreamSynchronize(stream) : cudaGetLastError();
   }
@@ -709,16 +749,14 @@ struct GlimmerEngine {
       const auto& D = dlayers[i];
       int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
       dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep, 16, st);
-
-      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dkctx, n_new, kDraftKvDim, kDraftDim, st);
-      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dvctx, n_new, kDraftKvDim, kDraftDim, st);
-      dflash_k_norm_rope_write_bf16_dptr(dkctx, dvctx, D.k_norm, D.inv_freq, d_cs, D.cache_cap, D.k_cache, D.v_cache, n_new, st);
-
+      // Fused draft K+V projection in W4A16 preserves exact BF16 activation acceptance while cutting launches in half.
+      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, dgu, n_new, 2 * kDraftKvDim, kDraftDim, st);
+      dflash_k_norm_rope_write_bf16_dptr(dgu, dgu + kDraftKvDim, D.k_norm, D.inv_freq, d_cs, D.cache_cap, D.k_cache, D.v_cache, n_new, st, 2 * kDraftKvDim);
       marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.q.b), reinterpret_cast<const uint4*>(D.q.s), D.q.w_pts, false, dq, 16, kDraftQDim, kDraftDim, st);
-      marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dk, 16, kDraftKvDim, kDraftDim, st);
-      marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dv, 16, kDraftKvDim, kDraftDim, st);
-      dflash_blk_qk_norm_rope_bf16_dptr(dq, dk, D.q_norm, D.k_norm, D.inv_freq, d_tc, dqr, dkr, 16, st);
-      dflash_sdpa_noncausal_bf16_dptr(dqr, D.k_cache, D.v_cache, dkr, dv, d_tc, D.cache_cap, kDraftWindow, dattn, 16, st);
+      __nv_bfloat16* kv_blk = dgu + size_t(n_new) * (2 * kDraftKvDim);
+      marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, kv_blk, 16, 2 * kDraftKvDim, kDraftDim, st);
+      dflash_blk_qk_norm_rope_bf16_dptr(dq, kv_blk, D.q_norm, D.k_norm, D.inv_freq, d_tc, dqr, dkr, 16, st, 2 * kDraftKvDim);
+      dflash_sdpa_noncausal_bf16_dptr(dqr, D.k_cache, D.v_cache, dkr, kv_blk + kDraftKvDim, d_tc, D.cache_cap, kDraftWindow, dattn, 16, st, 2 * kDraftKvDim);
       marlin_w4a16_linear(dattn, reinterpret_cast<const uint4*>(D.o.b), reinterpret_cast<const uint4*>(D.o.s), D.o.w_pts, false, do_out, 16, kDraftDim, kDraftQDim, st);
       dflash_conv_apply_add_rmsnorm_bf16w(do_out, D.attn_conv_base, dc, 1, dx, D.post_attn_ln, dh, 16, kDraftNormEps, st);
 
@@ -1280,8 +1318,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
         !D.attn_conv_base || !D.attn_conv_q || !D.attn_conv_sc ||
         !D.mlp_conv_base || !D.mlp_conv_q || !D.mlp_conv_sc ||
         !load_std(E->ptd, p + ".self_attn.q_proj", kDraftQDim, kDraftQDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, tb, ts, E->stream, D.q, err_buf, err_cap) ||
-        !load_std(E->ptd, p + ".self_attn.k_proj", kDraftKvDim, kDraftKvDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, tb, ts, E->stream, D.k, err_buf, err_cap) ||
-        !load_std(E->ptd, p + ".self_attn.v_proj", kDraftKvDim, kDraftKvDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, tb, ts, E->stream, D.v, err_buf, err_cap) ||
+        !load_draft_kv(E->ptd, p, MarlinMode::W4A16, sq, ss, E->stream, D.kv, err_buf, err_cap) ||
         !load_std(E->ptd, p + ".self_attn.o_proj", kDraftDim, kDraftDim, kDraftQDim, MarlinMode::W4A16, false, false, false, sq, ss, tb, ts, E->stream, D.o, err_buf, err_cap) ||
         !load_linear(E->ptd, p + ".mlp.gate_up_q", p + ".mlp.gate_up_s", p + ".mlp.pts_g", "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, tb, ts, E->stream, D.gate_up, err_buf, err_cap) ||
         !load_std(E->ptd, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, tb, ts, E->stream, D.down, err_buf, err_cap, MarlinMode::W4A16, true)) {

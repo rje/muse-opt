@@ -224,8 +224,8 @@ cudaError_t init_dflash_scratch();
 // Weighted Q/K RMSNorm (BF16 weight [128]) + Neox half-split RoPE (`rotate_half`) +
 // optional ring-buffer KV write (device-pointer `d_ctx_start` enables persistent CUDA graphs).
 cudaError_t dflash_k_norm_rope_write_bf16_dptr(
-    const __nv_bfloat16* k_in,        // [n_new, Hkv=8, D=128]
-    const __nv_bfloat16* v_in,        // [n_new, Hkv=8, D=128]
+    const __nv_bfloat16* k_in,        // [n_new, kv_row_stride]
+    const __nv_bfloat16* v_in,        // [n_new, kv_row_stride]
     const __nv_bfloat16* k_norm_w,    // [128]
     const float* inv_freq,            // [64]
     const int32_t* d_ctx_start,       // [1] on device
@@ -233,11 +233,12 @@ cudaError_t dflash_k_norm_rope_write_bf16_dptr(
     __nv_bfloat16* k_cache,           // [Hkv, cache_cap, D]
     __nv_bfloat16* v_cache,           // [Hkv, cache_cap, D]
     int n_new,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int kv_row_stride = kDraftKvDim);
 
 cudaError_t dflash_blk_qk_norm_rope_bf16_dptr(
     const __nv_bfloat16* q_in,        // [T, 32, 128]
-    const __nv_bfloat16* k_in,        // [T, 8, 128]
+    const __nv_bfloat16* k_in,        // [T, k_row_stride]
     const __nv_bfloat16* q_norm_w,    // [128]
     const __nv_bfloat16* k_norm_w,    // [128]
     const float* inv_freq,            // [64]
@@ -245,20 +246,22 @@ cudaError_t dflash_blk_qk_norm_rope_bf16_dptr(
     __nv_bfloat16* q_out,             // [T, 32, 128]
     __nv_bfloat16* k_out,             // [T, 8, 128]
     int T,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int k_row_stride = kDraftKvDim);
 
 cudaError_t dflash_sdpa_noncausal_bf16_dptr(
     const __nv_bfloat16* q_blk,       // [T, Hq, D]
     const __nv_bfloat16* k_cache,     // [Hkv, cache_cap, D]
     const __nv_bfloat16* v_cache,     // [Hkv, cache_cap, D]
     const __nv_bfloat16* k_blk,       // [T, Hkv, D]
-    const __nv_bfloat16* v_blk,       // [T, Hkv, D]
+    const __nv_bfloat16* v_blk,       // [T, v_row_stride]
     const int32_t* d_total_ctx,       // [1] on device
     int cache_cap,
     int window_size,
     __nv_bfloat16* out,               // [T, Hq*D]
     int T,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int v_row_stride = kDraftKvDim);
 
 // Per-row top-k=16 over BF16 logits [M, V] (writes values [M, 16] float32 and indices [M, 16] int32).
 // Eliminates copying [15, 202048] BF16 (6 MB) to CPU every draft step.

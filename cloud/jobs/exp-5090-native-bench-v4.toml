@@ -40,5 +40,5 @@ max_failures = 1
 min_steps_per_min = 0
 
 [[data]]
-remote = "artifacts/glimmer_engine_all_v3"
+remote = "artifacts/glimmer_engine_all_v4"
 local = "engine"
