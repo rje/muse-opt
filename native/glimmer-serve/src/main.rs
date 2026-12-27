@@ -361,7 +361,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     glimmer_serve::hw::Arch::Sm120 => 32,
                     glimmer_serve::hw::Arch::Sm89 | glimmer_serve::hw::Arch::Sm86 => 16,
                 };
-                let tree_size = if args.tree_verify.unwrap_or(default_tree) >= 32 { 32 } else { 16 };
+                let req_tree = args.tree_verify.unwrap_or(default_tree);
+                let tree_size = if req_tree >= 64 { 64 } else if req_tree >= 32 { 32 } else { 16 };
                 let sam_in_tree = true;
                 let use_tidal = !args.no_tidal && (args.tidal || max_ctx > 16_384);
                 let vis_pos = if want_vis && resolved_vision_path.is_none() {

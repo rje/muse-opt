@@ -34,6 +34,8 @@ class SuffixAutomaton {
     states_.push_back(State{});
     states_[cur].len = states_[last_].len + 1;
     states_[cur].end_pos = pos;
+    states_[cur].first_end = pos;
+    states_[cur].hits = 1;
 
     int32_t p = last_;
     while (p != -1 && states_[p].next.find(tok) == states_[p].next.end()) {
@@ -44,6 +46,7 @@ class SuffixAutomaton {
       states_[cur].link = 0;
     } else {
       int32_t q = states_[p].next[tok];
+      ++states_[q].hits;
       if (states_[p].len + 1 == states_[q].len) {
         states_[cur].link = q;
       } else {
@@ -67,23 +70,52 @@ class SuffixAutomaton {
     for (size_t i = 0; i < n; ++i) push(toks[i]);
   }
 
-  // Matches the longest suffix of `query[0..qlen-1]` (excluding the very last
-  // occurrence if `end_pos == tokens_.size() - 1` when we need continuation tokens)
-  // and returns up to `max_out` continuation tokens starting right after the match.
-  // Returns matched suffix length (0 if no usable continuation exists).
   int match_continuation(
       const int32_t* query, int qlen,
       int max_out, int32_t* out_toks, int* out_n) const {
-    *out_n = 0;
-    if (qlen <= 0 || tokens_.empty() || max_out <= 0) return 0;
+    int32_t branches[1][16];
+    int bn[1] = {0};
+    int bml[1] = {0};
+    int nb = match_continuations(query, qlen, 1, std::min(max_out, 16), branches, bn, bml);
+    if (nb <= 0) {
+      *out_n = 0;
+      return 0;
+    }
+    for (int i = 0; i < bn[0]; ++i) out_toks[i] = branches[0][i];
+    *out_n = bn[0];
+    return bml[0];
+  }
 
-    // Search the last min(qlen, 32) query tokens from the root via suffix transitions.
-    // To avoid matching the trivial current end, walk backwards trying the longest suffix.
+  // Matches the longest suffix of `query[0..qlen-1]` and returns up to `max_branches`
+  // continuation branches (branch 0 = longest/most-recent earlier match; branches 1+ =
+  // highest-frequency alternate continuations out of the matched suffix state).
+  // Returns the number of populated branches (0..max_branches).
+  int match_continuations(
+      const int32_t* query, int qlen,
+      int max_branches, int max_out,
+      int32_t out_toks[][16], int out_n[], int out_mlen[]) const {
+    for (int b = 0; b < max_branches; ++b) {
+      out_n[b] = 0;
+      out_mlen[b] = 0;
+    }
+    if (qlen <= 0 || tokens_.empty() || max_out <= 0 || max_branches <= 0) return 0;
+
     int32_t cur = 0;
     int match_len = 0;
     int best_len = 0;
     int best_end = -1;
+    int32_t best_state = -1;
     int total = static_cast<int>(tokens_.size());
+    int cap_out = std::min(max_out, 16);
+
+    auto earlier_end = [&](int32_t st, bool need_next) -> int {
+      int limit = need_next ? (total - 1) : total;
+      int ep = states_[st].end_pos;
+      if (ep >= 0 && ep < limit) return ep;
+      int fe = states_[st].first_end;
+      if (fe >= 0 && fe < limit) return fe;
+      return -1;
+    };
 
     int start = std::max(0, qlen - 64);
     for (int i = start; i < qlen; ++i) {
@@ -101,14 +133,14 @@ class SuffixAutomaton {
         match_len = 0;
       }
       if (i == qlen - 1 && match_len > 0) {
-        // Walk suffix links to find a state with an earlier end_pos that has continuation tokens.
         int32_t s = cur;
         int slen = match_len;
         while (s > 0) {
-          int ep = states_[s].end_pos;
-          if (ep >= 0 && ep + 1 < total) {
+          int ep = earlier_end(s, true);
+          if (ep >= 0) {
             best_len = std::min(slen, states_[s].len);
             best_end = ep;
+            best_state = s;
             break;
           }
           s = states_[s].link;
@@ -117,13 +149,46 @@ class SuffixAutomaton {
       }
     }
 
-    if (best_end < 0 || best_len < 2) return 0;
-    int n = 0;
-    for (int p = best_end + 1; p < total && n < max_out; ++p) {
-      out_toks[n++] = tokens_[p];
+    if (best_end < 0 || best_len < 2 || best_state <= 0) return 0;
+    int n0 = 0;
+    for (int p = best_end + 1; p < total && n0 < cap_out; ++p) {
+      out_toks[0][n0++] = tokens_[p];
     }
-    *out_n = n;
-    return best_len;
+    if (n0 == 0) return 0;
+    out_n[0] = n0;
+    out_mlen[0] = best_len;
+    int n_branches = 1;
+
+    if (max_branches > 1) {
+      struct Alt {
+        uint32_t hits;
+        int32_t tok;
+        int32_t ep;
+      };
+      std::vector<Alt> alts;
+      alts.reserve(states_[best_state].next.size());
+      for (const auto& kv : states_[best_state].next) {
+        if (kv.first == out_toks[0][0]) continue;
+        int ep2 = earlier_end(kv.second, false);
+        if (ep2 >= 0) {
+          alts.push_back(Alt{states_[kv.second].hits, kv.first, ep2});
+        }
+      }
+      std::sort(alts.begin(), alts.end(), [](const Alt& a, const Alt& b) {
+        return a.hits > b.hits;
+      });
+      for (size_t i = 0; i < alts.size() && n_branches < max_branches; ++i) {
+        int nb = 0;
+        out_toks[n_branches][nb++] = alts[i].tok;
+        for (int p = alts[i].ep + 1; p < total && nb < cap_out; ++p) {
+          out_toks[n_branches][nb++] = tokens_[p];
+        }
+        out_n[n_branches] = nb;
+        out_mlen[n_branches] = best_len;
+        ++n_branches;
+      }
+    }
+    return n_branches;
   }
 
   size_t size() const { return tokens_.size(); }
@@ -133,6 +198,8 @@ class SuffixAutomaton {
     int32_t len = 0;
     int32_t link = -1;
     int32_t end_pos = -1;
+    int32_t first_end = -1;
+    uint32_t hits = 1;
     std::unordered_map<int32_t, int32_t> next;
   };
   size_t max_tokens_;

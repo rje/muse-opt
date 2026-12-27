@@ -384,7 +384,11 @@ impl NativeEngine {
             cfg.kv_dtype = opts.kv_dtype;
             cfg.use_tidal = if opts.use_tidal { 1 } else { 0 };
             cfg.tidal_topk = opts.tidal_topk;
-            cfg.tree_size = if opts.tree_size == 32 { 32 } else { 16 };
+            cfg.tree_size = match opts.tree_size {
+                64 => 64,
+                32 => 32,
+                _ => 16,
+            };
             cfg.sam_in_tree = if opts.sam_in_tree { 1 } else { 0 };
             cfg.use_pdl = if opts.use_pdl { 1 } else { 0 };
 
