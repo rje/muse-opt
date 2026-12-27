@@ -978,9 +978,9 @@ int main(int argc, char** argv) {
             CHECK_CUDA(cudaMalloc(&dAS4, (size_t)M * K / 16));
             CHECK_CUDA(cudaMalloc(&dA8, (size_t)M * K));
             CHECK_CUDA(cudaMalloc(&dAS, (size_t)M * 4));
-            size_t ws_m = (M <= 64) ? M : 64;
+            size_t ws_m = (M <= 16) ? 16 : ((M <= 64) ? M : 64);
             CHECK_CUDA(cudaMalloc(&dWS, (size_t)8 * ws_m * N * sizeof(float)));
-            CHECK_CUDA(cudaMalloc(&dL, (size_t)std::max(1, (int)ws_m / 16) * N * 32 * sizeof(int)));
+            CHECK_CUDA(cudaMalloc(&dL, (size_t)std::max(1, (int)((ws_m + 15) / 16)) * N * 32 * sizeof(int)));
             CHECK_CUDA(cudaMalloc(&dC, (size_t)M * N * 2));
             CHECK_CUDA(cudaMalloc(&dOF, (size_t)M * (N / 2) / 2));
             CHECK_CUDA(cudaMalloc(&dOS, (size_t)M * (N / 2) / 16));
