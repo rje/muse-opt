@@ -806,10 +806,11 @@ void build_perms_host(
 
 }  // namespace
 
-bool ptd_has_vision(const PtdArchive& ptd) noexcept {
-  return ptd.find("conv1_linear.weight") != nullptr &&
-         ptd.find("blocks.0.attn.q_proj.parametrizations.weight.original0") != nullptr &&
-         ptd.find("vision_proj.weight") != nullptr;
+bool archive_has_vision(const WeightArchive& ar) noexcept {
+  return ar.find("conv1_linear.weight") != nullptr &&
+         ar.find_any({"blocks.0.attn.q_proj.q4_1",
+                      "blocks.0.attn.q_proj.parametrizations.weight.original0"}) != nullptr &&
+         ar.find("vision_proj.weight") != nullptr;
 }
 
 bool vision_preprocess_rgb_u8(
@@ -917,34 +918,49 @@ void VisionEncoder::destroy() noexcept {
 }
 
 bool VisionEncoder::load(
-    const PtdArchive& ptd,
+    const WeightArchive& ar,
     const std::string& pos_embed_bin_path,
-    bool pos_emb_ij,
+    int pos_emb_ij_override,
     bool keep_on_host,
     cudaStream_t stream,
     std::string* err) {
   destroy();
+  if (!VisionConfig::from_archive(ar, &cfg_, err)) {
+    return false;
+  }
   keep_on_host_ = keep_on_host;
-  pos_emb_ij_ = pos_emb_ij;
+  pos_emb_ij_ = (pos_emb_ij_override < 0) ? cfg_.pos_emb_ij : (pos_emb_ij_override != 0);
 
-  // Read pos_embed.bin (FP32 [32 * 32 * 1536] = 6,291,456 B).
-  const size_t pos_elems = static_cast<size_t>(kVisPosGridH) * kVisPosGridW * kVisDim;
-  std::ifstream pf(pos_embed_bin_path, std::ios::binary | std::ios::ate);
-  if (!pf) {
-    set_verr(err, "failed to open pos_embed.bin: " + pos_embed_bin_path);
-    return false;
+  // Read pos_embed from embedded safetensors tensor if present, else fall back to pos_embed.bin.
+  const size_t pos_elems =
+      static_cast<size_t>(cfg_.pos_grid_h) * cfg_.pos_grid_w * cfg_.hidden_size;
+  const size_t pos_bytes = pos_elems * sizeof(float);
+  if (ar.find("pos_embed") != nullptr) {
+    const uint8_t* ptr = ar.require_tensor("pos_embed", pos_bytes, err);
+    if (!ptr) return false;
+    pos_embed_host_.resize(pos_elems);
+    std::memcpy(pos_embed_host_.data(), ptr, pos_bytes);
+  } else {
+    if (pos_embed_bin_path.empty()) {
+      set_verr(err, "vision archive has no embedded pos_embed and no pos_embed.bin path provided");
+      return false;
+    }
+    std::ifstream pf(pos_embed_bin_path, std::ios::binary | std::ios::ate);
+    if (!pf) {
+      set_verr(err, "failed to open pos_embed.bin: " + pos_embed_bin_path);
+      return false;
+    }
+    size_t psz = static_cast<size_t>(pf.tellg());
+    if (psz != pos_bytes) {
+      set_verr(err, "unexpected pos_embed.bin size: " + std::to_string(psz));
+      return false;
+    }
+    pf.seekg(0);
+    pos_embed_host_.resize(pos_elems);
+    pf.read(reinterpret_cast<char*>(pos_embed_host_.data()), static_cast<std::streamsize>(psz));
   }
-  size_t psz = static_cast<size_t>(pf.tellg());
-  if (psz != pos_elems * sizeof(float)) {
-    set_verr(err, "unexpected pos_embed.bin size: " + std::to_string(psz));
-    return false;
-  }
-  pf.seekg(0);
-  pos_embed_host_.resize(pos_elems);
-  pf.read(reinterpret_cast<char*>(pos_embed_host_.data()), static_cast<std::streamsize>(psz));
 
-  auto upload = [&](const std::string& fqn, size_t bytes, auto** dst) -> bool {
-    const uint8_t* ptr = ptd.require_tensor(fqn, bytes, err);
+  auto upload_ptr = [&](const uint8_t* ptr, size_t bytes, auto** dst) -> bool {
     if (!ptr) return false;
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(dst), bytes);
     if (e != cudaSuccess) {
@@ -958,6 +974,14 @@ bool VisionEncoder::load(
     }
     vram_bytes_ += bytes;
     return true;
+  };
+  auto upload = [&](const std::string& fqn, size_t bytes, auto** dst) -> bool {
+    const uint8_t* ptr = ar.require_tensor(fqn, bytes, err);
+    return upload_ptr(ptr, bytes, dst);
+  };
+  auto upload_any = [&](std::initializer_list<std::string_view> names, size_t bytes, auto** dst) -> bool {
+    const uint8_t* ptr = ar.require_tensor_any(names, bytes, err);
+    return upload_ptr(ptr, bytes, dst);
   };
   auto ma = [&](auto** dst, size_t bytes) -> bool {
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(dst), bytes);
@@ -998,30 +1022,40 @@ bool VisionEncoder::load(
     }
   }
 
-  for (int i = 0; i < kVisLayers; ++i) {
+  for (int i = 0; i < cfg_.num_layers; ++i) {
     std::string p = "blocks." + std::to_string(i);
     BlockWeights& B = blocks_[i];
-    B.is_global = (i == kVisLayers - 1) || ((i + 1) % kVisSparseFactor == 0);
+    B.is_global = (i == cfg_.num_layers - 1) || ((i + 1) % cfg_.sparse_factor == 0);
+    std::string q_s = p + ".attn.q_proj.q4_1", q_l = p + ".attn.q_proj.parametrizations.weight.original0";
+    std::string k_s = p + ".attn.k_proj.q4_1", k_l = p + ".attn.k_proj.parametrizations.weight.original0";
+    std::string v_s = p + ".attn.v_proj.q8_0", v_l = p + ".attn.v_proj.parametrizations.weight.original0";
+    std::string o_s = p + ".attn.o_proj.q4_1", o_l = p + ".attn.o_proj.parametrizations.weight.original0";
+    std::string cfc_s = p + ".mlp.c_fc.q4_1", cfc_l = p + ".mlp.c_fc.parametrizations.weight.original0";
+    std::string cp_s = p + ".mlp.c_proj.q8_0", cp_l = p + ".mlp.c_proj.parametrizations.weight.original0";
     if (keep_on_host_) {
       auto req = [&](const std::string& fqn, size_t bytes, const uint8_t** dst) -> bool {
-        *dst = ptd.require_tensor(fqn, bytes, err);
+        *dst = ar.require_tensor(fqn, bytes, err);
+        return *dst != nullptr;
+      };
+      auto req_any = [&](std::initializer_list<std::string_view> names, size_t bytes, const uint8_t** dst) -> bool {
+        *dst = ar.require_tensor_any(names, bytes, err);
         return *dst != nullptr;
       };
       if (!req(p + ".ln_1.weight", size_t(kVisDim) * 2, &B.ln1_w_host) ||
           !req(p + ".ln_1.bias", size_t(kVisDim) * 2, &B.ln1_b_host) ||
-          !req(p + ".attn.q_proj.parametrizations.weight.original0", q4_1_bytes(kVisDim, kVisDim), &B.q_w_host) ||
+          !req_any({q_s, q_l}, q4_1_bytes(kVisDim, kVisDim), &B.q_w_host) ||
           !req(p + ".attn.q_proj.bias", size_t(kVisDim) * 2, &B.q_b_host) ||
-          !req(p + ".attn.k_proj.parametrizations.weight.original0", q4_1_bytes(kVisDim, kVisDim), &B.k_w_host) ||
+          !req_any({k_s, k_l}, q4_1_bytes(kVisDim, kVisDim), &B.k_w_host) ||
           !req(p + ".attn.k_proj.bias", size_t(kVisDim) * 2, &B.k_b_host) ||
-          !req(p + ".attn.v_proj.parametrizations.weight.original0", q8_0_bytes(kVisDim, kVisDim), &B.v_w_host) ||
+          !req_any({v_s, v_l}, q8_0_bytes(kVisDim, kVisDim), &B.v_w_host) ||
           !req(p + ".attn.v_proj.bias", size_t(kVisDim) * 2, &B.v_b_host) ||
-          !req(p + ".attn.o_proj.parametrizations.weight.original0", q4_1_bytes(kVisDim, kVisDim), &B.o_w_host) ||
+          !req_any({o_s, o_l}, q4_1_bytes(kVisDim, kVisDim), &B.o_w_host) ||
           !req(p + ".attn.o_proj.bias", size_t(kVisDim) * 2, &B.o_b_host) ||
           !req(p + ".ln_2.weight", size_t(kVisDim) * 2, &B.ln2_w_host) ||
           !req(p + ".ln_2.bias", size_t(kVisDim) * 2, &B.ln2_b_host) ||
-          !req(p + ".mlp.c_fc.parametrizations.weight.original0", q4_1_bytes(kVisMlpHidden, kVisDim), &B.cfc_w_host) ||
+          !req_any({cfc_s, cfc_l}, q4_1_bytes(kVisMlpHidden, kVisDim), &B.cfc_w_host) ||
           !req(p + ".mlp.c_fc.bias", size_t(kVisMlpHidden) * 2, &B.cfc_b_host) ||
-          !req(p + ".mlp.c_proj.parametrizations.weight.original0", q8_0_bytes(kVisDim, kVisMlpHidden), &B.cproj_w_host) ||
+          !req_any({cp_s, cp_l}, q8_0_bytes(kVisDim, kVisMlpHidden), &B.cproj_w_host) ||
           !req(p + ".mlp.c_proj.bias", size_t(kVisDim) * 2, &B.cproj_b_host)) {
         destroy();
         return false;
@@ -1029,19 +1063,19 @@ bool VisionEncoder::load(
     } else {
       if (!upload(p + ".ln_1.weight", size_t(kVisDim) * 2, &B.ln1_w) ||
           !upload(p + ".ln_1.bias", size_t(kVisDim) * 2, &B.ln1_b) ||
-          !upload(p + ".attn.q_proj.parametrizations.weight.original0", q4_1_bytes(kVisDim, kVisDim), &B.q_w) ||
+          !upload_any({q_s, q_l}, q4_1_bytes(kVisDim, kVisDim), &B.q_w) ||
           !upload(p + ".attn.q_proj.bias", size_t(kVisDim) * 2, &B.q_b) ||
-          !upload(p + ".attn.k_proj.parametrizations.weight.original0", q4_1_bytes(kVisDim, kVisDim), &B.k_w) ||
+          !upload_any({k_s, k_l}, q4_1_bytes(kVisDim, kVisDim), &B.k_w) ||
           !upload(p + ".attn.k_proj.bias", size_t(kVisDim) * 2, &B.k_b) ||
-          !upload(p + ".attn.v_proj.parametrizations.weight.original0", q8_0_bytes(kVisDim, kVisDim), &B.v_w) ||
+          !upload_any({v_s, v_l}, q8_0_bytes(kVisDim, kVisDim), &B.v_w) ||
           !upload(p + ".attn.v_proj.bias", size_t(kVisDim) * 2, &B.v_b) ||
-          !upload(p + ".attn.o_proj.parametrizations.weight.original0", q4_1_bytes(kVisDim, kVisDim), &B.o_w) ||
+          !upload_any({o_s, o_l}, q4_1_bytes(kVisDim, kVisDim), &B.o_w) ||
           !upload(p + ".attn.o_proj.bias", size_t(kVisDim) * 2, &B.o_b) ||
           !upload(p + ".ln_2.weight", size_t(kVisDim) * 2, &B.ln2_w) ||
           !upload(p + ".ln_2.bias", size_t(kVisDim) * 2, &B.ln2_b) ||
-          !upload(p + ".mlp.c_fc.parametrizations.weight.original0", q4_1_bytes(kVisMlpHidden, kVisDim), &B.cfc_w) ||
+          !upload_any({cfc_s, cfc_l}, q4_1_bytes(kVisMlpHidden, kVisDim), &B.cfc_w) ||
           !upload(p + ".mlp.c_fc.bias", size_t(kVisMlpHidden) * 2, &B.cfc_b) ||
-          !upload(p + ".mlp.c_proj.parametrizations.weight.original0", q8_0_bytes(kVisDim, kVisMlpHidden), &B.cproj_w) ||
+          !upload_any({cp_s, cp_l}, q8_0_bytes(kVisDim, kVisMlpHidden), &B.cproj_w) ||
           !upload(p + ".mlp.c_proj.bias", size_t(kVisDim) * 2, &B.cproj_b)) {
         destroy();
         return false;

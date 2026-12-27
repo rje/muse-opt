@@ -1,4 +1,4 @@
-#include "glimmer/ptd_loader.h"
+#include "glimmer/weight_archive.h"
 #include "glimmer/vision_encoder.h"
 
 #include <cuda_bf16.h>
@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string ptd_path = argv[1];
-  const std::string pos_path = argv[2];
+  const std::string pos_path = (std::string(argv[2]) == "-") ? std::string() : std::string(argv[2]);
   const int gh = std::atoi(argv[3]);
   const int gw = std::atoi(argv[4]);
   const std::string patches_path = argv[5];
@@ -44,14 +44,14 @@ int main(int argc, char** argv) {
     f.read(reinterpret_cast<char*>(patches.data()), static_cast<std::streamsize>(sz));
   }
 
-  PtdArchive ptd;
+  WeightArchive ar;
   std::string err;
-  if (!ptd.open(ptd_path, &err)) {
-    std::fprintf(stderr, "PTD open failed: %s\n", err.c_str());
+  if (!ar.open(ptd_path, &err)) {
+    std::fprintf(stderr, "Archive open failed: %s\n", err.c_str());
     return 1;
   }
-  if (!ptd_has_vision(ptd)) {
-    std::fprintf(stderr, "PTD does not contain vision tower weights\n");
+  if (!archive_has_vision(ar)) {
+    std::fprintf(stderr, "Archive does not contain vision tower weights\n");
     return 1;
   }
 
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
   cudaStreamCreate(&stream);
   VisionEncoder enc;
   auto t0 = std::chrono::steady_clock::now();
-  if (!enc.load(ptd, pos_path, /*pos_emb_ij=*/true, keep_on_host, stream, &err)) {
+  if (!enc.load(ar, pos_path, /*pos_emb_ij_override=*/-1, keep_on_host, stream, &err)) {
     std::fprintf(stderr, "Vision load failed: %s\n", err.c_str());
     return 1;
   }

@@ -121,6 +121,9 @@ struct ServeArgs {
     model: Option<PathBuf>,
     #[arg(long)]
     data_path: Option<PathBuf>,
+    /// Standalone `vision.safetensors` addon path for `--backend native --vision` (auto-discovered beside `--data-path` if omitted)
+    #[arg(long)]
+    vision_path: Option<PathBuf>,
     #[arg(long)]
     tokenizer: Option<PathBuf>,
     #[arg(long)]
@@ -226,27 +229,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let home = args.home.unwrap_or_else(default_home);
             let mut worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
 
+            let use_native = args.backend.eq_ignore_ascii_case("native");
             let model_dir = home.join("models").join(model_subdir(arch, args.vision));
             let mut model_path = args.model.unwrap_or_else(|| model_dir.join("model.pte"));
             let mut data_path = args.data_path.unwrap_or_else(|| {
-                model_path
-                    .parent()
-                    .map(|p| p.join("aoti_cuda_blob.ptd"))
-                    .unwrap_or_else(|| model_dir.join("aoti_cuda_blob.ptd"))
+                let parent = model_path.parent().unwrap_or(model_dir.as_path());
+                if use_native {
+                    let st = parent.join("model.safetensors");
+                    if st.is_file() {
+                        return st;
+                    }
+                }
+                parent.join("aoti_cuda_blob.ptd")
             });
             let mut tokenizer_path = args
                 .tokenizer
                 .unwrap_or_else(|| home.join("tokenizer").join("tokenizer.json"));
-            let mut pos_embed_path = model_path.parent().map(|p| p.join("pos_embed.bin"));
+            let mut pos_embed_path = data_path
+                .parent()
+                .map(|p| p.join("pos_embed.bin"))
+                .filter(|p| p.is_file())
+                .or_else(|| model_path.parent().map(|p| p.join("pos_embed.bin")));
+            let resolved_vision_path = if use_native && (args.vision || args.vision_path.is_some()) {
+                args.vision_path.clone().or_else(|| {
+                    data_path
+                        .parent()
+                        .map(|p| p.join("vision.safetensors"))
+                        .filter(|p| p.is_file())
+                })
+            } else {
+                None
+            };
 
             let need_pos_embed = args.vision
+                && resolved_vision_path.is_none()
                 && !pos_embed_path.as_ref().is_some_and(|p| p.is_file());
-            let need_model = !model_path.is_file() || !data_path.is_file() || need_pos_embed;
+            let need_model = if use_native {
+                !data_path.is_file() || (args.vision && resolved_vision_path.is_none() && need_pos_embed)
+            } else {
+                !model_path.is_file() || !data_path.is_file() || need_pos_embed
+            };
             let need_tok = !tokenizer_path.is_file();
-            let use_native = args.backend.eq_ignore_ascii_case("native");
             let need_worker = !use_native && !worker_dir.join("muse_glimmer_batching_worker").is_file();
 
-            if !args.no_auto_pull && ((need_model && (!use_native || !data_path.is_file())) || need_tok || need_worker) {
+            if !args.no_auto_pull && (need_model || need_tok || need_worker) {
                 info!("Missing artifacts detected (model={need_model}, tok={need_tok}, worker={need_worker}); pulling...");
                 let res = pull_all(
                     &home,
@@ -332,10 +358,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let tree_size = if args.tree_verify.unwrap_or(default_tree) >= 32 { 32 } else { 16 };
                 let sam_in_tree = true;
                 let use_tidal = !args.no_tidal && (args.tidal || max_ctx > 16_384);
+                let want_vis = args.vision || args.vision_path.is_some();
+                let vis_pos = if want_vis && resolved_vision_path.is_none() {
+                    pos_embed_path.clone().filter(|p| p.is_file())
+                } else {
+                    None
+                };
                 info!(
-                    "Loading native engine {} (ptd={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={}, tree={}, sam={}, pdl=true)",
+                    "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={}, tree={}, sam={}, pdl=true)",
                     lib_path.display(),
                     data_path.display(),
+                    resolved_vision_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .or_else(|| vis_pos.as_ref().map(|p| p.display().to_string()))
+                        .unwrap_or_else(|| "off".to_string()),
                     max_ctx,
                     offload,
                     use_tidal,
@@ -346,7 +383,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     lib_path,
                     ptd_path: data_path.clone(),
                     tokenizer_path: tokenizer_path.clone(),
-                    pos_embed_path: if args.vision { pos_embed_path.clone() } else { None },
+                    vision_path: resolved_vision_path.clone(),
+                    pos_embed_path: vis_pos,
                     vision_keep_on_host: gpu.vram_total_mib < 22_000,
                     max_ctx,
                     offload_mlps: offload,

@@ -11,6 +11,7 @@ option(GLIMMER_BUILD_TOOLS "Build CLI inspection and benchmark tools" ON)
 
 add_library(glimmer_core STATIC
     src/ptd_loader.cpp
+    src/weight_archive.cpp
 )
 set_target_properties(glimmer_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(glimmer_core PUBLIC
