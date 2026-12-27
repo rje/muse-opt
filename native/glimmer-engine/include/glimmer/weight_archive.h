@@ -1,0 +1,153 @@
+#pragma once
+
+#include "glimmer/platform_fs.h"
+#include "glimmer/ptd_loader.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace glimmer {
+
+enum class ArchiveFormat {
+  None,
+  Ptd,
+  Safetensors,
+};
+
+struct TensorInfo {
+  std::string name;
+  std::string dtype;  // "F32", "BF16", "F16", "U8", "I8", "F8_E4M3", "I32", etc. ("" for legacy .ptd)
+  std::vector<int64_t> shape;
+  uint64_t file_offset = 0;  // Absolute byte offset from start of file.
+  uint64_t nbytes = 0;
+};
+
+// Unified zero-dependency mmap reader supporting both HuggingFace `.safetensors`
+// (self-describing JSON header + `__metadata__`) and legacy ExecuTorch `.ptd` files.
+// Format is auto-detected from file magic bytes, not filename extension.
+class WeightArchive {
+ public:
+  bool open(const std::string& path, std::string* err = nullptr);
+  void close() noexcept;
+
+  bool is_open() const noexcept { return format_ != ArchiveFormat::None; }
+  ArchiveFormat format() const noexcept { return format_; }
+  const char* format_name() const noexcept;
+  uint64_t file_size() const noexcept;
+
+  const std::vector<TensorInfo>& entries() const noexcept { return entries_; }
+  const std::unordered_map<std::string, std::string>& metadata_map() const noexcept {
+    return metadata_;
+  }
+
+  const TensorInfo* find(std::string_view name) const noexcept;
+  const TensorInfo* find_any(std::initializer_list<std::string_view> names) const noexcept;
+
+  const uint8_t* data_ptr(const TensorInfo& info) const noexcept;
+  const uint8_t* require_tensor(
+      std::string_view name, uint64_t expected_bytes, std::string* err = nullptr) const noexcept;
+  const uint8_t* require_tensor_any(
+      std::initializer_list<std::string_view> names,
+      uint64_t expected_bytes,
+      std::string* err = nullptr) const noexcept;
+
+  // Typed __metadata__ accessors (return default when absent or unparseable).
+  std::string meta_str(std::string_view key, const std::string& def = "") const;
+  int64_t meta_int(std::string_view key, int64_t def) const;
+  float meta_float(std::string_view key, float def) const;
+  bool meta_bool(std::string_view key, bool def) const;
+  std::vector<int> meta_int_list(std::string_view key, const std::vector<int>& def) const;
+
+  static size_t dtype_item_size(std::string_view dtype) noexcept;
+
+ private:
+  bool open_safetensors(const std::string& path, std::string* err);
+
+  ArchiveFormat format_ = ArchiveFormat::None;
+  PtdArchive ptd_;
+  MappedFile st_file_;
+  std::vector<TensorInfo> entries_;
+  std::unordered_map<std::string, size_t> by_name_;
+  std::unordered_map<std::string, std::string> metadata_;
+};
+
+// Structured model hyperparameters parsed from `.safetensors` `__metadata__`
+// (with Glimmer 1.5 defaults when opening legacy `.ptd` files).
+struct ModelConfig {
+  int num_layers = 52;
+  int hidden_size = 6656;
+  int ffn_dim = 19968;
+  int num_heads = 32;
+  int num_kv_heads = 2;
+  int head_dim = 128;
+  int vocab_size = 202048;
+  int vocab_padded = 202112;
+  int sliding_window = 2048;
+  int global_layer_period = 4;
+  float norm_eps = 1e-5f;
+  float post_norm_eps = 1e-8f;
+  float rope_theta = 500000.0f;
+  int eos_token_id = 200001;
+  int eot_token_id = 200008;
+  int image_start_token_id = 200080;
+  int image_end_token_id = 200081;
+  int patch_token_id = 200092;
+
+  // Source packing modes for pre-packed Marlin weights (0=W4A16, 1=W4A8, 2=W4A4).
+  int qkv_marlin_mode = 1;
+  int o_marlin_mode = 0;
+  int mlp_marlin_mode = 2;
+  int lm_head_marlin_mode = 1;
+  int draft_down_marlin_mode = 0;
+
+  // DFlash2 drafter hyperparameters.
+  int draft_layers = 5;
+  int draft_hidden_size = 6656;
+  int draft_ffn_dim = 19968;
+  int draft_heads = 32;
+  int draft_kv_heads = 8;
+  int draft_head_dim = 128;
+  int draft_window = 2048;
+  int draft_mask_token_id = 201818;
+  int draft_selector_rank = 256;
+  float draft_norm_eps = 1e-5f;
+  std::vector<int> draft_tap_layers = {2, 14, 26, 38, 50};
+
+  std::string weight_layout;
+
+  bool is_global_layer(int layer_idx) const noexcept {
+    if (global_layer_period <= 0) return false;
+    return ((num_layers - layer_idx - 1) % global_layer_period) == 0;
+  }
+
+  static bool from_archive(const WeightArchive& ar, ModelConfig* out, std::string* err = nullptr);
+};
+
+// Structured vision encoder hyperparameters parsed from `.safetensors` `__metadata__`
+// (with Glimmer 1.5 ViT defaults for legacy `.ptd` files).
+struct VisionConfig {
+  int num_layers = 50;
+  int hidden_size = 1536;
+  int num_heads = 16;
+  int mlp_hidden = 8960;
+  int adapter_dim = 4096;
+  int text_dim = 6656;
+  int patch_size = 14;
+  int patch_temporal = 2;
+  int downsample = 2;
+  int sparse_factor = 4;
+  int pos_grid_h = 32;
+  int pos_grid_w = 32;
+  float eps = 1e-5f;
+  float rope_theta = 10000.0f;
+  bool pos_emb_ij = true;
+
+  static bool from_archive(const WeightArchive& ar, VisionConfig* out, std::string* err = nullptr);
+};
+
+}  // namespace glimmer

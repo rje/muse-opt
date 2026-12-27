@@ -29,7 +29,7 @@ extern "C" {
 typedef struct GlimmerEngine GlimmerEngine;
 
 typedef struct GlimmerEngineConfig {
-  const char* ptd_path;      /* Path to OS-independent `aoti_cuda_blob.ptd`. */
+  const char* ptd_path;      /* Path to OS-independent `.safetensors` or legacy `.ptd` weight archive. */
   int32_t max_ctx;           /* Max context length (e.g. 8192, 32768, 131072). */
   int32_t offload_mlps;      /* 0=VRAM; 1..52 offload down_proj; 53..104 also offload gate_up_proj (down to 5.9 GB VRAM). */
   int32_t kv_dtype;          /* 0 = bf16, 1 = nvfp4 (72 B/tok-head, recommended for >= 8K on 16 GB GPUs). */
@@ -116,10 +116,22 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
     char* err_buf,
     size_t err_cap);
 
-/* Loads optional native CUDA vision encoder weights from the engine's `.ptd` + `pos_embed.bin`.
+/* Loads optional native CUDA vision encoder weights from the engine's archive + `pos_embed.bin`.
  * `keep_on_host != 0` streams vision blocks layer-by-layer (~240 MiB VRAM for 16 GB cards). */
 GLIMMER_API int32_t glimmer_engine_load_vision(
     GlimmerEngine* engine,
+    const char* pos_embed_bin_path,
+    int32_t pos_emb_ij,
+    int32_t keep_on_host,
+    char* err_buf,
+    size_t err_cap);
+
+/* Loads optional native CUDA vision encoder weights from a standalone `vision.safetensors`
+ * (or legacy `.ptd` when `vision_path` is null/empty). When `vision.safetensors` embeds
+ * `pos_embed`, `pos_embed_bin_path` may be null/empty. `pos_emb_ij < 0` uses metadata default. */
+GLIMMER_API int32_t glimmer_engine_load_vision_archive(
+    GlimmerEngine* engine,
+    const char* vision_path,
     const char* pos_embed_bin_path,
     int32_t pos_emb_ij,
     int32_t keep_on_host,

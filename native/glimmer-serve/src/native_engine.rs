@@ -93,6 +93,15 @@ type FnLoadVision = unsafe extern "C" fn(
     *mut std::os::raw::c_char,
     usize,
 ) -> i32;
+type FnLoadVisionArchive = unsafe extern "C" fn(
+    *mut GlimmerEngineOpaque,
+    *const std::os::raw::c_char,
+    *const std::os::raw::c_char,
+    i32,
+    i32,
+    *mut std::os::raw::c_char,
+    usize,
+) -> i32;
 type FnGenerateVision = unsafe extern "C" fn(
     *mut GlimmerEngineOpaque,
     *const i32,
@@ -117,6 +126,7 @@ pub struct NativeEngineOptions {
     pub lib_path: std::path::PathBuf,
     pub ptd_path: std::path::PathBuf,
     pub tokenizer_path: std::path::PathBuf,
+    pub vision_path: Option<std::path::PathBuf>,
     pub pos_embed_path: Option<std::path::PathBuf>,
     pub vision_keep_on_host: bool,
     pub max_ctx: i32,
@@ -404,25 +414,56 @@ impl NativeEngine {
         };
 
         let mut has_vision = false;
-        if let Some(pos_path) = opts.pos_embed_path.as_ref().filter(|p| p.is_file()) {
-            let c_pos = CString::new(pos_path.to_string_lossy().as_bytes())
+        let want_vision = opts.vision_path.is_some() || opts.pos_embed_path.as_ref().is_some_and(|p| p.is_file());
+        if want_vision {
+            let c_vis = opts
+                .vision_path
+                .as_ref()
+                .map(|p| CString::new(p.to_string_lossy().as_bytes()))
+                .transpose()
+                .map_err(|e| WorkerError::StartupFailed(format!("invalid vision path: {e}")))?;
+            let c_pos = opts
+                .pos_embed_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .map(|p| CString::new(p.to_string_lossy().as_bytes()))
+                .transpose()
                 .map_err(|e| WorkerError::StartupFailed(format!("invalid pos_embed path: {e}")))?;
+            let keep_host = if opts.vision_keep_on_host { 1 } else { 0 };
             unsafe {
-                if let Ok(load_vis) = lib.get::<FnLoadVision>(b"glimmer_engine_load_vision\0") {
-                    let rc = load_vis(
+                let rc = if let Ok(load_vis_ar) =
+                    lib.get::<FnLoadVisionArchive>(b"glimmer_engine_load_vision_archive\0")
+                {
+                    load_vis_ar(
                         ptr,
-                        c_pos.as_ptr(),
-                        1,
-                        if opts.vision_keep_on_host { 1 } else { 0 },
+                        c_vis.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        c_pos.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        -1,
+                        keep_host,
                         err_buf.as_mut_ptr(),
                         err_buf.len(),
-                    );
-                    if rc == 0 {
-                        has_vision = true;
-                    } else {
-                        let msg = CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned();
-                        return Err(WorkerError::StartupFailed(format!("vision load failed: {msg}")));
-                    }
+                    )
+                } else if let (Some(cp), Ok(load_vis)) =
+                    (c_pos.as_ref(), lib.get::<FnLoadVision>(b"glimmer_engine_load_vision\0"))
+                {
+                    load_vis(
+                        ptr,
+                        cp.as_ptr(),
+                        1,
+                        keep_host,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                } else {
+                    return Err(WorkerError::StartupFailed(
+                        "loaded libglimmer_engine lacks glimmer_engine_load_vision_archive".into(),
+                    ));
+                };
+                if rc == 0 {
+                    has_vision = true;
+                } else {
+                    let msg = CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned();
+                    return Err(WorkerError::StartupFailed(format!("vision load failed: {msg}")));
                 }
             }
         }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "glimmer/ptd_loader.h"
+#include "glimmer/weight_archive.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -30,8 +30,8 @@ constexpr int kVisLayers = 50;
 constexpr float kVisEps = 1e-5f;
 constexpr float kVisRopeTheta = 10000.0f;
 
-// Returns true if the opened `.ptd` archive contains vision tower weights.
-bool ptd_has_vision(const PtdArchive& ptd) noexcept;
+// Returns true if the opened archive contains vision tower weights.
+bool archive_has_vision(const WeightArchive& ar) noexcept;
 
 // Resizes interleaved RGB uint8 image [h, w, 3] to a multiple of (patch_size * downsample = 28),
 // normalizes to [-1, 1], and unfolds into temporal-2 patches [grid_h * grid_w, 1176] float32.
@@ -47,7 +47,8 @@ bool vision_preprocess_rgb_u8(
 
 // Zero-Python, zero-cuBLAS native CUDA Muse Glimmer 1.5 Vision Encoder (sm_86 / sm_89 / sm_120a).
 // Loads Q4_1 (q/k/o/c_fc), Q8_0 (v/c_proj), and BF16 (conv1/ln/adapter/vision_proj) directly from
-// existing HuggingFace `sm120-vision/aoti_cuda_blob.ptd` + `pos_embed.bin`.
+// either standalone `vision.safetensors` (with embedded `pos_embed`) or legacy
+// `sm120-vision/aoti_cuda_blob.ptd` + `pos_embed.bin`.
 class VisionEncoder {
  public:
   VisionEncoder() = default;
@@ -55,13 +56,15 @@ class VisionEncoder {
   VisionEncoder(const VisionEncoder&) = delete;
   VisionEncoder& operator=(const VisionEncoder&) = delete;
 
-  // Loads weights from an opened `.ptd` + `pos_embed.bin` (FP32 [32*32*1536]).
+  // Loads weights from an opened WeightArchive. If the archive contains `pos_embed`,
+  // `pos_embed_bin_path` is ignored; otherwise `pos_embed.bin` (FP32 [32*32*1536]) is read.
+  // `pos_emb_ij_override`: <0 uses archive metadata default, 0=false, >0=true.
   // When `keep_on_host` is true, quantized per-block weights stay in CPU memory (mmap)
-  // and stream layer-by-layer (~120 MB GPU scratch total for 16 GB cards).
+  // and stream layer-by-layer (~240 MB GPU scratch total for 16 GB cards).
   bool load(
-      const PtdArchive& ptd,
+      const WeightArchive& ar,
       const std::string& pos_embed_bin_path,
-      bool pos_emb_ij,
+      int pos_emb_ij_override,
       bool keep_on_host,
       cudaStream_t stream,
       std::string* err = nullptr);
@@ -116,6 +119,7 @@ class VisionEncoder {
   bool loaded_ = false;
   bool keep_on_host_ = false;
   bool pos_emb_ij_ = true;
+  VisionConfig cfg_{};
   size_t vram_bytes_ = 0;
 
   std::vector<float> pos_embed_host_;  // [32 * 32 * 1536] FP32
