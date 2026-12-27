@@ -184,7 +184,7 @@ fi
 
 MMPROJ_FLAG=""
 if [ -n "${MUSE_OPT_MMPROJ_REPO:-}" ] && [ -n "${MUSE_OPT_MMPROJ_FILE:-}" ]; then
-  MMPROJ_DIR="${WORK_ROOT}/src-mmproj"
+  MMPROJ_DIR="/opt/models/src-mmproj"
   mkdir -p "$MMPROJ_DIR"
   echo "[export_nvfp4] downloading vision projector ${MUSE_OPT_MMPROJ_REPO}/${MUSE_OPT_MMPROJ_FILE}..."
   MMPROJ_PATH=$(HF_HUB_DISABLE_XET=1 "$EXP_PY" - <<PY
