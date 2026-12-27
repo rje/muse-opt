@@ -6,15 +6,22 @@ set -euo pipefail
 RUN_DIR="${1:-${RUN_DIR:?RUN_DIR required}}"
 WORK_DIR="${WORK:-/work}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MODEL_DIR="/opt/models/f6-vision-sm120"
+MODEL_DIR="/opt/glimmer-home/models/sm120"
 mkdir -p "$RUN_DIR" "$MODEL_DIR"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates tar jq >/dev/null
 
-echo '[vis] {"step": 5, "stage": "unpack_glimmer_serve"}'
+echo '[vis] {"step": 5, "stage": "download_attested_v13_release"}'
 mkdir -p /opt/glimmer-serve
-tar -xzf "$WORK_DIR/data/native/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz" -C /opt/glimmer-serve --strip-components=1
+curl -fsSL "https://github.com/rje/muse-opt/releases/download/v1.3-frontier/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz" -o /tmp/glimmer-serve.tar.gz
+tar -xzf /tmp/glimmer-serve.tar.gz -C /opt/glimmer-serve --strip-components=1
+rm -f /tmp/glimmer-serve.tar.gz
+ls -lh /opt/glimmer-serve /opt/glimmer-serve/workers
+
+echo '[vis] {"step": 10, "stage": "pull_tokenizer"}'
+unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN
+/opt/glimmer-serve/glimmer-serve pull --skip-model --skip-worker --home /opt/glimmer-home
 
 echo '[vis] {"step": 15, "stage": "download_vision_model"}'
 python3 -c "import boto3" >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages boto3 || python3 -m pip install -q boto3
@@ -48,7 +55,9 @@ ls -lh "$MODEL_DIR" | tee "$RUN_DIR/model_files.txt"
 
 echo '[vis] {"step": 40, "stage": "start_glimmer_serve"}'
 /opt/glimmer-serve/glimmer-serve serve \
-  --model-dir "$MODEL_DIR" \
+  --home /opt/glimmer-home \
+  --vision \
+  --no-auto-pull \
   --port 8000 \
   --concurrency 1 \
   > "$RUN_DIR/serve.log" 2>&1 &
