@@ -1395,10 +1395,10 @@ cudaError_t marlin_w4a4_linear(
   if (M <= 16) {
     if (N <= 16384) {
       int gn = N / 64;
-      size_t smem = 6ULL * (((16 * 32) / 16) + ((16 * 4 + 15) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
-      ensure_max_smem(marlin_w4a4_kernel<1, 4, 1, 1, 6, 4>, smem);
+      size_t smem = 4ULL * (((16 * 32) / 16) + ((16 * 4 + 15) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+      ensure_max_smem(marlin_w4a4_kernel<1, 4, 1, 1, 4, 4>, smem);
       return launch_marlin_kernel(
-          marlin_w4a4_kernel<1, 4, 1, 1, 6, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+          marlin_w4a4_kernel<1, 4, 1, 1, 4, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
           a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
     }
     int gn = N / 128;
@@ -1497,6 +1497,12 @@ cudaError_t marlin_w4a8_linear(
     if (N <= 16384) {
       int gn = N / 64;
       size_t smem = 2ULL * (((16 * 64) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+      if (N >= 8192) {
+        ensure_max_smem(marlin_w4a8_kernel<1, 4, 1, 1, 2, 2>, smem);
+        return launch_marlin_kernel(
+            marlin_w4a8_kernel<1, 4, 1, 1, 2, 2>, dim3(gn, 2, 1), dim3(128), smem, stream,
+            a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
+      }
       ensure_max_smem(marlin_w4a8_kernel<1, 4, 1, 1, 2, 4>, smem);
       return launch_marlin_kernel(
           marlin_w4a8_kernel<1, 4, 1, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
@@ -1513,6 +1519,12 @@ cudaError_t marlin_w4a8_linear(
     if (N <= 16384) {
       int gn = N / 64;
       size_t smem = 2ULL * (((32 * 64) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+      if (N >= 8192) {
+        ensure_max_smem(marlin_w4a8_kernel<2, 4, 1, 1, 2, 2>, smem);
+        return launch_marlin_kernel(
+            marlin_w4a8_kernel<2, 4, 1, 1, 2, 2>, dim3(gn, 2, 1), dim3(128), smem, stream,
+            a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
+      }
       ensure_max_smem(marlin_w4a8_kernel<2, 4, 1, 1, 2, 4>, smem);
       return launch_marlin_kernel(
           marlin_w4a8_kernel<2, 4, 1, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,

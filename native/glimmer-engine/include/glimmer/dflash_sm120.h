@@ -55,6 +55,41 @@ cudaError_t swiglu_split_2d_bf16(
     int F,
     cudaStream_t stream);
 
+// Fused 2-D split SwiGLU [M, 2*F] -> row-wise FP8 (e4m3fn) + scale [M].
+// Eliminates intermediate BF16 [M, F] buffer and second read pass.
+cudaError_t swiglu_split_2d_quant_fp8(
+    const __nv_bfloat16* gate_up,
+    __nv_fp8_e4m3* out_fp8,
+    float* out_sc,
+    int M,
+    int F,
+    cudaStream_t stream);
+
+// Fused DFlashGroupedConv (side 0 or 1, K=6656) + row-wise FP8 (e4m3fn) quant.
+cudaError_t dflash_conv_apply_quant_fp8_k6656(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* coeff,
+    int side,
+    __nv_fp8_e4m3* out_fp8,
+    float* out_sc,
+    int M,
+    cudaStream_t stream);
+
+// Fused DFlashGroupedConv (side 0 or 1, K=6656) + residual add + weighted BF16 RMSNorm.
+// `resid_inout` is updated in place; `out_norm` may safely alias `resid_inout`.
+cudaError_t dflash_conv_apply_add_rmsnorm_bf16w(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* coeff,
+    int side,
+    __nv_bfloat16* resid_inout,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out_norm,
+    int M,
+    float eps,
+    cudaStream_t stream);
+
 // BF16 residual add: dst[i] += src[i].
 cudaError_t add_inplace_bf16(
     __nv_bfloat16* dst,

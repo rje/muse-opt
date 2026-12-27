@@ -671,9 +671,9 @@ struct GlimmerEngine {
     rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, n_new, kDraftDim, kDraftNormEps, st);
     const int32_t* d_cs = d_draft_ctx;
     const int32_t* d_tc = d_draft_ctx + 1;
+    rmsnorm_bf16w(dx, dlayers[0].input_ln, dh, 16, kDraftDim, kDraftNormEps, st);
     for (int i = 0; i < kDraftLayers; ++i) {
       const auto& D = dlayers[i];
-      rmsnorm_bf16w(dx, D.input_ln, dh, 16, kDraftDim, kDraftNormEps, st);
       int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
       dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep, 16, st);
 
@@ -687,21 +687,19 @@ struct GlimmerEngine {
       dflash_blk_qk_norm_rope_bf16_dptr(dq, dk, D.q_norm, D.k_norm, D.inv_freq, d_tc, dqr, dkr, 16, st);
       dflash_sdpa_noncausal_bf16_dptr(dqr, D.k_cache, D.v_cache, dkr, dv, d_tc, D.cache_cap, kDraftWindow, dattn, 16, st);
       marlin_w4a16_linear(dattn, reinterpret_cast<const uint4*>(D.o.b), reinterpret_cast<const uint4*>(D.o.s), D.o.w_pts, false, do_out, 16, kDraftDim, kDraftQDim, st);
-      dflash_grouped_conv_apply(do_out, D.attn_conv_base, dc, 1, dprep, 16, st);
-      add_inplace_bf16(dx, dprep, 16 * kDraftDim, st);
+      dflash_conv_apply_add_rmsnorm_bf16w(do_out, D.attn_conv_base, dc, 1, dx, D.post_attn_ln, dh, 16, kDraftNormEps, st);
 
-      rmsnorm_bf16w(dx, D.post_attn_ln, dh, 16, kDraftDim, kDraftNormEps, st);
       int8_w8a16_conv_mm(dh, D.mlp_conv_q, D.mlp_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
-      dflash_grouped_conv_apply(dh, D.mlp_conv_base, dc, 0, dprep, 16, st);
-      quant_fp8_rowwise_bf16(dprep, a_fp8, a_fp8_sc, 16, kDraftDim, st);
+      dflash_conv_apply_quant_fp8_k6656(dh, D.mlp_conv_base, dc, 0, a_fp8, a_fp8_sc, 16, st);
       marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st);
-      swiglu_split_2d_bf16(dgu, dmid, 16, kDraftFfnDim, st);
-      quant_fp8_rowwise_bf16(dmid, a_fp8, a_fp8_sc, 16, kDraftFfnDim, st);
+      swiglu_split_2d_quant_fp8(dgu, a_fp8, a_fp8_sc, 16, kDraftFfnDim, st);
       marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st);
-      dflash_grouped_conv_apply(dmlp, D.mlp_conv_base, dc, 1, dprep, 16, st);
-      add_inplace_bf16(dx, dprep, 16 * kDraftDim, st);
+      if (i + 1 < kDraftLayers) {
+        dflash_conv_apply_add_rmsnorm_bf16w(dmlp, D.mlp_conv_base, dc, 1, dx, dlayers[i + 1].input_ln, dh, 16, kDraftNormEps, st);
+      } else {
+        dflash_conv_apply_add_rmsnorm_bf16w(dmlp, D.mlp_conv_base, dc, 1, dx, draft_out_norm, dx, 16, kDraftNormEps, st);
+      }
     }
-    rmsnorm_bf16w(dx, draft_out_norm, dx, 16, kDraftDim, kDraftNormEps, st);
     const __nv_bfloat16* h15 = dx + kDraftDim;
     quant_fp8_rowwise_bf16(h15, a_fp8, a_fp8_sc, 15, kTargetDim, st);
     marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, 15, kTargetVocabPadded, kTargetDim, st);
