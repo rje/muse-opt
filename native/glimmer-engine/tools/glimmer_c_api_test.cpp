@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
   if (argc > 2) cfg.max_ctx = std::atoi(argv[2]);
   if (argc > 3) cfg.offload_mlps = std::atoi(argv[3]);
   int gen = (argc > 4) ? std::atoi(argv[4]) : 80;
+  if (argc > 5) cfg.sam_in_tree = std::atoi(argv[5]);
 
   char err[512] = {};
   GlimmerEngine* eng = glimmer_engine_create(&cfg, err, sizeof(err));

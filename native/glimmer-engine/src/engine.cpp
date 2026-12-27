@@ -4,6 +4,7 @@
 #include "glimmer/marlin_sm120.h"
 #include "glimmer/ops_sm120.h"
 #include "glimmer/ptd_loader.h"
+#include "glimmer/suffix_automaton.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -343,8 +344,144 @@ static void* load_raw(
 
 }  // namespace
 
+static int build_tree32_cpu(
+    const float top_vals_all[15 * 16],
+    const int32_t top_ids_all[15 * 16],
+    const float* h_proj,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t anchor_tok,
+    const int32_t* sam_toks,
+    int sam_n,
+    int sam_mlen,
+    int max_nodes,
+    int32_t out_tok[32],
+    int32_t out_parent[32],
+    int32_t out_depth[32],
+    uint32_t out_mask[32]) {
+  constexpr int K = kDraftSelectorTopK;
+  constexpr int R = kDraftSelectorRank;
+  auto score_one = [&](int p, int32_t prev_tok, int32_t cand_tok, float tv) -> float {
+    const __nv_bfloat16* pr = pred_cb + static_cast<size_t>(prev_tok) * R;
+    const __nv_bfloat16* sr = succ_cb + static_cast<size_t>(cand_tok) * R;
+    const float* hp = h_proj + static_cast<size_t>(p) * R;
+    float dot = 0.0f;
+    for (int r = 0; r < R; ++r) {
+      dot += (__bfloat162float(pr[r]) * hp[r]) * __bfloat162float(sr[r]);
+    }
+    return tv + dot;
+  };
+  auto has_child = [&](int n_nodes, int parent, int32_t tok) -> int {
+    for (int i = parent + 1; i < n_nodes; ++i) {
+      if (out_parent[i] == parent && out_tok[i] == tok) return i;
+    }
+    return -1;
+  };
+
+  out_tok[0] = anchor_tok;
+  out_parent[0] = -1;
+  out_depth[0] = 0;
+  out_mask[0] = 1u;
+  int n_nodes = 1;
+
+  float primary_scores[15][16];
+  float primary_best[15];
+  int32_t prev_tok = anchor_tok;
+  for (int p = 0; p < 15; ++p) {
+    const float* tv = top_vals_all + p * K;
+    const int32_t* ti = top_ids_all + p * K;
+    float best_s = -1e30f;
+    int32_t best_id = ti[0];
+    for (int c = 0; c < K; ++c) {
+      float sc = score_one(p, prev_tok, ti[c], tv[c]);
+      primary_scores[p][c] = sc;
+      if (sc > best_s) { best_s = sc; best_id = ti[c]; }
+    }
+    primary_best[p] = best_s;
+    out_tok[n_nodes] = best_id;
+    out_parent[n_nodes] = p;
+    out_depth[n_nodes] = p + 1;
+    out_mask[n_nodes] = out_mask[p] | (1u << n_nodes);
+    ++n_nodes;
+    prev_tok = best_id;
+  }
+
+  // SAM-in-Tree: graft verbatim continuation branch off matching primary prefix.
+  if (sam_toks && sam_mlen >= 4 && sam_n >= 1 && n_nodes < max_nodes) {
+    int cur = 0;
+    int limit = std::min(sam_n, 15);
+    int max_new_sam = std::min(8, max_nodes - n_nodes);
+    int added = 0;
+    for (int d = 0; d < limit && added < max_new_sam && n_nodes < max_nodes; ++d) {
+      int existing = has_child(n_nodes, cur, sam_toks[d]);
+      if (existing >= 0) {
+        cur = existing;
+      } else {
+        int idx = n_nodes++;
+        out_tok[idx] = sam_toks[d];
+        out_parent[idx] = cur;
+        out_depth[idx] = out_depth[cur] + 1;
+        out_mask[idx] = out_mask[cur] | (1u << idx);
+        cur = idx;
+        ++added;
+      }
+    }
+  }
+
+  // Best-first alternate branches scored by gap vs primary chain (with extension on close forks).
+  struct Fork {
+    int parent;
+    int depth_p;
+    int32_t tok;
+    float gap;
+  };
+  Fork pool[256];
+  int pool_n = 0;
+  auto push_fork = [&](int parent, int depth_p, int32_t tok, float gap) {
+    if (pool_n < 256 && depth_p < 15) pool[pool_n++] = {parent, depth_p, tok, gap};
+  };
+
+  for (int p = 0; p < 12; ++p) {
+    const int32_t* ti = top_ids_all + p * K;
+    for (int c = 0; c < K; ++c) {
+      if (ti[c] == out_tok[p + 1]) continue;
+      float gap = primary_scores[p][c] - primary_best[p];
+      if (gap > -8.0f) push_fork(p, p, ti[c], gap);
+    }
+  }
+
+  while (n_nodes < max_nodes && pool_n > 0) {
+    int best_i = 0;
+    for (int i = 1; i < pool_n; ++i) {
+      if (pool[i].gap > pool[best_i].gap) best_i = i;
+    }
+    Fork f = pool[best_i];
+    pool[best_i] = pool[--pool_n];
+    if (has_child(n_nodes, f.parent, f.tok) >= 0) continue;
+    int idx = n_nodes++;
+    out_tok[idx] = f.tok;
+    out_parent[idx] = f.parent;
+    out_depth[idx] = f.depth_p + 1;
+    out_mask[idx] = out_mask[f.parent] | (1u << idx);
+
+    int np = f.depth_p + 1;
+    if (np < 15 && n_nodes < max_nodes) {
+      const float* tv = top_vals_all + np * K;
+      const int32_t* ti = top_ids_all + np * K;
+      float best_s = -1e30f;
+      int32_t best_id = ti[0];
+      for (int c = 0; c < K; ++c) {
+        float sc = score_one(np, f.tok, ti[c], tv[c]);
+        if (sc > best_s) { best_s = sc; best_id = ti[c]; }
+      }
+      push_fork(idx, np, best_id, f.gap - 0.65f);
+    }
+  }
+  return n_nodes;
+}
+
 struct GlimmerEngine {
-  static constexpr int kMaxM = 16;
+  static constexpr int kMaxM = 32;
   static constexpr int kMaxPrefillM = 256;
 
   glimmer::PtdArchive ptd;
@@ -384,15 +521,21 @@ struct GlimmerEngine {
   int tgt_ring_cap = 0;
   int draft_ring_cap = 0;
 
+  // Cross-platform SAM-preempt verbatim continuation drafter
+  glimmer::SuffixAutomaton sam{65536};
+  std::vector<int32_t> sam_hist;
+  bool sam_synced = false;
+
   void reset_kv_prefix() {
     cached_tokens.clear();
     cached_tgt_dirty = 0;
     cached_draft_len = 0;
     cached_draft_dirty = 0;
+    sam_synced = false;
   }
 
   // Write the last `n_new` tapped target hidden states into draft K/V cache without running draft decode.
-  cudaError_t flush_draft_ctx(int n_new, int ctx_start) {
+  cudaError_t flush_draft_ctx(int n_new, int ctx_start, bool sync_after = true) {
     if (n_new <= 0) return cudaSuccess;
     h_draft_ctx[0] = ctx_start;
     cudaMemcpyAsync(d_draft_ctx, h_draft_ctx, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
@@ -404,7 +547,7 @@ struct GlimmerEngine {
       marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dvctx, n_new, kDraftKvDim, kDraftDim, stream);
       dflash_k_norm_rope_write_bf16_dptr(dkctx, dvctx, D.k_norm, D.inv_freq, d_draft_ctx, D.cache_cap, D.k_cache, D.v_cache, n_new, stream);
     }
-    return cudaStreamSynchronize(stream);
+    return sync_after ? cudaStreamSynchronize(stream) : cudaGetLastError();
   }
 
   // Target & draft GPU scratch
@@ -421,6 +564,9 @@ struct GlimmerEngine {
   float *d_kv_tmp_acc = nullptr, *d_kv_tmp_ml = nullptr, *d_tidal_scores = nullptr;
   int32_t *d_tidal_sel = nullptr, *d_tidal_cnt = nullptr;
   int tidal_max_blocks = 0, tidal_max_sel = 0;
+  uint32_t* d_tree_mask = nullptr;
+  int32_t* d_win_nodes = nullptr;
+  KvCompactLayerDesc* d_kv_desc = nullptr;
 
   // Pinned host staging
   __nv_bfloat16* h_embed = nullptr;
@@ -430,6 +576,8 @@ struct GlimmerEngine {
   int32_t* h_tgt_ids = nullptr;
   int32_t* h_pos = nullptr;
   int32_t* h_draft_ctx = nullptr;
+  uint32_t* h_tree_mask = nullptr;
+  int32_t* h_win_nodes = nullptr;
 
   ~GlimmerEngine() {
     for (auto& g : draft_graphs) if (g) cudaGraphExecDestroy(g);
@@ -449,8 +597,10 @@ struct GlimmerEngine {
     ff(dhproj); ff(d_topk_vals); ff(a_fp8_sc); ff(d_topk_ids); ff(d_pos); ff(d_tgt_ids);
     ff(d_draft_ctx); ff(a_fp8); ff(a_fp4); ff(a_fp4_sc); ff(mid_fp4); ff(mid_fp4_sc);
     ff(d_kv_tmp_acc); ff(d_kv_tmp_ml); ff(d_tidal_scores); ff(d_tidal_sel); ff(d_tidal_cnt);
+    ff(d_tree_mask); ff(d_win_nodes); ff(d_kv_desc);
     auto fh = [](void* p) { if (p) cudaFreeHost(p); };
     fh(h_embed); fh(h_proj); fh(h_topk_vals); fh(h_topk_ids); fh(h_tgt_ids); fh(h_pos); fh(h_draft_ctx);
+    fh(h_tree_mask); fh(h_win_nodes);
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (stream) cudaStreamDestroy(stream);
   }
@@ -509,11 +659,21 @@ struct GlimmerEngine {
     cudaMemcpyAsync(h_proj, dhproj, 15 * kDraftSelectorRank * sizeof(float), cudaMemcpyDeviceToHost, st);
   }
 
-  cudaError_t run_target(const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched) {
+  cudaError_t run_target(
+      const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
+      const int32_t* tree_pos_opt = nullptr, const uint32_t* tree_mask_opt = nullptr) {
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, h_embed);
-    for (int m = 0; m < M; ++m) h_pos[m] = start_pos + m;
+    if (tree_pos_opt) {
+      std::memcpy(h_pos, tree_pos_opt, M * sizeof(int32_t));
+    } else {
+      for (int m = 0; m < M; ++m) h_pos[m] = start_pos + m;
+    }
     cudaMemcpyAsync(x, h_embed, size_t(M) * kTargetDim * 2, cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(d_pos, h_pos, M * 4, cudaMemcpyHostToDevice, stream);
+    if (tree_mask_opt) {
+      std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint32_t));
+      cudaMemcpyAsync(d_tree_mask, h_tree_mask, M * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+    }
     int next_off = 0;
     if (!offloaded_ids.empty()) {
       if (!slot0_prefetched) prefetch_down(0, 0);
@@ -523,14 +683,27 @@ struct GlimmerEngine {
     int cur_off = 0;
     marlin_res_rmsnorm_to_fp8(x, nullptr, layers[0].qkv_norm, true, kTargetNormEps, nullptr, a_fp8, a_fp8_sc, M, kTargetDim, stream);
     bool nvfp4_kv = (cfg.kv_dtype == 1);
+    int kv_slot_base = tree_mask_opt ? start_pos : -1;
     for (int i = 0; i < kTargetLayers; ++i) {
       const auto& L = layers[i];
       marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, qkv_out, M, kTargetQkvOut, kTargetDim, stream);
       if (nvfp4_kv) {
         int win = L.is_global ? 0 : kTargetWindow;
-        qk_norm_rope_kv_write_nvfp4(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream);
+        qk_norm_rope_kv_write_nvfp4(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream, kv_slot_base);
         bool tidal_active = cfg.use_tidal && L.is_global && d_tidal_scores && (M <= kMaxM) && ((start_pos + M) > 16384);
-        if (tidal_active && is_tidal_anchor_layer(i)) {
+        if (tree_mask_opt) {
+          int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
+          if (tidal_active && is_tidal_anchor_layer(i)) {
+            int n_blks = (start_pos + M + 63) / 64;
+            tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
+            sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
+            tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+          } else if (tidal_active) {
+            sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+          } else {
+            sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, attn_out, M, stream);
+          }
+        } else if (tidal_active && is_tidal_anchor_layer(i)) {
           int n_blks = (start_pos + M + 63) / 64;
           tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
           sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
@@ -584,7 +757,7 @@ struct GlimmerEngine {
     return cudaStreamSynchronize(stream);
   }
 
-  cudaError_t run_draft(int32_t anchor_tok, int n_new, int ctx_start, int32_t out_draft[16]) {
+  cudaError_t run_draft_raw(int32_t anchor_tok, int n_new, int ctx_start) {
     embed_rows_cpu(embed_q, embed_s, &anchor_tok, 1, false, embed_w_pts, h_embed);
     h_draft_ctx[0] = ctx_start;
     h_draft_ctx[1] = ctx_start + n_new;
@@ -607,7 +780,11 @@ struct GlimmerEngine {
     } else {
       emit_draft_body(n_new, stream);
     }
-    cudaError_t e = cudaStreamSynchronize(stream);
+    return cudaStreamSynchronize(stream);
+  }
+
+  cudaError_t run_draft(int32_t anchor_tok, int n_new, int ctx_start, int32_t out_draft[16]) {
+    cudaError_t e = run_draft_raw(anchor_tok, n_new, ctx_start);
     if (e != cudaSuccess) return e;
     draft_select_chain_topk_cpu(h_topk_vals, h_topk_ids, h_proj, pred_cb, succ_cb, anchor_tok, out_draft);
     return cudaSuccess;
@@ -627,6 +804,8 @@ GLIMMER_API GlimmerEngineConfig glimmer_default_config(const char* ptd_path) {
   c.use_draft_graph = 1;
   c.eos_token_id = 200001;
   c.sam_in_tree = 0;
+  c.tree_size = 16;
+  c.use_pdl = 0;
   return c;
 }
 
@@ -642,6 +821,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
   E->cfg = *cfg;
   if (E->cfg.tidal_topk <= 0) E->cfg.tidal_topk = 128;
   if (E->cfg.eos_token_id <= 0) E->cfg.eos_token_id = 200001;
+  if (E->cfg.tree_size != 32) E->cfg.tree_size = 16;
+  set_marlin_pdl_enabled(E->cfg.use_pdl != 0);
 
   std::string err;
   if (!E->ptd.open(cfg->ptd_path, &err)) {
@@ -705,7 +886,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
   }
 
   for (int t = 0; t < 5; ++t) { E->is_tap[kDraftTargetLayerIds[t]] = true; E->tap_slot[kDraftTargetLayerIds[t]] = t; }
-  int ring_cap = std::min(kTargetWindow + 32, cfg->max_ctx + 32);
+  int ring_cap = std::min(kTargetWindow + 64, cfg->max_ctx + 64);
   E->tgt_ring_cap = ring_cap;
   bool nvfp4_kv = (cfg->kv_dtype == 1);
   E->layers.resize(kTargetLayers);
@@ -756,7 +937,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
   if (!E->draft_hidden_norm || !E->draft_out_norm || !E->draft_hproj_w) {
     cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts); return fail();
   }
-  int draft_cap = std::min(kDraftWindow + 32, cfg->max_ctx + 32);
+  int draft_cap = std::min(kDraftWindow + 64, cfg->max_ctx + 64);
   E->draft_ring_cap = draft_cap;
   E->dlayers.resize(kDraftLayers);
   for (int i = 0; i < kDraftLayers; ++i) {
@@ -835,8 +1016,19 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
       !ma(&E->dgu, MM * 2 * kDraftFfnDim * 2) || !ma(&E->dmid, MM * kDraftFfnDim * 2) ||
       !ma(&E->dmlp, MM * kDraftDim * 2) || !ma(&E->dhproj, MM * kDraftSelectorRank * 4) ||
       !ma(&E->d_topk_vals, MM * 16 * 4) || !ma(&E->d_topk_ids, MM * 16 * 4) ||
-      !ma(&E->d_draft_mask_15, 15 * kDraftDim * 2)) {
+      !ma(&E->d_draft_mask_15, 15 * kDraftDim * 2) ||
+      !ma(&E->d_tree_mask, MM * sizeof(uint32_t)) ||
+      !ma(&E->d_win_nodes, MM * sizeof(int32_t)) ||
+      !ma(&E->d_kv_desc, kTargetLayers * sizeof(KvCompactLayerDesc))) {
     return fail();
+  }
+  if (nvfp4_kv) {
+    std::vector<KvCompactLayerDesc> descs(kTargetLayers);
+    for (int i = 0; i < kTargetLayers; ++i) {
+      descs[i] = {E->layers[i].k_q_cache, E->layers[i].k_s_cache, E->layers[i].v_q_cache,
+                  E->layers[i].v_s_cache, E->layers[i].cache_cap, E->layers[i].is_global ? 0 : 1};
+    }
+    cudaMemcpyAsync(E->d_kv_desc, descs.data(), kTargetLayers * sizeof(KvCompactLayerDesc), cudaMemcpyHostToDevice, E->stream);
   }
   if (nvfp4_kv && cfg->max_ctx > 1024) {
     E->tidal_max_blocks = (cfg->max_ctx + 64) / 64 + 1;
@@ -859,7 +1051,9 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
       cudaHostAlloc(&E->h_topk_ids, MM * 16 * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_tgt_ids, MM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_pos, PM * 4, cudaHostAllocDefault) != cudaSuccess ||
-      cudaHostAlloc(&E->h_draft_ctx, 8, cudaHostAllocDefault) != cudaSuccess) {
+      cudaHostAlloc(&E->h_draft_ctx, 8, cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_tree_mask, MM * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_win_nodes, MM * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
     set_err(err_buf, err_cap, "cudaHostAlloc failed");
     return fail();
   }
@@ -896,7 +1090,7 @@ GLIMMER_API int32_t glimmer_engine_generate(
     set_err(err_buf, err_cap, "invalid arguments");
     return -1;
   }
-  if (n_prompt + max_new_tokens + 16 > E->cfg.max_ctx) {
+  if (n_prompt + max_new_tokens + 40 > E->cfg.max_ctx) {
     set_err(err_buf, err_cap, "prompt + max_new_tokens exceeds configured max_ctx");
     return -2;
   }
@@ -952,50 +1146,160 @@ GLIMMER_API int32_t glimmer_engine_generate(
   if (on_token && on_token(anchor, user_data) != 0) stop_loop = true;
   if (stop_eos && anchor == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
 
-  int32_t draft_blk[16];
+  // Sync SAM history for SAM-preempt (only when enabled; capped at last 65536 tokens).
+  if (E->cfg.sam_in_tree && !stop_loop) {
+    int hist_start = std::max(0, n_prompt - 32768);
+    if (E->sam_synced && E->sam_hist.size() == static_cast<size_t>(reused) &&
+        reused > 0 && n_prompt - reused <= 65536) {
+      E->sam.extend(prompt_ids + reused, static_cast<size_t>(n_prompt - reused));
+      E->sam_hist.insert(E->sam_hist.end(), prompt_ids + reused, prompt_ids + n_prompt);
+    } else {
+      E->sam.reset();
+      E->sam.extend(prompt_ids + hist_start, static_cast<size_t>(n_prompt - hist_start));
+      E->sam_hist.assign(prompt_ids + hist_start, prompt_ids + n_prompt);
+    }
+    E->sam.push(anchor);
+    E->sam_hist.push_back(anchor);
+    E->sam_synced = true;
+  } else {
+    E->sam_synced = false;
+  }
+
+  int32_t draft_blk[32];
+  int32_t tree_parent[32], tree_depth[32], tree_pos[32];
+  uint32_t tree_mask[32];
+  int32_t sam_toks[16];
   int total_steps = 0, total_acc = 0;
   double draft_ms = 0.0, target_ms = 0.0;
+  bool use_tree32 = (E->cfg.tree_size == 32 && E->cfg.kv_dtype == 1 && E->d_kv_tmp_acc != nullptr);
   auto t_d0 = std::chrono::steady_clock::now();
   while (gen_count < max_new_tokens && !stop_loop) {
     auto s0 = std::chrono::steady_clock::now();
     bool pf0 = false;
     if (!E->offloaded_ids.empty()) { E->prefetch_down(0, 0); pf0 = true; }
-    cudaError_t _ce = E->run_draft(anchor, n_new, ctx_start, draft_blk);
-    if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft: ") + cudaGetErrorString(_ce)); return -1; }
+
+    int prop_m = 16;
+    bool is_tree_step = false;
+    int sam_n = 0, mlen = 0;
+    if (E->cfg.sam_in_tree) {
+      mlen = E->sam.match_continuation(
+          E->sam_hist.data(), static_cast<int>(E->sam_hist.size()), 15, sam_toks, &sam_n);
+    }
+
+    if (use_tree32) {
+      cudaError_t _ce = E->run_draft_raw(anchor, n_new, ctx_start);
+      if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft_raw: ") + cudaGetErrorString(_ce)); return -1; }
+      prop_m = build_tree32_cpu(
+          E->h_topk_vals, E->h_topk_ids, E->h_proj, E->pred_cb, E->succ_cb,
+          anchor, E->cfg.sam_in_tree ? sam_toks : nullptr, sam_n, mlen, 32,
+          draft_blk, tree_parent, tree_depth, tree_mask);
+      for (int i = 0; i < prop_m; ++i) tree_pos[i] = pos + tree_depth[i];
+      is_tree_step = true;
+    } else if (E->cfg.sam_in_tree && mlen >= 6 && sam_n == 15) {
+      cudaError_t _fe = E->flush_draft_ctx(n_new, ctx_start, false);
+      if (_fe != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in flush_draft_ctx: ") + cudaGetErrorString(_fe)); return -1; }
+      draft_blk[0] = anchor;
+      for (int k = 0; k < 15; ++k) draft_blk[k + 1] = sam_toks[k];
+      prop_m = 16;
+    } else {
+      cudaError_t _ce = E->run_draft(anchor, n_new, ctx_start, draft_blk);
+      if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft: ") + cudaGetErrorString(_ce)); return -1; }
+    }
+
     auto s1 = std::chrono::steady_clock::now();
     E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
     ctx_start += n_new;
     E->cached_draft_len = ctx_start;
-    _ce = E->run_target(draft_blk, 16, pos, true, pf0);
+    cudaError_t _ce = E->run_target(
+        draft_blk, prop_m, pos, true, pf0,
+        is_tree_step ? tree_pos : nullptr,
+        is_tree_step ? tree_mask : nullptr);
     if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_target: ") + cudaGetErrorString(_ce)); return -1; }
-    E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + 16);
+    E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + prop_m);
     auto s2 = std::chrono::steady_clock::now();
     draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
     target_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
 
     int acc = 0;
     int32_t bonus = 0;
-    for (int k = 0; k < 15; ++k) {
-      int32_t tgt = E->h_tgt_ids[k];
-      if (tgt == draft_blk[k + 1]) {
+    if (is_tree_step) {
+      int32_t win_nodes[16];
+      int n_win = 0;
+      win_nodes[n_win++] = 0;
+      int cur = 0;
+      bool need_compact = false;
+      for (int step = 0; step < 15; ++step) {
+        int32_t pred = E->h_tgt_ids[cur];
+        int match = -1;
+        for (int i = cur + 1; i < prop_m; ++i) {
+          if (tree_parent[i] == cur && draft_blk[i] == pred) { match = i; break; }
+        }
+        if (match < 0) { bonus = pred; break; }
+        if (match != n_win) need_compact = true;
+        win_nodes[n_win++] = match;
         ++gen_count; ++acc;
-        if (on_token && on_token(tgt, user_data) != 0) { stop_loop = true; break; }
-        if (stop_eos && tgt == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; break; }
+        if (on_token && on_token(pred, user_data) != 0) { stop_loop = true; break; }
+        if (stop_eos && pred == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; break; }
         if (gen_count >= max_new_tokens) { stop_loop = true; break; }
-      } else {
-        bonus = tgt;
-        break;
+        cur = match;
+      }
+      if (!stop_loop) {
+        if (acc == 15) bonus = E->h_tgt_ids[cur];
+        ++gen_count;
+        if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
+        if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
+        anchor = bonus;
+      }
+      if (need_compact) {
+        std::memcpy(E->h_win_nodes, win_nodes, n_win * sizeof(int32_t));
+        cudaMemcpyAsync(E->d_win_nodes, E->h_win_nodes, n_win * sizeof(int32_t), cudaMemcpyHostToDevice, E->stream);
+        compact_kv_nvfp4_all_layers(E->d_kv_desc, kTargetLayers, pos, E->d_win_nodes, n_win, E->stream);
+        compact_rows_bf16_inplace(E->tapped, 5 * kTargetDim, E->d_win_nodes, n_win, E->stream);
+      }
+      for (int k = 0; k < n_win; ++k) E->cached_tokens.push_back(draft_blk[win_nodes[k]]);
+      if (E->sam_synced) {
+        for (int k = 1; k < n_win; ++k) {
+          E->sam.push(draft_blk[win_nodes[k]]);
+          E->sam_hist.push_back(draft_blk[win_nodes[k]]);
+        }
+        if (!stop_loop) {
+          E->sam.push(anchor);
+          E->sam_hist.push_back(anchor);
+        }
+      }
+    } else {
+      int n_draft = prop_m - 1;
+      for (int k = 0; k < n_draft; ++k) {
+        int32_t tgt = E->h_tgt_ids[k];
+        if (tgt == draft_blk[k + 1]) {
+          ++gen_count; ++acc;
+          if (on_token && on_token(tgt, user_data) != 0) { stop_loop = true; break; }
+          if (stop_eos && tgt == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; break; }
+          if (gen_count >= max_new_tokens) { stop_loop = true; break; }
+        } else {
+          bonus = tgt;
+          break;
+        }
+      }
+      if (!stop_loop) {
+        if (acc == n_draft) bonus = E->h_tgt_ids[n_draft];
+        ++gen_count;
+        if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
+        if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
+        anchor = bonus;
+      }
+      for (int k = 0; k <= acc; ++k) E->cached_tokens.push_back(draft_blk[k]);
+      if (E->sam_synced) {
+        for (int k = 1; k <= acc; ++k) {
+          E->sam.push(draft_blk[k]);
+          E->sam_hist.push_back(draft_blk[k]);
+        }
+        if (!stop_loop) {
+          E->sam.push(anchor);
+          E->sam_hist.push_back(anchor);
+        }
       }
     }
-    if (!stop_loop) {
-      if (acc == 15) bonus = E->h_tgt_ids[15];
-      ++gen_count;
-      if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
-      if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
-      anchor = bonus;
-    }
-    // Tokens draft_blk[0..acc] are now verified in target KV at [pos, pos + acc].
-    for (int k = 0; k <= acc; ++k) E->cached_tokens.push_back(draft_blk[k]);
     n_new = acc + 1;
     pos += acc + 1;
     total_acc += acc + 1;

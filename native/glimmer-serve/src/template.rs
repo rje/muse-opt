@@ -236,6 +236,7 @@ impl ChatRenderer {
         }
         if let Some(eff) = reasoning_effort {
             if !eff.is_empty() {
+                ctx.insert("reasoning_strength".into(), Value::String(eff.to_string()));
                 ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
             }
         }

@@ -105,7 +105,8 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
     uint8_t* v_q_cache,               // [Hkv, cache_cap, 64]
     uint8_t* v_s_cache,               // [Hkv, cache_cap, 8]
     int M,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int kv_slot_base = -1);
 
 // Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache fused with sigmoid(OG).
 // Automatically uses single-pass kernel for span <= 1024 and Split-KV (M_TILE=8 reuse)
@@ -214,6 +215,63 @@ cudaError_t sdpa_og_nvfp4_tidal(
     int max_sel,
     __nv_bfloat16* out,
     int M,
+    cudaStream_t stream);
+
+// Tree-verify (M <= 32) Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache.
+// Prefix keys [st_pos, tree_base_pos - 1] attend normally; tree keys [tree_base_pos, tree_base_pos + M - 1]
+// obey `tree_mask[row]` (bit j set iff node j is an ancestor of row, inclusive).
+// Works seamlessly for both dense and TidalDecode-3L anchor/follower layers.
+cudaError_t sdpa_og_nvfp4_tree(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* qkv_out,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    const uint8_t* v_q_cache,
+    const uint8_t* v_s_cache,
+    const int32_t* positions,
+    const uint32_t* tree_mask,
+    int tree_base_pos,
+    bool is_ring,
+    int cache_cap,
+    int window_size,
+    int min_pos_hint,
+    int max_pos_hint,
+    float* tmp_acc,
+    float* tmp_ml,
+    float* block_scores_out,
+    int max_blocks,
+    const int32_t* sel_blocks,
+    const int32_t* sel_counts,
+    int max_sel,
+    __nv_bfloat16* out,
+    int M,
+    cudaStream_t stream);
+
+struct KvCompactLayerDesc {
+  uint8_t* kq;
+  uint8_t* ks;
+  uint8_t* vq;
+  uint8_t* vs;
+  int32_t cache_cap;
+  int32_t is_ring;
+};
+
+// Compacts winning tree path KV rows in-place across all 52 target layers in a single launch.
+// Caller guarantees `win_nodes[k] >= k` for all k in [0, n_win).
+cudaError_t compact_kv_nvfp4_all_layers(
+    const KvCompactLayerDesc* d_layers,
+    int n_layers,
+    int dst_base,
+    const int32_t* d_win_nodes,
+    int n_win,
+    cudaStream_t stream);
+
+// Compacts winning tree path rows in `tapped` [M, 5*kTargetDim] in-place.
+cudaError_t compact_rows_bf16_inplace(
+    __nv_bfloat16* buf,
+    int row_elems,
+    const int32_t* d_win_nodes,
+    int n_win,
     cudaStream_t stream);
 
 // Fast vectorized greedy argmax over logits [M, V] (row stride stride_v).
