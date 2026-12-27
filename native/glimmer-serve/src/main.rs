@@ -79,9 +79,12 @@ struct InfoArgs {
     /// Target down_proj layers offloaded to pinned host RAM for `--backend native` (auto if omitted)
     #[arg(long)]
     offload_mlps: Option<i32>,
-    /// Enable TidalDecode-3L sparse global attention above 16K context for `--backend native`
+    /// Enable TidalDecode-3L sparse global attention above 16K context for `--backend native` (default: on when ctx > 16K)
     #[arg(long)]
     tidal: bool,
+    /// Force dense global attention above 16K context for `--backend native`
+    #[arg(long)]
+    no_tidal: bool,
 }
 
 #[derive(Parser, Clone)]
@@ -131,9 +134,12 @@ struct ServeArgs {
     /// Target down_proj layers offloaded to pinned host RAM for `--backend native` (auto if omitted)
     #[arg(long)]
     offload_mlps: Option<i32>,
-    /// Enable TidalDecode-3L sparse global attention above 16K context for `--backend native`
+    /// Enable TidalDecode-3L sparse global attention above 16K context for `--backend native` (default: on when ctx > 16K)
     #[arg(long)]
     tidal: bool,
+    /// Force dense global attention above 16K context for `--backend native`
+    #[arg(long)]
+    no_tidal: bool,
 }
 
 fn resolve_arch(spec: &str, gpu: &GpuInfo) -> Result<Arch, Box<dyn std::error::Error>> {
@@ -325,13 +331,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let tree_size = if args.tree_verify.unwrap_or(default_tree) >= 32 { 32 } else { 16 };
                 let sam_in_tree = args.sam_63 || tree_size == 32;
+                let use_tidal = !args.no_tidal && (args.tidal || max_ctx > 16_384);
                 info!(
                     "Loading native engine {} (ptd={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={}, tree={}, sam={}, pdl=true)",
                     lib_path.display(),
                     data_path.display(),
                     max_ctx,
                     offload,
-                    args.tidal,
+                    use_tidal,
                     tree_size,
                     sam_in_tree
                 );
@@ -342,7 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_ctx,
                     offload_mlps: offload,
                     kv_dtype: 1,
-                    use_tidal: args.tidal,
+                    use_tidal,
                     tidal_topk: 128,
                     tree_size,
                     sam_in_tree,

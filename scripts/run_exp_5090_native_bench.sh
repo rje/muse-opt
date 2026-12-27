@@ -45,6 +45,10 @@ echo "Using ENGINE_SO=$ENGINE_SO"
 ls -lh "$ENGINE_SO"
 ldd "$ENGINE_SO" | tee "$RUN_DIR/ldd.txt" || true
 sha256sum "$ENGINE_SO" | tee "$RUN_DIR/engine_sha256.txt"
+if [ -x "$(dirname "$ENGINE_SO")/bench_3090_bf16mma" ]; then
+  echo '[bench] {"step": 25, "stage": "bf16mma_microbench"}'
+  "$(dirname "$ENGINE_SO")/bench_3090_bf16mma" | tee "$RUN_DIR/bf16mma_bench.txt"
+fi
 
 echo '[bench] {"step": 40, "stage": "download_hf_sm120_f7"}'
 PTD_PATH="${GLIMMER_PTD_PATH:-/opt/models/hf-sm120/sm120/aoti_cuda_blob.ptd}"
