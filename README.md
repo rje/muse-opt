@@ -22,6 +22,7 @@ Honest head-to-head against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and 
 | Engine | Short / Reason | 32K Agent Wall | 240K / 480K Prefill | 480K Decode (t1–t3) | Peak VRAM (480K) |
 |---|---|---|---|---|---|
 | **Basalt `v0.11.0`** (`--kv int8`, NVFP4) | **`512` / `586 tok/s`** | **`11.4 s`** | `4,455` / `2,786 tok/s` | `63–133 tok/s` | **`20.6 GB`** |
+| **`v1.4-frontier` (`f7 + c22`, `sm120`)** | **`427` / `512 tok/s`** *(`437` med, `502` steady)* | `14.9–17.0 s` *(`464` lin, **`582` edit**)* | `4,115–6,083 tok/s` *(128K/480K)* | **`427–485 tok/s` (`3.6–6.8×` Basalt)** | `23.8 GB` *(`18/18` needles, `98%` GSM8K)* |
 | **`v1.3-frontier` (`f5 + c20`)** | `415` / `408 tok/s` *(`301` med)* | `17.0 s` *(`19.98 ms` vstep, `15.99` lin)* | **`6,157` / `4,518 tok/s`** | **`312–404 tok/s` (`2.4–6.4×` Basalt)** | `23.2 GB` *(`18/18` needles, `98%` GSM8K)* |
 | **`v1.2-frontier` (`f4-v2 + c20`)** | `333` / `373 tok/s` *(`411` lin)* | `14.9 s` *(`430 tok/s`, `1,739` burst)* | `5,357–6,042` / `3,831–4,291 tok/s` | `245–385 tok/s` (`2.0–6.1×` Basalt) | `24.2 GB` *(`18/18` needles)* |
 | **`v1.1-frontier` (`c18` / `c19`)** | `317–377` / `323–379 tok/s` | `14.1–16.5 s` *(`1,992` edit)* | **`6,468` / `4,543 tok/s`** | `195–205 tok/s` (`1.5–3.3×` Basalt) | `24.1 GB` *(`chunk=4096`)* |
@@ -29,19 +30,20 @@ Honest head-to-head against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and 
 | **`llama.cpp` `b13714`** (`Q4_K`, `q4_1` KV) | `317` / `290 tok/s` | `39.0 s` | `2,208` / — `tok/s` | — | `19.0 GB` *(256K)* |
 | **Meta stock `0.1.0rc7`** | `221` / `314 tok/s` | `51.4 s` | `3,768` / `2,423 tok/s` | `105–126 tok/s` | `25.6 GB` |
 
-- **Short-to-32K on RTX 5090?** **Basalt** is still fastest (`512–586 tok/s`, `11.4s` 32K agent, built-in UI/Windows/vision); **`v1.2-frontier`** matches Basalt's cold TTFT (`54.1 ms` vs `54.8 ms`), reaches **`14.9s` (`430 tok/s` overall, `1,739 tok/s` burst)** on the 32K agent, and eliminates Python/IPC overhead (`itl_p50 == vstep`).
-- **12–16 GB lossless 4-bit, RTX 4090/3090/3060, or 128K–480K throughput?** **This repo** wins decisively (`+38%` faster 240K prefill, `+62%` faster 480K prefill, **`2.4–6.4×` faster 480K decode** with **`18/18` (`100%`) needles** vs Basalt `v0.11.0`; runs in `≤10 GB` on RTX 5070 12 GB).
+- **Short-to-32K on RTX 5090?** **Basalt** is still slightly ahead on raw short-window prose/chat (`512–586 tok/s`, `11.4s` 32K agent, built-in UI/Windows/vision); **`v1.4-frontier` (`f7 + c22`)** closes the reasoning gap dramatically (**`511.9 tok/s` reasoning / `502.5` steady, `436.7 tok/s` med code, `582.4 tok/s` 32K edit, `18/18` needles, `98.0%` GSM8K**).
+- **12–16 GB lossless 4-bit, RTX 4090/3090/3060, or 128K–480K throughput?** **This repo** wins decisively (**`427–485 tok/s` at `128K–480K`**, **`18/18` needles**, **`23.8 GB` peak VRAM** on RTX 5090; runs in `≤10 GB` on RTX 5070 12 GB).
+- **Experimental zero-Python cross-platform native engine (`native/glimmer-engine/`, Linux + Windows):** Directly mmaps OS-independent `aoti_cuda_blob.ptd` in `2.0–2.4s` (no ExecuTorch, no PyTorch, no `.pte` export) and reaches **`256–590 tok/s` greedy (`282.5` code @ `temp=0.7`, `267.5` reasoning)**, **`128K`/`240K` context (`3/3` exact needles)**, and **`94%` multi-turn KV prefix reuse** on a local **16 GB RTX 5080** via `glimmer-serve serve --backend native`.
 - **Apple Silicon, CPU, or AMD?** **`llama.cpp`** is the universal choice.
 
 ---
 
-## Verified `v1.3-frontier` Results Across RTX 3060+ GPUs
+## Verified `v1.4-frontier` (`sm120`) / `v1.3-frontier` (`sm89`, `sm86`) Results Across RTX 3060+ GPUs
 
-Every architecture (`sm120/`, `sm89/`, `sm86/`) is live on HuggingFace with **`f5-frontier-v1` + `workers/c20`**. On 12–16 GB cards, decode speed tracks **PCIe H2D bandwidth** — see **[docs/HARDWARE_MATRIX_V13.md](docs/HARDWARE_MATRIX_V13.md)** for the full 14-card table, `x8` vs `x16` notes, and desktop Gen4/Gen5 expectations.
+`sm120/` ships **`f7-frontier-v1` (`Marlin-Sm120 Pro`) + `workers/c22`**; `sm89/` and `sm86/` continue on verified **`f5-frontier-v1`**. On 12–16 GB cards, decode speed tracks **PCIe H2D bandwidth** — see **[docs/HARDWARE_MATRIX_V13.md](docs/HARDWARE_MATRIX_V13.md)** for the full 14-card table, `x8` vs `x16` notes, and desktop Gen4/Gen5 expectations.
 
 | GPU | Arch | Stack / Host PCIe | Headline Speed (`short` / `32K` agent) | Long Context & Recall | Peak VRAM | Quality |
 |---|---|---|---|---|---|---|
-| **RTX 5090** (32 GB) | `sm_120` | `f5` + `c20` (VRAM-resident) | **`415.4` / `335.7 tok/s`** (`19.98 ms` `vstep`, `15.99` lin) | `128K`: `277–456` · `240K`: **`349–508`** · `480K`: **`312–404`** · **`18/18`** | `24.1 GB` | **`GSM8K: 98.0%`** · `5/5` parity |
+| **RTX 5090** (32 GB) | `sm_120` | `f7` + `c22` (VRAM-resident) | **`426.8` / `511.9` reason / `464.0` agent** (`582.4` edit, `15.69 ms` `vstep`, `14.12` lin) | `128K`: **`427`** · `240K`: **`444`** · `480K`: **`485`** · **`18/18`** | `23.8 GB` | **`GSM8K: 98.0%`** · `5/5` parity |
 | **RTX 4090** (24 GB) | `sm_89` | `f5` + `c20` (VRAM-resident) | **`286.6` / `217.9 tok/s`** (edit **`225.7`**, `25.1 ms` `vstep`) | `128K`: `212–379` · `240K`: **`249–339`** · `480K`: **`197–285`** · **`18/18`** | `20.0 GB` | **`GSM8K: 98.0%`** · `5/5` parity |
 | **RTX 3090** (24 GB) | `sm_86` | `f5` + `c20` (VRAM-resident) | **`223.4` / `189.9 tok/s`** (**`+69.2%`**, edit **`226.5`**) | `128K`: `184–279` · `240K`: **`170–215`** · `480K`: **`151–234`** · **`18/18`** | `19.9 GB` | **`GSM8K: 98.0%`** · `5/5` parity |
 | **RTX 5080** (16 GB) | `sm_120` | `18mlp` (Gen5 x16, `57.7 GB/s`) | **`68.8 tok/s`** (`74.9 ms` `vstep`; `16mlp`: `161.5` / `66.9 ms`) | `128K`: `33.9s / 69–106 tok/s` · **`6/6`** (`16mlp`: `240K 6/6`) | `15.5 GB` | `0` OOM/fb · SWE-bench 30: `73.3%` |
@@ -75,11 +77,11 @@ We benchmarked `reasoning_effort`, zero-shot latent looping, and test-time scali
 
 ## Quickstart (One Binary — Zero Python, Zero CUDA Toolkit)
 
-Download the SLSA-attested **`glimmer-serve`** bundle (`16 MB`, Ubuntu 22.04+ / `GLIBC_2.34`) from **[GitHub Releases `v1.3-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.3-frontier)**:
+Download the **`glimmer-serve`** bundle (`17 MB`, Ubuntu 22.04+ / `GLIBC_2.34`) from **[GitHub Releases `v1.4-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.4-frontier)**:
 
 ```bash
-curl -LO https://github.com/rje/muse-opt/releases/download/v1.3-frontier/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
-tar -xzf glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
+curl -LO https://github.com/rje/muse-opt/releases/download/v1.4-frontier/glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
+tar -xzf glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
 ./glimmer-serve serve
 ```
 
@@ -88,7 +90,7 @@ tar -xzf glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
 To verify build provenance (requires GitHub CLI with attestation support):
 
 ```bash
-gh attestation verify glimmer-serve-c20-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt
+gh attestation verify glimmer-serve-c22-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt
 ```
 
 ### Opt-In Vision (`--vision`)
@@ -108,7 +110,7 @@ git clone https://github.com/rje/muse-opt.git && cd muse-opt
 bash scripts/install.sh
 ```
 
-`install.sh` auto-detects your GPU architecture, downloads **only** the matching folder (`sm120/`, `sm89/`, or `sm86/`) + `v1.3-frontier` runtime binaries into `${GLIMMER_OPT_HOME:-~/.cache/glimmer-opt}`, and verifies SHA-256 checksums. Then launch the script matching your GPU VRAM (`http://127.0.0.1:8000/v1`):
+`install.sh` auto-detects your GPU architecture, downloads **only** the matching folder (`sm120/`, `sm89/`, or `sm86/`) + `v1.4-frontier` runtime binaries into `${GLIMMER_OPT_HOME:-~/.cache/glimmer-opt}`, and verifies SHA-256 checksums. Then launch the script matching your GPU VRAM (`http://127.0.0.1:8000/v1`):
 
 ### 24–32 GB GPUs (RTX 5090 / RTX 4090 / RTX 3090 — 100% VRAM resident)
 

@@ -15,7 +15,7 @@ use tracing::info;
 
 pub const DEFAULT_HF_REPO: &str = "rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA";
 pub const DEFAULT_TOKENIZER_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B-INT4";
-pub const DEFAULT_RELEASE_TAG: &str = "v1.3-frontier";
+pub const DEFAULT_RELEASE_TAG: &str = "v1.4-frontier";
 
 /// Returns the HuggingFace/local model subdirectory for an architecture.
 /// Vision weights live in `<arch>-vision` so text-only 12-16 GB downloads stay lean.
@@ -26,7 +26,7 @@ pub fn model_subdir(arch: Arch, vision: bool) -> String {
         arch.as_str().to_string()
     }
 }
-pub const DEFAULT_WORKER_TARBALL: &str = "glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz";
+pub const DEFAULT_WORKER_TARBALL: &str = "glimmer-opt-worker-c22-linux-x86_64-glibc234.tar.gz";
 pub const DEFAULT_GH_REPO: &str = "rje/muse-opt";
 
 #[derive(Debug, Error)]
