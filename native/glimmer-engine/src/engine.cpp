@@ -1235,10 +1235,11 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   cudaStreamSynchronize(E->stream);
   cudaFree(sq); cudaFree(ss);
   sq = ss = nullptr;
+  bool need_tb = (!E->offloaded_ids.empty()) && (!E->has_w4a4 || E->ptd.find("layers.0.mlp.down_proj.b_pack") == nullptr);
   if (cudaMalloc(&sq, uint64_t(2 * kTargetFfnDim) * (kTargetDim / 2)) != cudaSuccess ||
       cudaMalloc(&ss, uint64_t(2 * kTargetFfnDim) * (kTargetDim / 16)) != cudaSuccess ||
-      cudaMalloc(&tb, uint64_t(kTargetDim) * (kTargetFfnDim / 2)) != cudaSuccess ||
-      cudaMalloc(&ts, uint64_t(kTargetDim) * (kTargetFfnDim / 16)) != cudaSuccess) {
+      (need_tb && (cudaMalloc(&tb, uint64_t(kTargetDim) * (kTargetFfnDim / 2)) != cudaSuccess ||
+                   cudaMalloc(&ts, uint64_t(kTargetDim) * (kTargetFfnDim / 16)) != cudaSuccess))) {
     if (sq) cudaFree(sq); if (ss) cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts);
     set_err(err_buf, err_cap, "OOM allocating MLP staging");
     return fail();
@@ -1268,22 +1269,13 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
         !load_std(E->ptd, p + ".self_attn.o_proj", kTargetDim, kTargetDim, kTargetQDim, MarlinMode::W4A16, false, false, false, sq, ss, tb, ts, E->stream, L.o, err_buf, err_cap, MarlinMode::W4A16, true) ||
         !load_std(E->ptd, p + ".mlp.gate_up_proj", 2 * kTargetFfnDim, 2 * kTargetFfnDim, kTargetDim, tgt_mlp_mode, true, true, false, sq, ss, tb, ts, E->stream, L.gate_up, err_buf, err_cap, MarlinMode::W4A4, true) ||
         !load_std(E->ptd, p + ".mlp.down_proj", kTargetDim, kTargetDim, kTargetFfnDim, tgt_mlp_mode, false, true, L.offloaded, sq, ss, tb, ts, E->stream, L.down, err_buf, err_cap, MarlinMode::W4A4, true)) {
-      cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts); return fail();
+      cudaFree(sq); cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts); return fail();
     }
-    if (nvfp4_kv) {
-      size_t r = size_t(kTargetKvHeads) * L.cache_cap;
-      if (cudaMalloc(&L.k_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.k_s_cache, r * 8) != cudaSuccess ||
-          cudaMalloc(&L.v_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.v_s_cache, r * 8) != cudaSuccess) {
-        cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts);
-        set_err(err_buf, err_cap, "OOM allocating NVFP4 KV cache"); return fail();
-      }
-    } else {
-      size_t e = size_t(kTargetKvHeads) * L.cache_cap * kTargetHeadDim * 2;
-      if (cudaMalloc(&L.k_cache, e) != cudaSuccess || cudaMalloc(&L.v_cache, e) != cudaSuccess) {
-        cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts);
-        set_err(err_buf, err_cap, "OOM allocating BF16 KV cache"); return fail();
-      }
-    }
+  }
+  if (tb || ts) {
+    cudaStreamSynchronize(E->stream);
+    if (tb) { cudaFree(tb); tb = nullptr; }
+    if (ts) { cudaFree(ts); ts = nullptr; }
   }
   E->output_norm = static_cast<float*>(load_raw(E->ptd, "output_norm.weight", kTargetDim * 4, E->stream, err_buf, err_cap));
   if (!E->output_norm ||
@@ -1322,16 +1314,36 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
         !load_std(E->ptd, p + ".self_attn.o_proj", kDraftDim, kDraftDim, kDraftQDim, MarlinMode::W4A16, false, false, false, sq, ss, tb, ts, E->stream, D.o, err_buf, err_cap) ||
         !load_linear(E->ptd, p + ".mlp.gate_up_q", p + ".mlp.gate_up_s", p + ".mlp.pts_g", "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, tb, ts, E->stream, D.gate_up, err_buf, err_cap) ||
         !load_std(E->ptd, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, tb, ts, E->stream, D.down, err_buf, err_cap, MarlinMode::W4A16, true)) {
-      cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts); return fail();
-    }
-    size_t dkv = size_t(kDraftKvHeads) * D.cache_cap * kDraftHeadDim * 2;
-    if (cudaMalloc(&D.k_cache, dkv) != cudaSuccess || cudaMalloc(&D.v_cache, dkv) != cudaSuccess) {
-      cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts);
-      set_err(err_buf, err_cap, "OOM allocating draft KV cache"); return fail();
+      cudaFree(sq); cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts); return fail();
     }
   }
   cudaStreamSynchronize(E->stream);
-  cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts);
+  cudaFree(sq); cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts);
+  sq = ss = tb = ts = nullptr;
+
+  // Allocate KV caches only after freeing all staging buffers (-224 MB peak VRAM!).
+  for (int i = 0; i < kTargetLayers; ++i) {
+    auto& L = E->layers[i];
+    if (nvfp4_kv) {
+      size_t r = size_t(kTargetKvHeads) * L.cache_cap;
+      if (cudaMalloc(&L.k_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.k_s_cache, r * 8) != cudaSuccess ||
+          cudaMalloc(&L.v_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.v_s_cache, r * 8) != cudaSuccess) {
+        set_err(err_buf, err_cap, "OOM allocating NVFP4 KV cache"); return fail();
+      }
+    } else {
+      size_t e = size_t(kTargetKvHeads) * L.cache_cap * kTargetHeadDim * 2;
+      if (cudaMalloc(&L.k_cache, e) != cudaSuccess || cudaMalloc(&L.v_cache, e) != cudaSuccess) {
+        set_err(err_buf, err_cap, "OOM allocating BF16 KV cache"); return fail();
+      }
+    }
+  }
+  for (int i = 0; i < kDraftLayers; ++i) {
+    auto& D = E->dlayers[i];
+    size_t dkv = size_t(kDraftKvHeads) * D.cache_cap * kDraftHeadDim * 2;
+    if (cudaMalloc(&D.k_cache, dkv) != cudaSuccess || cudaMalloc(&D.v_cache, dkv) != cudaSuccess) {
+      set_err(err_buf, err_cap, "OOM allocating draft KV cache"); return fail();
+    }
+  }
 
   if (!E->offloaded_ids.empty()) {
     size_t dn_b = size_t(kTargetDim) * (kTargetFfnDim / 2);
