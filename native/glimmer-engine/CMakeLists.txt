@@ -12,6 +12,7 @@ option(GLIMMER_BUILD_TOOLS "Build CLI inspection and benchmark tools" ON)
 add_library(glimmer_core STATIC
     src/ptd_loader.cpp
 )
+set_target_properties(glimmer_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(glimmer_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
@@ -76,7 +77,21 @@ if(GLIMMER_BUILD_TOOLS)
         add_executable(glimmer_phase0_cli tools/glimmer_phase0_cli.cpp)
         target_link_libraries(glimmer_phase0_cli PRIVATE glimmer_cuda)
 
+        add_library(glimmer_engine SHARED
+            src/engine.cpp
+        )
+        target_compile_definitions(glimmer_engine PRIVATE GLIMMER_ENGINE_BUILD_SHARED=1)
+        target_include_directories(glimmer_engine PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_link_libraries(glimmer_engine PRIVATE
+            glimmer_cuda
+        )
+
         add_executable(glimmer_spec_cli tools/glimmer_spec_cli.cpp)
         target_link_libraries(glimmer_spec_cli PRIVATE glimmer_cuda)
+
+        add_executable(glimmer_c_api_test tools/glimmer_c_api_test.cpp)
+        target_link_libraries(glimmer_c_api_test PRIVATE glimmer_engine)
     endif()
 endif()

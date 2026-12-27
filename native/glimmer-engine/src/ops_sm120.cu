@@ -824,11 +824,120 @@ __global__ void sdpa_dense_og_nvfp4_kernel(
       *reinterpret_cast<const uint2*>(out2);
 }
 
+__device__ __forceinline__ int32_t float_to_ordered_int(float f) {
+  int32_t i = __float_as_int(f);
+  return (i >= 0) ? i : (i ^ 0x7FFFFFFF);
+}
+
+__device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
+  int32_t* iaddr = reinterpret_cast<int32_t*>(addr);
+  int32_t old = *iaddr, assumed;
+  int32_t nval = float_to_ordered_int(val);
+  while (nval > old) {
+    assumed = old;
+    old = atomicCAS(iaddr, assumed, nval);
+    if (assumed == old) break;
+  }
+}
+
+__device__ __forceinline__ float ordered_int_to_float(int32_t i) {
+  int32_t bits = (i >= 0) ? i : (i ^ 0x7FFFFFFF);
+  return __int_as_float(bits);
+}
+
+__global__ void tidal_clear_scores_kernel(int32_t* __restrict__ scores_i, int total) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < total) scores_i[idx] = float_to_ordered_int(-1e30f);
+}
+
+__global__ void tidal_select_blocks_kernel(
+    const int32_t* __restrict__ block_scores_i,
+    int n_blocks, int max_blocks,
+    int sink_blocks, int local_blocks, int topk_blocks,
+    int32_t* __restrict__ sel_blocks,
+    int32_t* __restrict__ sel_counts,
+    int max_sel) {
+  // 1 block per KV head (256 threads). Keeps up to 4096 blocks (256K ctx) 100% in registers!
+  int kvh = blockIdx.x;
+  int tid = threadIdx.x;
+  const int32_t* row = block_scores_i + static_cast<size_t>(kvh) * max_blocks;
+  int32_t* out_b = sel_blocks + static_cast<size_t>(kvh) * max_sel;
+
+  constexpr int MAX_ITEMS = 16;  // 256 * 16 = 4096 blocks = 262,144 tokens
+  float vals[MAX_ITEMS];
+  int local_start = max(0, n_blocks - local_blocks);
+
+  int out_n = 0;
+  if (tid == 0) {
+    for (int b = 0; b < min(sink_blocks, n_blocks) && out_n < max_sel; ++b) out_b[out_n++] = b;
+    for (int b = max(sink_blocks, local_start); b < n_blocks && out_n < max_sel; ++b) out_b[out_n++] = b;
+  }
+  __shared__ int s_out_n;
+  if (tid == 0) s_out_n = out_n;
+  __syncthreads();
+  out_n = s_out_n;
+
+  #pragma unroll
+  for (int j = 0; j < MAX_ITEMS; ++j) {
+    int b = tid + j * 256;
+    if (b >= sink_blocks && b < local_start && b < n_blocks) {
+      vals[j] = ordered_int_to_float(row[b]);
+    } else {
+      vals[j] = -1e30f;
+    }
+  }
+
+  __shared__ float bv[8];
+  __shared__ int32_t bi[8];
+  int lane = tid & 31, wid = tid >> 5;
+  int limit = min(topk_blocks, max_sel - out_n);
+  for (int k = 0; k < limit; ++k) {
+    float my_v = -1e30f;
+    int32_t my_b = -1;
+    #pragma unroll
+    for (int j = 0; j < MAX_ITEMS; ++j) {
+      int b = tid + j * 256;
+      if (vals[j] > my_v) { my_v = vals[j]; my_b = b; }
+    }
+    float rv = my_v; int32_t rb = my_b;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_xor_sync(0xFFFFFFFFu, rv, off);
+      int32_t ob = __shfl_xor_sync(0xFFFFFFFFu, rb, off);
+      if (ov > rv || (ov == rv && ob < rb)) { rv = ov; rb = ob; }
+    }
+    if (lane == 0) { bv[wid] = rv; bi[wid] = rb; }
+    __syncthreads();
+    if (wid == 0) {
+      float fv = (lane < 8) ? bv[lane] : -1e30f;
+      int32_t fb = (lane < 8) ? bi[lane] : -1;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, fv, off);
+        int32_t ob = __shfl_xor_sync(0xFFFFFFFFu, fb, off);
+        if (ov > fv || (ov == fv && ob < fb)) { fv = ov; fb = ob; }
+      }
+      if (lane == 0) { bv[0] = fv; bi[0] = fb; }
+    }
+    __syncthreads();
+    int32_t wb = bi[0];
+    float wv = bv[0];
+    if (wb < 0 || wv <= -1e29f) break;
+    if (tid == 0) out_b[out_n] = wb;
+    ++out_n;
+    if (my_b == wb) {
+      #pragma unroll
+      for (int j = 0; j < MAX_ITEMS; ++j) {
+        if (tid + j * 256 == wb) vals[j] = -1e30f;
+      }
+    }
+  }
+  if (tid == 0) sel_counts[kvh] = out_n;
+}
+
 // Tensor-Core Split-KV FlashDecoding NVFP4 GQA SDPA (mma.f16.m16n8k16):
-//   Handles ALL M <= 16 query tokens simultaneously in a SINGLE m16 MMA tile per warp!
-//   Grid: x = 8 (2 KV heads * 4 groups of 4 Q heads), y = n_splits.
-//   Block: 128 threads (4 warps, 1 warp per Q head sharing compressed sKq/sVq/sKs/sVs = 4.5 KB smem!).
-//   For 4K/32K/128K context, eliminates ALL serial warp shuffles & achieves ~16x KV reuse per warp!
+//   Handles BOTH dense (with optional TidalDecode anchor block scoring) AND sparse follower mode!
+//   When `sel_blocks != nullptr`, iterates `bi = sp; bi < n_sel; bi += n_splits` (each block = 64 tokens = 2x32 tiles).
 __global__ void sdpa_splitkv_nvfp4_kernel(
     const __nv_bfloat16* __restrict__ q,
     const uint8_t* __restrict__ k_q_cache,
@@ -842,7 +951,12 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
     int n_splits,
     float* __restrict__ tmp_acc,
     float* __restrict__ tmp_ml,
-    int M) {
+    int M,
+    float* __restrict__ block_scores_out,
+    int max_blocks,
+    const int32_t* __restrict__ sel_blocks,
+    const int32_t* __restrict__ sel_counts,
+    int max_sel) {
   constexpr int TILE_K = 32;
   constexpr float kLog2E = 1.4426950408889634f;
   int grp = blockIdx.x;
@@ -873,12 +987,16 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
       st_pos[i] = 1 << 30;
     }
   }
+
+  bool is_sparse = (sel_blocks != nullptr);
+  int n_sel = is_sparse ? sel_counts[kvh] : 0;
   int total_span = max(0, g_end - g_start + 1);
   int per_split = ((total_span + n_splits - 1) / n_splits + TILE_K - 1) & ~(TILE_K - 1);
   int sp_start = g_start + sp * per_split;
   int sp_end = min(g_end + 1, sp_start + per_split);
+  bool has_work = is_sparse ? (sp < n_sel) : (sp_start < sp_end);
 
-  if (sp_start >= sp_end) {
+  if (!has_work) {
     if (lane < M) {
       size_t ml_off = ((static_cast<size_t>(lane) * kTargetHeads + h) * n_splits + sp) * 2;
       tmp_ml[ml_off + 0] = -1e30f;
@@ -887,7 +1005,7 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
     return;
   }
 
-  // Stage pre-scaled FP16 Q[16, 128] for this warp's Q head into smem (frees 32 regs!).
+  // Stage pre-scaled FP16 Q[16, 128] for this warp's Q head into smem.
   constexpr float q_scale = kTargetAttnScale * kLog2E;
   for (int idx = lane; idx < 16 * 32; idx += 32) {
     int r = idx >> 5;
@@ -898,9 +1016,10 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
       const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qr);
       float2 f0 = __bfloat1622float2(qb[0]);
       float2 f1 = __bfloat1622float2(qb[1]);
-      __half2 h0 = __floats2half2_rn(f0.x * q_scale, f0.y * q_scale);
-      __half2 h1 = __floats2half2_rn(f1.x * q_scale, f1.y * q_scale);
-      __half2 out[2] = {h0, h1};
+      __half2 out[2] = {
+          __floats2half2_rn(f0.x * q_scale, f0.y * q_scale),
+          __floats2half2_rn(f1.x * q_scale, f1.y * q_scale),
+      };
       *reinterpret_cast<uint2*>(&sQ[wid][r][c4]) = *reinterpret_cast<const uint2*>(out);
     } else {
       *reinterpret_cast<uint2*>(&sQ[wid][r][c4]) = make_uint2(0, 0);
@@ -926,15 +1045,12 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
     o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
   }
 
-  for (int tile_start = sp_start; tile_start < sp_end; tile_start += TILE_K) {
-    int tile_len = min(TILE_K, sp_end - tile_start);
-    // Cooperative NVFP4 -> FP16 dequant on load (128 threads, 32 rows * 8 blocks/row = 256 blocks -> 2 blocks/thread!).
-    // Dequantizes each K/V token ONCE using PTX cvt.rn.f16x2.e2m1x2, reused across 4 warps * 16 queries = 64x!
+  auto process_tile = [&](int tile_start, int tile_len) {
     #pragma unroll
     for (int it = 0; it < 2; ++it) {
       int idx = threadIdx.x + it * 128;
       int t = idx >> 3;
-      int blk = idx & 7;  // 0..7 (16 elems = 8 packed bytes + 1 scale byte)
+      int blk = idx & 7;
       if (t < tile_len) {
         int p = tile_start + t;
         int slot = is_ring ? (p % cache_cap) : p;
@@ -967,7 +1083,6 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
     }
     __syncthreads();
 
-    // 1. S = Q @ K^T (4 n8-tiles covering TILE_K=32 keys) via mma.f16.m16n8k16!
     float s_acc[4][4];
     #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
@@ -991,7 +1106,6 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
       }
     }
 
-    // 2. Online softmax over TILE_K=32 keys (only 2 warp shuffles for max & sum!).
     bool all_valid = (tile_start >= s0 && tile_start + tile_len - 1 <= q0 &&
                       tile_start >= s1 && tile_start + tile_len - 1 <= q1 &&
                       tile_len == TILE_K);
@@ -1016,6 +1130,17 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
     tm0 = fmaxf(tm0, __shfl_xor_sync(0xFFFFFFFFu, tm0, 2));
     tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 1));
     tm1 = fmaxf(tm1, __shfl_xor_sync(0xFFFFFFFFu, tm1, 2));
+
+    // Anchor layers record peak score per 64-token KV block (zero extra global reads!).
+    if (block_scores_out && tid == 0) {
+      int blk_id = tile_start >> 6;
+      if (blk_id >= 0 && blk_id < max_blocks) {
+        float bm = fmaxf(tm0, tm1);
+        if (bm > -1e29f) {
+          atomicMaxFloat(&block_scores_out[static_cast<size_t>(kvh) * max_blocks + blk_id], bm);
+        }
+      }
+    }
 
     float m0_new = fmaxf(m0, tm0);
     float m1_new = fmaxf(m1, tm1);
@@ -1057,14 +1182,10 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
       o_acc[dt][0] *= alpha0; o_acc[dt][1] *= alpha0;
       o_acc[dt][2] *= alpha1; o_acc[dt][3] *= alpha1;
     }
-
-    // 3. O += P @ V (16 n8-tiles covering D=128) via mma.f16.m16n8k16 (zero LUTs, pure smem FP16!).
     #pragma unroll
     for (int kp = 0; kp < 2; ++kp) {
       int k0 = kp * 16 + tid * 2;
-      int k1 = k0 + 1;
-      int k2 = k0 + 8;
-      int k3 = k0 + 9;
+      int k1 = k0 + 1, k2 = k0 + 8, k3 = k0 + 9;
       #pragma unroll
       for (int dt = 0; dt < 16; ++dt) {
         int d = dt * 8 + group;
@@ -1078,9 +1199,29 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
       }
     }
     __syncthreads();
+  };
+
+  if (is_sparse) {
+    const int32_t* sb = sel_blocks + static_cast<size_t>(kvh) * max_sel;
+    for (int bi = sp; bi < n_sel; bi += n_splits) {
+      int blk_id = sb[bi];
+      int b0 = blk_id << 6;
+      if (b0 <= g_end) {
+        int len0 = min(TILE_K, g_end + 1 - b0);
+        if (len0 > 0) process_tile(b0, len0);
+        int b1 = b0 + TILE_K;
+        if (b1 <= g_end) {
+          int len1 = min(TILE_K, g_end + 1 - b1);
+          if (len1 > 0) process_tile(b1, len1);
+        }
+      }
+    }
+  } else {
+    for (int tile_start = sp_start; tile_start < sp_end; tile_start += TILE_K) {
+      process_tile(tile_start, min(TILE_K, sp_end - tile_start));
+    }
   }
 
-  // Write partial O_acc [M, Hq, n_splits, D] and (m_i, l_i).
   #pragma unroll
   for (int dt = 0; dt < 16; ++dt) {
     int c = dt * 8 + tid * 2;
@@ -1425,7 +1566,67 @@ cudaError_t sdpa_og_nvfp4(
   dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>(n_splits));
   sdpa_splitkv_nvfp4_kernel<<<grid, 128, 0, stream>>>(
       q, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
-      positions, is_ring, cache_cap, window_size, n_splits, tmp_acc, tmp_ml, M);
+      positions, is_ring, cache_cap, window_size, n_splits, tmp_acc, tmp_ml, M,
+      nullptr, 0, nullptr, nullptr, 0);
+  dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
+  sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
+      tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+  return cudaGetLastError();
+}
+
+cudaError_t tidal_clear_scores(float* block_scores, int total_entries, cudaStream_t stream) {
+  if (!block_scores || total_entries <= 0) return cudaErrorInvalidValue;
+  int blocks = (total_entries + 255) / 256;
+  tidal_clear_scores_kernel<<<blocks, 256, 0, stream>>>(
+      reinterpret_cast<int32_t*>(block_scores), total_entries);
+  return cudaGetLastError();
+}
+
+cudaError_t tidal_select_blocks(
+    const float* block_scores, int n_blocks, int max_blocks,
+    int sink_blocks, int local_blocks, int topk_blocks,
+    int32_t* sel_blocks, int32_t* sel_counts, int max_sel, cudaStream_t stream) {
+  if (!block_scores || !sel_blocks || !sel_counts || n_blocks <= 0 || max_blocks > 4096) {
+    return cudaErrorInvalidValue;
+  }
+  tidal_select_blocks_kernel<<<kTargetKvHeads, 256, 0, stream>>>(
+      reinterpret_cast<const int32_t*>(block_scores), n_blocks, max_blocks,
+      sink_blocks, local_blocks, topk_blocks, sel_blocks, sel_counts, max_sel);
+  return cudaGetLastError();
+}
+
+cudaError_t sdpa_og_nvfp4_tidal(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* qkv_out,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    const uint8_t* v_q_cache,
+    const uint8_t* v_s_cache,
+    const int32_t* positions,
+    int cache_cap,
+    int min_pos_hint,
+    int max_pos_hint,
+    float* tmp_acc,
+    float* tmp_ml,
+    float* block_scores_out,
+    int max_blocks,
+    const int32_t* sel_blocks,
+    const int32_t* sel_counts,
+    int max_sel,
+    __nv_bfloat16* out,
+    int M,
+    cudaStream_t stream) {
+  if (!q || !qkv_out || !k_q_cache || !k_s_cache || !v_q_cache || !v_s_cache ||
+      !positions || !tmp_acc || !tmp_ml || !out || M <= 0 || M > 16) {
+    return cudaErrorInvalidValue;
+  }
+  int span = max_pos_hint - min_pos_hint + 1;
+  int n_splits = sel_blocks ? 16 : ((span <= 8192) ? 16 : 32);
+  dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>(n_splits));
+  sdpa_splitkv_nvfp4_kernel<<<grid, 128, 0, stream>>>(
+      q, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
+      positions, false, cache_cap, 0, n_splits, tmp_acc, tmp_ml, M,
+      block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel);
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
       tmp_acc, tmp_ml, qkv_out, n_splits, out, M);

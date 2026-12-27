@@ -69,7 +69,16 @@ class Vast:
         q = {"gpu_name": {"eq": gpu}, "num_gpus": {"eq": m.num_gpus}, "rentable": {"eq": True},
              **({"verified": {"eq": True}} if m.verified_only else {}),
              "order": [["dph_total", "asc"]], "limit": 300}
-        return self.call("GET", f"/bundles/?q={urllib.parse.quote(json.dumps(q))}").get("offers", [])
+        path = f"/bundles/?q={urllib.parse.quote(json.dumps(q))}"
+        # Vast /bundles/ samples across shards per request; union 3 queries by offer id
+        # so eligible hosts aren't dropped between preview and rent calls.
+        by_id: dict = {}
+        for _ in range(3):
+            for o in self.call("GET", path).get("offers", []):
+                oid = o.get("id")
+                if oid is not None:
+                    by_id[oid] = o
+        return sorted(by_id.values(), key=lambda o: float(o.get("dph_total") or 9e9))
 
     def search_all(self, m: Machine) -> list[dict]:
         out = []
