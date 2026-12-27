@@ -1,4 +1,5 @@
 #include "glimmer/dflash_sm120.h"
+#include "glimmer/marlin_sm120.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -1372,7 +1373,8 @@ __global__ void swiglu_interleaved16_bf16_kernel(
 __global__ void swiglu_interleaved16_quant_fp8_f19968_kernel(
     const __nv_bfloat16* __restrict__ gate_up,
     __nv_fp8_e4m3* __restrict__ out_fp8,
-    float* __restrict__ out_sc) {
+    float* __restrict__ out_sc,
+    float fp8_max) {
   constexpr int F = kDraftFfnDim;
   constexpr int n_vec = F >> 3;  // 2496
   int m = blockIdx.x;
@@ -1415,8 +1417,8 @@ __global__ void swiglu_interleaved16_quant_fp8_f19968_kernel(
     if (lane == 0) red[0] = fmaxf(v, 1e-12f);
   }
   __syncthreads();
-  float inv_sc = 240.0f / red[0];
-  if (tid == 0) out_sc[m] = red[0] / 240.0f;
+  float inv_sc = fp8_max / red[0];
+  if (tid == 0) out_sc[m] = red[0] / fp8_max;
   __nv_fp8_e4m3* dst_row = out_fp8 + static_cast<size_t>(m) * F;
   #pragma unroll
   for (int it = 0; it < 5; ++it) {
@@ -1534,7 +1536,8 @@ __global__ void post_norm_res_add_rmsnorm_bf16_fp32w_k6656_kernel(
 __global__ void swiglu_split_2d_quant_fp8_f19968_kernel(
     const __nv_bfloat16* __restrict__ gate_up,
     __nv_fp8_e4m3* __restrict__ out_fp8,
-    float* __restrict__ out_sc) {
+    float* __restrict__ out_sc,
+    float fp8_max) {
   // F = 19968 -> 2496 uint4s (8 BF16s each). 512 threads * 5 iters = 2560 slots (single-pass read).
   constexpr int F = kDraftFfnDim;
   constexpr int n_vec = F >> 3;  // 2496
@@ -1579,8 +1582,8 @@ __global__ void swiglu_split_2d_quant_fp8_f19968_kernel(
     if (lane == 0) red[0] = fmaxf(v, 1e-12f);
   }
   __syncthreads();
-  float inv_sc = 240.0f / red[0];
-  if (tid == 0) out_sc[m] = red[0] / 240.0f;
+  float inv_sc = fp8_max / red[0];
+  if (tid == 0) out_sc[m] = red[0] / fp8_max;
   __nv_fp8_e4m3* dst_row = out_fp8 + static_cast<size_t>(m) * F;
   #pragma unroll
   for (int it = 0; it < 5; ++it) {
@@ -1751,7 +1754,8 @@ __global__ void dflash_conv_apply_add_rmsnorm_bf16w_kernel(
 __global__ void quant_fp8_rowwise_k6656_kernel(
     const __nv_bfloat16* __restrict__ x,
     __nv_fp8_e4m3* __restrict__ out_fp8,
-    float* __restrict__ out_sc) {
+    float* __restrict__ out_sc,
+    float fp8_max) {
   int m = blockIdx.x;
   int b = threadIdx.x;
   constexpr int K = kDraftDim;
@@ -1788,8 +1792,8 @@ __global__ void quant_fp8_rowwise_k6656_kernel(
     if (lane == 0) red[0] = fmaxf(v, 1e-12f);
   }
   __syncthreads();
-  float inv_sc = 240.0f / red[0];
-  if (b == 0) out_sc[m] = red[0] / 240.0f;
+  float inv_sc = fp8_max / red[0];
+  if (b == 0) out_sc[m] = red[0] / fp8_max;
   if (b < n_blocks16) {
     uint8_t p16[16];
     #pragma unroll
@@ -1808,7 +1812,7 @@ __global__ void quant_fp8_rowwise_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
     __nv_fp8_e4m3* __restrict__ out_fp8,
     float* __restrict__ out_sc,
-    int M, int K) {
+    int M, int K, float fp8_max) {
   int m = blockIdx.x;
   if (m >= M) return;
   const __nv_bfloat16* xr = x + static_cast<size_t>(m) * K;
@@ -1830,8 +1834,8 @@ __global__ void quant_fp8_rowwise_bf16_kernel(
     if (lane == 0) red[0] = fmaxf(v, 1e-12f);
   }
   __syncthreads();
-  float sc = red[0] / 240.0f;
-  float inv_sc = 240.0f / red[0];
+  float sc = red[0] / fp8_max;
+  float inv_sc = fp8_max / red[0];
   if (threadIdx.x == 0) out_sc[m] = sc;
   for (int c = threadIdx.x; c < K; c += blockDim.x) {
     out_r[c] = __nv_fp8_e4m3(__bfloat162float(xr[c]) * inv_sc);
@@ -2017,8 +2021,9 @@ cudaError_t swiglu_split_2d_quant_fp8(
     const __nv_bfloat16* gate_up, __nv_fp8_e4m3* out_fp8, float* out_sc,
     int M, int F, cudaStream_t stream) {
   if (!gate_up || !out_fp8 || !out_sc || M <= 0 || F != kDraftFfnDim) return cudaErrorInvalidValue;
+  float fp8_max = (M >= 128 && get_marlin_prefill_f16acc_enabled()) ? 16.0f : 240.0f;
   swiglu_split_2d_quant_fp8_f19968_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(
-      gate_up, out_fp8, out_sc);
+      gate_up, out_fp8, out_sc, fp8_max);
   return cudaGetLastError();
 }
 
@@ -2034,8 +2039,9 @@ cudaError_t swiglu_interleaved16_quant_fp8(
     const __nv_bfloat16* gate_up, __nv_fp8_e4m3* out_fp8, float* out_sc,
     int M, int F, cudaStream_t stream) {
   if (!gate_up || !out_fp8 || !out_sc || M <= 0 || F != kDraftFfnDim) return cudaErrorInvalidValue;
+  float fp8_max = (M >= 128 && get_marlin_prefill_f16acc_enabled()) ? 16.0f : 240.0f;
   swiglu_interleaved16_quant_fp8_f19968_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(
-      gate_up, out_fp8, out_sc);
+      gate_up, out_fp8, out_sc, fp8_max);
   return cudaGetLastError();
 }
 
@@ -2244,11 +2250,12 @@ cudaError_t quant_fp8_rowwise_bf16(
     const __nv_bfloat16* x, __nv_fp8_e4m3* out_fp8, float* out_sc,
     int M, int K, cudaStream_t stream) {
   if (!x || !out_fp8 || !out_sc || M <= 0 || K <= 0) return cudaErrorInvalidValue;
+  float fp8_max = (M >= 128 && get_marlin_prefill_f16acc_enabled()) ? 16.0f : 240.0f;
   if (K == kDraftDim) {
-    quant_fp8_rowwise_k6656_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(x, out_fp8, out_sc);
+    quant_fp8_rowwise_k6656_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(x, out_fp8, out_sc, fp8_max);
     return cudaGetLastError();
   }
-  quant_fp8_rowwise_bf16_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(x, out_fp8, out_sc, M, K);
+  quant_fp8_rowwise_bf16_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(x, out_fp8, out_sc, M, K, fp8_max);
   return cudaGetLastError();
 }
 

@@ -39,6 +39,7 @@ inline void ensure_max_smem(KernelFn kernel, size_t smem) {
 
 
 static bool g_marlin_pdl_enabled = false;
+static bool g_marlin_prefill_f16acc_enabled = true;
 
 __device__ __forceinline__ void pdl_wait() {
 #if defined(GLIMMER_ENABLE_PDL) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -96,6 +97,8 @@ __device__ __forceinline__ void load_w8(const WeightT* p, float out[8]) {
 struct MarlinScratch {
   float* workspace = nullptr;
   int* locks = nullptr;
+  __half* a_f16 = nullptr;
+  size_t a_f16_bytes = 0;
   bool ready = false;
 };
 
@@ -262,6 +265,33 @@ __device__ __forceinline__ void mma_f16_m16n8k16(
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_f16_m16n8k16_f16acc(
+    uint32_t& d0, uint32_t& d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_e4m3_m16n8k32_f16acc(
+    uint32_t& d0, uint32_t& d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+      "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
+#endif
 }
 
 __device__ __forceinline__ void mma_e4m3_m16n8k32(
@@ -445,7 +475,7 @@ __global__ void res_rmsnorm_to_fp8_kernel(
     __nv_fp8_e4m3* __restrict__ out_fp8,
     float* __restrict__ out_sc,
     float eps,
-    int M, int K) {
+    int M, int K, float fp8_max) {
   int m = blockIdx.x;
   if (m >= M) return;
   pdl_wait();
@@ -520,8 +550,8 @@ __global__ void res_rmsnorm_to_fp8_kernel(
     if (lane == 0) red[0] = fmaxf(v, 1e-12f);
   }
   __syncthreads();
-  float sc = red[0] / 240.0f;
-  float inv_sc = 240.0f / red[0];
+  float sc = red[0] / fp8_max;
+  float inv_sc = fp8_max / red[0];
   if (threadIdx.x == 0) out_sc[m] = sc;
 
   __nv_fp8_e4m3* fp8_row = out_fp8 + static_cast<size_t>(m) * K;
@@ -771,11 +801,20 @@ marlin_w4a4_kernel(
       for (int mt = 0; mt < M_TILES; ++mt) {
         int r0 = mt * 16 + group;
         int r1 = r0 + 8;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+        int rn = lane & 7, ti = lane >> 3;
+        int rm = mt * 16 + (ti & 1) * 8 + rn;
+        int h_swz = (ti >> 1) ^ ((rm >> 2) & 1);
+        uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(curA + rm * 8 + h_swz * 4));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(a_f[mt][0]), "=r"(a_f[mt][1]), "=r"(a_f[mt][2]), "=r"(a_f[mt][3]) : "r"(sp));
+#else
         int swz_xor = ((r0 >> 2) & 1) << 2;
         a_f[mt][0] = curA[r0 * 8 + (tid ^ swz_xor)];
         a_f[mt][1] = curA[r1 * 8 + (tid ^ swz_xor)];
         a_f[mt][2] = curA[r0 * 8 + ((tid + 4) ^ swz_xor)];
         a_f[mt][3] = curA[r1 * 8 + ((tid + 4) ^ swz_xor)];
+#endif
         sfa[mt] = curAS[(tid & 1) ? r1 : r0];
       }
       #pragma unroll
@@ -910,11 +949,20 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     for (int mt = 0; mt < M_TILES; ++mt) {
       int r0 = mt * 16 + group;
       int r1 = r0 + 8;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+      int rn = lane & 7, ti = lane >> 3;
+      int rm = mt * 16 + (ti & 1) * 8 + rn;
+      int h_swz = (ti >> 1) ^ ((rm >> 2) & 1);
+      uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(curA + rm * 8 + h_swz * 4));
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                   : "=r"(a_f[mt][0]), "=r"(a_f[mt][1]), "=r"(a_f[mt][2]), "=r"(a_f[mt][3]) : "r"(sp));
+#else
       int swz_xor = ((r0 >> 2) & 1) << 2;
       a_f[mt][0] = curA[r0 * 8 + (tid ^ swz_xor)];
       a_f[mt][1] = curA[r1 * 8 + (tid ^ swz_xor)];
       a_f[mt][2] = curA[r0 * 8 + ((tid + 4) ^ swz_xor)];
       a_f[mt][3] = curA[r1 * 8 + ((tid + 4) ^ swz_xor)];
+#endif
       sfa[mt] = curAS[(tid & 1) ? r1 : r0];
     }
     #pragma unroll
@@ -1016,7 +1064,6 @@ marlin_w4a8_kernel(
   int warp_id = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int group = lane >> 2;
-  int tid = lane & 3;
   int n_tile_idx, m_tile_idx;
   swizzle_mn(n_tile_idx, m_tile_idx, gridDim.x, gridDim.z, swizzle);
   int k_split_idx = blockIdx.y;
@@ -1098,16 +1145,15 @@ marlin_w4a8_kernel(
       uint32_t a_f[M_TILES][2][4];
       #pragma unroll
       for (int mt = 0; mt < M_TILES; ++mt) {
-        int r0 = mt * 16 + group;
-        int r1 = r0 + 8;
+        int rn = lane & 7, ti = lane >> 3;
+        int rm = mt * 16 + (ti & 1) * 8 + rn;
+        int swz_m = ((rm >> 1) & 3) << 4;
         #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
-          int col = ks * 32 + tid * 4;
-          int swz_x = ((r0 >> 1) & 3) << 4;
-          a_f[mt][ks][0] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + (col ^ swz_x));
-          a_f[mt][ks][1] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + (col ^ swz_x));
-          a_f[mt][ks][2] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + ((col + 16) ^ swz_x));
-          a_f[mt][ks][3] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + ((col + 16) ^ swz_x));
+          int col_ld = (ks * 32 + (ti >> 1) * 16) ^ swz_m;
+          uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(curA + rm * 64 + col_ld));
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                       : "=r"(a_f[mt][ks][0]), "=r"(a_f[mt][ks][1]), "=r"(a_f[mt][ks][2]), "=r"(a_f[mt][ks][3]) : "r"(sp));
         }
       }
       #pragma unroll
@@ -1155,6 +1201,310 @@ marlin_w4a8_kernel(
   marlin_epilogue_f4<M_TILES, WARPS, N_REPS, SPLIT_K>(
       acc, A_sc, workspace, locks, C_out, m_tile_idx, n_tile_idx, k_split_idx, M, N,
       w_pts_ptr, w_pts_per_row, 1.0f, warp_id, lane);
+}
+
+// ---------------- Kernel 3b: Marlin W4A8 FP16-accum (flushed to FP32 every FLUSH k64 steps) ----------------
+template <int M_TILES, int WARPS, int N_REPS, int STAGES, int FLUSH>
+__global__ void __launch_bounds__(WARPS * 32)
+marlin_w4a8_f16acc_kernel(
+    const __nv_fp8_e4m3* __restrict__ A_fp8,
+    const float* __restrict__ A_sc,
+    const uint4* __restrict__ B_pack,
+    const uint4* __restrict__ S_pack,
+    const float* __restrict__ w_pts_ptr,
+    bool w_pts_per_row,
+    float* __restrict__ workspace,
+    int* __restrict__ locks,
+    __nv_bfloat16* __restrict__ C_out,
+    int M, int N, int K, bool swizzle) {
+  constexpr int M_MAX = M_TILES * 16;
+  constexpr int BN_WARPS = WARPS * N_REPS;
+  constexpr int A_VEC_K64 = (M_MAX * 64) / 16;
+  constexpr int B_VEC_K64 = BN_WARPS * 32;
+  constexpr int S_VEC_K64 = BN_WARPS * 4;
+  extern __shared__ uint4 smem[];
+  uint4* sA = smem;
+  uint4* sB = sA + STAGES * A_VEC_K64;
+  uint4* sS = sB + STAGES * B_VEC_K64;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int group = lane >> 2;
+  int n_tile_idx, m_tile_idx;
+  swizzle_mn(n_tile_idx, m_tile_idx, gridDim.x, gridDim.z, swizzle);
+  int m_base = m_tile_idx * M_MAX;
+  int k64_total = K >> 6;
+  int n_chunks = N >> 4;
+  pdl_wait();
+
+  auto issue_stage = [&](int kt, int st) {
+    if (kt >= k64_total) return;
+    uint4* dA = sA + st * A_VEC_K64;
+    uint4* dB = sB + st * B_VEC_K64;
+    uint4* dS = sS + st * S_VEC_K64;
+    int k0 = kt * 64;
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < A_VEC_K64; idx += WARPS * 32) {
+      int r_loc = idx >> 2, c16 = idx & 3, r = m_base + r_loc;
+      int swz_idx = (r_loc << 2) | (c16 ^ ((r_loc >> 1) & 3));
+      if (r < M) cp_async_16B(dA + swz_idx, A_fp8 + static_cast<size_t>(r) * K + k0 + (c16 << 4));
+    }
+    const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
+    #pragma unroll
+    for (int nr = 0; nr < N_REPS; ++nr) {
+      int idx = (warp_id * N_REPS + nr) * 32 + lane;
+      cp_async_16B_L2(dB + idx, gB + idx);
+    }
+    const uint4* gS = S_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 4;
+    if (threadIdx.x < S_VEC_K64) cp_async_16B_L2(dS + threadIdx.x, gS + threadIdx.x);
+  };
+
+  float acc[N_REPS][2][M_TILES][4] = {};
+  uint32_t acc16[N_REPS][2][M_TILES][2] = {};
+  #pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) { issue_stage(s, s); cp_async_commit(); }
+  for (int it = 0; it < k64_total; ++it) {
+    int cur_s = it % STAGES;
+    issue_stage(it + (STAGES - 1), (it + STAGES - 1) % STAGES);
+    cp_async_commit();
+    cp_async_wait<STAGES - 1>();
+    __syncthreads();
+    const __nv_fp8_e4m3* curA = reinterpret_cast<const __nv_fp8_e4m3*>(sA + cur_s * A_VEC_K64);
+    const uint4* curB = sB + cur_s * B_VEC_K64;
+    const uint8_t* curS = reinterpret_cast<const uint8_t*>(sS + cur_s * S_VEC_K64);
+    uint32_t a_f[M_TILES][2][4];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      int rn = lane & 7, ti = lane >> 3;
+      int rm = mt * 16 + (ti & 1) * 8 + rn;
+      int swz_m = ((rm >> 1) & 3) << 4;
+      #pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+        int col_ld = (ks * 32 + (ti >> 1) * 16) ^ swz_m;
+        uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(curA + rm * 64 + col_ld));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(a_f[mt][ks][0]), "=r"(a_f[mt][ks][1]), "=r"(a_f[mt][ks][2]), "=r"(a_f[mt][ks][3]) : "r"(sp));
+      }
+    }
+    #pragma unroll
+    for (int nr = 0; nr < N_REPS; ++nr) {
+      int wc = warp_id * N_REPS + nr;
+      uint4 bv = curB[wc * 32 + lane];
+      uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
+      const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
+      #pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        uint32_t sc_u32 = sw[nt * 8 + group];
+        uint32_t sh01 = cvt_e4m3x2_to_f16x2_u32(sc_u32 & 0xFFFFu);
+        uint32_t sh23 = cvt_e4m3x2_to_f16x2_u32(sc_u32 >> 16);
+        const __half2 kBScale8 = __float2half2_rn(1.0f / 16.0f);
+        __half2 sh01h = __hmul2(*reinterpret_cast<const __half2*>(&sh01), kBScale8);
+        __half2 sh23h = __hmul2(*reinterpret_cast<const __half2*>(&sh23), kBScale8);
+        __half2 hsc[4] = {__low2half2(sh01h), __high2half2(sh01h), __low2half2(sh23h), __high2half2(sh23h)};
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+          uint32_t w32 = bwords[nt * 2 + ks];
+          __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc[ks * 2 + 0]);
+          __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu), hsc[ks * 2 + 0]);
+          __half2 h2 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu), hsc[ks * 2 + 1]);
+          __half2 h3 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu), hsc[ks * 2 + 1]);
+          uint32_t b0 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h0)))
+                      | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h1))) << 16);
+          uint32_t b1 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h2)))
+                      | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h3))) << 16);
+          #pragma unroll
+          for (int mt = 0; mt < M_TILES; ++mt) {
+            mma_e4m3_m16n8k32_f16acc(
+                acc16[nr][nt][mt][0], acc16[nr][nt][mt][1],
+                a_f[mt][ks][0], a_f[mt][ks][1], a_f[mt][ks][2], a_f[mt][ks][3], b0, b1);
+          }
+        }
+      }
+    }
+    if ((it + 1) % FLUSH == 0) {
+      #pragma unroll
+      for (int nr = 0; nr < N_REPS; ++nr)
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+          #pragma unroll
+          for (int mt = 0; mt < M_TILES; ++mt) {
+            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][0]));
+            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][1]));
+            acc[nr][nt][mt][0] += f0.x; acc[nr][nt][mt][1] += f0.y;
+            acc[nr][nt][mt][2] += f1.x; acc[nr][nt][mt][3] += f1.y;
+            acc16[nr][nt][mt][0] = 0; acc16[nr][nt][mt][1] = 0;
+          }
+    }
+    __syncthreads();
+  }
+  cp_async_wait<0>();
+  #pragma unroll
+  for (int nr = 0; nr < N_REPS; ++nr)
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt)
+      #pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][0]));
+        float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][1]));
+        acc[nr][nt][mt][0] += f0.x; acc[nr][nt][mt][1] += f0.y;
+        acc[nr][nt][mt][2] += f1.x; acc[nr][nt][mt][3] += f1.y;
+      }
+  marlin_epilogue_f4<M_TILES, WARPS, N_REPS, 1>(
+      acc, A_sc, workspace, locks, C_out, m_tile_idx, n_tile_idx, 0, M, N,
+      w_pts_ptr, w_pts_per_row, 16.0f, warp_id, lane);
+}
+
+// ---------------- Kernel 4b: Marlin W4A16 pre-clamped FP16 + cp.async + ldmatrix + FP16-accum ----------------
+__global__ void bf16_to_f16_clamp_kernel(
+    const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int n2) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n2) return;
+  float2 f = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(in)[i]);
+  reinterpret_cast<__half2*>(out)[i] = __floats2half2_rn(
+      fminf(fmaxf(f.x, -65504.0f), 65504.0f), fminf(fmaxf(f.y, -65504.0f), 65504.0f));
+}
+
+template <int M_TILES, int WARPS, int N_REPS, int STAGES, int FLUSH>
+__global__ void __launch_bounds__(WARPS * 32)
+marlin_w4a16_f16_f16acc_kernel(
+    const __half* __restrict__ A_f16,
+    const uint4* __restrict__ B_pack,
+    const uint4* __restrict__ S_pack,
+    const float* __restrict__ w_pts_ptr,
+    bool w_pts_per_row,
+    float* __restrict__ workspace,
+    int* __restrict__ locks,
+    __nv_bfloat16* __restrict__ C_out,
+    int M, int N, int K) {
+  constexpr int M_MAX = M_TILES * 16;
+  constexpr int BN_WARPS = WARPS * N_REPS;
+  constexpr int A_VEC_STG = (M_MAX * 64) / 8;
+  constexpr int B_VEC_STG = BN_WARPS * 32;
+  constexpr int S_VEC_STG = BN_WARPS * 4;
+  extern __shared__ uint4 smem[];
+  uint4* sA = smem;
+  uint4* sB = sA + STAGES * A_VEC_STG;
+  uint4* sS = sB + STAGES * B_VEC_STG;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int group = lane >> 2;
+  int n_tile_idx, m_tile_idx;
+  swizzle_mn(n_tile_idx, m_tile_idx, gridDim.x, gridDim.z, gridDim.z >= 2);
+  int m_base = m_tile_idx * M_MAX;
+  int k_tiles = K >> 6;
+  int n_chunks = N >> 4;
+  pdl_wait();
+
+  auto issue_stage = [&](int kt, int st) {
+    if (kt >= k_tiles) return;
+    uint4* dstA = sA + st * A_VEC_STG;
+    uint4* dstB = sB + st * B_VEC_STG;
+    uint4* dstS = sS + st * S_VEC_STG;
+    int k0 = kt * 64;
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < A_VEC_STG; idx += WARPS * 32) {
+      int r_loc = idx >> 3, c8 = idx & 7, r = m_base + r_loc;
+      int swz_idx = (r_loc << 3) | (c8 ^ (r_loc & 7));
+      if (r < M) cp_async_16B(dstA + swz_idx, A_f16 + static_cast<size_t>(r) * K + k0 + (c8 << 3));
+    }
+    const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
+    #pragma unroll
+    for (int nr = 0; nr < N_REPS; ++nr) {
+      int idx = (warp_id * N_REPS + nr) * 32 + lane;
+      cp_async_16B_L2(dstB + idx, gB + idx);
+    }
+    const uint4* gS = S_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 4;
+    if (threadIdx.x < S_VEC_STG) cp_async_16B_L2(dstS + threadIdx.x, gS + threadIdx.x);
+  };
+
+  float acc[N_REPS][2][M_TILES][4] = {};
+  uint32_t acc16[N_REPS][2][M_TILES][2] = {};
+  #pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) { issue_stage(s, s); cp_async_commit(); }
+  for (int it = 0; it < k_tiles; ++it) {
+    int cur_s = it % STAGES;
+    issue_stage(it + (STAGES - 1), (it + STAGES - 1) % STAGES);
+    cp_async_commit();
+    cp_async_wait<STAGES - 1>();
+    __syncthreads();
+    const __half* curA = reinterpret_cast<const __half*>(sA + cur_s * A_VEC_STG);
+    const uint4* curB = sB + cur_s * B_VEC_STG;
+    const uint8_t* curS = reinterpret_cast<const uint8_t*>(sS + cur_s * S_VEC_STG);
+    uint32_t a_f[M_TILES][4][4];
+    int rn = lane & 7, ti = lane >> 3;
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+      int rm = mt * 16 + (ti & 1) * 8 + rn;
+      int swm = (rm & 7) << 3;
+      #pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        uint32_t sp = static_cast<uint32_t>(__cvta_generic_to_shared(curA + rm * 64 + ((ks * 16 + (ti >> 1) * 8) ^ swm)));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(a_f[mt][ks][0]), "=r"(a_f[mt][ks][1]), "=r"(a_f[mt][ks][2]), "=r"(a_f[mt][ks][3]) : "r"(sp));
+      }
+    }
+    #pragma unroll
+    for (int nr = 0; nr < N_REPS; ++nr) {
+      int wc = warp_id * N_REPS + nr;
+      uint4 bv = curB[wc * 32 + lane];
+      uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
+      const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
+      #pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        uint32_t sc_u32 = sw[nt * 8 + group];
+        uint32_t sh01 = cvt_e4m3x2_to_f16x2_u32(sc_u32 & 0xFFFFu);
+        uint32_t sh23 = cvt_e4m3x2_to_f16x2_u32(sc_u32 >> 16);
+        const __half2 kBScale16 = __float2half2_rn(1.0f / 256.0f);
+        __half2 sh01h = __hmul2(*reinterpret_cast<const __half2*>(&sh01), kBScale16);
+        __half2 sh23h = __hmul2(*reinterpret_cast<const __half2*>(&sh23), kBScale16);
+        __half2 hsc[4] = {__low2half2(sh01h), __high2half2(sh01h), __low2half2(sh23h), __high2half2(sh23h)};
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+          uint32_t w32 = bwords[nt * 2 + ks];
+          __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc[ks * 2]);
+          __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu), hsc[ks * 2]);
+          __half2 h2 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu), hsc[ks * 2 + 1]);
+          __half2 h3 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu), hsc[ks * 2 + 1]);
+          uint32_t u0 = *reinterpret_cast<uint32_t*>(&h0), u1 = *reinterpret_cast<uint32_t*>(&h1);
+          uint32_t u2 = *reinterpret_cast<uint32_t*>(&h2), u3 = *reinterpret_cast<uint32_t*>(&h3);
+          #pragma unroll
+          for (int mt = 0; mt < M_TILES; ++mt) {
+            mma_f16_m16n8k16_f16acc(acc16[nr][nt][mt][0], acc16[nr][nt][mt][1], a_f[mt][ks * 2][0], a_f[mt][ks * 2][1], a_f[mt][ks * 2][2], a_f[mt][ks * 2][3], u0, u1);
+            mma_f16_m16n8k16_f16acc(acc16[nr][nt][mt][0], acc16[nr][nt][mt][1], a_f[mt][ks * 2 + 1][0], a_f[mt][ks * 2 + 1][1], a_f[mt][ks * 2 + 1][2], a_f[mt][ks * 2 + 1][3], u2, u3);
+          }
+        }
+      }
+    }
+    if ((it + 1) % FLUSH == 0) {
+      #pragma unroll
+      for (int nr = 0; nr < N_REPS; ++nr)
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+          #pragma unroll
+          for (int mt = 0; mt < M_TILES; ++mt) {
+            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][0]));
+            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][1]));
+            acc[nr][nt][mt][0] += f0.x; acc[nr][nt][mt][1] += f0.y;
+            acc[nr][nt][mt][2] += f1.x; acc[nr][nt][mt][3] += f1.y;
+            acc16[nr][nt][mt][0] = 0; acc16[nr][nt][mt][1] = 0;
+          }
+    }
+    __syncthreads();
+  }
+  cp_async_wait<0>();
+  #pragma unroll
+  for (int nr = 0; nr < N_REPS; ++nr)
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt)
+      #pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][0]));
+        float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&acc16[nr][nt][mt][1]));
+        acc[nr][nt][mt][0] += f0.x; acc[nr][nt][mt][1] += f0.y;
+        acc[nr][nt][mt][2] += f1.x; acc[nr][nt][mt][3] += f1.y;
+      }
+  marlin_epilogue_f4<M_TILES, WARPS, N_REPS, 1>(
+      acc, nullptr, workspace, locks, C_out, m_tile_idx, n_tile_idx, 0, M, N,
+      w_pts_ptr, w_pts_per_row, 256.0f, warp_id, lane);
 }
 
 // ---------------- Kernel 4: Marlin-Sm120 W4A16 (BF16 -> clamped FP16 in smem) ----------------
@@ -1373,6 +1723,14 @@ bool get_marlin_pdl_enabled() {
   return g_marlin_pdl_enabled;
 }
 
+void set_marlin_prefill_f16acc_enabled(bool enabled) {
+  g_marlin_prefill_f16acc_enabled = enabled;
+}
+
+bool get_marlin_prefill_f16acc_enabled() {
+  return g_marlin_prefill_f16acc_enabled;
+}
+
 cudaError_t marlin_res_rmsnorm_to_nvfp4(
     const __nv_bfloat16* x,
     const __nv_bfloat16* residual_opt,
@@ -1424,20 +1782,21 @@ cudaError_t marlin_res_rmsnorm_to_fp8(
   }
   if (M == 0) return cudaSuccess;
   size_t smem = static_cast<size_t>(K) * sizeof(float);
+  float fp8_max = (M >= 128 && g_marlin_prefill_f16acc_enabled) ? 16.0f : 240.0f;
   if (!weight_is_fp32) {
     ensure_max_smem(res_rmsnorm_to_fp8_kernel<__nv_bfloat16>, smem);
     return launch_marlin_kernel(
         res_rmsnorm_to_fp8_kernel<__nv_bfloat16>,
         dim3(static_cast<unsigned>(M)), dim3(256), smem, stream,
         x, residual_opt, static_cast<const __nv_bfloat16*>(weight),
-        out_residual_opt, out_fp8, out_sc, eps, M, K);
+        out_residual_opt, out_fp8, out_sc, eps, M, K, fp8_max);
   }
   ensure_max_smem(res_rmsnorm_to_fp8_kernel<float>, smem);
   return launch_marlin_kernel(
       res_rmsnorm_to_fp8_kernel<float>,
       dim3(static_cast<unsigned>(M)), dim3(256), smem, stream,
       x, residual_opt, static_cast<const float*>(weight),
-      out_residual_opt, out_fp8, out_sc, eps, M, K);
+      out_residual_opt, out_fp8, out_sc, eps, M, K, fp8_max);
 }
 
 cudaError_t marlin_w4a4_linear(
@@ -1503,6 +1862,7 @@ cudaError_t marlin_w4a4_linear(
         a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
   }
   int gn = N / 256, gm = (M + 63) / 64;
+  // STAGES=2 + ldmatrix.m8n8.x4 (23 KB smem -> 3 CTAs/SM at 168 regs; S=3 exceeds 100 KB SM limit by 1.25 KB!).
   size_t smem = 2ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
   ensure_max_smem(marlin_w4a4_kernel<4, 4, 4, 1, 2, 1>, smem);
   return launch_marlin_kernel(
@@ -1545,11 +1905,11 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
   }
   int gm = (M + 63) / 64;
   if (M >= 128 && (N_out % 128) == 0) {
-    // Wide prefill (BN_OUT=128, BN_TOTAL=256, STAGES=2 -> 22.5 KB smem, 4 CTAs/SM): hits 615 TF vs 590 TF.
-    size_t smem4 = 2ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
-    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 2, 2>, smem4);
+    // Wide prefill (BN_OUT=128, BN_TOTAL=256, STAGES=3 + ldmatrix.m8n8.x4, 33 KB smem): 532 -> 631 TF (+15.6%).
+    size_t smem4 = 3ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 3, 2>, smem4);
     return launch_marlin_kernel(
-        marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 2, 2>, dim3(N_out / 128, 1, gm), dim3(128), smem4, stream,
+        marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 3, 2>, dim3(N_out / 128, 1, gm), dim3(128), smem4, stream,
         a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, true);
   }
   size_t smem = 4ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
@@ -1633,6 +1993,13 @@ cudaError_t marlin_w4a8_linear(
         a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
   }
   int gn = N / 128, gm = (M + 63) / 64;
+  if (M >= 128 && g_marlin_prefill_f16acc_enabled) {
+    size_t smem = 2ULL * (((64 * 64) / 16) + 8 * 32 + 8 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a8_f16acc_kernel<4, 4, 2, 2, 1>, smem);
+    return launch_marlin_kernel(
+        marlin_w4a8_f16acc_kernel<4, 4, 2, 2, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
+        a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, true);
+  }
   if (M >= 512 && N > 16384 && (N % 256) == 0) {
     size_t smem4 = 2ULL * (((64 * 64) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
     ensure_max_smem(marlin_w4a8_kernel<4, 4, 4, 1, 2, 1>, smem4);
@@ -1727,6 +2094,20 @@ cudaError_t marlin_w4a16_linear(
         marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, dim3(gn, 4, 2), dim3(128), smem, stream,
         a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
   }
+  if (M >= 128 && g_marlin_prefill_f16acc_enabled && (N % 128) == 0) {
+    size_t need = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(__half);
+    if (sc->a_f16_bytes < need) {
+      if (sc->a_f16) cudaFree(sc->a_f16);
+      sc->a_f16 = nullptr; sc->a_f16_bytes = 0;
+      if (cudaMalloc(reinterpret_cast<void**>(&sc->a_f16), need) != cudaSuccess) {
+        return cudaErrorMemoryAllocation;
+      }
+      sc->a_f16_bytes = need;
+    }
+    int n2 = (M * K) >> 1;
+    bf16_to_f16_clamp_kernel<<<(n2 + 255) / 256, 256, 0, stream>>>(a_bf16, sc->a_f16, n2);
+    return marlin_w4a16_linear_f16(sc->a_f16, b_pack, s_pack, w_pts, w_pts_per_row, out, M, N, K, stream);
+  }
   if (M >= 512 && (N % 256) == 0) {
     // Wide prefill (target o / sm_86 M=512..1024): N_REPS=4 (BN=256) hits 104.7 TF (+11% vs NR=2).
     size_t smem4 = 2ULL * (((32 * 64) / 8) + 16 * 32 + 16 * 4) * sizeof(uint4);
@@ -1747,6 +2128,32 @@ cudaError_t marlin_w4a16_linear(
   return launch_marlin_kernel(
       marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1, false>, dim3(gn, 1, gm), dim3(128), smem, stream,
       a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+}
+
+cudaError_t marlin_w4a16_linear_f16(
+    const __half* a_f16,
+    const uint4* b_pack,
+    const uint4* s_pack,
+    const float* w_pts,
+    bool w_pts_per_row,
+    __nv_bfloat16* out,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream) {
+  if (!a_f16 || !b_pack || !s_pack || !out || (N % 128) != 0 || (K % 64) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return cudaErrorInvalidDevice;
+  MarlinScratch* sc = get_or_init_scratch(dev, stream);
+  if (!sc) return cudaErrorMemoryAllocation;
+  int gn = N / 128, gm = (M + 63) / 64;
+  size_t smem = 2ULL * (((64 * 64) / 8) + 8 * 32 + 8 * 4) * sizeof(uint4);
+  ensure_max_smem(marlin_w4a16_f16_f16acc_kernel<4, 4, 2, 2, 1>, smem);
+  return launch_marlin_kernel(
+      marlin_w4a16_f16_f16acc_kernel<4, 4, 2, 2, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
+      a_f16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
 }
 
 }  // namespace glimmer::cuda
