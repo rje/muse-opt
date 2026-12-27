@@ -3,10 +3,17 @@
 
 Extends `scripts/patch_executorch_c20.py`:
   1. Installs `marlin_sm120_shims.{h,cu}` into `backends/cuda/runtime/shims/`.
-  2. Patches `backends/cuda/CMakeLists.txt` to compile `marlin_sm120_shims.cu`
-     as a dedicated `sm_120a` (`CUDA_ARCHITECTURES "120a-real"`) OBJECT library
-     linked directly into `aoti_cuda_shims` (keeping `sm_80/86/89` untouched and
-     exposing all 6 `aoti_torch_cuda_marlin_sm120_*` C shim symbols).
+  2. Patches `backends/cuda/CMakeLists.txt` to:
+     - Rewrite `120-real` -> `120a-real` in `_executorch_cuda_arch_numeric`
+       (keeping `120-virtual` intact for forward-compat PTX).
+     - Rewrite PyTorch's injected `arch=compute_120,code=sm_120` ->
+       `arch=compute_120a,code=sm_120a` in `CMAKE_CUDA_FLAGS` /
+       `CMAKE_CUDA_FLAGS_RELEASE` so no non-`a` `sm_120` `__trap()` cubin
+       shadows `sm_120a`.
+     - Append `runtime/shims/marlin_sm120_shims.cu` directly into
+       `_aoti_cuda_shim_sources` with `--use_fast_math` (automatically
+       inheriting `-DC10_USING_CUSTOM_GENERATED_MACROS` and all ExecuTorch
+       and c10 include paths identically to `int4mm.cu`).
 
 Usage:
   python3 scripts/patch_executorch_c21.py /opt/executorch
@@ -38,41 +45,51 @@ def _replace_exact(text: str, old: str, new: str, label: str) -> str:
 
 
 def patch_cuda_cmake_c21(src: str) -> str:
-    marker = "# [muse-opt C21] dedicated sm_120a Marlin-Sm120 Pro OBJECT library"
+    marker = "# [muse-opt C21] Marlin-Sm120 Pro sm_120a shims"
     if marker in src:
         return src
 
-    target = """add_library(aoti_cuda_shims SHARED ${_aoti_cuda_shim_sources})"""
-    replacement = f"""{marker}
-set(_marlin_sm120_obj_target "")
-if(NOT EXECUTORCH_BUILD_ROCM AND CMAKE_CUDA_COMPILER)
-  if(EXISTS "${{CMAKE_CURRENT_SOURCE_DIR}}/runtime/shims/marlin_sm120_shims.cu")
-    add_library(
-      marlin_sm120_objs OBJECT runtime/shims/marlin_sm120_shims.cu
+    # 1. Map 120-real -> 120a-real while preserving 120-virtual.
+    arch_anchor = '  set(CMAKE_CUDA_ARCHITECTURES "${_executorch_cuda_arch_numeric}")'
+    arch_replacement = (
+        f"  {marker}\n"
+        '  list(TRANSFORM _executorch_cuda_arch_numeric REPLACE "^120-real$" "120a-real")\n'
+        f"{arch_anchor}"
     )
-    set_target_properties(
-      marlin_sm120_objs
-      PROPERTIES POSITION_INDEPENDENT_CODE ON
-                 CUDA_ARCHITECTURES "120a-real"
-                 CUDA_STANDARD 17
-                 CUDA_STANDARD_REQUIRED ON
-    )
-    target_compile_definitions(marlin_sm120_objs PRIVATE CUDA_AVAILABLE=1)
-    target_include_directories(
-      marlin_sm120_objs
-      PUBLIC ${{_cuda_include_directories}} $<BUILD_INTERFACE:${{EXECUTORCH_ROOT}}>
-             $<INSTALL_INTERFACE:include>
-    )
-    target_compile_options(
-      marlin_sm120_objs
-      PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>"
-    )
-    set(_marlin_sm120_obj_target "$<TARGET_OBJECTS:marlin_sm120_objs>")
-  endif()
-endif()
+    src = _replace_exact(src, arch_anchor, arch_replacement, "cuda_cmake.c21_arch_real")
 
-add_library(aoti_cuda_shims SHARED ${{_aoti_cuda_shim_sources}} ${{_marlin_sm120_obj_target}})"""
-    return _replace_exact(src, target, replacement, "cuda_cmake.c21_marlin_sm120")
+    # 2. Rewrite PyTorch-injected compute_120,code=sm_120 -> compute_120a,code=sm_120a.
+    torch_anchor = "find_package_torch()"
+    torch_replacement = (
+        f"{torch_anchor}\n"
+        f"{marker}\n"
+        'string(REPLACE "arch=compute_120,code=sm_120" "arch=compute_120a,code=sm_120a"\n'
+        '               CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")\n'
+        "if(DEFINED CMAKE_CUDA_FLAGS_RELEASE)\n"
+        '  string(REPLACE "arch=compute_120,code=sm_120" "arch=compute_120a,code=sm_120a"\n'
+        '                 CMAKE_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE}")\n'
+        "endif()"
+    )
+    src = _replace_exact(src, torch_anchor, torch_replacement, "cuda_cmake.c21_torch_flags")
+
+    # 3. Compile marlin_sm120_shims.cu directly inside aoti_cuda_shims.
+    sources_anchor = (
+        "  list(APPEND _aoti_cuda_shim_sources runtime/shims/index.cu\n"
+        "       runtime/shims/int4mm.cu runtime/shims/sort.cu runtime/shims/rand.cu\n"
+        "  )"
+    )
+    sources_replacement = (
+        f"{sources_anchor}\n"
+        f"  {marker}\n"
+        '  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shims/marlin_sm120_shims.cu")\n'
+        "    list(APPEND _aoti_cuda_shim_sources runtime/shims/marlin_sm120_shims.cu)\n"
+        "    set_source_files_properties(\n"
+        "      runtime/shims/marlin_sm120_shims.cu\n"
+        '      PROPERTIES COMPILE_OPTIONS "--use_fast_math"\n'
+        "    )\n"
+        "  endif()"
+    )
+    return _replace_exact(src, sources_anchor, sources_replacement, "cuda_cmake.c21_shim_sources")
 
 
 def apply_all(root: pathlib.Path) -> list[pathlib.Path]:
