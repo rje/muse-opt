@@ -1373,6 +1373,71 @@ __global__ void argmax_bf16_kernel(
   }
 }
 
+__global__ void argmax_bf16_pair_mapped_kernel(
+    const __nv_bfloat16* __restrict__ logits_hi,
+    int V_hi, int stride_hi,
+    const __nv_bfloat16* __restrict__ logits_lo,
+    int V_lo, int stride_lo,
+    const int32_t* __restrict__ d_perm,
+    int M,
+    int32_t* __restrict__ out_ids) {
+  int m = blockIdx.x;
+  if (m >= M) return;
+  float best_v = -INFINITY;
+  int32_t best_i = 0x7FFFFFFF;
+  auto scan = [&](const __nv_bfloat16* row, int V, int perm_off) {
+    int n_vec = V >> 3;
+    for (int i = threadIdx.x; i < n_vec; i += blockDim.x) {
+      int col = i << 3;
+      uint4 v4 = *reinterpret_cast<const uint4*>(row + col);
+      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 f = __bfloat1622float2(b2[j]);
+        if (f.x >= best_v) {
+          int32_t oi = d_perm[perm_off + col + j * 2];
+          if (f.x > best_v || oi < best_i) { best_v = f.x; best_i = oi; }
+        }
+        if (f.y >= best_v) {
+          int32_t oi = d_perm[perm_off + col + j * 2 + 1];
+          if (f.y > best_v || oi < best_i) { best_v = f.y; best_i = oi; }
+        }
+      }
+    }
+    for (int col = (n_vec << 3) + threadIdx.x; col < V; col += blockDim.x) {
+      float f = __bfloat162float(row[col]);
+      if (f >= best_v) {
+        int32_t oi = d_perm[perm_off + col];
+        if (f > best_v || oi < best_i) { best_v = f; best_i = oi; }
+      }
+    }
+  };
+  scan(logits_hi + static_cast<size_t>(m) * stride_hi, V_hi, 0);
+  scan(logits_lo + static_cast<size_t>(m) * stride_lo, V_lo, stride_hi);
+  __shared__ float bv[8];
+  __shared__ int32_t bi[8];
+  int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+    int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+    if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+  }
+  if (lane == 0) { bv[wid] = best_v; bi[wid] = best_i; }
+  __syncthreads();
+  if (wid == 0) {
+    float fv = (lane < 8) ? bv[lane] : -INFINITY;
+    int32_t fi = (lane < 8) ? bi[lane] : 0x7FFFFFFF;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      float ov = __shfl_xor_sync(0xFFFFFFFFu, fv, off);
+      int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, fi, off);
+      if (ov > fv || (ov == fv && oi < fi)) { fv = ov; fi = oi; }
+    }
+    if (lane == 0) out_ids[m] = fi;
+  }
+}
+
 __global__ void softcap_argmax_bf16_kernel(
     const __nv_bfloat16* __restrict__ logits,
     int V,
@@ -1796,6 +1861,18 @@ cudaError_t argmax_bf16(
   if (!logits || !out_ids || M <= 0 || V <= 0) return cudaErrorInvalidValue;
   argmax_bf16_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(
       logits, M, V, stride_v, out_ids);
+  return cudaGetLastError();
+}
+
+cudaError_t argmax_bf16_pair_mapped(
+    const __nv_bfloat16* logits_hi, int V_hi, int stride_hi,
+    const __nv_bfloat16* logits_lo, int V_lo, int stride_lo,
+    const int32_t* d_perm, int M, int32_t* out_ids, cudaStream_t stream) {
+  if (!logits_hi || !logits_lo || !d_perm || !out_ids || M <= 0 || V_hi <= 0 || V_lo <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  argmax_bf16_pair_mapped_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(
+      logits_hi, V_hi, stride_hi, logits_lo, V_lo, stride_lo, d_perm, M, out_ids);
   return cudaGetLastError();
 }
 

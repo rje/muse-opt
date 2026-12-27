@@ -41,6 +41,21 @@ cudaError_t marlin_repack_nvfp4(
     bool interleave_gate_up,
     cudaStream_t stream);
 
+// Permutes rows of a pre-packed Marlin W4A8 matrix (`N_src_total` rows -> `N_dst` rows
+// starting at `dst_row_offset` inside `d_perm`). Used to split `lm_head` into zero-VRAM
+// `lm_head_hi` (ASCII+special) + `lm_head_lo` (remainder) slices at load time.
+cudaError_t marlin_w4a8_permute_rows(
+    const uint8_t* src_b_pack,
+    const uint8_t* src_s_pack,
+    const int32_t* d_perm,
+    uint8_t* dst_b_pack,
+    uint8_t* dst_s_pack,
+    int dst_row_offset,
+    int N_dst,
+    int N_src_total,
+    int K,
+    cudaStream_t stream);
+
 // 1. Optional residual add + RMSNorm (BF16 or FP32 weight) + block-16 NVFP4 quant.
 cudaError_t marlin_res_rmsnorm_to_nvfp4(
     const __nv_bfloat16* x,

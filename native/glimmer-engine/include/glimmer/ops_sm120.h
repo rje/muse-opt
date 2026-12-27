@@ -283,6 +283,19 @@ cudaError_t argmax_bf16(
     int32_t* out_ids,
     cudaStream_t stream);
 
+// Single-launch exact greedy argmax across split (hi, lo) logits mapped back via `d_perm`.
+cudaError_t argmax_bf16_pair_mapped(
+    const __nv_bfloat16* logits_hi,
+    int V_hi,
+    int stride_hi,
+    const __nv_bfloat16* logits_lo,
+    int V_lo,
+    int stride_lo,
+    const int32_t* d_perm,
+    int M,
+    int32_t* out_ids,
+    cudaStream_t stream);
+
 // Softcap + greedy argmax over logits [1, V] (writes argmax token id to device int32).
 cudaError_t softcap_argmax_bf16(
     const __nv_bfloat16* logits,      // [1, V]
