@@ -14,7 +14,17 @@ use tracing::info;
 
 pub const DEFAULT_HF_REPO: &str = "rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA";
 pub const DEFAULT_TOKENIZER_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B-INT4";
-pub const DEFAULT_RELEASE_TAG: &str = "v1.2-frontier";
+pub const DEFAULT_RELEASE_TAG: &str = "v1.3-frontier";
+
+/// Returns the HuggingFace/local model subdirectory for an architecture.
+/// Vision weights live in `<arch>-vision` so text-only 12-16 GB downloads stay lean.
+pub fn model_subdir(arch: Arch, vision: bool) -> String {
+    if vision {
+        format!("{}-vision", arch.as_str())
+    } else {
+        arch.as_str().to_string()
+    }
+}
 pub const DEFAULT_WORKER_TARBALL: &str = "glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz";
 pub const DEFAULT_GH_REPO: &str = "rje/muse-opt";
 
@@ -201,7 +211,8 @@ pub async fn pull_all(
         .user_agent("glimmer-serve/0.1.0")
         .build()?;
 
-    let model_dir = home.join("models").join(arch.as_str());
+    let subdir = model_subdir(arch, vision);
+    let model_dir = home.join("models").join(&subdir);
     let model_path = model_dir.join("model.pte");
     let data_path = model_dir.join("aoti_cuda_blob.ptd");
     let pos_embed_path = if vision {
@@ -218,7 +229,7 @@ pub async fn pull_all(
         fs::write(home.join("models").join("SHA256SUMS"), &sha_text)?;
 
         for fname in ["model.pte", "aoti_cuda_blob.ptd"] {
-            let key = format!("{}/{fname}", arch.as_str());
+            let key = format!("{subdir}/{fname}");
             let expected = checksums
                 .get(&key)
                 .map(String::as_str)
@@ -227,7 +238,7 @@ pub async fn pull_all(
             ensure_verified_file(&client, &url, &model_dir.join(fname), Some(expected), &key).await?;
         }
         if let Some(pe_path) = &pos_embed_path {
-            let key = format!("{}/pos_embed.bin", arch.as_str());
+            let key = format!("{subdir}/pos_embed.bin");
             let url = format!("https://huggingface.co/{hf_repo}/resolve/main/{key}");
             ensure_verified_file(&client, &url, pe_path, checksums.get(&key).map(String::as_str), &key).await?;
         }
@@ -281,5 +292,13 @@ mod tests {
             map.get("sm120/aoti_cuda_blob.ptd").map(String::as_str),
             Some("64a94b5b957de296dc382c6c524e01c95d5fa0e29fd733b2ac83838bf2d39cf4")
         );
+    }
+
+    #[test]
+    fn model_subdir_separates_vision() {
+        assert_eq!(model_subdir(Arch::Sm120, false), "sm120");
+        assert_eq!(model_subdir(Arch::Sm120, true), "sm120-vision");
+        assert_eq!(model_subdir(Arch::Sm89, true), "sm89-vision");
+        assert_eq!(model_subdir(Arch::Sm86, true), "sm86-vision");
     }
 }
