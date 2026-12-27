@@ -73,16 +73,41 @@ We benchmarked `reasoning_effort`, zero-shot latent looping, and test-time scali
 
 ---
 
-## Quickstart (Out of the Box)
+## Quickstart (One Binary — Zero Python, Zero CUDA Toolkit)
 
-Pre-compiled weights (`sm120/`, `sm89/`, `sm86/`) are hosted on HuggingFace at **[rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)** (Apache-2.0) and runtime binaries (`c20`, `GLIBC_2.34`) on **[GitHub Releases `v1.2-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.2-frontier)**.
+Download the SLSA-attested **`glimmer-serve`** bundle (`16 MB`, Ubuntu 22.04+ / `GLIBC_2.34`) from **[GitHub Releases `v1.3-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.3-frontier)**:
+
+```bash
+curl -LO https://github.com/rje/muse-opt/releases/download/v1.3-frontier/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
+tar -xzf glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
+./glimmer-serve serve
+```
+
+`glimmer-serve` auto-detects your GPU, downloads **only** the matching compiled weights (`sm120/`, `sm89/`, or `sm86/`) from **[rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)** (Apache-2.0), verifies SHA-256 checksums, and starts an OpenAI-compatible server at `http://127.0.0.1:8000/v1`.
+
+To verify build provenance (requires GitHub CLI with attestation support):
+
+```bash
+gh attestation verify glimmer-serve-c20-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt
+```
+
+### Opt-In Vision (`--vision`)
+
+Vision builds live in separate **`<arch>-vision/`** HuggingFace folders (`+1.6 GB` VRAM loaded eagerly at startup) so text-only 12–16 GB GPUs stay as lean as possible by default.
+
+- **`sm120-vision/` (RTX 5090 / 5080 / 5070 Ti):** **LIVE** — verified with zero-Python `glimmer-serve --vision` (`supports_image: true`, zero text-decode slowdown).
+- **`sm89-vision/` & `sm86-vision/` (RTX 40xx / 30xx):** exporting now.
+
+*(Note: `v1.3-frontier` `glimmer-serve` supports `--vision` directly when pointed at `--home` containing `model.pte`, `aoti_cuda_blob.ptd`, and `pos_embed.bin`; automatic `<arch>-vision/` download routing is on `main` and ships in the next attested release.)*
+
+### Alternative: Shell Scripts (with Python venv)
 
 ```bash
 git clone https://github.com/rje/muse-opt.git && cd muse-opt
 bash scripts/install.sh
 ```
 
-`install.sh` auto-detects your GPU architecture, downloads **only** the matching folder (`sm120/`, `sm89/`, or `sm86/`) + runtime binaries into `${GLIMMER_OPT_HOME:-~/.cache/glimmer-opt}`, and verifies SHA-256 checksums. Then launch the script matching your GPU VRAM (`http://127.0.0.1:8000/v1`):
+`install.sh` auto-detects your GPU architecture, downloads **only** the matching folder (`sm120/`, `sm89/`, or `sm86/`) + `v1.3-frontier` runtime binaries into `${GLIMMER_OPT_HOME:-~/.cache/glimmer-opt}`, and verifies SHA-256 checksums. Then launch the script matching your GPU VRAM (`http://127.0.0.1:8000/v1`):
 
 ### 24–32 GB GPUs (RTX 5090 / RTX 4090 / RTX 3090 — 100% VRAM resident)
 
