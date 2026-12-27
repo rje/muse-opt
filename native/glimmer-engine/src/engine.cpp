@@ -457,10 +457,10 @@ static int build_tree32_cpu(
     int sam_n,
     int sam_mlen,
     int max_nodes,
-    int32_t out_tok[32],
-    int32_t out_parent[32],
-    int32_t out_depth[32],
-    uint32_t out_mask[32]) {
+    int32_t out_tok[64],
+    int32_t out_parent[64],
+    int32_t out_depth[64],
+    uint64_t out_mask[64]) {
   constexpr int K = kDraftSelectorTopK;
   constexpr int R = kDraftSelectorRank;
   auto score_one = [&](int p, int32_t prev_tok, int32_t cand_tok, float tv) -> float {
@@ -483,7 +483,7 @@ static int build_tree32_cpu(
   out_tok[0] = anchor_tok;
   out_parent[0] = -1;
   out_depth[0] = 0;
-  out_mask[0] = 1u;
+  out_mask[0] = 1ULL;
   int n_nodes = 1;
 
   float primary_scores[15][16];
@@ -503,7 +503,7 @@ static int build_tree32_cpu(
     out_tok[n_nodes] = best_id;
     out_parent[n_nodes] = p;
     out_depth[n_nodes] = p + 1;
-    out_mask[n_nodes] = out_mask[p] | (1u << n_nodes);
+    out_mask[n_nodes] = out_mask[p] | (1ULL << n_nodes);
     ++n_nodes;
     prev_tok = best_id;
   }
@@ -512,7 +512,7 @@ static int build_tree32_cpu(
   if (sam_toks && sam_mlen >= 4 && sam_n >= 1 && n_nodes < max_nodes) {
     int cur = 0;
     int limit = std::min(sam_n, 15);
-    int max_new_sam = std::min(8, max_nodes - n_nodes);
+    int max_new_sam = std::min((max_nodes >= 48) ? 15 : 8, max_nodes - n_nodes);
     int added = 0;
     for (int d = 0; d < limit && added < max_new_sam && n_nodes < max_nodes; ++d) {
       int existing = has_child(n_nodes, cur, sam_toks[d]);
@@ -523,7 +523,7 @@ static int build_tree32_cpu(
         out_tok[idx] = sam_toks[d];
         out_parent[idx] = cur;
         out_depth[idx] = out_depth[cur] + 1;
-        out_mask[idx] = out_mask[cur] | (1u << idx);
+        out_mask[idx] = out_mask[cur] | (1ULL << idx);
         cur = idx;
         ++added;
       }
@@ -537,13 +537,14 @@ static int build_tree32_cpu(
     int32_t tok;
     float gap;
   };
-  Fork pool[256];
+  Fork pool[512];
   int pool_n = 0;
   auto push_fork = [&](int parent, int depth_p, int32_t tok, float gap) {
-    if (pool_n < 256 && depth_p < 15) pool[pool_n++] = {parent, depth_p, tok, gap};
+    if (pool_n < 512 && depth_p < 15) pool[pool_n++] = {parent, depth_p, tok, gap};
   };
 
-  for (int p = 0; p < 12; ++p) {
+  int p_lim = (max_nodes >= 48) ? 14 : 12;
+  for (int p = 0; p < p_lim; ++p) {
     const int32_t* ti = top_ids_all + p * K;
     for (int c = 0; c < K; ++c) {
       if (ti[c] == out_tok[p + 1]) continue;
@@ -564,7 +565,7 @@ static int build_tree32_cpu(
     out_tok[idx] = f.tok;
     out_parent[idx] = f.parent;
     out_depth[idx] = f.depth_p + 1;
-    out_mask[idx] = out_mask[f.parent] | (1u << idx);
+    out_mask[idx] = out_mask[f.parent] | (1ULL << idx);
 
     int np = f.depth_p + 1;
     if (np < 15 && n_nodes < max_nodes) {
@@ -583,7 +584,7 @@ static int build_tree32_cpu(
 }
 
 struct GlimmerEngine {
-  static constexpr int kMaxM = 32;
+  static constexpr int kMaxM = 64;
   static constexpr int kMaxPrefillM = 1024;
 
   glimmer::PtdArchive ptd;
@@ -685,7 +686,7 @@ struct GlimmerEngine {
   float *d_kv_tmp_acc = nullptr, *d_kv_tmp_ml = nullptr, *d_tidal_scores = nullptr;
   int32_t *d_tidal_sel = nullptr, *d_tidal_cnt = nullptr;
   int tidal_max_blocks = 0, tidal_max_sel = 0;
-  uint32_t* d_tree_mask = nullptr;
+  uint64_t* d_tree_mask = nullptr;
   int32_t* d_win_nodes = nullptr;
   KvCompactLayerDesc* d_kv_desc = nullptr;
 
@@ -701,7 +702,7 @@ struct GlimmerEngine {
   int32_t* h_tgt_ids = nullptr;
   int32_t* h_pos = nullptr;
   int32_t* h_draft_ctx = nullptr;
-  uint32_t* h_tree_mask = nullptr;
+  uint64_t* h_tree_mask = nullptr;
   int32_t* h_win_nodes = nullptr;
 
   ~GlimmerEngine() {
@@ -818,7 +819,7 @@ struct GlimmerEngine {
 
   cudaError_t run_target(
       const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
-      const int32_t* tree_pos_opt = nullptr, const uint32_t* tree_mask_opt = nullptr,
+      const int32_t* tree_pos_opt = nullptr, const uint64_t* tree_mask_opt = nullptr,
       bool want_topk64 = false) {
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, h_embed);
     if (tree_pos_opt) {
@@ -829,8 +830,8 @@ struct GlimmerEngine {
     cudaMemcpyAsync(x, h_embed, size_t(M) * kTargetDim * 2, cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(d_pos, h_pos, M * 4, cudaMemcpyHostToDevice, stream);
     if (tree_mask_opt) {
-      std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint32_t));
-      cudaMemcpyAsync(d_tree_mask, h_tree_mask, M * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+      std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint64_t));
+      cudaMemcpyAsync(d_tree_mask, h_tree_mask, M * sizeof(uint64_t), cudaMemcpyHostToDevice, stream);
     }
     int next_off = 0, next_gu = 0;
     // Queue layer-0 gate_up before down so the DMA ring delivers weights in strict execution order.
@@ -1164,7 +1165,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   E->cfg = *cfg;
   if (E->cfg.tidal_topk <= 0) E->cfg.tidal_topk = 128;
   if (E->cfg.eos_token_id <= 0) E->cfg.eos_token_id = 200001;
-  if (E->cfg.tree_size != 32) E->cfg.tree_size = 16;
+  if (E->cfg.tree_size != 32 && E->cfg.tree_size != 64) E->cfg.tree_size = 16;
   set_marlin_pdl_enabled(E->cfg.use_pdl != 0);
   {
     int cc_maj = 0, cc_min = 0, dev = 0;
@@ -1478,7 +1479,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   else if (free_b < 768ULL * 1024 * 1024) PM = 512;
   if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM = 256;
   E->prefill_chunk = PM;
-  constexpr int MM = GlimmerEngine::kMaxM;
+  const int MM = (E->cfg.tree_size == 64) ? 64 : 32;
   auto ma = [&](auto** ptr, size_t bytes) -> bool {
     if (cudaMalloc(ptr, bytes) != cudaSuccess) {
       set_err(err_buf, err_cap, "OOM allocating engine scratch");
@@ -1508,7 +1509,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       !ma(&E->d_tgt_top_vals, MM * 64 * 4) || !ma(&E->d_tgt_top_ids, MM * 64 * 4) ||
       !ma(&E->d_lo_top_vals, MM * 64 * 4) || !ma(&E->d_lo_top_ids, MM * 64 * 4) ||
       !ma(&E->d_draft_mask_15, 15 * kDraftDim * 2) ||
-      !ma(&E->d_tree_mask, MM * sizeof(uint32_t)) ||
+      !ma(&E->d_tree_mask, MM * sizeof(uint64_t)) ||
       !ma(&E->d_win_nodes, MM * sizeof(int32_t)) ||
       !ma(&E->d_kv_desc, kTargetLayers * sizeof(KvCompactLayerDesc))) {
     return fail();
@@ -1547,7 +1548,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       cudaHostAlloc(&E->h_tgt_ids, MM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_pos, PM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_draft_ctx, 8, cudaHostAllocDefault) != cudaSuccess ||
-      cudaHostAlloc(&E->h_tree_mask, MM * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_tree_mask, MM * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_win_nodes, MM * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
     set_err(err_buf, err_cap, "cudaHostAlloc failed");
     return fail();
@@ -1745,13 +1746,14 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
     E->sam_synced = false;
   }
 
-  int32_t draft_blk[32];
-  int32_t tree_parent[32], tree_depth[32], tree_pos[32];
-  uint32_t tree_mask[32];
+  int32_t draft_blk[64];
+  int32_t tree_parent[64], tree_depth[64], tree_pos[64];
+  uint64_t tree_mask[64];
   int32_t sam_toks[16];
   int total_steps = 0, total_acc = 0;
   double draft_ms = 0.0, target_ms = 0.0;
-  bool use_tree32 = (E->cfg.tree_size == 32 && E->cfg.kv_dtype == 1 && E->d_kv_tmp_acc != nullptr);
+  int req_tree = (E->cfg.kv_dtype == 1 && E->d_kv_tmp_acc != nullptr) ? E->cfg.tree_size : 16;
+  bool use_tree = (req_tree == 32 || req_tree == 64);
   auto t_d0 = std::chrono::steady_clock::now();
   while (gen_count < max_new_tokens && !stop_loop) {
     auto s0 = std::chrono::steady_clock::now();
@@ -1767,12 +1769,12 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
           E->sam_hist.data(), static_cast<int>(E->sam_hist.size()), 15, sam_toks, &sam_n);
     }
 
-    if (use_tree32) {
+    if (use_tree) {
       cudaError_t _ce = E->run_draft_raw(anchor, n_new, ctx_start);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft_raw: ") + cudaGetErrorString(_ce)); return -1; }
       prop_m = build_tree32_cpu(
           E->h_topk_vals, E->h_topk_ids, E->h_proj, E->pred_cb, E->succ_cb,
-          anchor, E->cfg.sam_in_tree ? sam_toks : nullptr, sam_n, mlen, 32,
+          anchor, E->cfg.sam_in_tree ? sam_toks : nullptr, sam_n, mlen, req_tree,
           draft_blk, tree_parent, tree_depth, tree_mask);
       for (int i = 0; i < prop_m; ++i) tree_pos[i] = pos + tree_depth[i];
       is_tree_step = true;

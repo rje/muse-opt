@@ -31,14 +31,14 @@ typedef struct GlimmerEngine GlimmerEngine;
 typedef struct GlimmerEngineConfig {
   const char* ptd_path;      /* Path to OS-independent `aoti_cuda_blob.ptd`. */
   int32_t max_ctx;           /* Max context length (e.g. 8192, 32768, 131072). */
-  int32_t offload_mlps;      /* Number of target down_proj matrices offloaded to pinned host RAM (0 = full VRAM). */
+  int32_t offload_mlps;      /* 0=VRAM; 1..52 offload down_proj; 53..104 also offload gate_up_proj (down to 5.9 GB VRAM). */
   int32_t kv_dtype;          /* 0 = bf16, 1 = nvfp4 (72 B/tok-head, recommended for >= 8K on 16 GB GPUs). */
   int32_t use_tidal;         /* 1 = enable TidalDecode-3L sparse global attention above 16K context. */
   int32_t tidal_topk;        /* Top-K 64-token global blocks for TidalDecode-3L (default 128). */
   int32_t use_draft_graph;   /* 1 = capture persistent CUDA graphs for DFlash2 drafter. */
   int32_t eos_token_id;      /* Default 200001 for Glimmer 1.5. */
   int32_t sam_in_tree;       /* 1 = enable SuffixAutomaton continuation grafting / preemption. */
-  int32_t tree_size;         /* 0 or 16 = linear16, 32 = DFlash2 candidate tree32 (NVFP4 KV only). */
+  int32_t tree_size;         /* 0 or 16 = linear16; 32 or 64 = DFlash2 candidate tree (NVFP4 KV only). */
   int32_t use_pdl;           /* 1 = enable Blackwell Programmatic Dependent Launch (PDL) in Marlin. */
   int32_t _reserved[1];
 } GlimmerEngineConfig;

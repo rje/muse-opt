@@ -1253,7 +1253,7 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
     const int32_t* __restrict__ sel_blocks,
     const int32_t* __restrict__ sel_counts,
     int max_sel,
-    const uint32_t* __restrict__ tree_mask = nullptr,
+    const uint64_t* __restrict__ tree_mask = nullptr,
     int tree_base_pos = 0) {
   constexpr int TILE_K = 32;
   constexpr float kLog2E = 1.4426950408889634f;
@@ -1274,7 +1274,7 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
   __shared__ __half sV[TILE_K][kTargetHeadDim + 8];
 
   int q_pos[16], st_pos[16];
-  uint32_t tmask[16];
+  uint64_t tmask[16];
   int g_start = 1 << 30, g_end = -1;
   for (int i = 0; i < 16; ++i) {
     if (i < m_rem) {
@@ -1282,13 +1282,13 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
       int p = positions[gm];
       q_pos[i] = p;
       st_pos[i] = (window_size > 0) ? max(0, p - window_size + 1) : 0;
-      tmask[i] = tree_mask ? tree_mask[gm] : 0u;
+      tmask[i] = tree_mask ? tree_mask[gm] : 0ULL;
       g_start = min(g_start, st_pos[i]);
       g_end = max(g_end, p);
     } else {
       q_pos[i] = -1;
       st_pos[i] = 1 << 30;
-      tmask[i] = 0u;
+      tmask[i] = 0ULL;
     }
   }
   if (tree_mask) {
@@ -1343,7 +1343,7 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
   int r1 = group + 8;
   int q0 = q_pos[r0], s0 = st_pos[r0];
   int q1 = q_pos[r1], s1 = st_pos[r1];
-  uint32_t tm0_mask = tmask[r0], tm1_mask = tmask[r1];
+  uint64_t tm0_mask = tmask[r0], tm1_mask = tmask[r1];
 
   float m0 = -1e30f, l0 = 0.0f;
   float m1 = -1e30f, l1 = 0.0f;
@@ -1428,10 +1428,10 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
         int p1 = p0 + 1;
         bool v00, v01, v10, v11;
         if (tree_mask) {
-          v00 = (col0 < tile_len) && (p0 >= s0) && (p0 < tree_base_pos || ((p0 - tree_base_pos < M) && ((tm0_mask >> (p0 - tree_base_pos)) & 1u)));
-          v01 = (col0 + 1 < tile_len) && (p1 >= s0) && (p1 < tree_base_pos || ((p1 - tree_base_pos < M) && ((tm0_mask >> (p1 - tree_base_pos)) & 1u)));
-          v10 = (col0 < tile_len) && (p0 >= s1) && (p0 < tree_base_pos || ((p0 - tree_base_pos < M) && ((tm1_mask >> (p0 - tree_base_pos)) & 1u)));
-          v11 = (col0 + 1 < tile_len) && (p1 >= s1) && (p1 < tree_base_pos || ((p1 - tree_base_pos < M) && ((tm1_mask >> (p1 - tree_base_pos)) & 1u)));
+          v00 = (col0 < tile_len) && (p0 >= s0) && (p0 < tree_base_pos || ((p0 - tree_base_pos < M) && ((tm0_mask >> (p0 - tree_base_pos)) & 1ULL)));
+          v01 = (col0 + 1 < tile_len) && (p1 >= s0) && (p1 < tree_base_pos || ((p1 - tree_base_pos < M) && ((tm0_mask >> (p1 - tree_base_pos)) & 1ULL)));
+          v10 = (col0 < tile_len) && (p0 >= s1) && (p0 < tree_base_pos || ((p0 - tree_base_pos < M) && ((tm1_mask >> (p0 - tree_base_pos)) & 1ULL)));
+          v11 = (col0 + 1 < tile_len) && (p1 >= s1) && (p1 < tree_base_pos || ((p1 - tree_base_pos < M) && ((tm1_mask >> (p1 - tree_base_pos)) & 1ULL)));
         } else {
           v00 = (col0 < tile_len) && (p0 >= s0) && (p0 <= q0);
           v01 = (col0 + 1 < tile_len) && (p1 >= s0) && (p1 <= q0);
@@ -2267,7 +2267,7 @@ cudaError_t sdpa_og_nvfp4_tree(
     const uint8_t* v_q_cache,
     const uint8_t* v_s_cache,
     const int32_t* positions,
-    const uint32_t* tree_mask,
+    const uint64_t* tree_mask,
     int tree_base_pos,
     bool is_ring,
     int cache_cap,
@@ -2285,7 +2285,7 @@ cudaError_t sdpa_og_nvfp4_tree(
     int M,
     cudaStream_t stream) {
   if (!q || !qkv_out || !k_q_cache || !k_s_cache || !v_q_cache || !v_s_cache ||
-      !positions || !tree_mask || !tmp_acc || !tmp_ml || !out || M <= 0 || M > 32) {
+      !positions || !tree_mask || !tmp_acc || !tmp_ml || !out || M <= 0 || M > 64) {
     return cudaErrorInvalidValue;
   }
   int span = max_pos_hint - min_pos_hint + 1;

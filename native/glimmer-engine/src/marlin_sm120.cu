@@ -1472,6 +1472,15 @@ cudaError_t marlin_w4a4_linear(
         marlin_w4a4_kernel<2, 4, 2, 1, 6, 1>, dim3(gn, 1, 1), dim3(128), smem, stream,
         a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
   }
+  if (M <= 64 && N <= 16384) {
+    // Tree64 decode (e.g. down_proj N=6656): SPLIT_K=4 fills all 84-170 SMs (416 CTAs vs 26!).
+    int gn = N / 64;
+    size_t smem = 4ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a4_kernel<4, 4, 1, 1, 4, 4>, smem);
+    return launch_marlin_kernel(
+        marlin_w4a4_kernel<4, 4, 1, 1, 4, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+        a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
+  }
   int gn = N / 256, gm = (M + 63) / 64;
   size_t smem = 3ULL * (((64 * 32) / 16) + ((64 * 4 + 15) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
   ensure_max_smem(marlin_w4a4_kernel<4, 4, 4, 1, 3, 1>, smem);
@@ -1585,6 +1594,15 @@ cudaError_t marlin_w4a8_linear(
         marlin_w4a8_kernel<2, 4, 2, 1, 6, 1>, dim3(gn, 1, 1), dim3(128), smem, stream,
         a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
   }
+  if (M <= 64 && N <= 16384) {
+    // Tree64 decode (e.g. qkv_proj N=8704): SPLIT_K=4 fills all 84-170 SMs (544 CTAs vs 68!).
+    int gn = N / 64;
+    size_t smem = 2ULL * (((64 * 64) / 16) + 4 * 32 + 4 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a8_kernel<4, 4, 1, 1, 2, 4>, smem);
+    return launch_marlin_kernel(
+        marlin_w4a8_kernel<4, 4, 1, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+        a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false);
+  }
   int gn = N / 128, gm = (M + 63) / 64;
   if (M >= 512 && N > 16384 && (N % 256) == 0) {
     size_t smem4 = 2ULL * (((64 * 64) / 16) + 16 * 32 + 16 * 4) * sizeof(uint4);
@@ -1658,6 +1676,20 @@ cudaError_t marlin_w4a16_linear(
   }
   int gn = N / 64, gm = (M + 31) / 32;
   size_t smem = 2ULL * (((32 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
+  if (N <= 16384 && gm == 1) {
+    // M<=32 mid projections (tree32 target o): cp.async raw BF16 + SPLIT_K=4 hits 44.3 us vs 53.1 us (-458 us/step!).
+    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, smem);
+    return launch_marlin_kernel(
+        marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, dim3(gn, 4, 1), dim3(128), smem, stream,
+        a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+  }
+  if (M > 32 && M <= 64 && N <= 16384) {
+    // Tree64 decode (e.g. target o N=6656): SPLIT_K=4 with MT=2 gm=2 avoids MT=4 register pressure (832 CTAs).
+    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, smem);
+    return launch_marlin_kernel(
+        marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, dim3(gn, 4, 2), dim3(128), smem, stream,
+        a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+  }
   if (M >= 512 && (N % 256) == 0) {
     // Wide prefill (target o / sm_86 M=512..1024): N_REPS=4 (BN=256) hits 104.7 TF (+11% vs NR=2).
     size_t smem4 = 2ULL * (((32 * 64) / 8) + 16 * 32 + 16 * 4) * sizeof(uint4);
@@ -1672,13 +1704,6 @@ cudaError_t marlin_w4a16_linear(
     ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 2, 2, 1, false>, smem2);
     return launch_marlin_kernel(
         marlin_w4a16_bf16_kernel<2, 4, 2, 2, 1, false>, dim3(N / 128, 1, gm), dim3(128), smem2, stream,
-        a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
-  }
-  if (N <= 16384 && gm == 1) {
-    // M<=32 mid projections (tree32 target o): cp.async raw BF16 + SPLIT_K=4 hits 44.3 us vs 53.1 us (-458 us/step!).
-    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, smem);
-    return launch_marlin_kernel(
-        marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, dim3(gn, 4, 1), dim3(128), smem, stream,
         a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
   }
   ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1, false>, smem);
