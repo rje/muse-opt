@@ -5,6 +5,7 @@
 #include "glimmer/ops_sm120.h"
 #include "glimmer/ptd_loader.h"
 #include "glimmer/suffix_automaton.h"
+#include "glimmer/vision_encoder.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -708,6 +709,12 @@ struct GlimmerEngine {
   int32_t* d_win_nodes = nullptr;
   KvCompactLayerDesc* d_kv_desc = nullptr;
 
+  struct EmbedOverlay {
+    int start = 0;
+    int len = 0;
+    const __nv_bfloat16* dev = nullptr;
+  };
+  glimmer::cuda::VisionEncoder vision;
   // Pinned host staging
   cudaEvent_t h_in_ev = nullptr;
   bool h_in_pending = false;
@@ -848,7 +855,8 @@ struct GlimmerEngine {
   cudaError_t run_target(
       const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
       const int32_t* tree_pos_opt = nullptr, const uint64_t* tree_mask_opt = nullptr,
-      bool want_topk64 = false, bool tap_all = false, bool skip_lm_head = false) {
+      bool want_topk64 = false, bool tap_all = false, bool skip_lm_head = false,
+      const std::vector<EmbedOverlay>* overlays_opt = nullptr) {
     wait_h_in();
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, h_embed);
     if (tree_pos_opt) {
@@ -857,6 +865,19 @@ struct GlimmerEngine {
       for (int m = 0; m < M; ++m) h_pos[m] = start_pos + m;
     }
     cudaMemcpyAsync(x, h_embed, size_t(M) * kTargetDim * 2, cudaMemcpyHostToDevice, stream);
+    if (overlays_opt && !tree_pos_opt) {
+      for (const auto& ov : *overlays_opt) {
+        int lo = std::max(start_pos, ov.start);
+        int hi = std::min(start_pos + M, ov.start + ov.len);
+        if (hi > lo) {
+          cudaMemcpyAsync(
+              x + size_t(lo - start_pos) * kTargetDim,
+              ov.dev + size_t(lo - ov.start) * kTargetDim,
+              size_t(hi - lo) * kTargetDim * 2,
+              cudaMemcpyDeviceToDevice, stream);
+        }
+      }
+    }
     cudaMemcpyAsync(d_pos, h_pos, M * 4, cudaMemcpyHostToDevice, stream);
     if (tree_mask_opt) {
       std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint64_t));
@@ -1740,13 +1761,14 @@ static int32_t sample_from_probs(
   return last;
 }
 
-GLIMMER_API int32_t glimmer_engine_generate_sampled(
+static int32_t generate_core(
     GlimmerEngine* E,
     const int32_t* prompt_ids,
     int32_t n_prompt,
     int32_t max_new_tokens,
     int32_t stop_eos,
     const GlimmerSampleParams* sample_opt,
+    const std::vector<GlimmerEngine::EmbedOverlay>* overlays_opt,
     GlimmerTokenCb on_token,
     void* user_data,
     GlimmerStats* out_stats,
@@ -1777,10 +1799,13 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
   std::uniform_real_distribution<float> u01(0.0f, 1.0f);
 
   auto t_p0 = std::chrono::steady_clock::now();
-  // Exact multi-turn KV prefix reuse (guards both global KV and sliding-window ring buffers).
+  bool has_overlays = (overlays_opt != nullptr && !overlays_opt->empty());
+  // Exact multi-turn KV prefix reuse (disabled for multimodal prompts so <|patch|> rows never alias).
   int lcp = 0;
-  int max_lcp = std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1);
-  while (lcp < max_lcp && E->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+  if (!has_overlays) {
+    int max_lcp = std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1);
+    while (lcp < max_lcp && E->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+  }
   bool tgt_ring_ok = (E->cached_tgt_dirty <= E->tgt_ring_cap) ||
                      (E->cached_tgt_dirty - lcp <= E->tgt_ring_cap - kTargetWindow);
   bool draft_ring_ok = (E->cached_draft_dirty <= E->draft_ring_cap) ||
@@ -1803,7 +1828,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
       bool need_tap_all = (flush_hi > flush_lo) || last_chunk;
       cudaError_t _ce = E->run_target(
           prompt_ids + pos, ch, pos, false, false,
-          nullptr, nullptr, do_sample && last_chunk, need_tap_all, !last_chunk);
+          nullptr, nullptr, do_sample && last_chunk, need_tap_all, !last_chunk, overlays_opt);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
       E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
       if (flush_hi > flush_lo) {
@@ -1831,7 +1856,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
     while (pos < n_prompt) {
       if (pos < draft_start && n_prompt - pos > 16) {
         int ch = std::min(E->prefill_chunk, draft_start - pos);
-        cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, false, false, true);
+        cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, false, false, true, overlays_opt);
         if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
         E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
         pos += ch; ctx_start = pos; n_new = 0;
@@ -1839,7 +1864,7 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
       }
       int ch = std::min(16, n_prompt - pos);
       bool last_chunk = (pos + ch >= n_prompt);
-      cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, do_sample && last_chunk);
+      cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, do_sample && last_chunk, false, false, overlays_opt);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
       E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
       pos += ch; n_new = ch;
@@ -2119,7 +2144,9 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
   }
   double decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_d0).count();
   // Flush the final step's tapped hidden states so draft KV matches target KV for the next turn.
-  if (n_new > 0 && ctx_start + n_new == pos && E->flush_draft_ctx(n_new, ctx_start) == cudaSuccess) {
+  if (has_overlays) {
+    E->reset_kv_prefix();
+  } else if (n_new > 0 && ctx_start + n_new == pos && E->flush_draft_ctx(n_new, ctx_start) == cudaSuccess) {
     E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
     E->cached_draft_len = ctx_start + n_new;
   } else if (ctx_start + n_new != pos) {
@@ -2140,6 +2167,155 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
     out_stats->_reserved = 0;
   }
   return 0;
+}
+
+GLIMMER_API int32_t glimmer_engine_generate_sampled(
+    GlimmerEngine* E,
+    const int32_t* prompt_ids,
+    int32_t n_prompt,
+    int32_t max_new_tokens,
+    int32_t stop_eos,
+    const GlimmerSampleParams* sample_opt,
+    GlimmerTokenCb on_token,
+    void* user_data,
+    GlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_cap) {
+  return generate_core(
+      E, prompt_ids, n_prompt, max_new_tokens, stop_eos, sample_opt, nullptr,
+      on_token, user_data, out_stats, err_buf, err_cap);
+}
+
+GLIMMER_API int32_t glimmer_engine_load_vision(
+    GlimmerEngine* E,
+    const char* pos_embed_bin_path,
+    int32_t pos_emb_ij,
+    int32_t keep_on_host,
+    char* err_buf,
+    size_t err_cap) {
+  if (!E || !pos_embed_bin_path) {
+    set_err(err_buf, err_cap, "invalid arguments to glimmer_engine_load_vision");
+    return -1;
+  }
+  if (!ptd_has_vision(E->ptd)) {
+    set_err(err_buf, err_cap, "loaded .ptd archive does not contain vision encoder weights");
+    return -2;
+  }
+  std::string err;
+  if (!E->vision.load(E->ptd, pos_embed_bin_path, pos_emb_ij != 0, keep_on_host != 0, E->stream, &err)) {
+    set_err(err_buf, err_cap, err);
+    return -3;
+  }
+  return 0;
+}
+
+GLIMMER_API int32_t glimmer_engine_has_vision(const GlimmerEngine* E) {
+  return (E && E->vision.loaded()) ? 1 : 0;
+}
+
+GLIMMER_API int32_t glimmer_engine_generate_vision(
+    GlimmerEngine* E,
+    const int32_t* prompt_ids,
+    int32_t n_prompt,
+    const uint8_t* const* img_rgb_u8,
+    const int32_t* img_h,
+    const int32_t* img_w,
+    const int32_t* img_insert_pos,
+    int32_t n_images,
+    int32_t max_patches_per_img,
+    int32_t max_new_tokens,
+    int32_t stop_eos,
+    const GlimmerSampleParams* sample_opt,
+    GlimmerTokenCb on_token,
+    void* user_data,
+    GlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_cap) {
+  if (!E || !prompt_ids || n_prompt <= 0 || max_new_tokens <= 0 || n_images < 0) {
+    set_err(err_buf, err_cap, "invalid arguments to glimmer_engine_generate_vision");
+    return -1;
+  }
+  if (n_images == 0) {
+    return generate_core(
+        E, prompt_ids, n_prompt, max_new_tokens, stop_eos, sample_opt, nullptr,
+        on_token, user_data, out_stats, err_buf, err_cap);
+  }
+  if (!E->vision.loaded()) {
+    set_err(err_buf, err_cap, "vision encoder not loaded");
+    return -2;
+  }
+  if (!img_rgb_u8 || !img_h || !img_w || !img_insert_pos) {
+    set_err(err_buf, err_cap, "null image arrays");
+    return -1;
+  }
+  constexpr int32_t kImageStartId = 200080;
+  constexpr int32_t kImageEndId = 200081;
+  constexpr int32_t kPatchId = 200092;
+  int max_p = (max_patches_per_img >= 4) ? max_patches_per_img : 4096;
+
+  struct PrepImg {
+    std::vector<float> patches;
+    int gh = 0, gw = 0, n_toks = 0;
+  };
+  std::vector<PrepImg> preps(static_cast<size_t>(n_images));
+  int total_vis_toks = 0;
+  for (int i = 0; i < n_images; ++i) {
+    if (img_insert_pos[i] < 0 || img_insert_pos[i] > n_prompt ||
+        (i > 0 && img_insert_pos[i] < img_insert_pos[i - 1])) {
+      set_err(err_buf, err_cap, "img_insert_pos must be ascending in [0, n_prompt]");
+      return -1;
+    }
+    std::string err;
+    if (!vision_preprocess_rgb_u8(
+            img_rgb_u8[i], img_h[i], img_w[i], max_p,
+            &preps[i].patches, &preps[i].gh, &preps[i].gw, &err)) {
+      set_err(err_buf, err_cap, err);
+      return -3;
+    }
+    preps[i].n_toks = (preps[i].gh / kVisDownsample) * (preps[i].gw / kVisDownsample);
+    total_vis_toks += preps[i].n_toks;
+  }
+
+  __nv_bfloat16* d_vis_all = nullptr;
+  if (cudaMalloc(&d_vis_all, size_t(total_vis_toks) * kTargetDim * 2) != cudaSuccess) {
+    set_err(err_buf, err_cap, "failed allocating vision embedding buffer");
+    return -4;
+  }
+  std::vector<int32_t> expanded;
+  expanded.reserve(static_cast<size_t>(n_prompt) + total_vis_toks + 2 * n_images);
+  std::vector<GlimmerEngine::EmbedOverlay> overlays;
+  overlays.reserve(static_cast<size_t>(n_images));
+  int prev = 0;
+  int vis_off = 0;
+  for (int i = 0; i < n_images; ++i) {
+    int ins = img_insert_pos[i];
+    expanded.insert(expanded.end(), prompt_ids + prev, prompt_ids + ins);
+    prev = ins;
+    expanded.push_back(kImageStartId);
+    int ov_start = static_cast<int>(expanded.size());
+    expanded.insert(expanded.end(), static_cast<size_t>(preps[i].n_toks), kPatchId);
+    expanded.push_back(kImageEndId);
+    int got_n = 0;
+    cudaError_t ce = E->vision.encode_patches(
+        preps[i].patches.data(), preps[i].gh, preps[i].gw,
+        d_vis_all + size_t(vis_off) * kTargetDim, preps[i].n_toks, &got_n, E->stream);
+    if (ce != cudaSuccess || got_n != preps[i].n_toks) {
+      cudaFree(d_vis_all);
+      set_err(err_buf, err_cap, std::string("vision encode failed: ") + cudaGetErrorString(ce));
+      return -5;
+    }
+    overlays.push_back({ov_start, got_n, d_vis_all + size_t(vis_off) * kTargetDim});
+    vis_off += got_n;
+  }
+  expanded.insert(expanded.end(), prompt_ids + prev, prompt_ids + n_prompt);
+
+  int32_t rc = generate_core(
+      E, expanded.data(), static_cast<int32_t>(expanded.size()),
+      max_new_tokens, stop_eos, sample_opt, &overlays,
+      on_token, user_data, out_stats, err_buf, err_cap);
+  cudaStreamSynchronize(E->stream);
+  cudaFree(d_vis_all);
+  return rc;
 }
 
 GLIMMER_API int32_t glimmer_engine_generate(

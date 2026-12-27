@@ -116,6 +116,40 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
     char* err_buf,
     size_t err_cap);
 
+/* Loads optional native CUDA vision encoder weights from the engine's `.ptd` + `pos_embed.bin`.
+ * `keep_on_host != 0` streams vision blocks layer-by-layer (~240 MiB VRAM for 16 GB cards). */
+GLIMMER_API int32_t glimmer_engine_load_vision(
+    GlimmerEngine* engine,
+    const char* pos_embed_bin_path,
+    int32_t pos_emb_ij,
+    int32_t keep_on_host,
+    char* err_buf,
+    size_t err_cap);
+
+/* Returns non-zero if a native vision encoder is loaded on `engine`. */
+GLIMMER_API int32_t glimmer_engine_has_vision(const GlimmerEngine* engine);
+
+/* Multimodal generation: splices `<|image_start|> N*<|patch|> <|image_end|>` and encoded RGB
+ * embeddings at each ascending `img_insert_pos[k]` (in [0, n_prompt]) before running prefill + DFlash2. */
+GLIMMER_API int32_t glimmer_engine_generate_vision(
+    GlimmerEngine* engine,
+    const int32_t* prompt_ids,
+    int32_t n_prompt,
+    const uint8_t* const* img_rgb_u8,
+    const int32_t* img_h,
+    const int32_t* img_w,
+    const int32_t* img_insert_pos,
+    int32_t n_images,
+    int32_t max_patches_per_img,
+    int32_t max_new_tokens,
+    int32_t stop_eos,
+    const GlimmerSampleParams* sample,
+    GlimmerTokenCb on_token,
+    void* user_data,
+    GlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_cap);
+
 /* Queries current device VRAM usage in bytes. */
 GLIMMER_API int32_t glimmer_engine_vram_info(
     const GlimmerEngine* engine,

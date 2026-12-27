@@ -39,6 +39,7 @@ if(GLIMMER_ENABLE_CUDA)
         src/marlin_repack.cu
         src/ops_sm120.cu
         src/dflash_sm120.cu
+        src/vision_encoder.cu
     )
     target_include_directories(glimmer_cuda PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -93,5 +94,8 @@ if(GLIMMER_BUILD_TOOLS)
 
         add_executable(glimmer_c_api_test tools/glimmer_c_api_test.cpp)
         target_link_libraries(glimmer_c_api_test PRIVATE glimmer_engine)
+
+        add_executable(vision_verify_cli tools/vision_verify_cli.cpp)
+        target_link_libraries(vision_verify_cli PRIVATE glimmer_cuda)
     endif()
 endif()

@@ -85,11 +85,40 @@ type FnGenerateSampled = unsafe extern "C" fn(
     usize,
 ) -> i32;
 type FnDestroy = unsafe extern "C" fn(*mut GlimmerEngineOpaque);
+type FnLoadVision = unsafe extern "C" fn(
+    *mut GlimmerEngineOpaque,
+    *const std::os::raw::c_char,
+    i32,
+    i32,
+    *mut std::os::raw::c_char,
+    usize,
+) -> i32;
+type FnGenerateVision = unsafe extern "C" fn(
+    *mut GlimmerEngineOpaque,
+    *const i32,
+    i32,
+    *const *const u8,
+    *const i32,
+    *const i32,
+    *const i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const GlimmerSampleParams,
+    Option<TokenCb>,
+    *mut std::ffi::c_void,
+    *mut GlimmerStats,
+    *mut std::os::raw::c_char,
+    usize,
+) -> i32;
 
 pub struct NativeEngineOptions {
     pub lib_path: std::path::PathBuf,
     pub ptd_path: std::path::PathBuf,
     pub tokenizer_path: std::path::PathBuf,
+    pub pos_embed_path: Option<std::path::PathBuf>,
+    pub vision_keep_on_host: bool,
     pub max_ctx: i32,
     pub offload_mlps: i32,
     pub kv_dtype: i32,
@@ -273,6 +302,7 @@ pub struct NativeEngine {
     handle: Mutex<Option<Handle>>,
     tokenizer: Arc<Tokenizer>,
     special_map: Arc<HashMap<u32, String>>,
+    has_vision: AtomicBool,
     healthy: AtomicBool,
     next_id: AtomicU64,
     active_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
@@ -373,15 +403,44 @@ impl NativeEngine {
             (lib, ptr)
         };
 
+        let mut has_vision = false;
+        if let Some(pos_path) = opts.pos_embed_path.as_ref().filter(|p| p.is_file()) {
+            let c_pos = CString::new(pos_path.to_string_lossy().as_bytes())
+                .map_err(|e| WorkerError::StartupFailed(format!("invalid pos_embed path: {e}")))?;
+            unsafe {
+                if let Ok(load_vis) = lib.get::<FnLoadVision>(b"glimmer_engine_load_vision\0") {
+                    let rc = load_vis(
+                        ptr,
+                        c_pos.as_ptr(),
+                        1,
+                        if opts.vision_keep_on_host { 1 } else { 0 },
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    );
+                    if rc == 0 {
+                        has_vision = true;
+                    } else {
+                        let msg = CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned();
+                        return Err(WorkerError::StartupFailed(format!("vision load failed: {msg}")));
+                    }
+                }
+            }
+        }
+
         let special_map = Arc::new(SpecialAwareDecoder::build_special_map(&tokenizer));
         Ok(Arc::new(Self {
             handle: Mutex::new(Some(Handle { ptr, lib })),
             tokenizer: Arc::new(tokenizer),
             special_map,
+            has_vision: AtomicBool::new(has_vision),
             healthy: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
             active_cancel: Mutex::new(None),
         }))
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.has_vision.load(Ordering::SeqCst)
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -395,16 +454,63 @@ impl NativeEngine {
         if !self.is_healthy() {
             return Err(WorkerError::Disconnected);
         }
-        let prompt = params.prompt.unwrap_or_default();
-        let enc = self
-            .tokenizer
-            .encode(prompt.as_str(), false)
-            .map_err(|e| WorkerError::Remote {
-                code: "tokenize_error".into(),
-                message: e.to_string(),
-            })?;
-        let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
-        if prompt_ids.is_empty() {
+        struct DecodedImage {
+            rgb: Vec<u8>,
+            h: i32,
+            w: i32,
+            insert_pos: i32,
+        }
+        let mut prompt_ids: Vec<i32> = Vec::new();
+        let mut images: Vec<DecodedImage> = Vec::new();
+        if let Some(segments) = params.prompt_segments.as_ref() {
+            use base64::Engine as _;
+            for seg in segments {
+                if let Some(txt) = seg.get("text").and_then(|v| v.as_str()) {
+                    let enc = self.tokenizer.encode(txt, false).map_err(|e| WorkerError::Remote {
+                        code: "tokenize_error".into(),
+                        message: e.to_string(),
+                    })?;
+                    prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+                } else if let Some(img_obj) = seg.get("image") {
+                    let b64 = img_obj
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| WorkerError::Remote {
+                            code: "invalid_image".into(),
+                            message: "image segment missing base64 data".into(),
+                        })?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| WorkerError::Remote {
+                            code: "invalid_image".into(),
+                            message: format!("base64 decode failed: {e}"),
+                        })?;
+                    let dyn_img = image::load_from_memory(&bytes).map_err(|e| WorkerError::Remote {
+                        code: "invalid_image".into(),
+                        message: format!("image decode failed: {e}"),
+                    })?;
+                    let rgb_img = dyn_img.to_rgb8();
+                    let (w, h) = rgb_img.dimensions();
+                    images.push(DecodedImage {
+                        rgb: rgb_img.into_raw(),
+                        h: h as i32,
+                        w: w as i32,
+                        insert_pos: prompt_ids.len() as i32,
+                    });
+                }
+            }
+        } else {
+            let prompt = params.prompt.unwrap_or_default();
+            let enc = self
+                .tokenizer
+                .encode(prompt.as_str(), false)
+                .map_err(|e| WorkerError::Remote {
+                    code: "tokenize_error".into(),
+                    message: e.to_string(),
+                })?;
+            prompt_ids = enc.get_ids().iter().map(|&id| id as i32).collect();
+        }
+        if prompt_ids.is_empty() && images.is_empty() {
             return Err(WorkerError::Remote {
                 code: "empty_prompt".into(),
                 message: "encoded prompt is empty".into(),
@@ -460,33 +566,73 @@ impl NativeEngine {
                     return;
                 };
                 unsafe {
-                    let gen_fn: Symbol<FnGenerateSampled> = match h.lib.get(b"glimmer_engine_generate_sampled\0") {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = tx.blocking_send(WorkerEvent::Error {
-                                code: "missing_symbol".into(),
-                                message: e.to_string(),
-                            });
-                            return;
-                        }
-                    };
-                    gen_fn(
-                        h.ptr,
-                        prompt_ids.as_ptr(),
-                        prompt_ids.len() as i32,
-                        max_new,
-                        stop_eos,
-                        if sample_params.temperature > 0.0 {
-                            &sample_params
-                        } else {
-                            std::ptr::null()
-                        },
-                        Some(on_token_cb),
-                        (&mut cb_state as *mut CallbackState).cast(),
-                        &mut stats,
-                        err_buf.as_mut_ptr(),
-                        err_buf.len(),
-                    )
+                    if !images.is_empty() {
+                        let gen_vis: Symbol<FnGenerateVision> = match h.lib.get(b"glimmer_engine_generate_vision\0") {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = tx.blocking_send(WorkerEvent::Error {
+                                    code: "missing_symbol".into(),
+                                    message: e.to_string(),
+                                });
+                                return;
+                            }
+                        };
+                        let ptrs: Vec<*const u8> = images.iter().map(|im| im.rgb.as_ptr()).collect();
+                        let hs: Vec<i32> = images.iter().map(|im| im.h).collect();
+                        let ws: Vec<i32> = images.iter().map(|im| im.w).collect();
+                        let ipos: Vec<i32> = images.iter().map(|im| im.insert_pos).collect();
+                        gen_vis(
+                            h.ptr,
+                            prompt_ids.as_ptr(),
+                            prompt_ids.len() as i32,
+                            ptrs.as_ptr(),
+                            hs.as_ptr(),
+                            ws.as_ptr(),
+                            ipos.as_ptr(),
+                            images.len() as i32,
+                            4096,
+                            max_new,
+                            stop_eos,
+                            if sample_params.temperature > 0.0 {
+                                &sample_params
+                            } else {
+                                std::ptr::null()
+                            },
+                            Some(on_token_cb),
+                            (&mut cb_state as *mut CallbackState).cast(),
+                            &mut stats,
+                            err_buf.as_mut_ptr(),
+                            err_buf.len(),
+                        )
+                    } else {
+                        let gen_fn: Symbol<FnGenerateSampled> = match h.lib.get(b"glimmer_engine_generate_sampled\0") {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = tx.blocking_send(WorkerEvent::Error {
+                                    code: "missing_symbol".into(),
+                                    message: e.to_string(),
+                                });
+                                return;
+                            }
+                        };
+                        gen_fn(
+                            h.ptr,
+                            prompt_ids.as_ptr(),
+                            prompt_ids.len() as i32,
+                            max_new,
+                            stop_eos,
+                            if sample_params.temperature > 0.0 {
+                                &sample_params
+                            } else {
+                                std::ptr::null()
+                            },
+                            Some(on_token_cb),
+                            (&mut cb_state as *mut CallbackState).cast(),
+                            &mut stats,
+                            err_buf.as_mut_ptr(),
+                            err_buf.len(),
+                        )
+                    }
                 }
             };
             if let Ok(mut ac) = engine.active_cancel.lock() {
