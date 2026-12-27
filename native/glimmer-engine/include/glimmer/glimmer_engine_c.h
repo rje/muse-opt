@@ -37,8 +37,10 @@ typedef struct GlimmerEngineConfig {
   int32_t tidal_topk;        /* Top-K 64-token global blocks for TidalDecode-3L (default 128). */
   int32_t use_draft_graph;   /* 1 = capture persistent CUDA graphs for DFlash2 drafter. */
   int32_t eos_token_id;      /* Default 200001 for Glimmer 1.5. */
-  int32_t sam_in_tree;       /* 1 = enable SuffixAutomaton continuation grafting (reserved). */
-  int32_t _reserved[3];
+  int32_t sam_in_tree;       /* 1 = enable SuffixAutomaton continuation grafting / preemption. */
+  int32_t tree_size;         /* 0 or 16 = linear16, 32 = DFlash2 candidate tree32 (NVFP4 KV only). */
+  int32_t use_pdl;           /* 1 = enable Blackwell Programmatic Dependent Launch (PDL) in Marlin. */
+  int32_t _reserved[1];
 } GlimmerEngineConfig;
 
 typedef struct GlimmerStats {

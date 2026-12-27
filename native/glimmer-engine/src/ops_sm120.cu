@@ -618,7 +618,8 @@ __global__ void qk_norm_rope_kv_write_nvfp4_kernel(
     uint8_t* __restrict__ k_s_cache,
     uint8_t* __restrict__ v_q_cache,
     uint8_t* __restrict__ v_s_cache,
-    int M) {
+    int M,
+    int kv_slot_base) {
   // 4 warps/block = 4 heads/block; zero smem, zero __syncthreads().
   // 4 adjacent lanes (lane & ~3) hold exactly 16 elements = 1 NVFP4 scale block!
   int wid = threadIdx.x >> 5;
@@ -629,7 +630,8 @@ __global__ void qk_norm_rope_kv_write_nvfp4_kernel(
 
   const __nv_bfloat16* row = qkv + static_cast<size_t>(m) * kTargetQkvOut;
   int pos = positions[m];
-  int slot = is_ring ? (pos % cache_cap) : pos;
+  int raw_slot = (kv_slot_base >= 0) ? (kv_slot_base + m) : pos;
+  int slot = is_ring ? (raw_slot % cache_cap) : raw_slot;
   int d0 = lane * 4;
 
   if (h_idx < kTargetHeads) {
@@ -956,11 +958,15 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
     int max_blocks,
     const int32_t* __restrict__ sel_blocks,
     const int32_t* __restrict__ sel_counts,
-    int max_sel) {
+    int max_sel,
+    const uint32_t* __restrict__ tree_mask = nullptr,
+    int tree_base_pos = 0) {
   constexpr int TILE_K = 32;
   constexpr float kLog2E = 1.4426950408889634f;
   int grp = blockIdx.x;
   int sp = blockIdx.y;
+  int m_off = blockIdx.z * 16;
+  int m_rem = min(16, M - m_off);
   int kvh = grp >> 2;
   int h_sub = grp & 3;
   int wid = threadIdx.x >> 5;
@@ -974,18 +980,25 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
   __shared__ __half sV[TILE_K][kTargetHeadDim + 8];
 
   int q_pos[16], st_pos[16];
+  uint32_t tmask[16];
   int g_start = 1 << 30, g_end = -1;
   for (int i = 0; i < 16; ++i) {
-    if (i < M) {
-      int p = positions[i];
+    if (i < m_rem) {
+      int gm = m_off + i;
+      int p = positions[gm];
       q_pos[i] = p;
       st_pos[i] = (window_size > 0) ? max(0, p - window_size + 1) : 0;
+      tmask[i] = tree_mask ? tree_mask[gm] : 0u;
       g_start = min(g_start, st_pos[i]);
       g_end = max(g_end, p);
     } else {
       q_pos[i] = -1;
       st_pos[i] = 1 << 30;
+      tmask[i] = 0u;
     }
+  }
+  if (tree_mask) {
+    g_end = tree_base_pos + M - 1;
   }
 
   bool is_sparse = (sel_blocks != nullptr);
@@ -997,8 +1010,8 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
   bool has_work = is_sparse ? (sp < n_sel) : (sp_start < sp_end);
 
   if (!has_work) {
-    if (lane < M) {
-      size_t ml_off = ((static_cast<size_t>(lane) * kTargetHeads + h) * n_splits + sp) * 2;
+    if (lane < m_rem) {
+      size_t ml_off = ((static_cast<size_t>(m_off + lane) * kTargetHeads + h) * n_splits + sp) * 2;
       tmp_ml[ml_off + 0] = -1e30f;
       tmp_ml[ml_off + 1] = 0.0f;
     }
@@ -1010,9 +1023,9 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
   for (int idx = lane; idx < 16 * 32; idx += 32) {
     int r = idx >> 5;
     int c4 = (idx & 31) << 2;
-    if (r < M) {
+    if (r < m_rem) {
       uint2 qr = *reinterpret_cast<const uint2*>(
-          q + (static_cast<size_t>(r) * kTargetHeads + h) * kTargetHeadDim + c4);
+          q + (static_cast<size_t>(m_off + r) * kTargetHeads + h) * kTargetHeadDim + c4);
       const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qr);
       float2 f0 = __bfloat1622float2(qb[0]);
       float2 f1 = __bfloat1622float2(qb[1]);
@@ -1036,6 +1049,7 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
   int r1 = group + 8;
   int q0 = q_pos[r0], s0 = st_pos[r0];
   int q1 = q_pos[r1], s1 = st_pos[r1];
+  uint32_t tm0_mask = tmask[r0], tm1_mask = tmask[r1];
 
   float m0 = -1e30f, l0 = 0.0f;
   float m1 = -1e30f, l1 = 0.0f;
@@ -1106,19 +1120,34 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
       }
     }
 
-    bool all_valid = (tile_start >= s0 && tile_start + tile_len - 1 <= q0 &&
-                      tile_start >= s1 && tile_start + tile_len - 1 <= q1 &&
+    bool hits_tree = (tree_mask != nullptr) && (tile_start + tile_len > tree_base_pos);
+    bool all_valid = !hits_tree &&
+                     (tile_start >= s0 && tile_start + tile_len - 1 <= (tree_mask ? (tree_base_pos - 1) : q0) &&
+                      tile_start >= s1 && tile_start + tile_len - 1 <= (tree_mask ? (tree_base_pos - 1) : q1) &&
                       tile_len == TILE_K);
     float tm0 = -1e30f, tm1 = -1e30f;
     if (!all_valid) {
       #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
-        int p0 = tile_start + nt * 8 + tid * 2;
+        int col0 = nt * 8 + tid * 2;
+        int p0 = tile_start + col0;
         int p1 = p0 + 1;
-        if (nt * 8 + tid * 2 >= tile_len || p0 < s0 || p0 > q0) s_acc[nt][0] = -1e30f;
-        if (nt * 8 + tid * 2 + 1 >= tile_len || p1 < s0 || p1 > q0) s_acc[nt][1] = -1e30f;
-        if (nt * 8 + tid * 2 >= tile_len || p0 < s1 || p0 > q1) s_acc[nt][2] = -1e30f;
-        if (nt * 8 + tid * 2 + 1 >= tile_len || p1 < s1 || p1 > q1) s_acc[nt][3] = -1e30f;
+        bool v00, v01, v10, v11;
+        if (tree_mask) {
+          v00 = (col0 < tile_len) && (p0 >= s0) && (p0 < tree_base_pos || ((p0 - tree_base_pos < M) && ((tm0_mask >> (p0 - tree_base_pos)) & 1u)));
+          v01 = (col0 + 1 < tile_len) && (p1 >= s0) && (p1 < tree_base_pos || ((p1 - tree_base_pos < M) && ((tm0_mask >> (p1 - tree_base_pos)) & 1u)));
+          v10 = (col0 < tile_len) && (p0 >= s1) && (p0 < tree_base_pos || ((p0 - tree_base_pos < M) && ((tm1_mask >> (p0 - tree_base_pos)) & 1u)));
+          v11 = (col0 + 1 < tile_len) && (p1 >= s1) && (p1 < tree_base_pos || ((p1 - tree_base_pos < M) && ((tm1_mask >> (p1 - tree_base_pos)) & 1u)));
+        } else {
+          v00 = (col0 < tile_len) && (p0 >= s0) && (p0 <= q0);
+          v01 = (col0 + 1 < tile_len) && (p1 >= s0) && (p1 <= q0);
+          v10 = (col0 < tile_len) && (p0 >= s1) && (p0 <= q1);
+          v11 = (col0 + 1 < tile_len) && (p1 >= s1) && (p1 <= q1);
+        }
+        if (!v00) s_acc[nt][0] = -1e30f;
+        if (!v01) s_acc[nt][1] = -1e30f;
+        if (!v10) s_acc[nt][2] = -1e30f;
+        if (!v11) s_acc[nt][3] = -1e30f;
       }
     }
     #pragma unroll
@@ -1225,22 +1254,22 @@ __global__ void sdpa_splitkv_nvfp4_kernel(
   #pragma unroll
   for (int dt = 0; dt < 16; ++dt) {
     int c = dt * 8 + tid * 2;
-    if (r0 < M) {
-      size_t off = (static_cast<size_t>(r0) * kTargetHeads + h) * n_splits + sp;
+    if (r0 < m_rem) {
+      size_t off = (static_cast<size_t>(m_off + r0) * kTargetHeads + h) * n_splits + sp;
       *reinterpret_cast<float2*>(tmp_acc + off * kTargetHeadDim + c) = make_float2(o_acc[dt][0], o_acc[dt][1]);
     }
-    if (r1 < M) {
-      size_t off = (static_cast<size_t>(r1) * kTargetHeads + h) * n_splits + sp;
+    if (r1 < m_rem) {
+      size_t off = (static_cast<size_t>(m_off + r1) * kTargetHeads + h) * n_splits + sp;
       *reinterpret_cast<float2*>(tmp_acc + off * kTargetHeadDim + c) = make_float2(o_acc[dt][2], o_acc[dt][3]);
     }
   }
   if (tid == 0) {
-    if (r0 < M) {
-      size_t off = ((static_cast<size_t>(r0) * kTargetHeads + h) * n_splits + sp) * 2;
+    if (r0 < m_rem) {
+      size_t off = ((static_cast<size_t>(m_off + r0) * kTargetHeads + h) * n_splits + sp) * 2;
       tmp_ml[off + 0] = m0; tmp_ml[off + 1] = l0;
     }
-    if (r1 < M) {
-      size_t off = ((static_cast<size_t>(r1) * kTargetHeads + h) * n_splits + sp) * 2;
+    if (r1 < m_rem) {
+      size_t off = ((static_cast<size_t>(m_off + r1) * kTargetHeads + h) * n_splits + sp) * 2;
       tmp_ml[off + 0] = m1; tmp_ml[off + 1] = l1;
     }
   }
@@ -1520,7 +1549,9 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
     uint8_t* k_s_cache,
     uint8_t* v_q_cache,
     uint8_t* v_s_cache,
-    int M, cudaStream_t stream) {
+    int M,
+    cudaStream_t stream,
+    int kv_slot_base) {
   if (!qkv_out || !positions || !q_out || !k_q_cache || !k_s_cache ||
       !v_q_cache || !v_s_cache || M <= 0) {
     return cudaErrorInvalidValue;
@@ -1529,7 +1560,7 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
   dim3 grid((kTargetHeads + 2 * kTargetKvHeads + 3) / 4, static_cast<unsigned>(M));
   qk_norm_rope_kv_write_nvfp4_kernel<<<grid, 128, 0, stream>>>(
       qkv_out, positions, inv_freq_opt, use_rope, is_ring, cache_cap,
-      q_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, M);
+      q_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, M, kv_slot_base);
   return cudaGetLastError();
 }
 
@@ -1630,6 +1661,129 @@ cudaError_t sdpa_og_nvfp4_tidal(
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
       tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+  return cudaGetLastError();
+}
+
+__global__ void compact_kv_nvfp4_all_layers_kernel(
+    const KvCompactLayerDesc* __restrict__ layers,
+    int n_layers,
+    int dst_base,
+    const int32_t* __restrict__ win_nodes,
+    int n_win) {
+  int l = blockIdx.x;
+  int kvh = blockIdx.y;
+  int lane = threadIdx.x;
+  if (l >= n_layers || kvh >= kTargetKvHeads) return;
+  KvCompactLayerDesc d = layers[l];
+  uint8_t* kq = d.kq + static_cast<size_t>(kvh) * d.cache_cap * 64;
+  uint8_t* ks = d.ks + static_cast<size_t>(kvh) * d.cache_cap * 8;
+  uint8_t* vq = d.vq + static_cast<size_t>(kvh) * d.cache_cap * 64;
+  uint8_t* vs = d.vs + static_cast<size_t>(kvh) * d.cache_cap * 8;
+  for (int k = 0; k < n_win; ++k) {
+    int src_node = win_nodes[k];
+    if (src_node == k) continue;
+    int s_pos = dst_base + src_node;
+    int d_pos = dst_base + k;
+    int s_slot = d.is_ring ? (s_pos % d.cache_cap) : s_pos;
+    int d_slot = d.is_ring ? (d_pos % d.cache_cap) : d_pos;
+    if (lane < 4) {
+      int o = lane * 16;
+      *reinterpret_cast<uint4*>(kq + static_cast<size_t>(d_slot) * 64 + o) =
+          *reinterpret_cast<const uint4*>(kq + static_cast<size_t>(s_slot) * 64 + o);
+      *reinterpret_cast<uint4*>(vq + static_cast<size_t>(d_slot) * 64 + o) =
+          *reinterpret_cast<const uint4*>(vq + static_cast<size_t>(s_slot) * 64 + o);
+    }
+    if (lane == 0) {
+      *reinterpret_cast<uint2*>(ks + static_cast<size_t>(d_slot) * 8) =
+          *reinterpret_cast<const uint2*>(ks + static_cast<size_t>(s_slot) * 8);
+      *reinterpret_cast<uint2*>(vs + static_cast<size_t>(d_slot) * 8) =
+          *reinterpret_cast<const uint2*>(vs + static_cast<size_t>(s_slot) * 8);
+    }
+  }
+}
+
+__global__ void compact_rows_bf16_inplace_kernel(
+    __nv_bfloat16* __restrict__ buf,
+    int row_elems,
+    const int32_t* __restrict__ win_nodes,
+    int n_win) {
+  int n_u4 = row_elems >> 3;
+  for (int k = 0; k < n_win; ++k) {
+    int src_node = win_nodes[k];
+    if (src_node == k) continue;
+    uint4* dst = reinterpret_cast<uint4*>(buf + static_cast<size_t>(k) * row_elems);
+    const uint4* src = reinterpret_cast<const uint4*>(buf + static_cast<size_t>(src_node) * row_elems);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_u4; i += gridDim.x * blockDim.x) {
+      dst[i] = src[i];
+    }
+    __syncthreads();
+  }
+}
+
+cudaError_t sdpa_og_nvfp4_tree(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* qkv_out,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    const uint8_t* v_q_cache,
+    const uint8_t* v_s_cache,
+    const int32_t* positions,
+    const uint32_t* tree_mask,
+    int tree_base_pos,
+    bool is_ring,
+    int cache_cap,
+    int window_size,
+    int min_pos_hint,
+    int max_pos_hint,
+    float* tmp_acc,
+    float* tmp_ml,
+    float* block_scores_out,
+    int max_blocks,
+    const int32_t* sel_blocks,
+    const int32_t* sel_counts,
+    int max_sel,
+    __nv_bfloat16* out,
+    int M,
+    cudaStream_t stream) {
+  if (!q || !qkv_out || !k_q_cache || !k_s_cache || !v_q_cache || !v_s_cache ||
+      !positions || !tree_mask || !tmp_acc || !tmp_ml || !out || M <= 0 || M > 32) {
+    return cudaErrorInvalidValue;
+  }
+  int span = max_pos_hint - min_pos_hint + 1;
+  int n_splits = sel_blocks ? 16 : ((span <= 256) ? 1 : ((span <= 1024) ? 4 : ((span < 2048) ? 16 : 32)));
+  dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>(n_splits), static_cast<unsigned>((M + 15) / 16));
+  sdpa_splitkv_nvfp4_kernel<<<grid, 128, 0, stream>>>(
+      q, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
+      positions, is_ring, cache_cap, window_size, n_splits, tmp_acc, tmp_ml, M,
+      block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, tree_mask, tree_base_pos);
+  dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
+  sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
+      tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+  return cudaGetLastError();
+}
+
+cudaError_t compact_kv_nvfp4_all_layers(
+    const KvCompactLayerDesc* d_layers,
+    int n_layers,
+    int dst_base,
+    const int32_t* d_win_nodes,
+    int n_win,
+    cudaStream_t stream) {
+  if (!d_layers || !d_win_nodes || n_layers <= 0 || n_win <= 1) return cudaSuccess;
+  dim3 grid(static_cast<unsigned>(n_layers), kTargetKvHeads);
+  compact_kv_nvfp4_all_layers_kernel<<<grid, 32, 0, stream>>>(
+      d_layers, n_layers, dst_base, d_win_nodes, n_win);
+  return cudaGetLastError();
+}
+
+cudaError_t compact_rows_bf16_inplace(
+    __nv_bfloat16* buf,
+    int row_elems,
+    const int32_t* d_win_nodes,
+    int n_win,
+    cudaStream_t stream) {
+  if (!buf || !d_win_nodes || n_win <= 1) return cudaSuccess;
+  compact_rows_bf16_inplace_kernel<<<1, 256, 0, stream>>>(buf, row_elems, d_win_nodes, n_win);
   return cudaGetLastError();
 }
 

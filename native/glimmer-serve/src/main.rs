@@ -309,13 +309,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     12
                 };
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
+                let tree_size = if args.tree_verify.unwrap_or(16) >= 32 { 32 } else { 16 };
+                let sam_in_tree = args.sam_63 || tree_size == 32;
                 info!(
-                    "Loading native engine {} (ptd={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={})",
+                    "Loading native engine {} (ptd={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={}, tree={}, sam={}, pdl=true)",
                     lib_path.display(),
                     data_path.display(),
                     max_ctx,
                     offload,
-                    args.tidal
+                    args.tidal,
+                    tree_size,
+                    sam_in_tree
                 );
                 let opts = glimmer_serve::native_engine::NativeEngineOptions {
                     lib_path,
@@ -326,6 +330,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kv_dtype: 1,
                     use_tidal: args.tidal,
                     tidal_topk: 128,
+                    tree_size,
+                    sam_in_tree,
+                    use_pdl: true,
                 };
                 let eng = tokio::task::spawn_blocking(move || {
                     glimmer_serve::native_engine::NativeEngine::load(opts)

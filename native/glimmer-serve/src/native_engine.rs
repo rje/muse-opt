@@ -29,7 +29,9 @@ struct GlimmerEngineConfig {
     use_draft_graph: i32,
     eos_token_id: i32,
     sam_in_tree: i32,
-    _reserved: [i32; 3],
+    tree_size: i32,
+    use_pdl: i32,
+    _reserved: [i32; 1],
 }
 
 #[repr(C)]
@@ -75,6 +77,9 @@ pub struct NativeEngineOptions {
     pub kv_dtype: i32,
     pub use_tidal: bool,
     pub tidal_topk: i32,
+    pub tree_size: i32,
+    pub sam_in_tree: bool,
+    pub use_pdl: bool,
 }
 
 struct Handle {
@@ -299,6 +304,9 @@ impl NativeEngine {
             cfg.kv_dtype = opts.kv_dtype;
             cfg.use_tidal = if opts.use_tidal { 1 } else { 0 };
             cfg.tidal_topk = opts.tidal_topk;
+            cfg.tree_size = if opts.tree_size == 32 { 32 } else { 16 };
+            cfg.sam_in_tree = if opts.sam_in_tree { 1 } else { 0 };
+            cfg.use_pdl = if opts.use_pdl { 1 } else { 0 };
 
             let ptr = create(&cfg, err_buf.as_mut_ptr(), err_buf.len());
             if ptr.is_null() {
