@@ -41,9 +41,9 @@ class Stats(ctypes.Structure):
 CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p)
 
 cases = [
-    ("v18_off0_ctx262k", "/workspace/data/engine/libglimmer_engine.so", 0, 262144),
-    ("v18_off0_ctx4k", "/workspace/data/engine/libglimmer_engine.so", 0, 4096),
-    ("v18_off24_ctx262k", "/workspace/data/engine/libglimmer_engine.so", 24, 262144),
+    ("v19_off0_ctx262k", "/workspace/data/engine/libglimmer_engine.so", 0, 262144),
+    ("v19_off0_ctx4k", "/workspace/data/engine/libglimmer_engine.so", 0, 4096),
+    ("v19_off24_ctx262k", "/workspace/data/engine/libglimmer_engine.so", 24, 262144),
     ("v13_off0_ctx262k", "/workspace/data/engine_v13/libglimmer_engine.so", 0, 262144),
 ]
 
