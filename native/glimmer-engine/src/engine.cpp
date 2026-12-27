@@ -595,6 +595,8 @@ struct GlimmerEngine {
   bool tidal_prefill = true;
   bool tidal_prescore = true;
   int prefill_chunk = 256;
+  int tap_cap = 0;
+  int max_flush_rows = 0;
 
   const uint8_t* embed_q = nullptr;
   const uint8_t* embed_s = nullptr;
@@ -653,19 +655,28 @@ struct GlimmerEngine {
     sam_synced = false;
   }
 
-  // Write the last `n_new` tapped target hidden states into draft K/V cache without running draft decode.
-  cudaError_t flush_draft_ctx(int n_new, int ctx_start, bool sync_after = true) {
+  // Write `n_new` tapped target hidden states (starting at `tap_row_off`) into draft K/V cache without running draft decode.
+  cudaError_t flush_draft_ctx(int n_new, int ctx_start, bool sync_after = true, int tap_row_off = 0) {
     if (n_new <= 0) return cudaSuccess;
-    h_draft_ctx[0] = ctx_start;
-    cudaMemcpyAsync(d_draft_ctx, h_draft_ctx, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    marlin_w4a16_linear(tapped, reinterpret_cast<const uint4*>(draft_fc.b), reinterpret_cast<const uint4*>(draft_fc.s), draft_fc.w_pts, false, dctx, n_new, kDraftDim, 5 * kDraftDim, stream);
-    rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, n_new, kDraftDim, kDraftNormEps, stream);
-    for (int i = 0; i < kDraftLayers; ++i) {
-      const auto& D = dlayers[i];
-      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, dgu, n_new, 2 * kDraftKvDim, kDraftDim, stream);
-      dflash_k_norm_rope_write_bf16_dptr(dgu, dgu + kDraftKvDim, D.k_norm, D.inv_freq, d_draft_ctx, D.cache_cap, D.k_cache, D.v_cache, n_new, stream, 2 * kDraftKvDim);
+    const int chunk_max = std::max(1, max_flush_rows);
+    for (int off = 0; off < n_new; off += chunk_max) {
+      int k = std::min(chunk_max, n_new - off);
+      h_draft_ctx[0] = ctx_start + off;
+      cudaMemcpyAsync(d_draft_ctx, h_draft_ctx, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+      const __nv_bfloat16* src = tapped + size_t(tap_row_off + off) * (5 * kDraftDim);
+      marlin_w4a16_linear(src, reinterpret_cast<const uint4*>(draft_fc.b), reinterpret_cast<const uint4*>(draft_fc.s), draft_fc.w_pts, false, dctx, k, kDraftDim, 5 * kDraftDim, stream);
+      rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, k, kDraftDim, kDraftNormEps, stream);
+      for (int i = 0; i < kDraftLayers; ++i) {
+        const auto& D = dlayers[i];
+        marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, dgu, k, 2 * kDraftKvDim, kDraftDim, stream);
+        dflash_k_norm_rope_write_bf16_dptr(dgu, dgu + kDraftKvDim, D.k_norm, D.inv_freq, d_draft_ctx, D.cache_cap, D.k_cache, D.v_cache, k, stream, 2 * kDraftKvDim);
+      }
+      if (sync_after || off + k < n_new) {
+        cudaError_t se = cudaStreamSynchronize(stream);
+        if (se != cudaSuccess) return se;
+      }
     }
-    return sync_after ? cudaStreamSynchronize(stream) : cudaGetLastError();
+    return cudaGetLastError();
   }
 
   // Target & draft GPU scratch
@@ -820,7 +831,7 @@ struct GlimmerEngine {
   cudaError_t run_target(
       const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
       const int32_t* tree_pos_opt = nullptr, const uint64_t* tree_mask_opt = nullptr,
-      bool want_topk64 = false) {
+      bool want_topk64 = false, bool tap_all = false) {
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, h_embed);
     if (tree_pos_opt) {
       std::memcpy(h_pos, tree_pos_opt, M * sizeof(int32_t));
@@ -986,7 +997,7 @@ struct GlimmerEngine {
         ++cur_off;
       }
       if (i + 1 < kTargetLayers) {
-        __nv_bfloat16* tap_dst = (need_all_logits || M <= kMaxM)
+        __nv_bfloat16* tap_dst = (need_all_logits || M <= kMaxM || tap_all)
             ? (is_tap[i + 1] ? (tapped + size_t(tap_slot[i + 1]) * kTargetDim) : nullptr)
             : nullptr;
         if (has_w4a8) {
@@ -1483,6 +1494,10 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM = 256;
   E->prefill_chunk = PM;
   const int MM = (E->cfg.tree_size == 64) ? 64 : 32;
+  // Size tapped to PM when free VRAM permits so tail prefill stays at full chunk width.
+  E->tap_cap = (free_b >= 256ULL * 1024 * 1024) ? PM : MM;
+  // Batch draft KV flush up to 256 rows (fits inside existing dgu: 256*2048*2 = 1 MiB <= 2.4 MiB).
+  E->max_flush_rows = std::max(MM, std::min(E->tap_cap, 256));
   auto ma = [&](auto** ptr, size_t bytes) -> bool {
     if (cudaMalloc(ptr, bytes) != cudaSuccess) {
       set_err(err_buf, err_cap, "OOM allocating engine scratch");
@@ -1493,12 +1508,12 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (!ma(&E->x, PM * kTargetDim * 2) || !ma(&E->qkv_out, PM * kTargetQkvOut * 2) ||
       !ma(&E->q_rot, PM * kTargetQDim * 2) || !ma(&E->attn_out, PM * kTargetQDim * 2) ||
       !ma(&E->o_out, PM * kTargetDim * 2) || !ma(&E->mlp_out, PM * kTargetDim * 2) ||
-      !ma(&E->logits, MM * kTargetVocabPadded * 2) || !ma(&E->tapped, MM * 5 * kTargetDim * 2) ||
+      !ma(&E->logits, MM * kTargetVocabPadded * 2) || !ma(&E->tapped, size_t(E->tap_cap) * 5 * kTargetDim * 2) ||
       !ma(&E->a_fp8, size_t(PM) * (E->has_w4a4 ? kTargetDim : kTargetFfnDim)) || !ma(&E->a_fp8_sc, PM * 4) ||
       !ma(&E->a_fp4, PM * (kTargetDim / 2)) || !ma(&E->a_fp4_sc, PM * (kTargetDim / 16)) ||
       !ma(&E->mid_fp4, PM * (kTargetFfnDim / 2)) || !ma(&E->mid_fp4_sc, PM * (kTargetFfnDim / 16)) ||
       !ma(&E->d_pos, PM * 4) || !ma(&E->d_tgt_ids, MM * 4) || !ma(&E->d_draft_ctx, 8) ||
-      !ma(&E->dx, MM * kDraftDim * 2) || !ma(&E->dctx, MM * kDraftDim * 2) ||
+      !ma(&E->dx, MM * kDraftDim * 2) || !ma(&E->dctx, size_t(E->max_flush_rows) * kDraftDim * 2) ||
       !ma(&E->dh, MM * kDraftDim * 2) || !ma(&E->dc, MM * kDraftConvProjOut * 2) ||
       !ma(&E->dprep, MM * kDraftDim * 2) || !ma(&E->dq, MM * kDraftQDim * 2) ||
       !ma(&E->dk, MM * kDraftKvDim * 2) || !ma(&E->dv, MM * kDraftKvDim * 2) ||
@@ -1681,27 +1696,62 @@ GLIMMER_API int32_t glimmer_engine_generate_sampled(
 
   int pos = reused, ctx_start = reused, n_new = 0;
   int draft_start = std::max(0, n_prompt - kDraftWindow);
-  while (pos < n_prompt) {
-    if (pos < draft_start && n_prompt - pos > 16) {
-      int ch = std::min(E->prefill_chunk, draft_start - pos);
-      cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false);
+  if (E->tap_cap >= E->prefill_chunk) {
+    while (pos < n_prompt) {
+      int ch = std::min(E->prefill_chunk, n_prompt - pos);
+      bool last_chunk = (pos + ch >= n_prompt);
+      int flush_lo = std::max(pos, draft_start);
+      int flush_hi = last_chunk ? (n_prompt - 1) : (pos + ch);
+      bool need_tap_all = (flush_hi > flush_lo) || last_chunk;
+      cudaError_t _ce = E->run_target(
+          prompt_ids + pos, ch, pos, false, false,
+          nullptr, nullptr, do_sample && last_chunk, need_tap_all);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
       E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
-      pos += ch; ctx_start = pos; n_new = 0;
-      continue;
+      if (flush_hi > flush_lo) {
+        _ce = E->flush_draft_ctx(flush_hi - flush_lo, flush_lo, true, flush_lo - pos);
+        if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill draft flush: ") + cudaGetErrorString(_ce)); return -1; }
+        E->cached_draft_dirty = std::max(E->cached_draft_dirty, flush_hi);
+        ctx_start = flush_hi;
+      } else if (pos + ch <= draft_start) {
+        ctx_start = pos + ch;
+      }
+      if (last_chunk) {
+        if (ch > 1) {
+          _ce = cudaMemcpyAsync(
+              E->tapped, E->tapped + size_t(ch - 1) * (5 * kTargetDim),
+              size_t(5 * kTargetDim) * sizeof(__nv_bfloat16),
+              cudaMemcpyDeviceToDevice, E->stream);
+          if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error copying last tap row: ") + cudaGetErrorString(_ce)); return -1; }
+        }
+        ctx_start = n_prompt - 1;
+        n_new = 1;
+      }
+      pos += ch;
     }
-    int ch = std::min(16, n_prompt - pos);
-    bool last_chunk = (pos + ch >= n_prompt);
-    cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, do_sample && last_chunk);
-    if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
-    E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
-    pos += ch; n_new = ch;
-    if (pos < n_prompt) {
-      int32_t dummy[16];
-      _ce = E->run_draft(prompt_ids[pos - 1], n_new, ctx_start, dummy);
-      if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill draft: ") + cudaGetErrorString(_ce)); return -1; }
-      E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
-      ctx_start += n_new;
+  } else {
+    while (pos < n_prompt) {
+      if (pos < draft_start && n_prompt - pos > 16) {
+        int ch = std::min(E->prefill_chunk, draft_start - pos);
+        cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false);
+        if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
+        E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
+        pos += ch; ctx_start = pos; n_new = 0;
+        continue;
+      }
+      int ch = std::min(16, n_prompt - pos);
+      bool last_chunk = (pos + ch >= n_prompt);
+      cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, do_sample && last_chunk);
+      if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
+      E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
+      pos += ch; n_new = ch;
+      if (pos < n_prompt) {
+        int32_t dummy[16];
+        _ce = E->run_draft(prompt_ids[pos - 1], n_new, ctx_start, dummy);
+        if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill draft: ") + cudaGetErrorString(_ce)); return -1; }
+        E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
+        ctx_start += n_new;
+      }
     }
   }
   E->cached_tokens.assign(prompt_ids, prompt_ids + n_prompt);
