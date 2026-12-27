@@ -118,7 +118,7 @@ def patch_export_solo_f7(src: str) -> str:
     {marker}
     if (
         nvfp4_epilogues
-        and os.environ.get("MUSE_OPT_MARLIN_SM120", "1") == "1"
+        and __import__("os").environ.get("MUSE_OPT_MARLIN_SM120", "1") == "1"
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] >= 12
     ):
