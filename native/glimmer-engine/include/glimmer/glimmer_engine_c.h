@@ -52,6 +52,8 @@ typedef struct GlimmerStats {
   double avg_accept;
   double avg_draft_ms;
   double avg_target_ms;
+  int32_t reused_prompt_tokens;
+  int32_t _reserved;
 } GlimmerStats;
 
 /* Called once per newly accepted token ID. Return 0 to continue, non-zero to abort generation. */

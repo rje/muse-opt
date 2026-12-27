@@ -94,10 +94,17 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct WorkerClient {
-    inner: Arc<Inner>,
+    inner: Option<Arc<Inner>>,
+    native: Option<Arc<crate::native_engine::NativeEngine>>,
 }
 
 impl WorkerClient {
+    pub fn from_native(native: Arc<crate::native_engine::NativeEngine>) -> Self {
+        Self {
+            inner: None,
+            native: Some(native),
+        }
+    }
     pub async fn spawn(
         worker_bin: &Path,
         args: &[String],
@@ -251,25 +258,40 @@ impl WorkerClient {
             }
         });
 
-        Ok(Self { inner })
+        Ok(Self { inner: Some(inner), native: None })
     }
 
     pub fn is_healthy(&self) -> bool {
-        self.inner.healthy.load(Ordering::SeqCst)
+        if let Some(n) = &self.native {
+            return n.is_healthy();
+        }
+        self.inner.as_ref().unwrap().healthy.load(Ordering::SeqCst)
     }
 
     pub fn capabilities(&self) -> &WorkerCapabilities {
-        &self.inner.capabilities
+        static TEXT_ONLY: WorkerCapabilities = WorkerCapabilities {
+            supports_image: false,
+            supports_video: false,
+        };
+        if let Some(i) = &self.inner {
+            &i.capabilities
+        } else {
+            &TEXT_ONLY
+        }
     }
 
     pub async fn generate(
         &self,
         params: GenerateParams,
     ) -> Result<(u64, mpsc::Receiver<WorkerEvent>), WorkerError> {
+        if let Some(n) = &self.native {
+            return n.generate(params);
+        }
+        let inner = self.inner.as_ref().unwrap();
         if !self.is_healthy() {
             return Err(WorkerError::Disconnected);
         }
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(256);
 
         let mut msg = json!({
@@ -303,15 +325,19 @@ impl WorkerClient {
             obj.insert("stop".into(), json!(params.stop));
         }
 
-        self.inner.pending.lock().await.insert(id, Pending::Stream(tx));
-        if self.inner.write_tx.send(msg.to_string()).is_err() {
-            self.inner.pending.lock().await.remove(&id);
+        inner.pending.lock().await.insert(id, Pending::Stream(tx));
+        if inner.write_tx.send(msg.to_string()).is_err() {
+            inner.pending.lock().await.remove(&id);
             return Err(WorkerError::Disconnected);
         }
         Ok((id, rx))
     }
 
     pub async fn cancel(&self, target_request_id: u64) -> Result<(), WorkerError> {
+        if let Some(n) = &self.native {
+            n.cancel(target_request_id);
+            return Ok(());
+        }
         let _ = self
             .control_op(json!({
                 "op": "cancel",
@@ -322,6 +348,9 @@ impl WorkerClient {
     }
 
     pub async fn close_session(&self, session_id: &str) -> Result<bool, WorkerError> {
+        if self.native.is_some() {
+            return Ok(false);
+        }
         let v = self
             .control_op(json!({
                 "op": "close",
@@ -332,23 +361,31 @@ impl WorkerClient {
     }
 
     async fn control_op(&self, mut msg: Value) -> Result<Value, WorkerError> {
+        let Some(inner) = &self.inner else {
+            return Err(WorkerError::Disconnected);
+        };
         if !self.is_healthy() {
             return Err(WorkerError::Disconnected);
         }
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
         msg.as_object_mut().unwrap().insert("request_id".into(), json!(id));
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().await.insert(id, Pending::Control(tx));
-        if self.inner.write_tx.send(msg.to_string()).is_err() {
-            self.inner.pending.lock().await.remove(&id);
+        inner.pending.lock().await.insert(id, Pending::Control(tx));
+        if inner.write_tx.send(msg.to_string()).is_err() {
+            inner.pending.lock().await.remove(&id);
             return Err(WorkerError::Disconnected);
         }
         rx.await.map_err(|_| WorkerError::Disconnected)?
     }
 
     pub async fn shutdown(&self) {
-        self.inner.healthy.store(false, Ordering::SeqCst);
-        if let Some(mut child) = self.inner.child.lock().await.take() {
+        if let Some(n) = &self.native {
+            n.shutdown();
+            return;
+        }
+        let inner = self.inner.as_ref().unwrap();
+        inner.healthy.store(false, Ordering::SeqCst);
+        if let Some(mut child) = inner.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }

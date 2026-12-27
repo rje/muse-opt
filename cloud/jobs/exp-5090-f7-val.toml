@@ -1,4 +1,4 @@
-# Same-host RTX 5090 validation + nsys profiling of glimmer15-f7-frontier-sm120-v1 + workers/c21
+# Same-host RTX 5090 validation + nsys profiling of glimmer15-f7-frontier-sm120-v1 + workers/c22
 #   - Arms 0-3: lin16, tree32, 128K/240K + GSM8K n=50, 480K needles
 #   - Arm 4: nsys captures (5090_f7_tree32_med + append-only 5090_f7_lin16_480k)
 [job]
@@ -11,7 +11,7 @@ keep_rolling = 0
 
 [machine]
 gpus = ["RTX 5090"]
-max_price_per_gpu = 0.80
+max_price_per_gpu = 0.85
 max_inet_cost_per_gb = 0.008
 bid_multiplier = 1.25
 image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
@@ -25,7 +25,7 @@ min_disk_gb = 130
 min_gpu_ram_gb = 30
 min_cpu_cores = 12
 min_ram_gb = 48
-min_inet_down_mbps = 1000
+min_inet_down_mbps = 800
 
 [budget]
 max_spend = 1.00

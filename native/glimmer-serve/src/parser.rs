@@ -237,9 +237,18 @@ impl StreamParser {
             let next_ctrl = find_next_trigger(&self.pending);
             match next_ctrl {
                 None => {
-                    let slice = std::mem::take(&mut self.pending);
-                    self.fences.feed(&slice, &mut self.line_buf);
-                    self.append_text(&slice, &mut content_acc, &mut reason_acc);
+                    let keep = if final_flush {
+                        0
+                    } else {
+                        partial_trigger_suffix_len(&self.pending)
+                    };
+                    let emit_end = self.pending.len() - keep;
+                    if emit_end > 0 {
+                        let slice = self.pending[..emit_end].to_string();
+                        self.pending.drain(..emit_end);
+                        self.fences.feed(&slice, &mut self.line_buf);
+                        self.append_text(&slice, &mut content_acc, &mut reason_acc);
+                    }
                     break;
                 }
                 Some(pos) => {
@@ -356,7 +365,7 @@ impl StreamParser {
 
 fn find_next_trigger(s: &str) -> Option<usize> {
     let mut best: Option<usize> = None;
-    for pat in ["<", "to="] {
+    for pat in ["<", " to=", "to="] {
         if let Some(pos) = s.find(pat) {
             best = Some(best.map_or(pos, |b| b.min(pos)));
         }
@@ -388,6 +397,18 @@ fn is_potential_prefix(s: &str) -> bool {
         }
     }
     false
+}
+
+fn partial_trigger_suffix_len(s: &str) -> usize {
+    // Hold trailing prefixes of ` to=` / `to=` / `<` so token splits like
+    // [" to", "=self", "<|message|>"] don't leak `to=self` before `HEADER_RE` sees `=`.
+    let mut keep = partial_suffix_len(s, "to=");
+    if s.ends_with(" to") {
+        keep = keep.max(3);
+    } else if s.ends_with(" t") {
+        keep = keep.max(2);
+    }
+    keep
 }
 
 fn partial_suffix_len(s: &str, needle: &str) -> usize {
@@ -480,6 +501,37 @@ mod tests {
         assert_eq!(c_whole, "The answer is 2.");
         assert_eq!(r_1, r_whole);
         assert_eq!(c_1, c_whole);
+    }
+
+    #[test]
+    fn splits_tokenized_leading_to_self_header() {
+        let mut p = StreamParser::new(None);
+        let mut content = String::new();
+        let mut reason = String::new();
+        let chunks = [
+            " to", "=self", "<|message|>", "We need", " OK.",
+            "<|eom|>", "<|start|>", "assistant", " to", "=user", "<|message|>", "OK",
+        ];
+        for ch in chunks {
+            for d in p.push(ch) {
+                if let Some(c) = d.content {
+                    content.push_str(&c);
+                }
+                if let Some(r) = d.reasoning_content {
+                    reason.push_str(&r);
+                }
+            }
+        }
+        for d in p.finish() {
+            if let Some(c) = d.content {
+                content.push_str(&c);
+            }
+            if let Some(r) = d.reasoning_content {
+                reason.push_str(&r);
+            }
+        }
+        assert_eq!(reason, "We need OK.");
+        assert_eq!(content, "OK");
     }
 
     #[test]
