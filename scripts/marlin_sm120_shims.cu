@@ -1,12 +1,12 @@
 /*
  * Marlin-Sm120 Pro AOTI CUDA C shims for Blackwell (sm_120a).
  *
- * Compiled as a dedicated `sm_120a` OBJECT library (`CUDA_ARCHITECTURES 120a-real`)
- * linked into `libaoti_cuda_shims.so` so `sm_80/86/89` non-a targets stay untouched
- * and `mxf4nvf4` PTX compiles cleanly with zero register spills.
+ * Compiled directly inside `aoti_cuda_shims` (`libaoti_cuda_shims.so`) with
+ * `sm_120a` codegen enabled so `mxf4nvf4` PTX compiles cleanly with zero
+ * register spills while non-Blackwell targets remain safely guarded.
  */
 
-#include <executorch/backends/cuda/runtime/shims/marlin_sm120_shims.h>
+#include "marlin_sm120_shims.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -93,7 +93,7 @@ MarlinScratch* get_or_init_scratch(int device, cudaStream_t stream) {
 
 // ---------------- PTX helpers (sm_120a guarded) ----------------
 __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint32_t h2;
   asm volatile(
       "{ .reg .b8 x; cvt.u8.u32 x, %1; cvt.rn.f16x2.e2m1x2 %0, x; }\n"
@@ -108,7 +108,7 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
 }
 
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint32_t h2;
   asm volatile(
       "{ .reg .b16 x; cvt.u16.u32 x, %1; cvt.rn.f16x2.e4m3x2 %0, x; }\n"
@@ -123,7 +123,7 @@ __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
 }
 
 __device__ __forceinline__ uint16_t cvt_f16x2_to_e4m3x2(uint32_t h2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint16_t out;
   asm volatile("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(out) : "r"(h2));
   return out;
@@ -135,7 +135,7 @@ __device__ __forceinline__ uint16_t cvt_f16x2_to_e4m3x2(uint32_t h2) {
 }
 
 __device__ __forceinline__ uint8_t cvt_f32x2_to_e2m1x2(float a, float b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   uint32_t out;
   asm volatile(
       "{\n.reg .b8 r;\ncvt.rn.satfinite.e2m1x2.f32 r, %2, %1;\ncvt.u32.u8 %0, r;\n}\n"
@@ -199,11 +199,18 @@ __device__ __forceinline__ void mma_e4m3_m16n8k32(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+  __trap();
+#endif
 }
 
 __device__ __forceinline__ void mma_nvfp4_m16n8k64(
@@ -211,7 +218,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   asm volatile(
       "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "

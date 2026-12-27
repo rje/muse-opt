@@ -21,11 +21,24 @@ def _load_c21():
 
 def test_patch_cuda_cmake_c21_is_idempotent():
     c21 = _load_c21()
-    sample = "add_library(aoti_cuda_shims SHARED ${_aoti_cuda_shim_sources})\n"
+    sample = (
+        'if(_executorch_cuda_arch_numeric)\n'
+        '  set(CMAKE_CUDA_ARCHITECTURES "${_executorch_cuda_arch_numeric}")\n'
+        'endif()\n'
+        'find_package_torch()\n'
+        'if(NOT EXECUTORCH_BUILD_ROCM AND CMAKE_CUDA_COMPILER)\n'
+        '  list(APPEND _aoti_cuda_shim_sources runtime/shims/index.cu\n'
+        '       runtime/shims/int4mm.cu runtime/shims/sort.cu runtime/shims/rand.cu\n'
+        '  )\n'
+        'endif()\n'
+        'add_library(aoti_cuda_shims SHARED ${_aoti_cuda_shim_sources})\n'
+    )
     once = c21.patch_cuda_cmake_c21(sample)
-    assert "marlin_sm120_objs" in once
-    assert 'CUDA_ARCHITECTURES "120a-real"' in once
-    assert "${_marlin_sm120_obj_target}" in once
+    assert "marlin_sm120_objs" not in once
+    assert 'list(TRANSFORM _executorch_cuda_arch_numeric REPLACE "^120-real$" "120a-real")' in once
+    assert 'string(REPLACE "arch=compute_120,code=sm_120" "arch=compute_120a,code=sm_120a"' in once
+    assert "list(APPEND _aoti_cuda_shim_sources runtime/shims/marlin_sm120_shims.cu)" in once
+    assert 'PROPERTIES COMPILE_OPTIONS "--use_fast_math"' in once
     twice = c21.patch_cuda_cmake_c21(once)
     assert twice == once
 
