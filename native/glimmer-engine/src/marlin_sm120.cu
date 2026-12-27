@@ -175,8 +175,14 @@ __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
       : "r"(b2));
   return h2;
 #else
-  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(b2 & 0xFFFFu), __NV_E4M3);
-  return *reinterpret_cast<const uint32_t*>(&h);
+  // Exact branchless E4M3x2 -> FP16x2 (all normals + subnormals; 39 PTX vs 121 in __nv_cvt_fp8x2_to_halfraw2).
+  uint32_t u0 = b2 & 0x7Fu, u1 = (b2 >> 8) & 0x7Fu;
+  uint32_t m0 = (u0 >= 8u), m1 = (u1 >= 8u);
+  uint32_t x = ((u0 << 7) + (m0 ? 0x2000u : 0x2400u)) | (((u1 << 7) + (m1 ? 0x2000u : 0x2400u)) << 16);
+  uint32_t s = (m0 ? 0u : 0x2400u) | ((m1 ? 0u : 0x2400u) << 16);
+  __half2 r = __hsub2(*reinterpret_cast<const __half2*>(&x), *reinterpret_cast<const __half2*>(&s));
+  uint32_t sgn = ((b2 & 0x80u) << 8) | ((b2 & 0x8000u) << 16);
+  return (*reinterpret_cast<const uint32_t*>(&r)) | sgn;
 #endif
 }
 
