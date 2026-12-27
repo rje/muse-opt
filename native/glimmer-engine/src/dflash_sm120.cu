@@ -604,7 +604,8 @@ __global__ void dflash_k_norm_rope_write_kernel(
     int cache_cap,
     __nv_bfloat16* __restrict__ k_cache,
     __nv_bfloat16* __restrict__ v_cache,
-    int n_new) {
+    int n_new,
+    int kv_row_stride = kDraftKvDim) {
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int h = blockIdx.x * 4 + wid;
@@ -614,8 +615,8 @@ __global__ void dflash_k_norm_rope_write_kernel(
   int pos = (d_ctx_start ? d_ctx_start[0] : ctx_start_val) + t;
   int slot = pos % cache_cap;
   int d0 = lane * 2;
-  const __nv_bfloat16* kin_h = k_in + (static_cast<size_t>(t) * kDraftKvHeads + h) * kDraftHeadDim;
-  const __nv_bfloat16* vin_h = v_in + (static_cast<size_t>(t) * kDraftKvHeads + h) * kDraftHeadDim;
+  const __nv_bfloat16* kin_h = k_in + static_cast<size_t>(t) * kv_row_stride + h * kDraftHeadDim;
+  const __nv_bfloat16* vin_h = v_in + static_cast<size_t>(t) * kv_row_stride + h * kDraftHeadDim;
 
   float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kin_h + d0));
   float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kin_h + d0 + 64));
@@ -651,7 +652,8 @@ __global__ void dflash_blk_qk_norm_rope_kernel(
     int total_ctx_val,
     __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ k_out,
-    int T) {
+    int T,
+    int k_row_stride = kDraftKvDim) {
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int h_idx = blockIdx.x * 4 + wid;
@@ -663,7 +665,7 @@ __global__ void dflash_blk_qk_norm_rope_kernel(
   bool is_q = (h_idx < kDraftHeads);
   const __nv_bfloat16* src = is_q
       ? (q_in + (static_cast<size_t>(t) * kDraftHeads + h_idx) * kDraftHeadDim)
-      : (k_in + (static_cast<size_t>(t) * kDraftKvHeads + (h_idx - kDraftHeads)) * kDraftHeadDim);
+      : (k_in + static_cast<size_t>(t) * k_row_stride + (h_idx - kDraftHeads) * kDraftHeadDim);
   const __nv_bfloat16* nw = is_q ? q_norm_w : k_norm_w;
   __nv_bfloat16* dst = is_q
       ? (q_out + (static_cast<size_t>(t) * kDraftHeads + h_idx) * kDraftHeadDim)
@@ -705,7 +707,8 @@ __global__ void dflash_sdpa_splitkv_bf16_mma_kernel(
     int window_size,
     float* __restrict__ tmp_acc,
     float* __restrict__ tmp_ml,
-    int T) {
+    int T,
+    int v_row_stride = kDraftKvDim) {
   constexpr int TILE_K = 32;
   constexpr float kLog2E = 1.4426950408889634f;
   int total_ctx = d_total_ctx ? d_total_ctx[0] : total_ctx_val;
@@ -908,7 +911,7 @@ __global__ void dflash_sdpa_splitkv_bf16_mma_kernel(
         *reinterpret_cast<uint4*>(&sK[bt][c8]) =
             *reinterpret_cast<const uint4*>(k_blk + (static_cast<size_t>(bt) * kDraftKvHeads + kvh) * kDraftHeadDim + c8);
         *reinterpret_cast<uint4*>(&sV[bt][c8]) =
-            *reinterpret_cast<const uint4*>(v_blk + (static_cast<size_t>(bt) * kDraftKvHeads + kvh) * kDraftHeadDim + c8);
+            *reinterpret_cast<const uint4*>(v_blk + static_cast<size_t>(bt) * v_row_stride + kvh * kDraftHeadDim + c8);
       } else {
         *reinterpret_cast<uint4*>(&sK[bt][c8]) = make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&sV[bt][c8]) = make_uint4(0, 0, 0, 0);
@@ -995,7 +998,8 @@ __global__ void dflash_sdpa_noncausal_bf16_mma_kernel(
     int cache_cap,
     int window_size,
     __nv_bfloat16* __restrict__ out,
-    int T) {
+    int T,
+    int v_row_stride = kDraftKvDim) {
   constexpr int TILE_K = 32;
   constexpr float kLog2E = 1.4426950408889634f;
   int total_ctx = d_total_ctx ? d_total_ctx[0] : total_ctx_val;
@@ -1173,7 +1177,7 @@ __global__ void dflash_sdpa_noncausal_bf16_mma_kernel(
     *reinterpret_cast<uint4*>(&sK[bt][c8]) =
         *reinterpret_cast<const uint4*>(k_blk + (static_cast<size_t>(bt) * kDraftKvHeads + kvh) * kDraftHeadDim + c8);
     *reinterpret_cast<uint4*>(&sV[bt][c8]) =
-        *reinterpret_cast<const uint4*>(v_blk + (static_cast<size_t>(bt) * kDraftKvHeads + kvh) * kDraftHeadDim + c8);
+        *reinterpret_cast<const uint4*>(v_blk + static_cast<size_t>(bt) * v_row_stride + kvh * kDraftHeadDim + c8);
   }
   __syncthreads();
   process_tile(T, total_ctx, true);
@@ -2116,13 +2120,14 @@ cudaError_t dflash_k_norm_rope_write_bf16(
 cudaError_t dflash_k_norm_rope_write_bf16_dptr(
     const __nv_bfloat16* k_in, const __nv_bfloat16* v_in, const __nv_bfloat16* k_norm_w,
     const float* inv_freq, const int32_t* d_ctx_start, int cache_cap,
-    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, int n_new, cudaStream_t stream) {
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, int n_new, cudaStream_t stream,
+    int kv_row_stride) {
   if (!k_in || !v_in || !k_norm_w || !inv_freq || !d_ctx_start || !k_cache || !v_cache || n_new <= 0) {
     return cudaErrorInvalidValue;
   }
   dim3 grid((kDraftKvHeads + 3) / 4, static_cast<unsigned>(n_new));
   dflash_k_norm_rope_write_kernel<<<grid, 128, 0, stream>>>(
-      k_in, v_in, k_norm_w, inv_freq, d_ctx_start, 0, cache_cap, k_cache, v_cache, n_new);
+      k_in, v_in, k_norm_w, inv_freq, d_ctx_start, 0, cache_cap, k_cache, v_cache, n_new, kv_row_stride);
   return cudaGetLastError();
 }
 
@@ -2144,13 +2149,14 @@ cudaError_t dflash_blk_qk_norm_rope_bf16_dptr(
     const __nv_bfloat16* q_in, const __nv_bfloat16* k_in,
     const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
     const float* inv_freq, const int32_t* d_total_ctx,
-    __nv_bfloat16* q_out, __nv_bfloat16* k_out, int T, cudaStream_t stream) {
+    __nv_bfloat16* q_out, __nv_bfloat16* k_out, int T, cudaStream_t stream,
+    int k_row_stride) {
   if (!q_in || !k_in || !q_norm_w || !k_norm_w || !inv_freq || !d_total_ctx || !q_out || !k_out || T <= 0) {
     return cudaErrorInvalidValue;
   }
   dim3 grid((kDraftHeads + kDraftKvHeads + 3) / 4, static_cast<unsigned>(T));
   dflash_blk_qk_norm_rope_kernel<<<grid, 128, 0, stream>>>(
-      q_in, k_in, q_norm_w, k_norm_w, inv_freq, d_total_ctx, 0, q_out, k_out, T);
+      q_in, k_in, q_norm_w, k_norm_w, inv_freq, d_total_ctx, 0, q_out, k_out, T, k_row_stride);
   return cudaGetLastError();
 }
 
@@ -2172,7 +2178,8 @@ cudaError_t dflash_sdpa_noncausal_bf16_dptr(
     const __nv_bfloat16* q_blk, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
     const __nv_bfloat16* k_blk, const __nv_bfloat16* v_blk,
     const int32_t* d_total_ctx, int cache_cap, int window_size,
-    __nv_bfloat16* out, int T, cudaStream_t stream) {
+    __nv_bfloat16* out, int T, cudaStream_t stream,
+    int v_row_stride) {
   if (!q_blk || !k_cache || !v_cache || !k_blk || !v_blk || !d_total_ctx || !out || T <= 0) {
     return cudaErrorInvalidValue;
   }
@@ -2193,14 +2200,14 @@ cudaError_t dflash_sdpa_noncausal_bf16_dptr(
       dim3 grid(kDraftKvHeads, kDraftSdpaSplits);
       dflash_sdpa_splitkv_bf16_mma_kernel<<<grid, 128, 0, stream>>>(
           q_blk, k_cache, v_cache, k_blk, v_blk, d_total_ctx, 0, cache_cap, window_size,
-          g_df_sdpa_acc, g_df_sdpa_ml, T);
+          g_df_sdpa_acc, g_df_sdpa_ml, T, v_row_stride);
       dim3 grid_c(kDraftHeads, static_cast<unsigned>(T));
       dflash_sdpa_splitkv_combine_kernel<<<grid_c, 32, 0, stream>>>(
           g_df_sdpa_acc, g_df_sdpa_ml, out, T);
       return cudaGetLastError();
     }
     dflash_sdpa_noncausal_bf16_mma_kernel<<<kDraftKvHeads, 128, 0, stream>>>(
-        q_blk, k_cache, v_cache, k_blk, v_blk, d_total_ctx, 0, cache_cap, window_size, out, T);
+        q_blk, k_cache, v_cache, k_blk, v_blk, d_total_ctx, 0, cache_cap, window_size, out, T, v_row_stride);
     return cudaGetLastError();
   }
   dim3 grid(kDraftKvHeads, static_cast<unsigned>((T + 1) / 2));
