@@ -652,7 +652,7 @@ tar -xzf glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
 # Optional: verify GitHub SLSA build provenance
 gh attestation verify glimmer-serve-c20-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt</code></pre>
     <div class="callout" style="margin-top: 16px;">
-      <strong>Optional Vision (<code>--vision</code>):</strong> Vision-enabled builds live in separate <code>&lt;arch&gt;-vision/</code> folders on HuggingFace (<code>+1.6 GB</code> VRAM at startup) so text-only 12–16 GB cards stay lean by default. <strong><code>sm120-vision/</code> (RTX 5090 / 5080 / 5070 Ti)</strong> is live now with zero text slowdown; <code>sm89-vision/</code> and <code>sm86-vision/</code> are building next.
+      <strong>Optional Vision (<code>--vision</code>):</strong> Vision-enabled builds live in separate <code>&lt;arch&gt;-vision/</code> folders on HuggingFace (<code>+1.6 GB</code> VRAM at startup) so text-only 12–16 GB cards stay lean by default. <strong>All three architectures are now live:</strong> <code>sm120-vision/</code> (RTX 5090 / 5080 / 5070 Ti), <code>sm89-vision/</code> (RTX 4090 / 4080 / 4070 Ti S), and <code>sm86-vision/</code> (RTX 3090 / 3080 Ti), each verified end-to-end with zero-Python <code>glimmer-serve --vision</code>.
     </div>
     <details style="margin-top: 16px;">
       <summary>Prefer the bash + Python scripts instead?</summary>

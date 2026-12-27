@@ -96,7 +96,8 @@ gh attestation verify glimmer-serve-c20-linux-x86_64-glibc234.tar.gz --repo rje/
 Vision builds live in separate **`<arch>-vision/`** HuggingFace folders (`+1.6 GB` VRAM loaded eagerly at startup) so text-only 12–16 GB GPUs stay as lean as possible by default.
 
 - **`sm120-vision/` (RTX 5090 / 5080 / 5070 Ti):** **LIVE** — verified with zero-Python `glimmer-serve --vision` (`supports_image: true`, zero text-decode slowdown).
-- **`sm89-vision/` & `sm86-vision/` (RTX 40xx / 30xx):** exporting now.
+- **`sm89-vision/` (RTX 4090 / 4080 / 4070 Ti S):** **LIVE** — verified on RTX 4090 (`supports_image: true`, `279.4 tok/s` cold / `202.3 tok/s` med code).
+- **`sm86-vision/` (RTX 3090 / 3080 Ti):** **LIVE** — verified on RTX 3090 (`supports_image: true`, zero fallbacks/OOMs).
 
 *(Note: `v1.3-frontier` `glimmer-serve` supports `--vision` directly when pointed at `--home` containing `model.pte`, `aoti_cuda_blob.ptd`, and `pos_embed.bin`; automatic `<arch>-vision/` download routing is on `main` and ships in the next attested release.)*
 
