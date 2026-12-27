@@ -185,3 +185,34 @@ Added `.github/workflows/ci.yml` and `.github/workflows/release-attested.yml` (c
 - **Key Takeaway for `v1.4`:**
   - `f5` Triton is already at **`82%` of the real measured GDDR7 ceiling** on `gate_up` and `down_proj`.
   - The highest-leverage remaining short-window target is **`lm_head` (`50.8%` of ceiling — default CUTLASS `Sm120` `79a` already saves `-192 µs/call` over Triton)**, followed by **`qkv`/`o_proj` (`53–64%`)**. Wiring a `cp.async`/CUTLASS `Sm120` `lm_head` + attention-proj op into `libaoti_cuda_shims.so` is the clean path to the next meaningful short-window jump.
+
+
+---
+
+## 6. Follow-Up `sm_120a` `W4A16` / `W4A8` / CUTLASS `79a` Lab (`exp-5090-sm120-w4a16-lab` & `-v2`, `$0.20`)
+
+Artifacts: `/mnt/data/muse-opt/runs/exp-5090-sm120-w4a16-lab/w4a16_w4a8_lab.json` and `/mnt/data/muse-opt/runs/exp-5090-sm120-w4a16-lab-v2/w4a16_w4a8_lab.json`  
+Goal: Test whether hand-written `cp.async` `W4A16` / `W4A8` CUDA kernels or CUTLASS `79a` (`NVFP4 × NVFP4`) clear the Go/No-Go gate (**`>= +1.0 ms/step`** saved across `lm_head` + `qkv` + `o_proj` with **`cos >= 0.999`**).
+
+### A. Activation Quantization Accuracy (vs FP32 Reference)
+
+| Shape | `FP8` act `cos_sim` | `FP8` top-1 agree | `NVFP4` act `cos_sim` | `NVFP4` top-1 agree |
+|---|---:|---:|---:|---:|
+| **`lm_head_sample`** (`8192×6656`) | **`0.99965`** | **`96.9%`** | `0.99546` | `84.4%` |
+| **`qkv`** (`8704×6656`) | **`0.99965`** | `90.6%` | `0.99544` | `90.6%` |
+| **`o_proj`** (`6656×4096`) | **`0.99965`** | **`100.0%`** | `0.99541` | `84.4%` |
+
+### B. Parity & Cold-L2 Speed Results (Healthy `500W` RTX 5090, `512 MB` L2 Flush)
+
+- **Kernel parity:** `w4a16_mma` (`m16n8k16` BF16 Tensor Core): **`cos = 0.999999`, `top1 = 1.0`** · `w4a8_e4m3` (`m16n8k32` FP8 Tensor Core with exact per-16 `ue4m3` weight scales): **`cos = 0.999382`, `top1 = 1.0`**. (`w4a16_stream` and `w4a8_mxf8f6f4` failed parity due to nibble/scale layout mismatch and were dropped from v2.)
+
+| Shape | Pure `uint4` Ceiling | `f5` Triton (`M=16 / 32`) | `w4a16_mma` (`M=16 / 32`) | `w4a8_e4m3` (`M=16 / 32`) | CUTLASS `79a` (`M=16 / 32`, v1 host) |
+|---|---:|---:|---:|---:|---:|
+| **`lm_head`** (`201088×6656`) | `413.66 µs` (`1,618 GB/s`) | **`528.4 / 819.0 µs`** | `1,361.9 / 1,474.6 µs` | `1,343.5 / 1,364.0 µs` | `1,839.8 / 1,652.7 µs` |
+| **`qkv`** (`8704×6656`) | `22.53 µs` (`1,286 GB/s`) | **`35.5 µs`** | `100.4 / 122.9 µs` | `81.9 / 98.3 µs` | `118.2 / 117.6 µs` |
+| **`o_proj`** (`6656×4096`) | `12.29 µs` (`1,109 GB/s`) | **`23.1 µs`** | `63.5 / 77.8 µs` | `49.2 / 61.4 µs` | `79.1 / 79.7 µs` |
+
+### C. Go/No-Go Verdict: **NO-GO** for Un-swizzled CUDA / Default CUTLASS `79a`
+- **Projected `ms/step` delta vs `f5`:** `w4a16_mma` = **`-6.31 / -8.05 ms/step` (slower)**; `w4a8_e4m3` = **`-4.58 / -5.80 ms/step` (slower)**.
+- **Root cause:** Byte-level un-coalesced weight reads (`bp[tid]`) inside the inner K-loop cannot saturate GDDR7 (`~3–5×` slower than `f5`'s coalesced Triton kernels), and `NVFP4` activation quantization on `lm_head` only reaches `84.4%` top-1 agreement (`FP8` is much safer at `96.9%–100%`).
+- **Practical takeaway:** Do **not** integrate these naive CUDA kernels or default CUTLASS `79a` into `libaoti_cuda_shims.so`. On `M=16`, `f5`'s `lm_head` (`528.4 µs`) is already at **`78.3%`** of the real RTX 5090 GDDR7 ceiling; any future `v1.4` short-window work should target **Triton `M=32` `lm_head` (`819 → ~526 µs`, `-0.29 ms/step`)** or **swizzled/TMA-coalesced `uint4`/`cp.async.bulk` kernels** (plus fused `RMSNorm + NVFP4 quant` at **`-0.32 ms/step`**).
