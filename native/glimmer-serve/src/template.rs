@@ -72,6 +72,77 @@ impl ChatRenderer {
         env.add_function("raise_exception", |msg: String| -> Result<MjValue, MjError> {
             Err(MjError::new(ErrorKind::InvalidOperation, msg))
         });
+        env.add_function("strftime_now", |_fmt: String| -> String {
+            // Pure-std YYYY-MM-DD UTC date (matches Glimmer 1.5 chat_template default).
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let z = secs.div_euclid(86_400) + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let y = yoe + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = if m <= 2 { y + 1 } else { y };
+            format!("{y:04}-{m:02}-{d:02}")
+        });
+        env.add_test("sameas", |val: MjValue, target: MjValue| -> bool {
+            if val.is_none() && target.is_none() {
+                return true;
+            }
+            if val.kind() != target.kind() {
+                return false;
+            }
+            if val.kind() == minijinja::value::ValueKind::Bool {
+                return val.is_true() == target.is_true();
+            }
+            val == target
+        });
+        env.add_filter(
+            "unique",
+            |seq: MjValue, kwargs: minijinja::value::Kwargs| -> Result<Vec<MjValue>, MjError> {
+                let cs = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(true);
+                kwargs.assert_all_used()?;
+                let mut seen: Vec<String> = Vec::new();
+                let mut out: Vec<MjValue> = Vec::new();
+                for item in seq.try_iter()? {
+                    let key = if cs {
+                        item.to_string()
+                    } else {
+                        item.to_string().to_lowercase()
+                    };
+                    if !seen.iter().any(|s| s == &key) {
+                        seen.push(key);
+                        out.push(item);
+                    }
+                }
+                Ok(out)
+            },
+        );
+        env.add_filter(
+            "sort",
+            |seq: MjValue, kwargs: minijinja::value::Kwargs| -> Result<Vec<MjValue>, MjError> {
+                let cs = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
+                let reverse = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
+                kwargs.assert_all_used()?;
+                let mut items: Vec<MjValue> = seq.try_iter()?.collect();
+                items.sort_by(|a, b| {
+                    let sa = a.to_string();
+                    let sb = b.to_string();
+                    let ord = if cs {
+                        sa.cmp(&sb)
+                    } else {
+                        sa.to_lowercase().cmp(&sb.to_lowercase())
+                    };
+                    if reverse { ord.reverse() } else { ord }
+                });
+                Ok(items)
+            },
+        );
         env.set_unknown_method_callback(|_state, value, method, args| {
             if value.kind() == minijinja::value::ValueKind::Map {
                 match method {
@@ -452,8 +523,46 @@ mod tests {
         let out = r.render(&msgs, Some(&tools), Some("xhigh"), None).unwrap();
         let p = out.prompt.unwrap();
         assert!(p.contains("You are a helpful software engineer."), "{p}");
-        assert!(p.contains("Reasoning strength: xhigh."), "{p}");
-        assert!(p.contains("\"env.*\""), "{p}");
+        assert!(p.contains("Reasoning strength: medium."), "{p}");
+        assert!(p.contains("[func_name] (e.g., env.bash)"), "{p}");
         assert!(p.contains("Solve the bug carefully."), "{p}");
+    }
+
+    #[test]
+    fn renders_glimmer_1_5_numeric_reasoning_and_escaping() {
+        let r = ChatRenderer::new();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run shell",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(Value::String("Be precise.".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Check <|eot|> token".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let out = r.render(&msgs, Some(&tools), Some("xhigh"), None).unwrap();
+        let p = out.prompt.unwrap();
+        assert!(p.contains("Reasoning strength: 512."), "{p}");
+        assert!(p.contains("\"additionalProperties\": false"), "{p}");
+        assert!(p.contains("\"commentary\""), "{p}");
+        assert!(p.contains("Check < |eot|> token"), "{p}");
+        assert!(!p.contains("Check <|eot|> token"), "{p}");
     }
 }
