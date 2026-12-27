@@ -120,6 +120,12 @@ MARLIN_SM120_C_SHIMS = {
 }
 
 MARLIN_SM120_FALLBACK_KERNELS = {
+    "marlin_sm120::marlin_sm120_res_rmsnorm_to_nvfp4": None,
+    "marlin_sm120::marlin_sm120_res_rmsnorm_to_fp8": None,
+    "marlin_sm120::marlin_sm120_w4a4_linear": None,
+    "marlin_sm120::marlin_sm120_w4a4_gate_up_swiglu_nvfp4": None,
+    "marlin_sm120::marlin_sm120_w4a8_linear": None,
+    "marlin_sm120::marlin_sm120_w4a16_linear": None,
     "aoti_torch_cuda_marlin_sm120_res_rmsnorm_to_nvfp4": None,
     "aoti_torch_cuda_marlin_sm120_res_rmsnorm_to_fp8": None,
     "aoti_torch_cuda_marlin_sm120_w4a4_linear": None,
@@ -380,12 +386,32 @@ class MarlinSm120W4A8Linear(nn.Module):
     def __init__(self, linear: nn.Module):
         super().__init__()
         w = linear.weight
-        self.in_features = w.shape[1]
-        self.out_features = w.shape[0]
-        b_pack, s_pack = pack_marlin_sm120_weights(w.qdata, w.scale, mode="w4a8")
+        self.in_features = int(w.shape[1])
+        self.out_features = int(w.shape[0])
+        assert self.in_features % 64 == 0 and self.out_features % 64 == 0
+        pad = (128 - (self.out_features % 128)) % 128
+        self.padded_out_features = self.out_features + pad
+        qdata = w.qdata
+        scale = w.scale
+        w_pts = _normalize_w_pts(w.per_tensor_scale)
+        if pad:
+            qdata = torch.cat(
+                [qdata, torch.zeros((pad, qdata.shape[1]), dtype=qdata.dtype, device=qdata.device)],
+                dim=0,
+            ).contiguous()
+            scale = torch.cat(
+                [scale, torch.zeros((pad, scale.shape[1]), dtype=scale.dtype, device=scale.device)],
+                dim=0,
+            ).contiguous()
+            if w_pts.numel() > 1:
+                w_pts = torch.cat(
+                    [w_pts, torch.zeros((pad,), dtype=w_pts.dtype, device=w_pts.device)],
+                    dim=0,
+                ).contiguous()
+        b_pack, s_pack = pack_marlin_sm120_weights(qdata, scale, mode="w4a8")
         self.register_buffer("b_pack", b_pack)
         self.register_buffer("s_pack", s_pack)
-        self.register_buffer("w_pts", _normalize_w_pts(w.per_tensor_scale))
+        self.register_buffer("w_pts", w_pts)
         self.train(linear.training)
 
     def forward_from_norm(self, x: torch.Tensor, norm: nn.Module) -> torch.Tensor:
@@ -404,8 +430,10 @@ class MarlinSm120W4A8Linear(nn.Module):
             a_fp8,
             a_sc,
         )
-        out = torch.empty((m, self.out_features), dtype=x2d.dtype, device=dev)
+        out = torch.empty((m, self.padded_out_features), dtype=x2d.dtype, device=dev)
         OP_W4A8_LINEAR(a_fp8, a_sc, self.b_pack, self.s_pack, self.w_pts, out)
+        if self.padded_out_features != self.out_features:
+            out = out[:, : self.out_features]
         return out.reshape(*orig_shape, self.out_features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -414,8 +442,10 @@ class MarlinSm120W4A8Linear(nn.Module):
         m = x2d.shape[0]
         dev = x2d.device
         a_fp8, a_sc = _quant_fp8_rowwise_eager(x2d)
-        out = torch.empty((m, self.out_features), dtype=x2d.dtype, device=dev)
+        out = torch.empty((m, self.padded_out_features), dtype=x2d.dtype, device=dev)
         OP_W4A8_LINEAR(a_fp8, a_sc, self.b_pack, self.s_pack, self.w_pts, out)
+        if self.padded_out_features != self.out_features:
+            out = out[:, : self.out_features]
         return out.reshape(*orig_shape, self.out_features)
 
 
@@ -499,10 +529,15 @@ def install_marlin_sm120_modules(model: nn.Module) -> dict[str, int]:
         if (
             isinstance(lw, CudaNVFP4Tensor)
             and lw.shape[1] % 64 == 0
-            and lw.shape[0] % 128 == 0
+            and lw.shape[0] % 64 == 0
         ):
             model.lm_head = MarlinSm120W4A8Linear(model.lm_head)
             counts["lm_head"] += 1
+        else:
+            shape = tuple(lw.shape) if hasattr(lw, "shape") else None
+            print(
+                f"[muse-opt F7-SM120] skipped lm_head: type={type(lw).__name__} shape={shape}"
+            )
 
     print(
         f"[muse-opt F7-SM120] installed Marlin-Sm120 Pro modules: "
