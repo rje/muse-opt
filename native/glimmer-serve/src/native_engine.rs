@@ -683,8 +683,13 @@ impl NativeEngine {
             }
             if rc != 0 {
                 let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
+                let code = if rc == -2 || msg.contains("exceeds configured max_ctx") {
+                    "context_length_exceeded"
+                } else {
+                    "native_error"
+                };
                 let _ = tx.blocking_send(WorkerEvent::Error {
-                    code: "native_error".into(),
+                    code: code.into(),
                     message: msg,
                 });
                 return;

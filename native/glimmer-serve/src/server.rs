@@ -440,6 +440,9 @@ async fn chat_completions(
             }
             WorkerEvent::Error { code, message } => {
                 cancel.armed = false;
+                if code == "context_length_exceeded" {
+                    return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", &code, message);
+                }
                 return api_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &code, message);
             }
         }
