@@ -36,6 +36,7 @@ if(GLIMMER_ENABLE_CUDA)
     add_library(glimmer_cuda STATIC
         src/marlin_sm120.cu
         src/marlin_repack.cu
+        src/ops_sm120.cu
     )
     target_include_directories(glimmer_cuda PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -70,5 +71,8 @@ if(GLIMMER_BUILD_TOOLS)
     if(GLIMMER_ENABLE_CUDA)
         add_executable(marlin_repack_bench tools/marlin_repack_bench.cpp)
         target_link_libraries(marlin_repack_bench PRIVATE glimmer_cuda)
+
+        add_executable(glimmer_phase0_cli tools/glimmer_phase0_cli.cpp)
+        target_link_libraries(glimmer_phase0_cli PRIVATE glimmer_cuda)
     endif()
 endif()
