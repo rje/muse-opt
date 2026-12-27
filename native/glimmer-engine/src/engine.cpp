@@ -584,7 +584,7 @@ static int build_tree32_cpu(
 
 struct GlimmerEngine {
   static constexpr int kMaxM = 32;
-  static constexpr int kMaxPrefillM = 256;
+  static constexpr int kMaxPrefillM = 1024;
 
   glimmer::PtdArchive ptd;
   GlimmerEngineConfig cfg{};
@@ -592,6 +592,7 @@ struct GlimmerEngine {
   bool has_w4a4 = true;   // sm_120+
   bool has_w4a8 = true;   // sm_89+
   bool tidal_prefill = true;
+  bool tidal_prescore = true;
   int prefill_chunk = 256;
 
   const uint8_t* embed_q = nullptr;
@@ -881,9 +882,17 @@ struct GlimmerEngine {
         } else if (M > 16) {
           if (use_tidal_here && tidal_prefill && is_tidal_anchor_layer(i)) {
             int n_blks = (start_pos + M + 63) / 64;
-            ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
-            if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
-            if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 20, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+            int local_blks = (M + 63) / 64 + 16;
+            if (tidal_prescore && M >= 128 && (start_pos + M) > 32768 && n_blks > 4 + local_blks + cfg.tidal_topk) {
+              int n_score = n_blks - local_blks;
+              ae = tidal_prescore_nvfp4_stride4(q_rot, L.k_q_cache, L.k_s_cache, L.cache_cap, n_score, d_tidal_scores, tidal_max_blocks, M, stream);
+              if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, local_blks, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+              if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+            } else {
+              ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
+              if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
+              if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, local_blks, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+            }
           } else if (use_tidal_here && tidal_prefill) {
             ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
           } else {
@@ -1174,6 +1183,9 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     if (const char* tp = std::getenv("GLIMMER_TIDAL_PREFILL")) {
       E->tidal_prefill = (std::atoi(tp) != 0);
     }
+    if (const char* ps = std::getenv("GLIMMER_TIDAL_PRESCORE")) {
+      E->tidal_prescore = (std::atoi(ps) != 0);
+    }
   }
   const MarlinMode qkv_mode = E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16;
   const MarlinMode tgt_mlp_mode = E->has_w4a4 ? MarlinMode::W4A4 : (E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16);
@@ -1458,7 +1470,14 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     }
   }
 
-  constexpr int PM = GlimmerEngine::kMaxPrefillM;
+  // Auto-size prefill scratch to free VRAM so tight 16GB off=12 fits PM=256 while 24-32GB & 12GB off=82 get PM=1024.
+  size_t free_b = 0, total_b = 0;
+  cudaMemGetInfo(&free_b, &total_b);
+  int PM = GlimmerEngine::kMaxPrefillM;
+  if (free_b < 512ULL * 1024 * 1024) PM = 256;
+  else if (free_b < 768ULL * 1024 * 1024) PM = 512;
+  if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM = 256;
+  E->prefill_chunk = PM;
   constexpr int MM = GlimmerEngine::kMaxM;
   auto ma = [&](auto** ptr, size_t bytes) -> bool {
     if (cudaMalloc(ptr, bytes) != cudaSuccess) {
@@ -1504,7 +1523,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   }
   if (nvfp4_kv && cfg->max_ctx > 1024) {
     E->tidal_max_blocks = (cfg->max_ctx + 64) / 64 + 1;
-    E->tidal_max_sel = std::min(E->tidal_max_blocks, 4 + 20 + E->cfg.tidal_topk);
+    E->tidal_max_sel = std::min(E->tidal_max_blocks, 4 + (PM + 63) / 64 + 16 + E->cfg.tidal_topk);
     if (!ma(&E->d_kv_tmp_acc, size_t(MM) * kTargetHeads * 32 * kTargetHeadDim * 4) ||
         !ma(&E->d_kv_tmp_ml, size_t(MM) * kTargetHeads * 32 * 2 * 4)) {
       return fail();

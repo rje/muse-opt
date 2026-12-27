@@ -217,6 +217,19 @@ cudaError_t sdpa_og_nvfp4_tidal(
     int M,
     cudaStream_t stream);
 
+// Fast K-only stride-4 BF16 Tensor-Core pre-scorer for M >= 128 global prefill anchors (pos > 32K).
+// Reads K only once per 4 blocks (zero V loads, zero exp2f, zero atomics) into `block_scores_out`.
+cudaError_t tidal_prescore_nvfp4_stride4(
+    const __nv_bfloat16* q,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    int cache_cap,
+    int n_score_blks,
+    float* block_scores_out,
+    int max_blocks,
+    int M,
+    cudaStream_t stream);
+
 // Tensor-Core TidalPrefill-3L for M > 16 global layers: anchor layers attend densely
 // while recording per-block-64 max scores; follower layers attend only to `sel_blocks`.
 cudaError_t sdpa_prefill_og_nvfp4_tidal(

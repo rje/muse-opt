@@ -216,6 +216,17 @@ __device__ __forceinline__ void ops_mma_f16_m16n8k16(
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void ops_mma_bf16_m16n8k16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ float2 ops_cvt_e2m1x2_to_f2(uint8_t b) {
   uint32_t h2 = ops_cvt_e2m1x2_to_f16x2_u32(b);
   return __half22float2(*reinterpret_cast<const __half2*>(&h2));
@@ -2012,6 +2023,148 @@ cudaError_t sdpa_og_nvfp4_tidal(
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
       tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+  return cudaGetLastError();
+}
+
+// K-only stride-4 (16 sampled keys/block-64) BF16 Tensor-Core pre-scorer for long-context prefill.
+// Grid: (kTargetKvHeads, ceil(n_score_blks / 4)), Block: 128 (4 warps).
+// Loads each sampled K block ONCE; streams L2-resident raw BF16 Q; zero V reads, zero exp2f, zero atomics.
+__global__ void __launch_bounds__(128)
+tidal_prescore_nvfp4_stride4_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ k_q_cache,
+    const uint8_t* __restrict__ k_s_cache,
+    int cache_cap,
+    int n_score_blks,
+    int32_t* __restrict__ block_scores_i,
+    int max_blocks,
+    int M) {
+  constexpr float kLog2E = 1.4426950408889634f;
+  constexpr float qs = kTargetAttnScale * kLog2E;
+  int kvh = blockIdx.x;
+  int b0 = blockIdx.y * 4;
+  int wid = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int group = lane >> 2;
+  int tid = lane & 3;
+
+  __shared__ __nv_bfloat16 sK[64][kTargetHeadDim + 8];
+  __shared__ float s_wmax[4][4];
+
+  const uint8_t* kq_base = k_q_cache + static_cast<size_t>(kvh) * cache_cap * 64;
+  const uint8_t* ks_base = k_s_cache + static_cast<size_t>(kvh) * cache_cap * 8;
+
+  for (int idx = threadIdx.x; idx < 64 * 4; idx += 128) {
+    int tk = idx >> 2;
+    int g4 = idx & 3;
+    int blk_loc = tk >> 4;
+    int j = tk & 15;
+    int b = b0 + blk_loc;
+    int d_base = g4 << 5;
+    if (b < n_score_blks) {
+      int p = (b << 6) + (j << 2);
+      uint4 kvec = *reinterpret_cast<const uint4*>(kq_base + static_cast<size_t>(p) * 64 + (g4 << 4));
+      uint16_t ksc2 = *reinterpret_cast<const uint16_t*>(ks_base + static_cast<size_t>(p) * 8 + (g4 << 1));
+      uint32_t kh_sc = ops_cvt_e4m3x2_to_f16x2_u32(ksc2);
+      __half2 k_sc0 = __low2half2(*reinterpret_cast<const __half2*>(&kh_sc));
+      __half2 k_sc1 = __high2half2(*reinterpret_cast<const __half2*>(&kh_sc));
+      const uint8_t* kb = reinterpret_cast<const uint8_t*>(&kvec);
+      __nv_bfloat162 dk[16];
+      #pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        __half2 ks_cur = (i < 8) ? k_sc0 : k_sc1;
+        uint32_t kh2 = ops_cvt_e2m1x2_to_f16x2_u32(kb[i]);
+        __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&kh2), ks_cur);
+        float2 f = __half22float2(h2);
+        dk[i] = __float22bfloat162_rn(f);
+      }
+      *reinterpret_cast<uint4*>(&sK[tk][d_base +  0]) = *reinterpret_cast<const uint4*>(&dk[0]);
+      *reinterpret_cast<uint4*>(&sK[tk][d_base +  8]) = *reinterpret_cast<const uint4*>(&dk[4]);
+      *reinterpret_cast<uint4*>(&sK[tk][d_base + 16]) = *reinterpret_cast<const uint4*>(&dk[8]);
+      *reinterpret_cast<uint4*>(&sK[tk][d_base + 24]) = *reinterpret_cast<const uint4*>(&dk[12]);
+    } else {
+      *reinterpret_cast<uint4*>(&sK[tk][d_base +  0]) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(&sK[tk][d_base +  8]) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(&sK[tk][d_base + 16]) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(&sK[tk][d_base + 24]) = make_uint4(0, 0, 0, 0);
+    }
+  }
+  __syncthreads();
+
+  int n_m_tiles = (M + 15) / 16;
+  int n_q_tiles = 16 * n_m_tiles;
+  float bmax[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+
+  for (int qt = wid; qt < n_q_tiles; qt += 4) {
+    int h = kvh * 16 + (qt & 15);
+    int m_base = (qt >> 4) * 16;
+    int r0 = m_base + group, r1 = r0 + 8;
+    const __nv_bfloat16* qr0 = (r0 < M) ? (q + (static_cast<size_t>(r0) * kTargetHeads + h) * kTargetHeadDim) : nullptr;
+    const __nv_bfloat16* qr1 = (r1 < M) ? (q + (static_cast<size_t>(r1) * kTargetHeads + h) * kTargetHeadDim) : nullptr;
+    float s_acc[8][4];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) s_acc[nt][0] = s_acc[nt][1] = s_acc[nt][2] = s_acc[nt][3] = 0.0f;
+
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      int col = ks * 16 + tid * 2;
+      uint32_t a0 = qr0 ? *reinterpret_cast<const uint32_t*>(qr0 + col) : 0u;
+      uint32_t a1 = qr1 ? *reinterpret_cast<const uint32_t*>(qr1 + col) : 0u;
+      uint32_t a2 = qr0 ? *reinterpret_cast<const uint32_t*>(qr0 + col + 8) : 0u;
+      uint32_t a3 = qr1 ? *reinterpret_cast<const uint32_t*>(qr1 + col + 8) : 0u;
+      #pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        int kn = nt * 8 + group;
+        uint32_t b0v = *reinterpret_cast<const uint32_t*>(&sK[kn][col]);
+        uint32_t b1v = *reinterpret_cast<const uint32_t*>(&sK[kn][col + 8]);
+        ops_mma_bf16_m16n8k16(s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3], a0, a1, a2, a3, b0v, b1v);
+      }
+    }
+    #pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      float m0 = fmaxf(fmaxf(s_acc[bi * 2][0], s_acc[bi * 2][1]),
+                       fmaxf(s_acc[bi * 2 + 1][0], s_acc[bi * 2 + 1][1]));
+      float m1 = fmaxf(fmaxf(s_acc[bi * 2][2], s_acc[bi * 2][3]),
+                       fmaxf(s_acc[bi * 2 + 1][2], s_acc[bi * 2 + 1][3]));
+      if (r0 < M) bmax[bi] = fmaxf(bmax[bi], m0);
+      if (r1 < M) bmax[bi] = fmaxf(bmax[bi], m1);
+    }
+  }
+  #pragma unroll
+  for (int bi = 0; bi < 4; ++bi) {
+    float v = bmax[bi];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    if (lane == 0) s_wmax[wid][bi] = v;
+  }
+  __syncthreads();
+  if (threadIdx.x < 4) {
+    int bi = threadIdx.x;
+    int b = b0 + bi;
+    if (b < n_score_blks) {
+      float v = fmaxf(fmaxf(s_wmax[0][bi], s_wmax[1][bi]), fmaxf(s_wmax[2][bi], s_wmax[3][bi]));
+      block_scores_i[static_cast<size_t>(kvh) * max_blocks + b] = float_to_ordered_int(v * qs);
+    }
+  }
+}
+
+cudaError_t tidal_prescore_nvfp4_stride4(
+    const __nv_bfloat16* q,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    int cache_cap,
+    int n_score_blks,
+    float* block_scores_out,
+    int max_blocks,
+    int M,
+    cudaStream_t stream) {
+  if (!q || !k_q_cache || !k_s_cache || !block_scores_out || n_score_blks <= 0 || M <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(kTargetKvHeads, static_cast<unsigned>((n_score_blks + 3) / 4));
+  tidal_prescore_nvfp4_stride4_kernel<<<grid, 128, 0, stream>>>(
+      q, k_q_cache, k_s_cache, cache_cap, n_score_blks,
+      reinterpret_cast<int32_t*>(block_scores_out), max_blocks, M);
   return cudaGetLastError();
 }
 
