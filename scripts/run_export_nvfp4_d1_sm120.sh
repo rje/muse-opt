@@ -103,6 +103,7 @@ git -C "$ET_DIR" checkout -- \
   backends/cuda/triton/kernels/nvfp4_mxfp8.py \
   backends/cuda/quantize_op_dispatch/nvfp4_dispatch.py \
   backends/cuda/triton/kernels/sdpa_varlen.py \
+  backends/cuda/cuda_backend.py \
   backends/cuda/passes/lower_offgraph_kv.py \
   extension/llm/cache/update_and_attend.py \
   examples/models/muse-glimmer/source_transformations/cuda.py \
@@ -112,7 +113,8 @@ git -C "$ET_DIR" checkout -- \
   examples/models/muse-glimmer/export/export_solo.py \
   examples/models/muse-glimmer/export/export_dflash.py
 rm -f "$ET_DIR/backends/cuda/triton/kernels/nvfp4_bf16_gated_gemm.py" \
-  "$ET_DIR/backends/cuda/triton/kernels/w8a16_conv_proj.py"
+  "$ET_DIR/backends/cuda/triton/kernels/w8a16_conv_proj.py" \
+  "$ET_DIR/backends/cuda/marlin_sm120_ops.py"
 echo "[export_nvfp4] applying patcher: $EXPORT_PATCHER"
 python "$PWD/$EXPORT_PATCHER" "$ET_DIR"
 git -C "$ET_DIR" diff > "$RUN_DIR/executorch_export_nvfp4_d1.patch"
