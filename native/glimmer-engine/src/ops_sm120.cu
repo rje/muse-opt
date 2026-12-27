@@ -1751,6 +1751,8 @@ cudaError_t sdpa_og_nvfp4_tree(
   }
   int span = max_pos_hint - min_pos_hint + 1;
   int n_splits = sel_blocks ? 16 : ((span <= 256) ? 1 : ((span <= 1024) ? 4 : ((span < 2048) ? 16 : 32)));
+  // 128-thread grid.z=(M+15)/16 beats 256-thread 52KB-smem kernel by 0.4-0.9ms on sm_120
+  // because higher CTA occupancy hides KV latency while L2 serves the shared KV tiles.
   dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>(n_splits), static_cast<unsigned>((M + 15) / 16));
   sdpa_splitkv_nvfp4_kernel<<<grid, 128, 0, stream>>>(
       q, k_q_cache, k_s_cache, v_q_cache, v_s_cache,

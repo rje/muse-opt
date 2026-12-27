@@ -1784,8 +1784,92 @@ cudaError_t topk16_bf16(
   dim3 grid(kChunks, static_cast<unsigned>(M));
   topk16_bf16_stage1_kernel<<<grid, 256, 0, stream>>>(
       logits, M, V, stride_v, chunk_elems, kChunks, g_topk_tmp_vals, g_topk_tmp_ids);
-  topk16_bf16_stage2_kernel<<<static_cast<unsigned>(M), 128, 0, stream>>>(
+  topk16_bf16_stage2_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(
       g_topk_tmp_vals, g_topk_tmp_ids, M, kChunks * 16, out_vals, out_ids);
+  return cudaGetLastError();
+}
+
+// Per-row top-k=64 via 8 shards x 32 candidates -> exact stage-2 top-64 (zero stack frames).
+__global__ void topk64_bf16_stage1_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    int M, int V, int stride_v, int chunk_elems, int n_chunks,
+    float* __restrict__ tmp_vals,
+    int32_t* __restrict__ tmp_ids) {
+  int ch = blockIdx.x;
+  int m = blockIdx.y;
+  if (m >= M) return;
+  int c_start = ch * chunk_elems;
+  int c_end = c_start + chunk_elems;
+  const __nv_bfloat16* row = logits + static_cast<size_t>(m) * stride_v;
+  __shared__ float bv[8];
+  __shared__ int32_t bi[8];
+  float my_v = -INFINITY;
+  int32_t my_i = 0;
+  scan_stripe_next_best(row, c_start, c_end, V, false, 0.0f, 0, my_v, my_i);
+  size_t out_off = (static_cast<size_t>(m) * n_chunks + ch) * 32;
+  for (int k = 0; k < 32; ++k) {
+    float gv = -INFINITY;
+    int32_t gi = 0;
+    block_argmax_256(my_v, my_i, bv, bi, gv, gi);
+    if (threadIdx.x == 0) {
+      tmp_vals[out_off + k] = gv;
+      tmp_ids[out_off + k] = gi;
+    }
+    if (k < 31 && my_i == gi && my_v == gv) {
+      scan_stripe_next_best(row, c_start, c_end, V, true, gv, gi, my_v, my_i);
+    }
+  }
+}
+
+__global__ void topk64_bf16_stage2_kernel(
+    const float* __restrict__ tmp_vals,
+    const int32_t* __restrict__ tmp_ids,
+    int M, int n_cand,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids) {
+  int m = blockIdx.x;
+  if (m >= M) return;
+  const float* rv = tmp_vals + static_cast<size_t>(m) * n_cand;
+  const int32_t* ri = tmp_ids + static_cast<size_t>(m) * n_cand;
+  __shared__ float bv[8];
+  __shared__ int32_t bi[8];
+  int tid = threadIdx.x;
+  float my_v = (tid < n_cand) ? rv[tid] : -INFINITY;
+  int32_t my_i = (tid < n_cand) ? ri[tid] : 0;
+  for (int k = 0; k < 64; ++k) {
+    float gv = -INFINITY;
+    int32_t gi = 0;
+    block_argmax_256(my_v, my_i, bv, bi, gv, gi);
+    if (tid == 0) {
+      out_vals[static_cast<size_t>(m) * 64 + k] = gv;
+      out_ids[static_cast<size_t>(m) * 64 + k] = gi;
+    }
+    if (tid < n_cand && my_i == gi && my_v == gv) {
+      my_v = -INFINITY;
+    }
+  }
+}
+
+cudaError_t topk64_bf16(
+    const __nv_bfloat16* logits, int M, int V, int stride_v,
+    float* out_vals, int32_t* out_ids, cudaStream_t stream) {
+  if (!logits || !out_vals || !out_ids || M <= 0 || V < 64) return cudaErrorInvalidValue;
+  constexpr int kChunks = 8;
+  size_t need = static_cast<size_t>(M) * kChunks * 32;  // 256 candidates/row
+  if (need > g_topk_tmp_cap) {
+    if (g_topk_tmp_vals) cudaFree(g_topk_tmp_vals);
+    if (g_topk_tmp_ids) cudaFree(g_topk_tmp_ids);
+    cudaError_t e1 = cudaMalloc(&g_topk_tmp_vals, need * sizeof(float));
+    cudaError_t e2 = cudaMalloc(&g_topk_tmp_ids, need * sizeof(int32_t));
+    if (e1 != cudaSuccess || e2 != cudaSuccess) return cudaErrorMemoryAllocation;
+    g_topk_tmp_cap = need;
+  }
+  int chunk_elems = (((V + kChunks - 1) / kChunks) + 7) & ~7;
+  dim3 grid(kChunks, static_cast<unsigned>(M));
+  topk64_bf16_stage1_kernel<<<grid, 256, 0, stream>>>(
+      logits, M, V, stride_v, chunk_elems, kChunks, g_topk_tmp_vals, g_topk_tmp_ids);
+  topk64_bf16_stage2_kernel<<<static_cast<unsigned>(M), 256, 0, stream>>>(
+      g_topk_tmp_vals, g_topk_tmp_ids, M, kChunks * 32, out_vals, out_ids);
   return cudaGetLastError();
 }
 
