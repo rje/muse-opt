@@ -273,8 +273,14 @@ impl WorkerClient {
             supports_image: false,
             supports_video: false,
         };
+        static WITH_IMAGE: WorkerCapabilities = WorkerCapabilities {
+            supports_image: true,
+            supports_video: false,
+        };
         if let Some(i) = &self.inner {
             &i.capabilities
+        } else if self.native.as_ref().is_some_and(|n| n.has_vision()) {
+            &WITH_IMAGE
         } else {
             &TEXT_ONLY
         }

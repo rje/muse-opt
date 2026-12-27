@@ -346,6 +346,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     lib_path,
                     ptd_path: data_path.clone(),
                     tokenizer_path: tokenizer_path.clone(),
+                    pos_embed_path: if args.vision { pos_embed_path.clone() } else { None },
+                    vision_keep_on_host: gpu.vram_total_mib < 22_000,
                     max_ctx,
                     offload_mlps: offload,
                     kv_dtype: 1,
