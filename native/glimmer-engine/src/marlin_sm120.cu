@@ -1448,31 +1448,59 @@ marlin_w4a8_f16acc_kernel(
       const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
       #pragma unroll
       for (int nt = 0; nt < 2; ++nt) {
-        uint32_t sc_u32 = sw[nt * 8 + group];
-        uint32_t sh01 = cvt_e4m3x2_to_f16x2_u32(sc_u32 & 0xFFFFu);
-        uint32_t sh23 = cvt_e4m3x2_to_f16x2_u32(sc_u32 >> 16);
-        const __half2 kBScale8 = __float2half2_rn(1.0f / 16.0f);
-        __half2 sh01h = __hmul2(*reinterpret_cast<const __half2*>(&sh01), kBScale8);
-        __half2 sh23h = __hmul2(*reinterpret_cast<const __half2*>(&sh23), kBScale8);
-        __half2 hsc[4] = {__low2half2(sh01h), __high2half2(sh01h), __low2half2(sh23h), __high2half2(sh23h)};
-        #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-          uint32_t w32 = bwords[nt * 2 + ks];
-          __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc[ks * 2 + 0]);
-          __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu), hsc[ks * 2 + 0]);
-          __half2 h2 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu), hsc[ks * 2 + 1]);
-          __half2 h3 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu), hsc[ks * 2 + 1]);
-          uint32_t b0 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h0)))
-                      | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h1))) << 16);
-          uint32_t b1 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h2)))
-                      | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h3))) << 16);
+          // Bit-exact on all 2032/2032 finite (ue4m3, e2m1) pairs (zero overflow for u in 0..126).
+          // On sm_89: cvt_ue4m3x2_div256 + subnormal e2m1x8 + *16.0f16 drops ~136 insns/tile vs PRMT LUT.
+          uint32_t sc_u32 = sw[nt * 8 + group];
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+          uint32_t sh01 = cvt_e4m3x2_to_f16x2_u32(sc_u32 & 0xFFFFu);
+          uint32_t sh23 = cvt_e4m3x2_to_f16x2_u32(sc_u32 >> 16);
+          const __half2 kBScale8 = __float2half2_rn(1.0f / 16.0f);
+          __half2 sh01h = __hmul2(*reinterpret_cast<const __half2*>(&sh01), kBScale8);
+          __half2 sh23h = __hmul2(*reinterpret_cast<const __half2*>(&sh23), kBScale8);
+          __half2 hsc[4] = {__low2half2(sh01h), __high2half2(sh01h), __low2half2(sh23h), __high2half2(sh23h)};
           #pragma unroll
-          for (int mt = 0; mt < M_TILES; ++mt) {
-            mma_e4m3_m16n8k32_f16acc(
-                acc16[nr][nt][mt][0], acc16[nr][nt][mt][1],
-                a_f[mt][ks][0], a_f[mt][ks][1], a_f[mt][ks][2], a_f[mt][ks][3], b0, b1);
+          for (int ks = 0; ks < 2; ++ks) {
+            uint32_t w32 = bwords[nt * 2 + ks];
+            __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc[ks * 2 + 0]);
+            __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu), hsc[ks * 2 + 0]);
+            __half2 h2 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu), hsc[ks * 2 + 1]);
+            __half2 h3 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu), hsc[ks * 2 + 1]);
+            uint32_t b0 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h0)))
+                        | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h1))) << 16);
+            uint32_t b1 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h2)))
+                        | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h3))) << 16);
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+              mma_e4m3_m16n8k32_f16acc(
+                  acc16[nr][nt][mt][0], acc16[nr][nt][mt][1],
+                  a_f[mt][ks][0], a_f[mt][ks][1], a_f[mt][ks][2], a_f[mt][ks][3], b0, b1);
+            }
           }
-        }
+#else
+          constexpr uint32_t k16_f16x2 = 0x4C004C00u;
+          const __half2 h16 = *reinterpret_cast<const __half2*>(&k16_f16x2);
+          #pragma unroll
+          for (int ks = 0; ks < 2; ++ks) {
+            uint32_t sh16 = cvt_ue4m3x2_div256_to_f16x2_u32((ks == 0) ? (sc_u32 & 0xFFFFu) : (sc_u32 >> 16));
+            uint32_t w32 = bwords[nt * 2 + ks];
+            uint32_t u0, u1, u2, u3;
+            dequant_e2m1x8_div256_to_f16x2(w32, sh16, u0, u1, u2, u3);
+            __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&u0), h16);
+            __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&u1), h16);
+            __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&u2), h16);
+            __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&u3), h16);
+            uint32_t b0 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h0)))
+                        | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h1))) << 16);
+            uint32_t b1 = static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h2)))
+                        | (static_cast<uint32_t>(cvt_f16x2_to_e4m3x2(*reinterpret_cast<uint32_t*>(&h3))) << 16);
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+              mma_e4m3_m16n8k32_f16acc(
+                  acc16[nr][nt][mt][0], acc16[nr][nt][mt][1],
+                  a_f[mt][ks][0], a_f[mt][ks][1], a_f[mt][ks][2], a_f[mt][ks][3], b0, b1);
+            }
+          }
+#endif
       }
     }
     if ((it + 1) % FLUSH == 0) {
