@@ -75,13 +75,33 @@ cudaError_t marlin_repack_b_between_modes(
 
 // Losslessly packs Marlin `s_pack` (`src_bytes`, multiple of 64) into 6-bit packed format
 // (48 B per 64-byte chunk = 3/4 size) when all bytes lie in `[s_base, s_base + 63]`.
+// If `src_b_pack` is provided and `min == 0, max >= 64`, chunks whose scale bytes are all 0
+// AND whose corresponding 512 weight bytes are all 0 are mapped to `s_base` (since 0 * s == 0).
 // `dst_s6b` must hold at least `(src_bytes / 4) * 3` bytes.
 // Returns true and writes `*out_s_base` (0..192) on success; false if span > 64.
 bool marlin_try_pack_s6b_host(
     const uint8_t* src_s_pack,
     size_t src_bytes,
     uint8_t* dst_s6b,
-    int* out_s_base);
+    int* out_s_base,
+    const uint8_t* src_b_pack = nullptr);
+
+// Scans a raw scale tensor on host to check if all bytes fit in `[s_base, s_base + 63]`.
+// If `ignore_zeros` is true, zero bytes (padding rows) are ignored when computing `min_u`.
+bool marlin_can_pack_s6b_raw(
+    const uint8_t* raw_s,
+    size_t n_bytes,
+    int* out_s_base,
+    bool ignore_zeros = false);
+
+// GPU-packs Marlin `s_pack` (`src_bytes`, multiple of 64) into 6-bit `dst_s6b` (`src_bytes * 3 / 4`).
+cudaError_t marlin_pack_s6b_device(
+    const uint8_t* src_s_pack,
+    size_t src_bytes,
+    uint8_t* dst_s6b,
+    int s_base,
+    bool map_zero_to_base,
+    cudaStream_t stream);
 
 // 1. Optional residual add + RMSNorm (BF16 or FP32 weight) + block-16 NVFP4 quant.
 cudaError_t marlin_res_rmsnorm_to_nvfp4(
@@ -149,6 +169,7 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
     int s_base = -1);
 
 // 5. Exact-scale W4A8 GEMM (FP8 e4m3 x NVFP4 dequantized in registers to e4m3).
+// `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
 cudaError_t marlin_w4a8_linear(
     const __nv_fp8_e4m3* a_fp8,
     const float* a_sc,
@@ -160,9 +181,11 @@ cudaError_t marlin_w4a8_linear(
     int M,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int s_base = -1);
 
 // 6. Lossless W4A16 GEMM (BF16 activations -> clamped FP16 in smem).
+// `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
 cudaError_t marlin_w4a16_linear(
     const __nv_bfloat16* a_bf16,
     const uint4* b_pack,
@@ -173,9 +196,11 @@ cudaError_t marlin_w4a16_linear(
     int M,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int s_base = -1);
 
 // 6b. Lossless W4A16 GEMM with pre-clamped FP16 activations (cp.async + ldmatrix + f16acc for M>=128).
+// `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
 cudaError_t marlin_w4a16_linear_f16(
     const __half* a_f16,
     const uint4* b_pack,
@@ -186,6 +211,7 @@ cudaError_t marlin_w4a16_linear_f16(
     int M,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int s_base = -1);
 
 }  // namespace glimmer::cuda
