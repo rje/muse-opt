@@ -336,19 +336,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     0
                 } else if gpu.vram_total_mib >= 15_000 {
                     if max_ctx >= 196_608 {
-                        23
+                        22
                     } else if max_ctx >= 98_304 {
-                        18
+                        17
                     } else if max_ctx >= 24_576 {
-                        13
+                        12
                     } else {
-                        11
+                        10
                     }
                 } else if gpu.vram_total_mib >= 11_000 {
                     if max_ctx >= 98_304 {
-                        82
+                        77
                     } else {
-                        76
+                        71
                     }
                 } else {
                     104

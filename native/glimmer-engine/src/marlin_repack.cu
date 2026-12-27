@@ -320,7 +320,8 @@ bool marlin_try_pack_s6b_host(
     const uint8_t* src_s_pack,
     size_t src_bytes,
     uint8_t* dst_s6b,
-    int* out_s_base) {
+    int* out_s_base,
+    const uint8_t* src_b_pack) {
   if (!src_s_pack || !dst_s6b || !out_s_base || src_bytes == 0 || (src_bytes % 64) != 0) {
     return false;
   }
@@ -331,8 +332,35 @@ bool marlin_try_pack_s6b_host(
     if (v < min_u) min_u = v;
     if (v > max_u) max_u = v;
   }
+  bool map_zero = false;
   if (static_cast<int>(max_u) - static_cast<int>(min_u) >= 64) {
-    return false;
+    if (min_u != 0 || !src_b_pack) return false;
+    // Check if every zero-scale 64B chunk is completely zeroed in both s_pack and b_pack (0 * s == 0).
+    uint8_t min_nz = 255;
+    size_t n_chunks = src_bytes >> 6;
+    for (size_t c = 0; c < n_chunks; ++c) {
+      const uint64_t* sc64 = reinterpret_cast<const uint64_t*>(src_s_pack + (c << 6));
+      bool any_zero = false;
+      bool all_zero = true;
+      for (int i = 0; i < 64; ++i) {
+        uint8_t v = src_s_pack[(c << 6) + i];
+        if (v == 0) any_zero = true;
+        else { all_zero = false; if (v < min_nz) min_nz = v; }
+      }
+      if (any_zero) {
+        if (!all_zero) return false;
+        const uint64_t* bp64 = reinterpret_cast<const uint64_t*>(src_b_pack + (c << 9));
+        for (int j = 0; j < 64; ++j) {
+          if (bp64[j] != 0ULL) return false;
+        }
+      }
+      (void)sc64;
+    }
+    if (min_nz > max_u || static_cast<int>(max_u) - static_cast<int>(min_nz) >= 64) {
+      return false;
+    }
+    min_u = min_nz;
+    map_zero = true;
   }
   const uint32_t base = static_cast<uint32_t>(min_u);
   const size_t n_groups = src_bytes >> 4;  // 16 bytes -> 12 bytes (4 u32 -> 3 u32)
@@ -342,10 +370,10 @@ bool marlin_try_pack_s6b_host(
     uint32_t q[4];
     for (int j = 0; j < 4; ++j) {
       const uint8_t* b = s + (j << 2);
-      q[j] = (static_cast<uint32_t>(b[0]) - base) |
-             ((static_cast<uint32_t>(b[1]) - base) << 6) |
-             ((static_cast<uint32_t>(b[2]) - base) << 12) |
-             ((static_cast<uint32_t>(b[3]) - base) << 18);
+      auto enc = [&](uint8_t v) -> uint32_t {
+        return (map_zero && v == 0) ? 0u : (static_cast<uint32_t>(v) - base);
+      };
+      q[j] = enc(b[0]) | (enc(b[1]) << 6) | (enc(b[2]) << 12) | (enc(b[3]) << 18);
     }
     uint32_t* d = out32 + g * 3;
     d[0] = q[0] | (q[1] << 24);
@@ -354,6 +382,80 @@ bool marlin_try_pack_s6b_host(
   }
   *out_s_base = static_cast<int>(base);
   return true;
+}
+
+bool marlin_can_pack_s6b_raw(
+    const uint8_t* raw_s,
+    size_t n_bytes,
+    int* out_s_base,
+    bool ignore_zeros) {
+  if (!raw_s || !out_s_base || n_bytes == 0) return false;
+  uint8_t min_u = 255;
+  uint8_t max_u = 0;
+  for (size_t i = 0; i < n_bytes; ++i) {
+    uint8_t v = raw_s[i];
+    if (ignore_zeros && v == 0) continue;
+    if (v < min_u) min_u = v;
+    if (v > max_u) max_u = v;
+  }
+  if (min_u > max_u || static_cast<int>(max_u) - static_cast<int>(min_u) >= 64) {
+    return false;
+  }
+  *out_s_base = static_cast<int>(min_u);
+  return true;
+}
+
+namespace {
+__global__ void marlin_pack_s6b_kernel(
+    const uint32_t* __restrict__ src_u32,
+    size_t n_groups,
+    uint32_t* __restrict__ dst_u32,
+    uint32_t base,
+    bool map_zero_to_base) {
+  size_t g = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (g >= n_groups) return;
+  const uint32_t* s = src_u32 + (g << 2);
+  uint32_t q[4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    uint32_t w = s[j];
+    uint32_t b0 = w & 0xFFu;
+    uint32_t b1 = (w >> 8) & 0xFFu;
+    uint32_t b2 = (w >> 16) & 0xFFu;
+    uint32_t b3 = (w >> 24) & 0xFFu;
+    b0 = (map_zero_to_base && b0 == 0u) ? 0u : (b0 - base);
+    b1 = (map_zero_to_base && b1 == 0u) ? 0u : (b1 - base);
+    b2 = (map_zero_to_base && b2 == 0u) ? 0u : (b2 - base);
+    b3 = (map_zero_to_base && b3 == 0u) ? 0u : (b3 - base);
+    q[j] = b0 | (b1 << 6) | (b2 << 12) | (b3 << 18);
+  }
+  uint32_t* d = dst_u32 + g * 3;
+  d[0] = q[0] | (q[1] << 24);
+  d[1] = (q[1] >> 8) | (q[2] << 16);
+  d[2] = (q[2] >> 16) | (q[3] << 8);
+}
+}  // namespace
+
+cudaError_t marlin_pack_s6b_device(
+    const uint8_t* src_s_pack,
+    size_t src_bytes,
+    uint8_t* dst_s6b,
+    int s_base,
+    bool map_zero_to_base,
+    cudaStream_t stream) {
+  if (!src_s_pack || !dst_s6b || src_bytes == 0 || (src_bytes % 64) != 0 || s_base < 0 || s_base > 192) {
+    return cudaErrorInvalidValue;
+  }
+  size_t n_groups = src_bytes >> 4;
+  int threads = 256;
+  int blocks = static_cast<int>((n_groups + threads - 1) / threads);
+  marlin_pack_s6b_kernel<<<blocks, threads, 0, stream>>>(
+      reinterpret_cast<const uint32_t*>(src_s_pack),
+      n_groups,
+      reinterpret_cast<uint32_t*>(dst_s6b),
+      static_cast<uint32_t>(s_base),
+      map_zero_to_base);
+  return cudaGetLastError();
 }
 
 }  // namespace glimmer::cuda
