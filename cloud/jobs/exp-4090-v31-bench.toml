@@ -17,13 +17,13 @@ min_cuda = 13.0
 episode_hours = 0.25
 upload_gb = 0.15
 interruptible = false
-exclude_geo = ["CN", "China"]
+exclude_geo = ["CN", "China", "JP", "Japan", "MY", "Malaysia", "TH", "Thailand"]
 min_reliability = 0.99
 min_disk_gb = 60
 min_gpu_ram_gb = 22
 min_cpu_cores = 8
 min_ram_gb = 32
-min_inet_down_mbps = 800
+min_inet_down_mbps = 1500
 
 [budget]
 max_spend = 0.25
