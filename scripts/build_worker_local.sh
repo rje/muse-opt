@@ -94,7 +94,8 @@ docker run --rm \
     fi
 
     # Reset tracked files cleanly & apply latest patch from /repo.
-    git -C "$ET_DIR" checkout -- backends/cuda/runtime/cuda_delegate_handle.h \
+    git -C "$ET_DIR" checkout -- backends/cuda/CMakeLists.txt \
+      backends/cuda/runtime/cuda_delegate_handle.h \
       backends/cuda/runtime/cuda_backend.cpp \
       backends/cuda/runtime/cuda_kv_pool.cpp \
       backends/cuda/runtime/cuda_kv_cache.h \
