@@ -169,6 +169,12 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint32_t b) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t cvt_ue4m3x2_div256_to_f16x2_u32(uint32_t b2) {
+  // Exact IEEE-754 identity for all finite unsigned e4m3 (0..126, normals + subnormals):
+  //   (u / 256) in FP16 == (u << 7). Cuts sm_86 scale conversion ~6x and drops __hmul2 on sm_89/sm_120a.
+  return ((b2 & 0x7Fu) << 7) | ((b2 & 0x7F00u) << 15);
+}
+
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   uint32_t h2;
@@ -1537,7 +1543,6 @@ marlin_w4a16_f16_f16acc_kernel(
     const uint4* curB = sB + cur_s * B_VEC_STG;
     const uint8_t* curS = reinterpret_cast<const uint8_t*>(sS + cur_s * S_VEC_STG);
     int rn = lane & 7, ti = lane >> 3;
-    const __half2 kBScale16 = __float2half2_rn(1.0f / 256.0f);
     uint4 bv_all[N_REPS];
     #pragma unroll
     for (int nr = 0; nr < N_REPS; ++nr) {
@@ -1567,8 +1572,8 @@ marlin_w4a16_f16_f16acc_kernel(
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
           uint32_t sc_u32 = sw[nt * 8 + group];
-          uint32_t sh16 = (ks == 0) ? cvt_e4m3x2_to_f16x2_u32(sc_u32 & 0xFFFFu) : cvt_e4m3x2_to_f16x2_u32(sc_u32 >> 16);
-          __half2 shh = __hmul2(*reinterpret_cast<const __half2*>(&sh16), kBScale16);
+          uint32_t sh16 = (ks == 0) ? cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 & 0xFFFFu) : cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 >> 16);
+          __half2 shh = *reinterpret_cast<const __half2*>(&sh16);
           __half2 hsc0 = __low2half2(shh), hsc1 = __high2half2(shh);
           uint32_t w32 = bwords[nt * 2 + ks];
           __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc0);
