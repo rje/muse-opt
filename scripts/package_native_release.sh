@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Package zero-Python glimmer-serve release bundle:
 #   - glimmer-serve (release binary)
-#   - workers/c20 (muse_glimmer_batching_worker + shared libraries)
+#   - workers/<tag> (muse_glimmer_batching_worker + shared libraries)
 #   - SHA256SUMS
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$REPO_ROOT/native/glimmer-serve/target/release/glimmer-serve"
-WORKER_DIR="${WORKER_DIR:-/mnt/data/muse-opt/artifacts/workers_c20}"
+WORKER_TAG="${WORKER_TAG:-c22}"
+WORKER_DIR="${WORKER_DIR:-/mnt/data/muse-opt/artifacts/workers_${WORKER_TAG}}"
 OUT_DIR="${1:-$REPO_ROOT/dist}"
-TAR_NAME="glimmer-serve-c20-linux-x86_64-glibc234.tar.gz"
+TAR_NAME="glimmer-serve-${WORKER_TAG}-linux-x86_64-glibc234.tar.gz"
 
 [ -x "$BIN" ] || { echo "ERROR: release binary missing at $BIN (run cargo build --release first)" >&2; exit 1; }
 [ -x "$WORKER_DIR/muse_glimmer_batching_worker" ] || { echo "ERROR: worker missing in $WORKER_DIR" >&2; exit 1; }
