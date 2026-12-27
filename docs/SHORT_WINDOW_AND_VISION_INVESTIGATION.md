@@ -143,3 +143,45 @@ Added `.github/workflows/ci.yml` and `.github/workflows/release-attested.yml` (c
 4. **Decision:**
    - Reverted the Triton 3.6 GEMM tile overrides (`M=16` pins caused the `+0.55 ms` `lin16` regression under Triton 3.9) and kept **only** the verified sliding-window `W=2048` (`BM=32/16, sp=4`) win in [patch_executorch_export_f6_frontier_sm120.py](file:///home/rje/src/python/muse-opt/scripts/patch_executorch_export_f6_frontier_sm120.py) for the next major release (`v1.4` / custom CUTLASS `tcgen05` + Vision `--mmproj`).
    - Kept `v1.3-frontier` (`f5`) live on HuggingFace; pure Triton tile-pinning has hit diminishing returns (~`-0.5 ms/step`) on RTX 5090.
+
+
+## 5. Attested `v1.3-frontier` Release, Live Vision Support & `sm_120a` CUDA/CUTLASS Lab
+
+### A. Official SLSA-Attested Release `v1.3-frontier`
+- Published at `https://github.com/rje/muse-opt/releases/tag/v1.3-frontier` (GitHub Actions run `52045069349`, all 3 jobs passed on `ubuntu-22.04`, `GLIBC_2.34` max):
+  - `glimmer-serve-c20-linux-x86_64-glibc234.tar.gz` (`16.07 MB`, `sha256:17a5e52df43b3d0facfe0cab21807a2cec11a53a8f9068bbd910dfad530e116f`) — **1 Sigstore SLSA v0.3 attestation**
+  - `glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz` (`11.49 MB`, `sha256:8e163a6f4420fc85e4dfc6a9141ca815fb79d8f2c86c67d70cad8e112cc375a1`) — **1 Sigstore SLSA v0.3 attestation**
+  - Plus `.sha256` sidecars and `SHA256SUMS`.
+
+### B. Blackwell Vision Export & Live Zero-Python `glimmer-serve` Multimodal Test
+- **Export (`export-sm120-f5-vision-v1`, `$1.05`, `46m52s`):**
+  - Built `muse-opt/artifacts/glimmer15-f6-vision-sm120-v1/` (`--mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --vision-pos-emb-ij --max-vision-patches 4096` on top of `patch_executorch_export_f6_frontier_sm120.py`):
+    - `aoti_cuda_blob.ptd`: `19,085,125,504` bytes (`sha256: 64f4ed0f03be65db3e77931bc900f1e0addd2ec1e02d93df545d10dea459aede`)
+    - `model.pte`: `107,917,416` bytes (`sha256: 53cf12cdb04c73e6b47cc668f794896b35dc1131b0cc4ee3826c1aa1d0f7a743`)
+    - `pos_embed.bin`: `6,291,456` bytes (`sha256: 271ebba764adc9076a3ff1afcf04c8d53aecc38ee7484efaa3f13425f8a7f828`)
+    - Total: **`17.9 GB`** (`+1.6 GB` vs text-only `f6`).
+- **Live Smoke Test (`test-5090-vision-smoke`, `$0.04`, `3m53s`, RTX 5090):**
+  - Pulled the **attested `v1.3-frontier` `glimmer-serve` release tarball** directly from GitHub Releases and ran with `--home /opt/glimmer-home --vision --no-auto-pull` (zero Python, zero CUDA toolkit).
+  - `/health`: `supports_image: true`, `arch: "sm120"`, `tier: "24gb"`, `context: 262144`.
+  - `solid_red` (`0.637s`): correctly identified *"Image is red. Solid red."*
+  - `blue_white_cross` (`0.721s`): correctly identified *"blue background... white diagonal cross. It's like X shape. Background is blue (royal blue)."*
+  - Text decode speed (**zero regression vs `f5`**):
+    - `short_cold`: `vstep_ms = 17.94 ms`, `ttft_ms = 57.28 ms`, `312.4 tok/s`
+    - `med_code`: `vstep_ms = 18.80 ms`, `ttft_ms = 261.01 ms`, `233.7 tok/s`
+  - (Note: `max_tokens: 192` capped reasoning before final `content` emitted; normal higher token budgets or `reasoning_effort: low` emit the final answer directly.)
+
+### C. Blackwell `sm_120a` Custom CUDA C++ & CUTLASS 4.x `Sm120` NVFP4 GEMM Lab
+- **PTX verified:** `-gencode arch=compute_120a,code=sm_120a` compiled `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3` cleanly with **`PARITY_ONES=128/128 sample=64.00,64.00,64.00,64.00`** (`0` spills, `80` registers).
+- **Measured RTX 5090 Cold-L2 (`512 MB` flush) Comparison:**
+
+  | Shape | Pure `uint4` HBM3p Ceiling | `f5` Triton (`nsys`) | % of Real Ceiling | CUTLASS `Sm120` `79a` | Naive `u4` `mma.sync` |
+  |---|---:|---:|---:|---:|---:|
+  | **`gate_up`** (`39936×6656`) | `88.06 µs` (`1,509 GB/s`) | **`107.0 µs`** | **`82.3%`** | `131.9 µs` (`M=32`) | `163.8 / 190.4 µs` |
+  | **`down_proj`** (`6656×19968`) | `45.06 µs` (`1,475 GB/s`) | **`54.8 µs`** | **`82.2%`** | `64.1 / 64.8 µs` | `100.4 / 122.9 µs` |
+  | **`lm_head`** (`201088×6656`) | **`415.74 µs` (`1,610 GB/s`)** | `819.0 µs` (`M=32`) | **`50.8%`** | **`627.2 µs` (`-192 µs`!)** | `729.1 / 802.8 µs` |
+  | **`qkv`** (`8704×6656`) | `22.53 µs` (`1,286 GB/s`) | `35.5 µs` | `63.5%` | — | `47.1 / 61.4 µs` |
+  | **`o_proj`** (`6656×4096`) | `12.29 µs` (`1,109 GB/s`) | `23.1 µs` | `53.2%` | — | `24.6 / 34.8 µs` |
+
+- **Key Takeaway for `v1.4`:**
+  - `f5` Triton is already at **`82%` of the real measured GDDR7 ceiling** on `gate_up` and `down_proj`.
+  - The highest-leverage remaining short-window target is **`lm_head` (`50.8%` of ceiling — default CUTLASS `Sm120` `79a` already saves `-192 µs/call` over Triton)**, followed by **`qkv`/`o_proj` (`53–64%`)**. Wiring a `cp.async`/CUTLASS `Sm120` `lm_head` + attention-proj op into `libaoti_cuda_shims.so` is the clean path to the next meaningful short-window jump.
