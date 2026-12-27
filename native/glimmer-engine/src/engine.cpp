@@ -862,12 +862,8 @@ struct GlimmerEngine {
         } else if (tidal_active) {
           sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
         } else {
-          for (int mo = 0; mo < M; mo += 16) {
-            int mc = std::min(16, M - mo);
-            int mp = start_pos + mo;
-            int min_p = (win > 0) ? std::max(0, mp - win + 1) : 0;
-            sdpa_og_nvfp4(q_rot + size_t(mo) * kTargetQDim, qkv_out + size_t(mo) * kTargetQkvOut, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos + mo, !L.is_global, L.cache_cap, win, min_p, mp + mc - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out + size_t(mo) * kTargetQDim, mc, stream);
-          }
+          int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
+          sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream);
         }
       } else {
         qk_norm_rope_kv_write_bf16(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_cache, L.v_cache, M, stream);

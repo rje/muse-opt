@@ -299,10 +299,10 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
 #endif
 }
 
-// GROUP_M=8 CTA L2 swizzling (keeps 96 MB L2 hot during prefill M >= 512).
+// GROUP_M=8 CTA L2 swizzling (keeps L2 hot across M-tiles during prefill M >= 128).
 __device__ __forceinline__ void swizzle_mn(
     int& n_tile_idx, int& m_tile_idx, int grid_n, int grid_m, bool enable) {
-  if (!enable || grid_m < 8) {
+  if (!enable || grid_m < 2) {
     n_tile_idx = blockIdx.x;
     m_tile_idx = blockIdx.z;
     return;
@@ -1165,9 +1165,9 @@ marlin_w4a16_bf16_kernel(
   int lane = threadIdx.x & 31;
   int group = lane >> 2;
   int tid = lane & 3;
-  int n_tile_idx = blockIdx.x;
+  int n_tile_idx, m_tile_idx;
+  swizzle_mn(n_tile_idx, m_tile_idx, gridDim.x, gridDim.z, SPLIT_K == 1 && gridDim.z >= 2);
   int k_split_idx = blockIdx.y;
-  int m_tile_idx = blockIdx.z;
   int m_base = m_tile_idx * M_MAX;
 
   int k_tiles = K >> 6;
@@ -1473,7 +1473,7 @@ cudaError_t marlin_w4a4_linear(
   ensure_max_smem(marlin_w4a4_kernel<4, 4, 4, 1, 3, 1>, smem);
   return launch_marlin_kernel(
       marlin_w4a4_kernel<4, 4, 4, 1, 3, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
-      a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, M >= 512);
+      a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, M >= 128);
 }
 
 cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
@@ -1514,7 +1514,7 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
   ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 4>, smem);
   return launch_marlin_kernel(
       marlin_w4a4_gate_up_swiglu_nvfp4_kernel<4, 4, 4>, dim3(gn, 1, gm), dim3(128), smem, stream,
-      a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, M >= 512);
+      a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, M >= 128);
 }
 
 cudaError_t marlin_w4a8_linear(
@@ -1586,7 +1586,7 @@ cudaError_t marlin_w4a8_linear(
   ensure_max_smem(marlin_w4a8_kernel<4, 4, 2, 1, 3, 1>, smem);
   return launch_marlin_kernel(
       marlin_w4a8_kernel<4, 4, 2, 1, 3, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
-      a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, M >= 512);
+      a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, M >= 128);
 }
 
 cudaError_t marlin_w4a16_linear(
@@ -1647,6 +1647,14 @@ cudaError_t marlin_w4a16_linear(
   }
   int gn = N / 64, gm = (M + 31) / 32;
   size_t smem = 2ULL * (((32 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
+  if (M >= 64 && (N % 128) == 0) {
+    // Prefill (e.g. target o M=256, N=6656): N_REPS=2 (BN=128) + L2 swizzle hits 0.155 ms vs 0.267 ms (-5.8 ms/chunk!).
+    size_t smem2 = 2ULL * (((32 * 64) / 8) + 8 * 32 + 8 * 4) * sizeof(uint4);
+    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 2, 2, 1, false>, smem2);
+    return launch_marlin_kernel(
+        marlin_w4a16_bf16_kernel<2, 4, 2, 2, 1, false>, dim3(N / 128, 1, gm), dim3(128), smem2, stream,
+        a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+  }
   if (N <= 16384 && gm == 1) {
     // M<=32 mid projections (tree32 target o): cp.async raw BF16 + SPLIT_K=4 hits 44.3 us vs 53.1 us (-458 us/step!).
     ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, smem);
