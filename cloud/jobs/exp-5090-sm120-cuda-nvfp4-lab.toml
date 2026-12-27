@@ -3,7 +3,7 @@
 # + pure uint4 HBM3p ceiling + CUTLASS 4.x Sm120 79a benchmark.
 [job]
 name = "exp-5090-sm120-cuda-nvfp4-lab"
-command = "if [ ! -f \"$RUN_DIR/sm120_cuda_nvfp4.json\" ]; then python3 scripts/bench_sm120_cuda_nvfp4_lab.py --out \"$RUN_DIR/sm120_cuda_nvfp4.json\"; fi && test -f \"$RUN_DIR/sm120_cuda_nvfp4.json\""
+command = "if [ ! -f \"$RUN_DIR/sm120_cuda_nvfp4.json\" ]; then if ! command -v nvcc >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive && UVER=$(. /etc/os-release && echo \"ubuntu${VERSION_ID//./}\") && python3 -c \"import urllib.request; urllib.request.urlretrieve('https://developer.download.nvidia.com/compute/cuda/repos/${UVER}/x86_64/cuda-keyring_1.1-1_all.deb', '/tmp/ck.deb')\" && dpkg -i /tmp/ck.deb && rm -f /tmp/ck.deb && apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential git cuda-nvcc-13-0 cuda-cudart-dev-13-0 && export PATH=/usr/local/cuda-13.0/bin:$PATH; fi && python3 scripts/bench_sm120_cuda_nvfp4_lab.py --out \"$RUN_DIR/sm120_cuda_nvfp4.json\"; fi && test -f \"$RUN_DIR/sm120_cuda_nvfp4.json\""
 setup = []
 progress_regex = '"step": (\d+)'
 rolling = ""
@@ -14,7 +14,7 @@ gpus = ["RTX 5090"]
 max_price_per_gpu = 0.85
 max_inet_cost_per_gb = 0.020
 bid_multiplier = 1.25
-image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-devel"
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
 min_cuda = 13.2
 episode_hours = 0.35
 download_gb = 1.5
