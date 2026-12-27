@@ -73,6 +73,16 @@ cudaError_t marlin_repack_b_between_modes(
     MarlinMode dst_mode,
     cudaStream_t stream);
 
+// Losslessly packs Marlin `s_pack` (`src_bytes`, multiple of 64) into 6-bit packed format
+// (48 B per 64-byte chunk = 3/4 size) when all bytes lie in `[s_base, s_base + 63]`.
+// `dst_s6b` must hold at least `(src_bytes / 4) * 3` bytes.
+// Returns true and writes `*out_s_base` (0..192) on success; false if span > 64.
+bool marlin_try_pack_s6b_host(
+    const uint8_t* src_s_pack,
+    size_t src_bytes,
+    uint8_t* dst_s6b,
+    int* out_s_base);
+
 // 1. Optional residual add + RMSNorm (BF16 or FP32 weight) + block-16 NVFP4 quant.
 cudaError_t marlin_res_rmsnorm_to_nvfp4(
     const __nv_bfloat16* x,
@@ -103,6 +113,7 @@ cudaError_t marlin_res_rmsnorm_to_fp8(
     cudaStream_t stream);
 
 // 3. Native sm_120a W4A4 GEMM (`mxf4nvf4 block_scale scale_vec::4X m16n8k64`).
+// `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
 cudaError_t marlin_w4a4_linear(
     const uint8_t* a_fp4,
     const uint8_t* a_sc,
@@ -115,9 +126,11 @@ cudaError_t marlin_w4a4_linear(
     int M,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int s_base = -1);
 
 // 4. Bit-exact fused W4A4 gate_up + SwiGLU -> NVFP4 activation output.
+// `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
 cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
     const uint8_t* a_fp4,
     const uint8_t* a_sc,
@@ -132,7 +145,8 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
     int M,
     int N_out,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int s_base = -1);
 
 // 5. Exact-scale W4A8 GEMM (FP8 e4m3 x NVFP4 dequantized in registers to e4m3).
 cudaError_t marlin_w4a8_linear(

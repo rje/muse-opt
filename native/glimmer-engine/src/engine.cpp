@@ -161,6 +161,7 @@ struct MarlinLinear {
   uint8_t* h_s = nullptr;
   size_t b_bytes = 0;
   size_t s_bytes = 0;
+  int s_base = -1;
   bool offloaded = false;
   void free_all() {
     if (b) cudaFree(b);
@@ -328,7 +329,7 @@ static bool load_std(
     int N_src, int N_dst, int K, MarlinMode mode, bool gu, bool ags, bool off,
     uint8_t* sq, uint8_t* ss, uint8_t* tb, uint8_t* ts, cudaStream_t st,
     MarlinLinear& out, char* err_buf, size_t err_cap, MarlinMode file_mode = MarlinMode::W4A4,
-    bool has_file_mode = false) {
+    bool has_file_mode = false, bool try_s6b = false) {
   // Auto-detect pre-packed Marlin-Sm120 Pro tensors (f7 / safetensors) vs raw torchao (f5).
   if (ar.find(p + ".b_pack") != nullptr) {
     MarlinMode src_mode = has_file_mode ? file_mode : mode;
@@ -342,8 +343,24 @@ static bool load_std(
     const uint8_t* wph = ar.require_tensor(p + ".w_pts", 4, &err);
     if (!wph) { set_err(err_buf, err_cap, err); return false; }
 
+    std::vector<uint8_t> s6_buf;
+    const uint8_t* s_src_ptr = sh;
+    uint64_t s_use = s_dst;
+    int s_base = -1;
+    if (try_s6b && mode == MarlinMode::W4A4 && (s_dst % 64) == 0) {
+      size_t s6_bytes = (s_dst / 4) * 3;
+      s6_buf.resize(s6_bytes);
+      if (marlin_try_pack_s6b_host(sh, s_dst, s6_buf.data(), &s_base)) {
+        s_src_ptr = s6_buf.data();
+        s_use = s6_bytes;
+      } else {
+        s6_buf.clear();
+      }
+    }
+
     out.b_bytes = q_dst;
-    out.s_bytes = s_dst;
+    out.s_bytes = s_use;
+    out.s_base = s_base;
     out.offloaded = off;
     auto ck = [&](cudaError_t e, const char* what) -> bool {
       if (e != cudaSuccess) {
@@ -363,27 +380,31 @@ static bool load_std(
     }
     if (off) {
       if (!ck(cudaHostAlloc(&out.h_b, q_dst, cudaHostAllocDefault), "cudaHostAlloc h_b")) return false;
-      if (!ck(cudaHostAlloc(&out.h_s, s_dst, cudaHostAllocDefault), "cudaHostAlloc h_s")) return false;
+      if (!ck(cudaHostAlloc(&out.h_s, s_use, cudaHostAllocDefault), "cudaHostAlloc h_s")) return false;
       if (src_mode != mode) {
         if (!ck(cudaMemcpyAsync(sq, bh, q_dst, cudaMemcpyHostToDevice, st), "memcpy sq conv")) return false;
         if (!ck(marlin_repack_b_between_modes(sq, tb, N_dst, K, src_mode, mode, st), "repack off conv")) return false;
         if (!ck(cudaMemcpyAsync(out.h_b, tb, q_dst, cudaMemcpyDeviceToHost, st), "d2h h_b conv")) return false;
-        std::memcpy(out.h_s, sh, s_dst);
+        std::memcpy(out.h_s, s_src_ptr, s_use);
         if (!ck(cudaStreamSynchronize(st), "sync off conv")) return false;
       } else {
         std::memcpy(out.h_b, bh, q_dst);
-        std::memcpy(out.h_s, sh, s_dst);
+        std::memcpy(out.h_s, s_src_ptr, s_use);
       }
     } else {
       if (!ck(cudaMalloc(&out.b, q_dst), "cudaMalloc out.b")) return false;
-      if (!ck(cudaMalloc(&out.s, s_dst), "cudaMalloc out.s")) return false;
+      if (!ck(cudaMalloc(&out.s, s_use), "cudaMalloc out.s")) return false;
       if (src_mode != mode) {
         if (!ck(cudaMemcpyAsync(sq, bh, q_dst, cudaMemcpyHostToDevice, st), "memcpy sq conv")) return false;
         if (!ck(marlin_repack_b_between_modes(sq, out.b, N_dst, K, src_mode, mode, st), "repack conv")) return false;
       } else {
         if (!ck(cudaMemcpyAsync(out.b, bh, q_dst, cudaMemcpyHostToDevice, st), "memcpy out.b")) return false;
       }
-      if (!ck(cudaMemcpyAsync(out.s, sh, s_dst, cudaMemcpyHostToDevice, st), "memcpy out.s")) return false;
+      if (s_base >= 0) {
+        if (!ck(cudaMemcpy(out.s, s_src_ptr, s_use, cudaMemcpyHostToDevice), "memcpy out.s6b")) return false;
+      } else {
+        if (!ck(cudaMemcpyAsync(out.s, s_src_ptr, s_use, cudaMemcpyHostToDevice, st), "memcpy out.s")) return false;
+      }
     }
     return true;
   }
@@ -660,6 +681,10 @@ struct GlimmerEngine {
 
   DownStageSlot slots[2];
   DownStageSlot gu_slots[2];
+  int prefetched_down_mask = 0;
+  int prefetched_gu_mask = 0;
+  bool enable_s6b = true;
+  bool early_dma = true;
   cudaGraphExec_t draft_graphs[16] = {};
 
   // Multi-turn exact KV prefix reuse tracking
@@ -876,7 +901,8 @@ struct GlimmerEngine {
       const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
       const int32_t* tree_pos_opt = nullptr, const uint64_t* tree_mask_opt = nullptr,
       bool want_topk64 = false, bool tap_all = false, bool skip_lm_head = false,
-      const std::vector<EmbedOverlay>* overlays_opt = nullptr) {
+      const std::vector<EmbedOverlay>* overlays_opt = nullptr,
+      bool prefetch_next = false) {
     wait_h_in();
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, mc.vocab_size, mc.norm_eps, h_embed);
     if (tree_pos_opt) {
@@ -908,19 +934,32 @@ struct GlimmerEngine {
       h_in_pending = true;
     }
     int next_off = 0, next_gu = 0;
+    int pf_gu_mask = prefetched_gu_mask | ((slot0_prefetched && !offloaded_gu_ids.empty()) ? 1 : 0);
+    int pf_dn_mask = prefetched_down_mask | ((slot0_prefetched && !offloaded_ids.empty()) ? 1 : 0);
+    prefetched_gu_mask = 0;
+    prefetched_down_mask = 0;
     // Queue layer-0 gate_up before down so the DMA ring delivers weights in strict execution order.
     if (!offloaded_gu_ids.empty()) {
-      if (!slot0_prefetched) prefetch_gu(0, 0);
+      if (!(pf_gu_mask & 1)) prefetch_gu(0, 0);
       next_gu = 1;
     }
     if (!offloaded_ids.empty()) {
-      if (!slot0_prefetched) prefetch_down(0, 0);
+      if (!(pf_dn_mask & 1)) prefetch_down(0, 0);
       next_off = 1;
-      if (offloaded_ids.size() > 1 && offloaded_gu_ids.empty()) { prefetch_down(1, 1); next_off = 2; }
+      if (offloaded_ids.size() > 1 && offloaded_gu_ids.empty()) {
+        if (!(pf_dn_mask & 2)) prefetch_down(1, 1);
+        next_off = 2;
+      }
     }
     if (!offloaded_gu_ids.empty()) {
-      if (offloaded_gu_ids.size() > 1) { prefetch_gu(1, 1); next_gu = 2; }
-      if (offloaded_ids.size() > 1) { prefetch_down(1, 1); next_off = 2; }
+      if (offloaded_gu_ids.size() > 1) {
+        if (!(pf_gu_mask & 2)) prefetch_gu(1, 1);
+        next_gu = 2;
+      }
+      if (offloaded_ids.size() > 1) {
+        if (!(pf_dn_mask & 2)) prefetch_down(1, 1);
+        next_off = 2;
+      }
     }
     int cur_off = 0, cur_gu = 0;
     bool use_qkv_a4_here = (qkv_mode_active == MarlinMode::W4A4);
@@ -1022,10 +1061,18 @@ struct GlimmerEngine {
           cudaStreamWaitEvent(stream, gu_slots[gu_slot].ready_ev, 0);
           gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
         }
-        marlin_w4a4_gate_up_swiglu_nvfp4(a_fp4, a_fp4_sc, L.gate_up.a_gs, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, L.down.a_gs, mid_fp4, mid_fp4_sc, M, kTargetFfnDim, kTargetDim, stream);
+        marlin_w4a4_gate_up_swiglu_nvfp4(a_fp4, a_fp4_sc, L.gate_up.a_gs, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, L.down.a_gs, mid_fp4, mid_fp4_sc, M, kTargetFfnDim, kTargetDim, stream, L.gate_up.s_base);
         if (L.gu_offloaded) {
           cudaEventRecord(gu_slots[gu_slot].done_ev, stream);
-          if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1); ++next_gu; }
+          if (next_gu < static_cast<int>(offloaded_gu_ids.size())) {
+            prefetch_gu(next_gu, next_gu & 1); ++next_gu;
+          } else if (prefetch_next && early_dma) {
+            if (gu_slot == 0 && !offloaded_gu_ids.empty() && !(prefetched_gu_mask & 1)) {
+              prefetch_gu(0, 0); prefetched_gu_mask |= 1;
+            } else if (gu_slot == 1 && offloaded_gu_ids.size() > 1 && !(prefetched_gu_mask & 2)) {
+              prefetch_gu(1, 1); prefetched_gu_mask |= 2;
+            }
+          }
           ++cur_gu;
         }
         if (L.offloaded) {
@@ -1033,7 +1080,7 @@ struct GlimmerEngine {
           cudaStreamWaitEvent(stream, slots[slot].ready_ev, 0);
           dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
         }
-        marlin_w4a4_linear(mid_fp4, mid_fp4_sc, L.down.a_gs, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream);
+        marlin_w4a4_linear(mid_fp4, mid_fp4_sc, L.down.a_gs, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream, L.down.s_base);
       } else if (has_w4a8) {
         post_norm_res_add_rmsnorm_to_fp8_fp32w(o_out, x, L.post_attn_norm, L.mlp_norm, x, nullptr, 0, a_fp8, a_fp8_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream);
         if (L.gu_offloaded) {
@@ -1085,7 +1132,15 @@ struct GlimmerEngine {
       }
       if (L.offloaded) {
         cudaEventRecord(slots[slot].done_ev, stream);
-        if (next_off < static_cast<int>(offloaded_ids.size())) { prefetch_down(next_off, next_off & 1); ++next_off; }
+        if (next_off < static_cast<int>(offloaded_ids.size())) {
+          prefetch_down(next_off, next_off & 1); ++next_off;
+        } else if (prefetch_next && early_dma) {
+          if (slot == 0 && !offloaded_ids.empty() && !(prefetched_down_mask & 1)) {
+            prefetch_down(0, 0); prefetched_down_mask |= 1;
+          } else if (slot == 1 && offloaded_ids.size() > 1 && !(prefetched_down_mask & 2)) {
+            prefetch_down(1, 1); prefetched_down_mask |= 2;
+          }
+        }
         ++cur_off;
       }
       if (i + 1 < mc.num_layers) {
@@ -1329,6 +1384,12 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       E->tidal_prescore = (std::atoi(ps) != 0);
     }
   }
+  if (const char* s6 = std::getenv("GLIMMER_S6B")) {
+    E->enable_s6b = (std::atoi(s6) != 0);
+  }
+  if (const char* ed = std::getenv("GLIMMER_EARLY_DMA")) {
+    E->early_dma = (std::atoi(ed) != 0);
+  }
   const MarlinMode qkv_mode = (E->prefill_qkv_a4 && E->has_w4a4) ? MarlinMode::W4A4 : (E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16);
   const MarlinMode o_mode = (E->prefill_o_mode == 2 && E->has_w4a4) ? MarlinMode::W4A4 : ((E->prefill_o_mode >= 1 && E->has_w4a8) ? MarlinMode::W4A8 : MarlinMode::W4A16);
   E->qkv_mode_active = qkv_mode;
@@ -1532,8 +1593,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     }
     if (!load_std(E->archive, p + ".self_attn.qkv_proj", kTargetQkvOut, kTargetQkvOut, kTargetDim, qkv_mode, false, false, false, sq, ss, tb, ts, E->stream, L.qkv, err_buf, err_cap, marlin_mode_from_int(mc.qkv_marlin_mode), true) ||
         !load_std(E->archive, p + ".self_attn.o_proj", kTargetDim, kTargetDim, kTargetQDim, o_mode, false, false, false, sq, ss, tb, ts, E->stream, L.o, err_buf, err_cap, marlin_mode_from_int(mc.o_marlin_mode), true) ||
-        !load_std(E->archive, p + ".mlp.gate_up_proj", 2 * kTargetFfnDim, 2 * kTargetFfnDim, kTargetDim, tgt_mlp_mode, true, true, L.gu_offloaded, sq, ss, tb, ts, E->stream, L.gate_up, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true) ||
-        !load_std(E->archive, p + ".mlp.down_proj", kTargetDim, kTargetDim, kTargetFfnDim, tgt_mlp_mode, false, true, L.offloaded, sq, ss, tb, ts, E->stream, L.down, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true)) {
+        !load_std(E->archive, p + ".mlp.gate_up_proj", 2 * kTargetFfnDim, 2 * kTargetFfnDim, kTargetDim, tgt_mlp_mode, true, true, L.gu_offloaded, sq, ss, tb, ts, E->stream, L.gate_up, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b) ||
+        !load_std(E->archive, p + ".mlp.down_proj", kTargetDim, kTargetDim, kTargetFfnDim, tgt_mlp_mode, false, true, L.offloaded, sq, ss, tb, ts, E->stream, L.down, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b)) {
       cudaFree(sq); cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts); return fail();
     }
   }
@@ -1642,12 +1703,13 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     }
   }
 
-  // Auto-size prefill scratch to free VRAM (2048 on 24-32GB w/ >=2.5GB free, 1024 on 16GB off=16).
+  // Auto-size prefill scratch to free VRAM (2048 on 24-32GB w/ >=2.5GB free, 512 on 16GB offload).
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
   int PM = GlimmerEngine::kMaxPrefillM;
   if (free_b < 512ULL * 1024 * 1024) PM = 256;
-  else if (free_b < 768ULL * 1024 * 1024) PM = 512;
+  else if (free_b < 768ULL * 1024 * 1024 ||
+           (total_b <= 18ULL * 1024 * 1024 * 1024 && cfg->offload_mlps > 0 && free_b < 1536ULL * 1024 * 1024)) PM = 512;
   else if (free_b < 2560ULL * 1024 * 1024) PM = 1024;
   if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM = 256;
   if (const char* pc = std::getenv("GLIMMER_PREFILL_CHUNK")) {
@@ -1978,9 +2040,9 @@ static int32_t generate_core(
   auto t_d0 = std::chrono::steady_clock::now();
   while (gen_count < max_new_tokens && !stop_loop) {
     auto s0 = std::chrono::steady_clock::now();
-    bool pf0 = false;
-    if (!E->offloaded_gu_ids.empty()) { E->prefetch_gu(0, 0); pf0 = true; }
-    if (!E->offloaded_ids.empty()) { E->prefetch_down(0, 0); pf0 = true; }
+    bool pf0 = (E->prefetched_down_mask != 0 || E->prefetched_gu_mask != 0);
+    if (!E->offloaded_gu_ids.empty() && !(E->prefetched_gu_mask & 1)) { E->prefetch_gu(0, 0); E->prefetched_gu_mask |= 1; pf0 = true; }
+    if (!E->offloaded_ids.empty() && !(E->prefetched_down_mask & 1)) { E->prefetch_down(0, 0); E->prefetched_down_mask |= 1; pf0 = true; }
 
     int prop_m = 16;
     bool is_tree_step = false;
@@ -2018,7 +2080,7 @@ static int32_t generate_core(
         draft_blk, prop_m, pos, true, pf0,
         is_tree_step ? tree_pos : nullptr,
         is_tree_step ? tree_mask : nullptr,
-        do_sample);
+        do_sample, false, false, nullptr, /*prefetch_next=*/true);
     if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_target: ") + cudaGetErrorString(_ce)); return -1; }
     E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + prop_m);
     auto s2 = std::chrono::steady_clock::now();
