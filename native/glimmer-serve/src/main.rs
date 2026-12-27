@@ -330,7 +330,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     glimmer_serve::hw::Arch::Sm89 | glimmer_serve::hw::Arch::Sm86 => 16,
                 };
                 let tree_size = if args.tree_verify.unwrap_or(default_tree) >= 32 { 32 } else { 16 };
-                let sam_in_tree = args.sam_63 || tree_size == 32;
+                let sam_in_tree = true;
                 let use_tidal = !args.no_tidal && (args.tidal || max_ctx > 16_384);
                 info!(
                     "Loading native engine {} (ptd={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={}, tree={}, sam={}, pdl=true)",
