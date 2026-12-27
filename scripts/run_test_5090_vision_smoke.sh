@@ -6,7 +6,9 @@ set -euo pipefail
 RUN_DIR="${1:-${RUN_DIR:?RUN_DIR required}}"
 WORK_DIR="${WORK:-/work}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MODEL_DIR="/opt/glimmer-home/models/sm120"
+ARCH="${MUSE_OPT_VISION_ARCH:-sm120}"
+ARTIFACT_NAME="${MUSE_OPT_VISION_ARTIFACT:-glimmer15-f6-vision-sm120-v1}"
+MODEL_DIR="/opt/glimmer-home/models/${ARCH}"
 mkdir -p "$RUN_DIR" "$MODEL_DIR"
 
 export DEBIAN_FRONTEND=noninteractive
@@ -25,14 +27,15 @@ unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN
 
 echo '[vis] {"step": 15, "stage": "download_vision_model"}'
 python3 -c "import boto3" >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages boto3 || python3 -m pip install -q boto3
-MODEL_DIR="$MODEL_DIR" PYTHONPATH="$REPO_ROOT/src" python3 - <<'PY'
+MODEL_DIR="$MODEL_DIR" ARTIFACT_NAME="$ARTIFACT_NAME" PYTHONPATH="$REPO_ROOT/src" python3 - <<'PY'
 import os, pathlib
 from cloudrun import b2
 from cloudrun.creds import B2Creds
 
 dst = pathlib.Path(os.environ["MODEL_DIR"])
+art = os.environ["ARTIFACT_NAME"]
 root = os.environ.get("CLOUDRUN_ROOT", "").strip("/")
-prefix = f"{root}/artifacts/glimmer15-f6-vision-sm120-v1" if root else "artifacts/glimmer15-f6-vision-sm120-v1"
+prefix = f"{root}/artifacts/{art}" if root else f"artifacts/{art}"
 bucket = os.environ["CLOUDRUN_BUCKET"]
 creds = B2Creds(
     key_id=os.environ["CLOUDRUN_B2_KEY_ID"],
@@ -56,6 +59,7 @@ ls -lh "$MODEL_DIR" | tee "$RUN_DIR/model_files.txt"
 echo '[vis] {"step": 40, "stage": "start_glimmer_serve"}'
 /opt/glimmer-serve/glimmer-serve serve \
   --home /opt/glimmer-home \
+  --arch "$ARCH" \
   --vision \
   --no-auto-pull \
   --port 8000 \
