@@ -138,6 +138,8 @@ if not local_smoke and os.environ.get("GLIMMER_QUICK_ARCH", "0") != "1":
         ("tree32_sam_pdl_262k", 262144, 32, 1, 1),
         ("lin16_nopdl_131k", 131072, 16, 0, 0),
     ]
+    if os.environ.get("GLIMMER_TEST_TREE64", "0") == "1":
+        arms += [("tree64_sam_pdl_262k", 262144, 64, 1, 1)]
 elif os.environ.get("GLIMMER_QUICK_ARCH", "0") == "1":
     arms = [
         ("lin16_pdl_131k", 131072, 16, 0, 1),

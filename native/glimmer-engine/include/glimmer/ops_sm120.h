@@ -250,7 +250,7 @@ cudaError_t sdpa_prefill_og_nvfp4_tidal(
     int M,
     cudaStream_t stream);
 
-// Tree-verify (M <= 32) Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache.
+// Tree-verify (M <= 64) Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache.
 // Prefix keys [st_pos, tree_base_pos - 1] attend normally; tree keys [tree_base_pos, tree_base_pos + M - 1]
 // obey `tree_mask[row]` (bit j set iff node j is an ancestor of row, inclusive).
 // Works seamlessly for both dense and TidalDecode-3L anchor/follower layers.
@@ -262,7 +262,7 @@ cudaError_t sdpa_og_nvfp4_tree(
     const uint8_t* v_q_cache,
     const uint8_t* v_s_cache,
     const int32_t* positions,
-    const uint32_t* tree_mask,
+    const uint64_t* tree_mask,
     int tree_base_pos,
     bool is_ring,
     int cache_cap,
