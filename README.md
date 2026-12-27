@@ -32,7 +32,11 @@ Honest head-to-head against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and 
 
 - **Short-to-32K on RTX 5090?** **Basalt** is still slightly ahead on raw short-window prose/chat (`512–586 tok/s`, `11.4s` 32K agent, built-in UI/Windows/vision); **`v1.4-frontier` (`f7 + c22`)** closes the reasoning gap dramatically (**`511.9 tok/s` reasoning / `502.5` steady, `436.7 tok/s` med code, `582.4 tok/s` 32K edit, `18/18` needles, `98.0%` GSM8K**).
 - **12–16 GB lossless 4-bit, RTX 4090/3090/3060, or 128K–480K throughput?** **This repo** wins decisively (**`427–485 tok/s` at `128K–480K`**, **`18/18` needles**, **`23.8 GB` peak VRAM** on RTX 5090; runs in `≤10 GB` on RTX 5070 12 GB).
-- **Experimental zero-Python cross-platform native engine (`native/glimmer-engine/`, Linux + Windows):** Directly mmaps OS-independent `aoti_cuda_blob.ptd` in `2.0–2.4s` (no ExecuTorch, no PyTorch, no `.pte` export) and reaches **`256–590 tok/s` greedy (`282.5` code @ `temp=0.7`, `267.5` reasoning)**, **`128K`/`240K` context (`3/3` exact needles)**, and **`94%` multi-turn KV prefix reuse** on a local **16 GB RTX 5080** via `glimmer-serve serve --backend native`.
+- **Universal zero-Python cross-platform native engine (`native/glimmer-engine/`, Linux + Windows, `sm_86;89;120a`):** Single `8.0 MB` `libglimmer_engine.so`/`.dll` (`libcudart_static`, zero PyTorch/ExecuTorch/CUDA runtime deps) directly mmaps the exact same OS-independent `sm120/aoti_cuda_blob.ptd` across RTX 30/40/50 series in **`0.92–2.4s`**:
+  - **RTX 5090 (32 GB, `v8`/`v9`):** **`1,123 tok/s` edit**, **`534` code**, **`488` reason**, flat **`7,171 / 7,373 / 7,343 tok/s` prefill** at `128K/240K/480K` (**`2.64×` Basalt**, **`1.63×` ExecuTorch**), **`378 / 360 / 238–301 tok/s` decode** (`3/3 PASS` exact needles in **`19.45 GB` VRAM**; `tree32+SAM` beats `tree64+SAM` across all 5 cases).
+  - **RTX 4090 (24 GB, `v8`):** **`604–640 tok/s` edit**, **`241` code**, **`236` reason**, **`3,041 tok/s` `128K` prefill** (`PASS`, `18.13 GB`).
+  - **RTX 3090 (24 GB, `v8`):** **`273 tok/s` edit**, **`123` code**, **`99` reason** (`+26–27%` vs `v5`), **`705 tok/s` `128K` prefill** (`2.13×` vs `v5`; `v7` passed exact `'7394-OMEGA'`).
+  - **RTX 5080 (16 GB) & 8–12 GB GPUs:** **`3,781 tok/s` `128K` prefill** (`PASS`, `16.19 GB`); `L.gate_up` offloading (`off=53..104`) runs `128K` ctx in **`9.91 GB`** (`2,823 tok/s` `128K` prefill, **`PASS`**) and **`6.52 GB` (`5.94 GB` @ `4K`)** at **`78 tok/s` `EDIT`**.
 - **Apple Silicon, CPU, or AMD?** **`llama.cpp`** is the universal choice.
 
 ---

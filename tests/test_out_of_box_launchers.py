@@ -27,8 +27,8 @@ def test_shell_scripts_syntax_valid():
 def test_install_script_defaults_and_naming():
     src = (REPO_ROOT / "scripts/install.sh").read_text(encoding="utf-8")
     assert 'HF_REPO="rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"' in src
-    assert 'RELEASE_TAG="v1.3-frontier"' in src
-    assert 'WORKER_TARBALL="glimmer-opt-worker-c20-linux-x86_64-glibc234.tar.gz"' in src
+    assert 'RELEASE_TAG="v1.4-frontier"' in src
+    assert 'WORKER_TARBALL="glimmer-opt-worker-c22-linux-x86_64-glibc234.tar.gz"' in src
     assert 'GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt' in src
     assert "museopt" not in src.lower()
 
