@@ -102,9 +102,19 @@ struct MarlinScratch {
   bool ready = false;
 };
 
-MarlinScratch* get_or_init_scratch(int device, cudaStream_t stream) {
+static std::mutex* scratch_mutex() {
   static auto* mu = new std::mutex();
+  return mu;
+}
+
+static std::unordered_map<int, MarlinScratch>* scratch_table() {
   static auto* table = new std::unordered_map<int, MarlinScratch>();
+  return table;
+}
+
+MarlinScratch* get_or_init_scratch(int device, cudaStream_t stream) {
+  auto* mu = scratch_mutex();
+  auto* table = scratch_table();
 
   {
     std::lock_guard<std::mutex> lock(*mu);
@@ -1912,7 +1922,6 @@ marlin_w4a16_bf16_kernel(
     for (int nr = 0; nr < N_REPS; ++nr) {
       int wc = warp_id * N_REPS + nr;
       uint4 bv = curB[wc * 32 + lane];
-      uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
       const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
       const uint32_t* sp = reinterpret_cast<const uint32_t*>(curS) + wc * 12;
       #pragma unroll
@@ -1931,9 +1940,12 @@ marlin_w4a16_bf16_kernel(
             __low2half2(*reinterpret_cast<const __half2*>(&sh23)),
             __high2half2(*reinterpret_cast<const __half2*>(&sh23)),
         };
+        uint32_t bw_lo = (nt == 0) ? bv.x : bv.z;
+        uint32_t bw_hi = (nt == 0) ? bv.y : bv.w;
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-          uint32_t packed16 = (bwords[nt * 2 + (ks >> 1)] >> ((ks & 1) * 16)) & 0xFFFFu;
+          uint32_t w32 = (ks < 2) ? bw_lo : bw_hi;
+          uint32_t packed16 = (w32 >> ((ks & 1) * 16)) & 0xFFFFu;
           __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(packed16 & 0xFFu), hsc[ks]);
           __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32(packed16 >> 8), hsc[ks]);
           uint32_t b0 = *reinterpret_cast<uint32_t*>(&h0);
@@ -1960,6 +1972,18 @@ marlin_w4a16_bf16_kernel(
 
 cudaError_t init_marlin_scratch(int device, cudaStream_t stream) {
   return get_or_init_scratch(device, stream) ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
+float* get_marlin_workspace(int device, size_t* out_bytes) {
+  std::lock_guard<std::mutex> lock(*scratch_mutex());
+  auto* table = scratch_table();
+  auto it = table->find(device);
+  if (it != table->end() && it->second.ready && it->second.workspace) {
+    if (out_bytes) *out_bytes = kWorkspaceBytes;
+    return it->second.workspace;
+  }
+  if (out_bytes) *out_bytes = 0;
+  return nullptr;
 }
 
 void set_marlin_pdl_enabled(bool enabled) {
@@ -2365,17 +2389,24 @@ cudaError_t marlin_w4a16_linear(
     }
     if (M >= 128 && g_marlin_prefill_f16acc_enabled && (N % 128) == 0) {
       size_t need = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(__half);
-      if (sc->a_f16_bytes < need) {
-        if (sc->a_f16) cudaFree(sc->a_f16);
-        sc->a_f16 = nullptr; sc->a_f16_bytes = 0;
-        if (cudaMalloc(reinterpret_cast<void**>(&sc->a_f16), need) != cudaSuccess) {
-          return cudaErrorMemoryAllocation;
+      __half* a_f16_buf = nullptr;
+      if (need <= kWorkspaceBytes) {
+        // marlin_w4a16_linear_f16 always runs SPLIT_K=1 and never touches sc->workspace.
+        a_f16_buf = reinterpret_cast<__half*>(sc->workspace);
+      } else {
+        if (sc->a_f16_bytes < need) {
+          if (sc->a_f16) cudaFree(sc->a_f16);
+          sc->a_f16 = nullptr; sc->a_f16_bytes = 0;
+          if (cudaMalloc(reinterpret_cast<void**>(&sc->a_f16), need) != cudaSuccess) {
+            return cudaErrorMemoryAllocation;
+          }
+          sc->a_f16_bytes = need;
         }
-        sc->a_f16_bytes = need;
+        a_f16_buf = sc->a_f16;
       }
       int n2 = (M * K) >> 1;
-      bf16_to_f16_clamp_kernel<<<(n2 + 255) / 256, 256, 0, stream>>>(a_bf16, sc->a_f16, n2);
-      return marlin_w4a16_linear_f16(sc->a_f16, b_pack, s_pack, w_pts, w_pts_per_row, out, M, N, K, stream, s_base);
+      bf16_to_f16_clamp_kernel<<<(n2 + 255) / 256, 256, 0, stream>>>(a_bf16, a_f16_buf, n2);
+      return marlin_w4a16_linear_f16(a_f16_buf, b_pack, s_pack, w_pts, w_pts_per_row, out, M, N, K, stream, s_base);
     }
     if (M >= 512 && (N % 256) == 0) {
       // Wide prefill (target o / sm_86 M=512..1024): N_REPS=4 (BN=256) hits 104.7 TF (+11% vs NR=2).

@@ -19,6 +19,9 @@ enum class MarlinMode : int {
 // Must be called before CUDA graph capture.
 cudaError_t init_marlin_scratch(int device, cudaStream_t stream);
 
+// Returns the persistent Split-K workspace buffer for `device` (nullptr if not initialized).
+float* get_marlin_workspace(int device, size_t* out_bytes);
+
 // Enables or disables Blackwell/Hopper Programmatic Dependent Launch (PDL)
 // for all subsequent kernel launches on the current process (default: false
 // until opted in, or toggled dynamically for A/B benchmarking).
