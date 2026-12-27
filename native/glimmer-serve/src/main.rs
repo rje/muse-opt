@@ -331,15 +331,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &worker_dir,
                 );
                 let max_ctx = plan.context as i32;
-                let auto_offload = if gpu.vram_total_mib >= 24_000 {
+                let want_vis = args.vision || args.vision_path.is_some();
+                let mut auto_offload = if gpu.vram_total_mib >= 24_000 {
                     0
                 } else if gpu.vram_total_mib >= 15_000 {
-                    if max_ctx >= 98_304 {
-                        20
+                    if max_ctx >= 196_608 {
+                        23
+                    } else if max_ctx >= 98_304 {
+                        18
                     } else if max_ctx >= 24_576 {
-                        14
+                        13
                     } else {
-                        12
+                        11
                     }
                 } else if gpu.vram_total_mib >= 11_000 {
                     if max_ctx >= 98_304 {
@@ -350,6 +353,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     104
                 };
+                if want_vis && gpu.vram_total_mib < 22_000 {
+                    auto_offload = (auto_offload + 4).min(104);
+                }
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
                 let default_tree = match arch {
                     glimmer_serve::hw::Arch::Sm120 => 32,
@@ -358,7 +364,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let tree_size = if args.tree_verify.unwrap_or(default_tree) >= 32 { 32 } else { 16 };
                 let sam_in_tree = true;
                 let use_tidal = !args.no_tidal && (args.tidal || max_ctx > 16_384);
-                let want_vis = args.vision || args.vision_path.is_some();
                 let vis_pos = if want_vis && resolved_vision_path.is_none() {
                     pos_embed_path.clone().filter(|p| p.is_file())
                 } else {

@@ -316,4 +316,44 @@ cudaError_t marlin_repack_b_between_modes(
   return cudaGetLastError();
 }
 
+bool marlin_try_pack_s6b_host(
+    const uint8_t* src_s_pack,
+    size_t src_bytes,
+    uint8_t* dst_s6b,
+    int* out_s_base) {
+  if (!src_s_pack || !dst_s6b || !out_s_base || src_bytes == 0 || (src_bytes % 64) != 0) {
+    return false;
+  }
+  uint8_t min_u = 255;
+  uint8_t max_u = 0;
+  for (size_t i = 0; i < src_bytes; ++i) {
+    uint8_t v = src_s_pack[i];
+    if (v < min_u) min_u = v;
+    if (v > max_u) max_u = v;
+  }
+  if (static_cast<int>(max_u) - static_cast<int>(min_u) >= 64) {
+    return false;
+  }
+  const uint32_t base = static_cast<uint32_t>(min_u);
+  const size_t n_groups = src_bytes >> 4;  // 16 bytes -> 12 bytes (4 u32 -> 3 u32)
+  uint32_t* out32 = reinterpret_cast<uint32_t*>(dst_s6b);
+  for (size_t g = 0; g < n_groups; ++g) {
+    const uint8_t* s = src_s_pack + (g << 4);
+    uint32_t q[4];
+    for (int j = 0; j < 4; ++j) {
+      const uint8_t* b = s + (j << 2);
+      q[j] = (static_cast<uint32_t>(b[0]) - base) |
+             ((static_cast<uint32_t>(b[1]) - base) << 6) |
+             ((static_cast<uint32_t>(b[2]) - base) << 12) |
+             ((static_cast<uint32_t>(b[3]) - base) << 18);
+    }
+    uint32_t* d = out32 + g * 3;
+    d[0] = q[0] | (q[1] << 24);
+    d[1] = (q[1] >> 8) | (q[2] << 16);
+    d[2] = (q[2] >> 16) | (q[3] << 8);
+  }
+  *out_s_base = static_cast<int>(base);
+  return true;
+}
+
 }  // namespace glimmer::cuda
