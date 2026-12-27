@@ -586,7 +586,7 @@ static int build_tree32_cpu(
 
 struct GlimmerEngine {
   static constexpr int kMaxM = 64;
-  static constexpr int kMaxPrefillM = 4096;
+  static constexpr int kMaxPrefillM = 2048;
 
   glimmer::PtdArchive ptd;
   GlimmerEngineConfig cfg{};
@@ -1566,14 +1566,13 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     }
   }
 
-  // Auto-size prefill scratch to free VRAM (4096 on 24-32GB w/ >=4.5GB free, 2048 w/ >=2.5GB, 1024 on 16GB off=16).
+  // Auto-size prefill scratch to free VRAM (2048 on 24-32GB w/ >=2.5GB free, 1024 on 16GB off=16).
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
   int PM = GlimmerEngine::kMaxPrefillM;
   if (free_b < 512ULL * 1024 * 1024) PM = 256;
   else if (free_b < 768ULL * 1024 * 1024) PM = 512;
   else if (free_b < 2560ULL * 1024 * 1024) PM = 1024;
-  else if (free_b < 4608ULL * 1024 * 1024) PM = 2048;
   if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM = 256;
   if (const char* pc = std::getenv("GLIMMER_PREFILL_CHUNK")) {
     int v = std::atoi(pc);

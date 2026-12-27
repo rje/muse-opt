@@ -119,29 +119,37 @@ jobs:
               "nvptxcompiler",
               "nvvm"
             ]
-      - name: Build glimmer_engine.dll (MSVC 2022, sm_86;89;120a, static cudart)
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build glimmer_engine.dll (MSVC 2022 + Ninja, sm_86;89;120a, static cudart)
         shell: pwsh
         env:
           CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120a' }}
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -S native/glimmer-engine -B build-engine -G "Visual Studio 17 2022" -A x64 `
+          $nvcc = "$env:CUDA_PATH\bin\nvcc.exe" -replace '\\', '/'
+          cmake -S native/glimmer-engine -B build-engine -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_COMPILER="$nvcc" `
             -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCHS" `
             -DGLIMMER_ENABLE_PDL=ON
-          cmake --build build-engine --config Release --target glimmer_engine glimmer_c_api_test --parallel
-          Get-ChildItem build-engine/Release/glimmer_engine.dll
+          cmake --build build-engine --target glimmer_engine glimmer_c_api_test --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem build-engine/glimmer_engine.dll
       - name: Build glimmer-serve.exe (release)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           cargo build --release --manifest-path native/glimmer-serve/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem native/glimmer-serve/target/release/glimmer-serve.exe
       - name: Package Windows native zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist-win/glimmer-native-windows-x86_64 | Out-Null
-          Copy-Item build-engine/Release/glimmer_engine.dll dist-win/glimmer-native-windows-x86_64/
+          Copy-Item build-engine/glimmer_engine.dll dist-win/glimmer-native-windows-x86_64/
           Copy-Item native/glimmer-serve/target/release/glimmer-serve.exe dist-win/glimmer-native-windows-x86_64/
           $hashes = Get-ChildItem dist-win/glimmer-native-windows-x86_64/* | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
