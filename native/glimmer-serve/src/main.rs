@@ -309,10 +309,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         12
                     }
-                } else if max_ctx >= 98_304 {
-                    82
+                } else if gpu.vram_total_mib >= 11_000 {
+                    if max_ctx >= 98_304 {
+                        82
+                    } else {
+                        76
+                    }
                 } else {
-                    76
+                    104
                 };
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
                 let default_tree = match arch {
