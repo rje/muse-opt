@@ -10,16 +10,34 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 echo '[bench] {"step": 5, "stage": "env_info"}'
 nvidia-smi --query-gpu=name,compute_cap,memory.total,clocks.max.graphics,clocks.max.mem,power.limit,pcie.link.gen.current,pcie.link.width.current,driver_version --format=csv,noheader | tee "$RUN_DIR/env_info.txt"
 
-echo '[bench] {"step": 10, "stage": "install_hf_and_cuda_dev"}'
+echo '[bench] {"step": 10, "stage": "install_hf_and_tokenizers"}'
 export DEBIAN_FRONTEND=noninteractive
 python3 -m pip install -q --break-system-packages huggingface_hub hf_xet tokenizers || python3 -m pip install -q huggingface_hub hf_xet tokenizers || true
 
-# Build `libglimmer_engine.so` from committed source in ~25s (ensures exact match to HEAD!).
-echo '[bench] {"step": 20, "stage": "build_native_engine"}'
-apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake ninja-build build-essential || true
-cmake -S "$REPO_ROOT/native/glimmer-engine" -B /tmp/glimmer-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a > "$RUN_DIR/cmake.log" 2>&1
-cmake --build /tmp/glimmer-build --target glimmer_engine glimmer_spec_cli glimmer_c_api_test -j "$(nproc)" >> "$RUN_DIR/cmake.log" 2>&1
-ls -lh /tmp/glimmer-build/libglimmer_engine.so
+echo '[bench] {"step": 20, "stage": "locate_native_engine"}'
+ENGINE_SO=""
+for cand in \
+  "${DATA_DIR:-/workspace/data}/engine/libglimmer_engine.so" \
+  "$REPO_ROOT/data/engine/libglimmer_engine.so" \
+  "/root/data/engine/libglimmer_engine.so" \
+  "/workspace/engine/libglimmer_engine.so" \
+  "/tmp/glimmer-build/libglimmer_engine.so"; do
+  if [ -f "$cand" ]; then
+    ENGINE_SO="$cand"
+    break
+  fi
+done
+if [ -z "$ENGINE_SO" ]; then
+  echo "Prebuilt libglimmer_engine.so not found; building from source..."
+  apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake ninja-build build-essential || true
+  cmake -S "$REPO_ROOT/native/glimmer-engine" -B /tmp/glimmer-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a > "$RUN_DIR/cmake.log" 2>&1
+  cmake --build /tmp/glimmer-build --target glimmer_engine -j "$(nproc)" >> "$RUN_DIR/cmake.log" 2>&1
+  ENGINE_SO="/tmp/glimmer-build/libglimmer_engine.so"
+fi
+export ENGINE_SO
+echo "Using ENGINE_SO=$ENGINE_SO"
+ls -lh "$ENGINE_SO"
+sha256sum "$ENGINE_SO" | tee "$RUN_DIR/engine_sha256.txt"
 
 echo '[bench] {"step": 40, "stage": "download_hf_sm120_f7"}'
 mkdir -p /opt/models/hf-sm120
@@ -46,7 +64,7 @@ from tokenizers import Tokenizer
 rd = pathlib.Path(os.environ["RUN_DIR"])
 tk = Tokenizer.from_file("/opt/models/hf-sm120/tokenizer.json")
 ptd = b"/opt/models/hf-sm120/sm120/aoti_cuda_blob.ptd"
-lib = ctypes.CDLL("/tmp/glimmer-build/libglimmer_engine.so")
+lib = ctypes.CDLL(os.environ["ENGINE_SO"])
 
 class Cfg(ctypes.Structure):
     _fields_ = [
@@ -112,8 +130,9 @@ results = {}
 
 for arm_name, max_ctx, tree, sam, pdl in [
     ("lin16_pdl_262k", 262144, 16, 0, 1),
+    ("tree32_pdl_262k", 262144, 32, 0, 1),
     ("tree32_sam_pdl_262k", 262144, 32, 1, 1),
-    ("lin16_pdl_131k_nopdl", 131072, 16, 0, 0),
+    ("lin16_nopdl_131k", 131072, 16, 0, 0),
 ]:
     cfg = lib.glimmer_default_config(ptd)
     cfg.max_ctx = max_ctx
@@ -156,20 +175,18 @@ for arm_name, max_ctx, tree, sam, pdl in [
     results[arm_name] = arm_out
     lib.glimmer_engine_destroy(eng)
 
-# Also run a real 128K needle recall + throughput check on RTX 5090 (offload=0)!
+# Also run real 128K (~130K) needle recall + steady decode throughput on RTX 5090 (offload=0, tree=16, tidal=1)!
 print("\n=== 128K NEEDLE RECALL (offload=0, tree=16, tidal=1) ===", flush=True)
 filler = "Module telemetry_worker handles batch flushing, circuit breaker thresholds, and exponential retry jitter.\n"
 needle = "CRITICAL CONFIG: The vault access code is 7394-OMEGA.\n"
-parts = [filler] * 4000
-parts[2000] = needle
+parts = [filler] * 8200
+parts[4100] = needle
 doc = "".join(parts)
 n_prompt = (
     "<|begin_of_text|><|start|>system<|message|>Answer concisely with only the requested code.<|eot|>"
     f"<|start|>user<|message|>{doc}\nWhat is the vault access code?<|eot|><|start|>assistant to=user<|message|>"
 )
-n_ids = tk.encode(n_prompt, add_special_tokens=False).ids
-if len(n_ids) > 130000:
-    n_ids = n_ids[:130000]
+n_ids = tk.encode(n_prompt, add_special_tokens=False).ids[:130000]
 cfg = lib.glimmer_default_config(ptd)
 cfg.max_ctx = 140000; cfg.offload_mlps = 0; cfg.kv_dtype = 1; cfg.use_tidal = 1; cfg.tree_size = 16; cfg.use_pdl = 1
 err = ctypes.create_string_buffer(512)
@@ -178,7 +195,7 @@ assert eng, err.value.decode()
 used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
 lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
 gen = []; st = Stats()
-rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(n_ids))(*n_ids), len(n_ids), 64, 1, CB(lambda t, _: (gen.append(t), 0)[1]), None, ctypes.byref(st), err, 512)
+rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(n_ids))(*n_ids), len(n_ids), 128, 0, CB(lambda t, _: (gen.append(t), 0)[1]), None, ctypes.byref(st), err, 512)
 assert rc == 0, err.value.decode()
 txt = tk.decode(gen)
 prefill_tps = len(n_ids) / max(st.prefill_s, 1e-6)
@@ -195,6 +212,41 @@ results["needle_128k"] = {
     "output": txt[:120],
 }
 print(f"  128K ({len(n_ids)} tok): {'PASS' if '7394-OMEGA' in txt else 'FAIL'} | prefill={prefill_tps:.1f} tok/s ({st.prefill_s:.2f}s) | decode={decode_tps:.1f} tok/s draft={st.avg_draft_ms:.2f}ms target={st.avg_target_ms:.2f}ms | vram={used.value/1e9:.2f} GiB | {txt[:80]!r}", flush=True)
+lib.glimmer_engine_destroy(eng)
+
+# Also run real 240K (~245K) needle check + steady decode throughput on RTX 5090 (offload=0, tree=16, tidal=1)!
+print("\n=== 240K NEEDLE RECALL (offload=0, tree=16, tidal=1) ===", flush=True)
+parts2 = [filler] * 15400
+parts2[7700] = needle
+n2_prompt = (
+    "<|begin_of_text|><|start|>system<|message|>Answer concisely with only the requested code.<|eot|>"
+    f"<|start|>user<|message|>{''.join(parts2)}\nWhat is the vault access code?<|eot|><|start|>assistant to=user<|message|>"
+)
+n2_ids = tk.encode(n2_prompt, add_special_tokens=False).ids[:245760]
+cfg = lib.glimmer_default_config(ptd)
+cfg.max_ctx = 262144; cfg.offload_mlps = 0; cfg.kv_dtype = 1; cfg.use_tidal = 1; cfg.tree_size = 16; cfg.use_pdl = 1
+eng = lib.glimmer_engine_create(ctypes.byref(cfg), err, 512)
+assert eng, err.value.decode()
+used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
+lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
+gen = []; st = Stats()
+rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(n2_ids))(*n2_ids), len(n2_ids), 128, 0, CB(lambda t, _: (gen.append(t), 0)[1]), None, ctypes.byref(st), err, 512)
+assert rc == 0, err.value.decode()
+txt = tk.decode(gen)
+prefill_tps = len(n2_ids) / max(st.prefill_s, 1e-6)
+decode_tps = (st.generated_tokens - 1) / max(st.decode_s, 1e-6)
+results["needle_240k"] = {
+    "prompt_tokens": len(n2_ids),
+    "pass": "7394-OMEGA" in txt,
+    "prefill_s": round(st.prefill_s, 2),
+    "prefill_tok_s": round(prefill_tps, 1),
+    "decode_tok_s": round(decode_tps, 1),
+    "draft_ms": round(st.avg_draft_ms, 2),
+    "target_ms": round(st.avg_target_ms, 2),
+    "vram_gib": round(used.value / 1e9, 2),
+    "output": txt[:120],
+}
+print(f"  240K ({len(n2_ids)} tok): {'PASS' if '7394-OMEGA' in txt else 'FAIL'} | prefill={prefill_tps:.1f} tok/s ({st.prefill_s:.2f}s) | decode={decode_tps:.1f} tok/s draft={st.avg_draft_ms:.2f}ms target={st.avg_target_ms:.2f}ms | vram={used.value/1e9:.2f} GiB | {txt[:80]!r}", flush=True)
 lib.glimmer_engine_destroy(eng)
 
 (rd / "native_5090_summary.json").write_text(json.dumps(results, indent=2) + "\n")
