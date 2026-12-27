@@ -304,6 +304,19 @@ int main(int argc, char** argv) {
         if (*end == ',') s = end + 1;
         else break;
       }
+    } else if (a == "--tokens-file" && i + 1 < argc) {
+      prompt_tokens.clear();
+      FILE* fp = std::fopen(argv[++i], "r");
+      if (!fp) { std::fprintf(stderr, "ERROR opening tokens file\n"); return 1; }
+      long tid = 0;
+      while (std::fscanf(fp, "%ld", &tid) == 1) {
+        prompt_tokens.push_back(static_cast<int32_t>(tid));
+        int ch = std::fgetc(fp);
+        if (ch != ',' && ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t' && ch != EOF) {
+          std::ungetc(ch, fp);
+        }
+      }
+      std::fclose(fp);
     } else if (a == "--gen" && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
     else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
     else if (a == "--offload-mlps" && i + 1 < argc) offload_mlps = std::atoi(argv[++i]);
@@ -329,6 +342,9 @@ int main(int argc, char** argv) {
     if (max_ctx < fill_ctx + gen_tokens + 64) max_ctx = fill_ctx + gen_tokens + 64;
   }
 
+  if (max_ctx < static_cast<int>(prompt_tokens.size()) + gen_tokens + 64) {
+    max_ctx = static_cast<int>(prompt_tokens.size()) + gen_tokens + 64;
+  }
   init_ue4m3_lut();
 
   auto t_start = std::chrono::steady_clock::now();
