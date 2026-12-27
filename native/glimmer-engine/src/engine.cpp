@@ -763,14 +763,14 @@ struct GlimmerEngine {
     rmsnorm_bf16w(dx, dlayers[0].input_ln, dh, 16, kDraftDim, kDraftNormEps, st);
     for (int i = 0; i < kDraftLayers; ++i) {
       const auto& D = dlayers[i];
+      __nv_bfloat16* dprep_kv = dctx + size_t(n_new) * kDraftDim;
       int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
-      dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep, 16, st);
-      // Fused draft K+V projection in W4A16 preserves exact BF16 activation acceptance while cutting launches in half.
-      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, dgu, n_new, 2 * kDraftKvDim, kDraftDim, st);
+      dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep_kv, 16, st);
+      // Batch [dctx (n_new); dprep (16)] through D.kv once per layer (-38 MB weight reads, -5 launches).
+      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, dgu, n_new + 16, 2 * kDraftKvDim, kDraftDim, st);
       dflash_k_norm_rope_write_bf16_dptr(dgu, dgu + kDraftKvDim, D.k_norm, D.inv_freq, d_cs, D.cache_cap, D.k_cache, D.v_cache, n_new, st, 2 * kDraftKvDim);
-      marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.q.b), reinterpret_cast<const uint4*>(D.q.s), D.q.w_pts, false, dq, 16, kDraftQDim, kDraftDim, st);
+      marlin_w4a16_linear(dprep_kv, reinterpret_cast<const uint4*>(D.q.b), reinterpret_cast<const uint4*>(D.q.s), D.q.w_pts, false, dq, 16, kDraftQDim, kDraftDim, st);
       __nv_bfloat16* kv_blk = dgu + size_t(n_new) * (2 * kDraftKvDim);
-      marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, kv_blk, 16, 2 * kDraftKvDim, kDraftDim, st);
       dflash_blk_qk_norm_rope_bf16_dptr(dq, kv_blk, D.q_norm, D.k_norm, D.inv_freq, d_tc, dqr, dkr, 16, st, 2 * kDraftKvDim);
       dflash_sdpa_noncausal_bf16_dptr(dqr, D.k_cache, D.v_cache, dkr, kv_blk + kDraftKvDim, d_tc, D.cache_cap, kDraftWindow, dattn, 16, st, 2 * kDraftKvDim);
       marlin_w4a16_linear(dattn, reinterpret_cast<const uint4*>(D.o.b), reinterpret_cast<const uint4*>(D.o.s), D.o.w_pts, false, do_out, 16, kDraftDim, kDraftQDim, st);

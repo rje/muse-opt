@@ -1676,6 +1676,13 @@ cudaError_t marlin_w4a16_linear(
   }
   int gn = N / 64, gm = (M + 31) / 32;
   size_t smem = 2ULL * (((32 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
+  if (N <= 2048 && gm == 1) {
+    // Narrow batched draft KV (M=17..32, N=2048): SPLIT_K=16 fills 512 CTAs vs 128 at SK=4.
+    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 16, false>, smem);
+    return launch_marlin_kernel(
+        marlin_w4a16_bf16_kernel<2, 4, 1, 2, 16, false>, dim3(gn, 16, 1), dim3(128), smem, stream,
+        a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+  }
   if (N <= 16384 && gm == 1) {
     // M<=32 mid projections (tree32 target o): cp.async raw BF16 + SPLIT_K=4 hits 44.3 us vs 53.1 us (-458 us/step!).
     ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, smem);
