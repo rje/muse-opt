@@ -263,8 +263,10 @@ __global__ void int8_w8a16_conv_mm_bn32_sk8_s2_kernel(
     constexpr int q_u4 = K_TILE / 16;
     for (int idx = threadIdx.x; idx < BN * q_u4; idx += THREADS) {
       int r = idx / q_u4;
-      int c = (idx % q_u4) << 4;
-      df_cp_async_16B(&sQ[st][r][c], q + static_cast<size_t>(n_base + r) * K + k0 + c);
+      int c16 = idx % q_u4;
+      int c = c16 << 4;
+      int dc = (c16 ^ (r & 7)) << 4;
+      df_cp_async_16B(&sQ[st][r][dc], q + static_cast<size_t>(n_base + r) * K + k0 + c);
     }
     constexpr int x_u4 = K_TILE / 8;
     for (int idx = threadIdx.x; idx < 16 * x_u4; idx += THREADS) {
@@ -299,8 +301,9 @@ __global__ void int8_w8a16_conv_mm_bn32_sk8_s2_kernel(
       uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[cur][group][kc + 8]);
       uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sX[cur][group + 8][kc + 8]);
       int qr = wid * 8 + group;
-      uint16_t qr0 = *reinterpret_cast<const uint16_t*>(&sQ[cur][qr][kc]);
-      uint16_t qr1 = *reinterpret_cast<const uint16_t*>(&sQ[cur][qr][kc + 8]);
+      int swz_q = (qr & 7) << 4;
+      uint16_t qr0 = *reinterpret_cast<const uint16_t*>(&sQ[cur][qr][kc ^ swz_q]);
+      uint16_t qr1 = *reinterpret_cast<const uint16_t*>(&sQ[cur][qr][(kc + 8) ^ swz_q]);
       uint32_t b0 = pack_i8x2_to_bf16x2(static_cast<int8_t>(qr0 & 0xFF), static_cast<int8_t>(qr0 >> 8));
       uint32_t b1 = pack_i8x2_to_bf16x2(static_cast<int8_t>(qr1 & 0xFF), static_cast<int8_t>(qr1 >> 8));
       df_mma_bf16_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
