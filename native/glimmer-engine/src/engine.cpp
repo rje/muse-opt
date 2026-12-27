@@ -1344,7 +1344,10 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   }
 
   for (int t = 0; t < 5; ++t) { E->is_tap[kDraftTargetLayerIds[t]] = true; E->tap_slot[kDraftTargetLayerIds[t]] = t; }
-  int ring_cap = std::min(kTargetWindow + 64, cfg->max_ctx + 64);
+  int ring_slack = (cfg->max_ctx >= 16384 && cfg->offload_mlps == 0) ? 4096
+                 : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 20) ? 1024
+                 : 64;
+  int ring_cap = std::min(kTargetWindow + ring_slack, cfg->max_ctx + 64);
   E->tgt_ring_cap = ring_cap;
   bool nvfp4_kv = (cfg->kv_dtype == 1);
   E->layers.resize(kTargetLayers);
@@ -1387,7 +1390,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (!E->draft_hidden_norm || !E->draft_out_norm || !E->draft_hproj_w) {
     cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts); return fail();
   }
-  int draft_cap = std::min(kDraftWindow + 64, cfg->max_ctx + 64);
+  int draft_cap = std::min(kDraftWindow + ring_slack, cfg->max_ctx + 64);
   E->draft_ring_cap = draft_cap;
   E->dlayers.resize(kDraftLayers);
   for (int i = 0; i < kDraftLayers; ++i) {
