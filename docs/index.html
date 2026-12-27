@@ -479,7 +479,7 @@
   <div class="wrap">
     <h2>What to expect on your GPU (RTX 3060+)</h2>
     <p class="sec-sub">
-      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) run both <strong><code>v1.4-frontier</code></strong> (<code>f7 + c22</code> on <code>sm120/</code>) and our single universal <strong>zero-Python native engine</strong> (<code>8.0 MB</code>, Linux + Windows, loading the exact same <code>sm120/aoti_cuda_blob.ptd</code> on RTX 30/40/50 series down to <strong>5.9–6.5 GB VRAM</strong>).
+      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) run both <strong><code>v1.4-frontier</code></strong> (<code>f7 + c22</code> on <code>sm120/</code>) and our single universal <strong>zero-Python native engine</strong> (<code>12 MB</code>, Linux + Windows, <code>v32</code>/<code>v33</code> self-describing <strong><code>.safetensors</code> + composable <code>vision.safetensors</code></strong>, lossless 6-bit <code>s_pack</code> + per-slot early DMA — <strong><code>+41.2%</code> live 256K SWE-bench speed</strong> and <strong><code>52/60</code> (<code>86.7%</code>) SWE-bench Verified at 256K context</strong> on a single 16 GB RTX 5080, down to <strong>5.9–6.5 GB VRAM</strong>; legacy <code>.ptd</code> still supported).
       Every number below is measured on real hardware with exact saved benchmark artifacts — including the <strong>PCIe link speed</strong>, because on 12–16 GB cards your motherboard's PCIe slot matters more than the GPU chip!
     </p>
 
