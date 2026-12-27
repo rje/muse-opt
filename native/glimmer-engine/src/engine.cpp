@@ -376,6 +376,37 @@ struct GlimmerEngine {
   DownStageSlot slots[2];
   cudaGraphExec_t draft_graphs[16] = {};
 
+  // Multi-turn exact KV prefix reuse tracking
+  std::vector<int32_t> cached_tokens;
+  int cached_tgt_dirty = 0;
+  int cached_draft_len = 0;
+  int cached_draft_dirty = 0;
+  int tgt_ring_cap = 0;
+  int draft_ring_cap = 0;
+
+  void reset_kv_prefix() {
+    cached_tokens.clear();
+    cached_tgt_dirty = 0;
+    cached_draft_len = 0;
+    cached_draft_dirty = 0;
+  }
+
+  // Write the last `n_new` tapped target hidden states into draft K/V cache without running draft decode.
+  cudaError_t flush_draft_ctx(int n_new, int ctx_start) {
+    if (n_new <= 0) return cudaSuccess;
+    h_draft_ctx[0] = ctx_start;
+    cudaMemcpyAsync(d_draft_ctx, h_draft_ctx, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    marlin_w4a16_linear(tapped, reinterpret_cast<const uint4*>(draft_fc.b), reinterpret_cast<const uint4*>(draft_fc.s), draft_fc.w_pts, false, dctx, n_new, kDraftDim, 5 * kDraftDim, stream);
+    rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, n_new, kDraftDim, kDraftNormEps, stream);
+    for (int i = 0; i < kDraftLayers; ++i) {
+      const auto& D = dlayers[i];
+      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dkctx, n_new, kDraftKvDim, kDraftDim, stream);
+      marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dvctx, n_new, kDraftKvDim, kDraftDim, stream);
+      dflash_k_norm_rope_write_bf16_dptr(dkctx, dvctx, D.k_norm, D.inv_freq, d_draft_ctx, D.cache_cap, D.k_cache, D.v_cache, n_new, stream);
+    }
+    return cudaStreamSynchronize(stream);
+  }
+
   // Target & draft GPU scratch
   __nv_bfloat16 *x = nullptr, *qkv_out = nullptr, *q_rot = nullptr, *attn_out = nullptr;
   __nv_bfloat16 *o_out = nullptr, *mlp_out = nullptr, *logits = nullptr, *tapped = nullptr;
@@ -675,6 +706,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
 
   for (int t = 0; t < 5; ++t) { E->is_tap[kDraftTargetLayerIds[t]] = true; E->tap_slot[kDraftTargetLayerIds[t]] = t; }
   int ring_cap = std::min(kTargetWindow + 32, cfg->max_ctx + 32);
+  E->tgt_ring_cap = ring_cap;
   bool nvfp4_kv = (cfg->kv_dtype == 1);
   E->layers.resize(kTargetLayers);
   for (int i = 0; i < kTargetLayers; ++i) {
@@ -725,6 +757,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
     cudaFree(sq); cudaFree(ss); cudaFree(tb); cudaFree(ts); return fail();
   }
   int draft_cap = std::min(kDraftWindow + 32, cfg->max_ctx + 32);
+  E->draft_ring_cap = draft_cap;
   E->dlayers.resize(kDraftLayers);
   for (int i = 0; i < kDraftLayers; ++i) {
     auto& D = E->dlayers[i];
@@ -869,44 +902,73 @@ GLIMMER_API int32_t glimmer_engine_generate(
   }
 
   auto t_p0 = std::chrono::steady_clock::now();
-  int pos = 0, ctx_start = 0, n_new = 0;
+  // Exact multi-turn KV prefix reuse (guards both global KV and sliding-window ring buffers).
+  int lcp = 0;
+  int max_lcp = std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1);
+  while (lcp < max_lcp && E->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+  bool tgt_ring_ok = (E->cached_tgt_dirty <= E->tgt_ring_cap) ||
+                     (E->cached_tgt_dirty - lcp <= E->tgt_ring_cap - kTargetWindow);
+  bool draft_ring_ok = (E->cached_draft_dirty <= E->draft_ring_cap) ||
+                       (E->cached_draft_dirty - lcp <= E->draft_ring_cap - kDraftWindow);
+  int reused = (lcp > 0 && E->cached_draft_len >= lcp && tgt_ring_ok && draft_ring_ok) ? lcp : 0;
+  if (reused == 0) {
+    E->reset_kv_prefix();
+  } else {
+    E->cached_tokens.resize(reused);
+  }
+
+  int pos = reused, ctx_start = reused, n_new = 0;
   int draft_start = std::max(0, n_prompt - kDraftWindow);
   while (pos < n_prompt) {
     if (pos < draft_start && n_prompt - pos > 16) {
       int ch = std::min(GlimmerEngine::kMaxPrefillM, draft_start - pos);
-      ENG_CUDA_INT(E->run_target(prompt_ids + pos, ch, pos, false, false));
+      cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false);
+      if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
+      E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
       pos += ch; ctx_start = pos; n_new = 0;
       continue;
     }
     int ch = std::min(16, n_prompt - pos);
-    ENG_CUDA_INT(E->run_target(prompt_ids + pos, ch, pos, false, false));
+    cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false);
+    if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
+    E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
     pos += ch; n_new = ch;
     if (pos < n_prompt) {
       int32_t dummy[16];
-      ENG_CUDA_INT(E->run_draft(prompt_ids[pos - 1], n_new, ctx_start, dummy));
+      _ce = E->run_draft(prompt_ids[pos - 1], n_new, ctx_start, dummy);
+      if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill draft: ") + cudaGetErrorString(_ce)); return -1; }
+      E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
       ctx_start += n_new;
     }
   }
+  E->cached_tokens.assign(prompt_ids, prompt_ids + n_prompt);
+  E->cached_draft_len = ctx_start;
   double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
 
   int32_t anchor = E->h_tgt_ids[0];
   int gen_count = 1;
   bool hit_eos = false;
-  if (on_token && on_token(anchor, user_data) != 0) hit_eos = true;
-  if (stop_eos && anchor == E->cfg.eos_token_id) hit_eos = true;
+  bool stop_loop = false;
+  if (on_token && on_token(anchor, user_data) != 0) stop_loop = true;
+  if (stop_eos && anchor == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
 
   int32_t draft_blk[16];
   int total_steps = 0, total_acc = 0;
   double draft_ms = 0.0, target_ms = 0.0;
   auto t_d0 = std::chrono::steady_clock::now();
-  while (gen_count < max_new_tokens && !hit_eos) {
+  while (gen_count < max_new_tokens && !stop_loop) {
     auto s0 = std::chrono::steady_clock::now();
     bool pf0 = false;
     if (!E->offloaded_ids.empty()) { E->prefetch_down(0, 0); pf0 = true; }
-    ENG_CUDA_INT(E->run_draft(anchor, n_new, ctx_start, draft_blk));
+    cudaError_t _ce = E->run_draft(anchor, n_new, ctx_start, draft_blk);
+    if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft: ") + cudaGetErrorString(_ce)); return -1; }
     auto s1 = std::chrono::steady_clock::now();
+    E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
     ctx_start += n_new;
-    ENG_CUDA_INT(E->run_target(draft_blk, 16, pos, true, pf0));
+    E->cached_draft_len = ctx_start;
+    _ce = E->run_target(draft_blk, 16, pos, true, pf0);
+    if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_target: ") + cudaGetErrorString(_ce)); return -1; }
+    E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + 16);
     auto s2 = std::chrono::steady_clock::now();
     draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
     target_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
@@ -917,27 +979,36 @@ GLIMMER_API int32_t glimmer_engine_generate(
       int32_t tgt = E->h_tgt_ids[k];
       if (tgt == draft_blk[k + 1]) {
         ++gen_count; ++acc;
-        if (on_token && on_token(tgt, user_data) != 0) { hit_eos = true; break; }
-        if (stop_eos && tgt == E->cfg.eos_token_id) { hit_eos = true; break; }
-        if (gen_count >= max_new_tokens) { hit_eos = true; break; }
+        if (on_token && on_token(tgt, user_data) != 0) { stop_loop = true; break; }
+        if (stop_eos && tgt == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; break; }
+        if (gen_count >= max_new_tokens) { stop_loop = true; break; }
       } else {
         bonus = tgt;
         break;
       }
     }
-    if (!hit_eos) {
+    if (!stop_loop) {
       if (acc == 15) bonus = E->h_tgt_ids[15];
       ++gen_count;
-      if (on_token && on_token(bonus, user_data) != 0) hit_eos = true;
-      if (stop_eos && bonus == E->cfg.eos_token_id) hit_eos = true;
+      if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
+      if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
       anchor = bonus;
     }
+    // Tokens draft_blk[0..acc] are now verified in target KV at [pos, pos + acc].
+    for (int k = 0; k <= acc; ++k) E->cached_tokens.push_back(draft_blk[k]);
     n_new = acc + 1;
     pos += acc + 1;
     total_acc += acc + 1;
     ++total_steps;
   }
   double decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_d0).count();
+  // Flush the final step's tapped hidden states so draft KV matches target KV for the next turn.
+  if (n_new > 0 && ctx_start + n_new == pos && E->flush_draft_ctx(n_new, ctx_start) == cudaSuccess) {
+    E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
+    E->cached_draft_len = ctx_start + n_new;
+  } else if (ctx_start + n_new != pos) {
+    E->reset_kv_prefix();
+  }
   if (out_stats) {
     out_stats->prompt_tokens = n_prompt;
     out_stats->generated_tokens = gen_count;
@@ -949,6 +1020,8 @@ GLIMMER_API int32_t glimmer_engine_generate(
     out_stats->avg_accept = total_steps ? double(total_acc) / total_steps : 0.0;
     out_stats->avg_draft_ms = total_steps ? draft_ms / total_steps : 0.0;
     out_stats->avg_target_ms = total_steps ? target_ms / total_steps : 0.0;
+    out_stats->reused_prompt_tokens = reused;
+    out_stats->_reserved = 0;
   }
   return 0;
 }

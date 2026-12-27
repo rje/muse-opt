@@ -1,0 +1,586 @@
+//! Dynamic in-process loader for `libglimmer_engine.so` (Linux) / `glimmer_engine.dll` (Windows)
+//! via `libloading` + pure-Rust `tokenizers` crate. Zero Python, zero ExecuTorch, zero link-time CUDA.
+
+use crate::worker::{GenerateParams, WorkerError, WorkerEvent, WorkerStats};
+use libloading::{Library, Symbol};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokenizers::Tokenizer;
+use tokio::sync::mpsc;
+
+#[repr(C)]
+struct GlimmerEngineOpaque {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlimmerEngineConfig {
+    ptd_path: *const std::os::raw::c_char,
+    max_ctx: i32,
+    offload_mlps: i32,
+    kv_dtype: i32,
+    use_tidal: i32,
+    tidal_topk: i32,
+    use_draft_graph: i32,
+    eos_token_id: i32,
+    sam_in_tree: i32,
+    _reserved: [i32; 3],
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct GlimmerStats {
+    prompt_tokens: i32,
+    generated_tokens: i32,
+    draft_steps: i32,
+    hit_eos: i32,
+    load_s: f64,
+    prefill_s: f64,
+    decode_s: f64,
+    avg_accept: f64,
+    avg_draft_ms: f64,
+    avg_target_ms: f64,
+    reused_prompt_tokens: i32,
+    _reserved: i32,
+}
+
+type TokenCb = extern "C" fn(token_id: i32, user_data: *mut std::ffi::c_void) -> i32;
+type FnDefaultConfig = unsafe extern "C" fn(*const std::os::raw::c_char) -> GlimmerEngineConfig;
+type FnCreate = unsafe extern "C" fn(*const GlimmerEngineConfig, *mut std::os::raw::c_char, usize) -> *mut GlimmerEngineOpaque;
+type FnGenerate = unsafe extern "C" fn(
+    *mut GlimmerEngineOpaque,
+    *const i32,
+    i32,
+    i32,
+    i32,
+    Option<TokenCb>,
+    *mut std::ffi::c_void,
+    *mut GlimmerStats,
+    *mut std::os::raw::c_char,
+    usize,
+) -> i32;
+type FnDestroy = unsafe extern "C" fn(*mut GlimmerEngineOpaque);
+
+pub struct NativeEngineOptions {
+    pub lib_path: std::path::PathBuf,
+    pub ptd_path: std::path::PathBuf,
+    pub tokenizer_path: std::path::PathBuf,
+    pub max_ctx: i32,
+    pub offload_mlps: i32,
+    pub kv_dtype: i32,
+    pub use_tidal: bool,
+    pub tidal_topk: i32,
+}
+
+struct Handle {
+    ptr: *mut GlimmerEngineOpaque,
+    lib: Library,
+}
+
+// SAFETY: Access to `Handle::ptr` is strictly serialized via `Mutex<Option<Handle>>`, and the
+// underlying C API holds no thread-local CUDA state required to remain pinned to the creator thread.
+unsafe impl Send for Handle {}
+
+/// Incremental O(N) decoder that preserves special control tokens verbatim for `StreamParser`.
+///
+/// The Rust `tokenizers` crate omits `special=true` tokens during `decode(..., false)` on
+/// Glimmer 1.5's added vocabulary (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, etc.).
+/// Buffering normal tokens between special token boundaries keeps UTF-8/byte-fallback spacing
+/// intact while emitting exact control strings for reasoning/tool channel splitting.
+struct SpecialAwareDecoder {
+    tokenizer: Arc<Tokenizer>,
+    special_map: Arc<HashMap<u32, String>>,
+    normal_ids: Vec<u32>,
+    emitted_len: usize,
+}
+
+impl SpecialAwareDecoder {
+    fn new(tokenizer: Arc<Tokenizer>, special_map: Arc<HashMap<u32, String>>) -> Self {
+        Self {
+            tokenizer,
+            special_map,
+            normal_ids: Vec::new(),
+            emitted_len: 0,
+        }
+    }
+
+    fn build_special_map(tokenizer: &Tokenizer) -> HashMap<u32, String> {
+        let mut map = HashMap::new();
+        for (tok, &id) in tokenizer.get_added_vocabulary().get_vocab() {
+            if id >= 200_000 {
+                map.insert(id, tok.clone());
+            }
+        }
+        // Guarantee protocol delimiters exist even on minimal test tokenizers.
+        for (id, tok) in [
+            (200_000u32, "<|begin_of_text|>"),
+            (200_001, "<|end_of_text|>"),
+            (200_007, "<|eom|>"),
+            (200_008, "<|eot|>"),
+            (200_022, "<|start|>"),
+            (200_023, "<|message|>"),
+        ] {
+            map.entry(id).or_insert_with(|| tok.to_string());
+        }
+        map
+    }
+
+    fn push(&mut self, token_id: u32) -> Option<String> {
+        if let Some(special) = self.special_map.get(&token_id) {
+            let mut out = String::new();
+            if !self.normal_ids.is_empty() {
+                if let Ok(full) = self.tokenizer.decode(&self.normal_ids, true) {
+                    if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
+                        out.push_str(&full[self.emitted_len..]);
+                    }
+                }
+                self.normal_ids.clear();
+                self.emitted_len = 0;
+            }
+            out.push_str(special);
+            return Some(out);
+        }
+
+        self.normal_ids.push(token_id);
+        if let Ok(full) = self.tokenizer.decode(&self.normal_ids, true) {
+            if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
+                let delta = full[self.emitted_len..].to_string();
+                // Avoid flushing a trailing U+FFFD replacement char produced by an incomplete
+                // multi-token UTF-8 byte sequence (e.g. emoji split across BPE tokens).
+                if !delta.ends_with('\u{FFFD}') {
+                    self.emitted_len = full.len();
+                    return Some(delta);
+                }
+            }
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Option<String> {
+        if self.normal_ids.is_empty() {
+            return None;
+        }
+        let res = self.tokenizer.decode(&self.normal_ids, true).ok().and_then(|full| {
+            if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
+                Some(full[self.emitted_len..].to_string())
+            } else {
+                None
+            }
+        });
+        self.normal_ids.clear();
+        self.emitted_len = 0;
+        res
+    }
+}
+
+const EOS_TOKEN_TEXT: u32 = 200_001; // <|end_of_text|>
+const EOS_TOKEN_TURN: u32 = 200_008; // <|eot|>
+
+struct CallbackState {
+    decoder: SpecialAwareDecoder,
+    tx: mpsc::Sender<WorkerEvent>,
+    cancelled: Arc<AtomicBool>,
+    stop_eos: bool,
+    stop: Vec<String>,
+    accum_text: String,
+    hit_stop: bool,
+    hit_eos: bool,
+}
+
+fn emit_delta(st: &mut CallbackState, delta: String) -> i32 {
+    if delta.is_empty() {
+        return 0;
+    }
+    if !st.stop.is_empty() {
+        let prev_len = st.accum_text.len();
+        st.accum_text.push_str(&delta);
+        if let Some(pos) = st
+            .stop
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| st.accum_text.find(s.as_str()))
+            .min()
+        {
+            st.hit_stop = true;
+            if pos > prev_len && st.accum_text.is_char_boundary(pos) {
+                let prefix = st.accum_text[prev_len..pos].to_string();
+                if !prefix.is_empty() {
+                    let _ = st.tx.blocking_send(WorkerEvent::Token(prefix));
+                }
+            }
+            return 1;
+        }
+    }
+    if st.tx.blocking_send(WorkerEvent::Token(delta)).is_err() {
+        st.cancelled.store(true, Ordering::Relaxed);
+        return 1;
+    }
+    0
+}
+
+extern "C" fn on_token_cb(token_id: i32, user_data: *mut std::ffi::c_void) -> i32 {
+    // SAFETY: `user_data` points to `CallbackState` on the synchronous caller's stack.
+    let st = unsafe { &mut *(user_data as *mut CallbackState) };
+    if st.cancelled.load(Ordering::Relaxed) {
+        return 1;
+    }
+    if token_id < 0 {
+        return 0;
+    }
+    let tid = token_id as u32;
+    if st.stop_eos && (tid == EOS_TOKEN_TEXT || tid == EOS_TOKEN_TURN) {
+        if let Some(tail) = st.decoder.flush() {
+            let _ = emit_delta(st, tail);
+        }
+        st.hit_eos = true;
+        return 1;
+    }
+    if let Some(delta) = st.decoder.push(tid) {
+        return emit_delta(st, delta);
+    }
+    0
+}
+
+pub struct NativeEngine {
+    handle: Mutex<Option<Handle>>,
+    tokenizer: Arc<Tokenizer>,
+    special_map: Arc<HashMap<u32, String>>,
+    healthy: AtomicBool,
+    next_id: AtomicU64,
+    active_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
+}
+
+impl Drop for NativeEngine {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.take() {
+                unsafe {
+                    if let Ok(destroy) = h.lib.get::<FnDestroy>(b"glimmer_engine_destroy\0") {
+                        destroy(h.ptr);
+                    }
+                }
+                drop(h.lib);
+            }
+        }
+    }
+}
+
+impl NativeEngine {
+    pub fn load(opts: NativeEngineOptions) -> Result<Arc<Self>, WorkerError> {
+        let tokenizer = Tokenizer::from_file(&opts.tokenizer_path)
+            .map_err(|e| WorkerError::StartupFailed(format!("tokenizer load failed: {e}")))?;
+        let c_ptd = CString::new(opts.ptd_path.to_string_lossy().as_bytes())
+            .map_err(|e| WorkerError::StartupFailed(format!("invalid ptd path: {e}")))?;
+        let mut err_buf = vec![0i8; 512];
+
+        // SAFETY: Loading the user-configured shared library implementing `glimmer_engine_c.h`.
+        let (lib, ptr) = unsafe {
+            let lib = Library::new(&opts.lib_path).map_err(|e| {
+                WorkerError::StartupFailed(format!(
+                    "failed to load {}: {e}",
+                    opts.lib_path.display()
+                ))
+            })?;
+            let default_cfg: Symbol<FnDefaultConfig> = lib
+                .get(b"glimmer_default_config\0")
+                .map_err(|e| WorkerError::StartupFailed(format!("missing symbol: {e}")))?;
+            let create: Symbol<FnCreate> = lib
+                .get(b"glimmer_engine_create\0")
+                .map_err(|e| WorkerError::StartupFailed(format!("missing symbol: {e}")))?;
+
+            let mut cfg = default_cfg(c_ptd.as_ptr());
+            cfg.max_ctx = opts.max_ctx;
+            cfg.offload_mlps = opts.offload_mlps;
+            cfg.kv_dtype = opts.kv_dtype;
+            cfg.use_tidal = if opts.use_tidal { 1 } else { 0 };
+            cfg.tidal_topk = opts.tidal_topk;
+
+            let ptr = create(&cfg, err_buf.as_mut_ptr(), err_buf.len());
+            if ptr.is_null() {
+                let msg = CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned();
+                return Err(WorkerError::StartupFailed(msg));
+            }
+            (lib, ptr)
+        };
+
+        let special_map = Arc::new(SpecialAwareDecoder::build_special_map(&tokenizer));
+        Ok(Arc::new(Self {
+            handle: Mutex::new(Some(Handle { ptr, lib })),
+            tokenizer: Arc::new(tokenizer),
+            special_map,
+            healthy: AtomicBool::new(true),
+            next_id: AtomicU64::new(1),
+            active_cancel: Mutex::new(None),
+        }))
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::SeqCst)
+    }
+
+    pub fn generate(
+        self: &Arc<Self>,
+        params: GenerateParams,
+    ) -> Result<(u64, mpsc::Receiver<WorkerEvent>), WorkerError> {
+        if !self.is_healthy() {
+            return Err(WorkerError::Disconnected);
+        }
+        let prompt = params.prompt.unwrap_or_default();
+        let enc = self
+            .tokenizer
+            .encode(prompt.as_str(), false)
+            .map_err(|e| WorkerError::Remote {
+                code: "tokenize_error".into(),
+                message: e.to_string(),
+            })?;
+        let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
+        if prompt_ids.is_empty() {
+            return Err(WorkerError::Remote {
+                code: "empty_prompt".into(),
+                message: "encoded prompt is empty".into(),
+            });
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel(256);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut ac) = self.active_cancel.lock() {
+            *ac = Some((id, cancelled.clone()));
+        }
+
+        let engine = self.clone();
+        let tokenizer = self.tokenizer.clone();
+        let special_map = self.special_map.clone();
+        let max_new = if params.max_new_tokens > 0 {
+            params.max_new_tokens
+        } else {
+            512
+        };
+        let stop_eos = if params.ignore_eos { 0 } else { 1 };
+        let stop = params.stop;
+
+        tokio::task::spawn_blocking(move || {
+            let t0 = Instant::now();
+            let mut cb_state = CallbackState {
+                decoder: SpecialAwareDecoder::new(tokenizer, special_map),
+                tx: tx.clone(),
+                cancelled: cancelled.clone(),
+                stop_eos: stop_eos != 0,
+                stop,
+                accum_text: String::new(),
+                hit_stop: false,
+                hit_eos: false,
+            };
+            let mut stats = GlimmerStats::default();
+            let mut err_buf = vec![0i8; 512];
+            let rc = {
+                let guard = engine.handle.lock().unwrap();
+                let Some(h) = guard.as_ref() else {
+                    let _ = tx.blocking_send(WorkerEvent::Error {
+                        code: "worker_disconnected".into(),
+                        message: "native engine shut down".into(),
+                    });
+                    return;
+                };
+                unsafe {
+                    let gen_fn: Symbol<FnGenerate> = match h.lib.get(b"glimmer_engine_generate\0") {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.blocking_send(WorkerEvent::Error {
+                                code: "missing_symbol".into(),
+                                message: e.to_string(),
+                            });
+                            return;
+                        }
+                    };
+                    gen_fn(
+                        h.ptr,
+                        prompt_ids.as_ptr(),
+                        prompt_ids.len() as i32,
+                        max_new,
+                        stop_eos,
+                        Some(on_token_cb),
+                        (&mut cb_state as *mut CallbackState).cast(),
+                        &mut stats,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                }
+            };
+            if let Ok(mut ac) = engine.active_cancel.lock() {
+                if ac.as_ref().is_some_and(|(cur, _)| *cur == id) {
+                    *ac = None;
+                }
+            }
+            if rc != 0 {
+                let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
+                let _ = tx.blocking_send(WorkerEvent::Error {
+                    code: "native_error".into(),
+                    message: msg,
+                });
+                return;
+            }
+            if !cancelled.load(Ordering::Relaxed) && !cb_state.hit_stop && !cb_state.hit_eos {
+                if let Some(tail) = cb_state.decoder.flush() {
+                    let _ = emit_delta(&mut cb_state, tail);
+                }
+            }
+            let was_cancelled = cancelled.load(Ordering::Relaxed);
+            let finish_reason = if was_cancelled || cb_state.hit_stop || cb_state.hit_eos || stats.hit_eos != 0 {
+                "stop"
+            } else {
+                "length"
+            };
+            let prefill_ms = stats.prefill_s * 1000.0;
+            let decode_ms = stats.decode_s * 1000.0;
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let reused = stats.reused_prompt_tokens.max(0) as u64;
+            let prompt_u64 = stats.prompt_tokens.max(0) as u64;
+            let _ = tx.blocking_send(WorkerEvent::Done(WorkerStats {
+                finish_reason: finish_reason.into(),
+                cancelled: was_cancelled,
+                prompt_tokens: prompt_u64,
+                completion_tokens: stats.generated_tokens.max(0) as u64,
+                reused_prompt_tokens: reused,
+                prefilled_prompt_tokens: prompt_u64.saturating_sub(reused),
+                prefill_ms,
+                decode_ms,
+                total_ms,
+                prefill_tok_s: if stats.prefill_s > 1e-6 {
+                    prompt_u64.saturating_sub(reused) as f64 / stats.prefill_s
+                } else {
+                    0.0
+                },
+                decode_tok_s: if stats.decode_s > 1e-6 {
+                    (stats.generated_tokens.saturating_sub(1)) as f64 / stats.decode_s
+                } else {
+                    0.0
+                },
+            }));
+        });
+
+        Ok((id, rx))
+    }
+
+    pub fn cancel(&self, target_id: u64) {
+        if let Ok(ac) = self.active_cancel.lock() {
+            if let Some((cur, flag)) = ac.as_ref() {
+                if *cur == target_id {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.healthy.store(false, Ordering::SeqCst);
+        if let Ok(ac) = self.active_cancel.lock() {
+            if let Some((_, flag)) = ac.as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.take() {
+                unsafe {
+                    if let Ok(destroy) = h.lib.get::<FnDestroy>(b"glimmer_engine_destroy\0") {
+                        destroy(h.ptr);
+                    }
+                }
+                drop(h.lib);
+            }
+        }
+    }
+}
+
+pub fn default_engine_lib_name() -> &'static str {
+    if cfg!(windows) {
+        "glimmer_engine.dll"
+    } else {
+        "libglimmer_engine.so"
+    }
+}
+
+pub fn resolve_engine_lib(explicit: Option<&Path>, worker_dir: &Path) -> std::path::PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    let name = default_engine_lib_name();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(name);
+            if beside.is_file() {
+                return beside;
+            }
+        }
+    }
+    worker_dir.join(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::StreamParser;
+    use tokenizers::models::wordlevel::WordLevel;
+    use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+    #[test]
+    fn special_aware_decoder_feeds_stream_parser() {
+        let mut vocab = Vec::new();
+        vocab.push(("to=self".to_string(), 1u32));
+        vocab.push(("Thinking".to_string(), 2u32));
+        vocab.push(("to=user".to_string(), 3u32));
+        vocab.push(("Done".to_string(), 4u32));
+        let model = WordLevel::builder()
+            .vocab(vocab.into_iter().collect())
+            .unk_token("Thinking".into())
+            .build()
+            .unwrap();
+        let mut tok = Tokenizer::new(model);
+        tok.with_pre_tokenizer(Some(Whitespace {}));
+        let tok = Arc::new(tok);
+        let smap = Arc::new(SpecialAwareDecoder::build_special_map(&tok));
+        let mut dec = SpecialAwareDecoder::new(tok, smap);
+        let mut parser = StreamParser::new(None);
+        let mut content = String::new();
+        let mut reasoning = String::new();
+
+        let ids = [1u32, 200_023, 2, 200_007, 200_022, 3, 200_023, 4];
+        for id in ids {
+            if let Some(chunk) = dec.push(id) {
+                for d in parser.push(&chunk) {
+                    if let Some(c) = d.content {
+                        content.push_str(&c);
+                    }
+                    if let Some(r) = d.reasoning_content {
+                        reasoning.push_str(&r);
+                    }
+                }
+            }
+        }
+        if let Some(tail) = dec.flush() {
+            for d in parser.push(&tail) {
+                if let Some(c) = d.content {
+                    content.push_str(&c);
+                }
+                if let Some(r) = d.reasoning_content {
+                    reasoning.push_str(&r);
+                }
+            }
+        }
+        for d in parser.finish() {
+            if let Some(c) = d.content {
+                content.push_str(&c);
+            }
+            if let Some(r) = d.reasoning_content {
+                reasoning.push_str(&r);
+            }
+        }
+        assert_eq!(reasoning, "Thinking");
+        assert_eq!(content, "Done");
+    }
+}

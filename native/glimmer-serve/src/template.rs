@@ -226,6 +226,7 @@ impl ChatRenderer {
         }
 
         let mut ctx = Map::new();
+        ctx.insert("bos_token".into(), Value::String("<|begin_of_text|>".into()));
         ctx.insert("messages".into(), Value::Array(norm_messages));
         ctx.insert("add_generation_prompt".into(), Value::Bool(true));
         if let Some(ts) = tools {

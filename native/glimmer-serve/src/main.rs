@@ -70,6 +70,18 @@ struct InfoArgs {
     home: Option<PathBuf>,
     #[arg(long)]
     worker_dir: Option<PathBuf>,
+    /// Inference backend: `executorch` (default subprocess worker) or `native` (in-process libglimmer_engine, Linux+Windows)
+    #[arg(long, default_value = "executorch")]
+    backend: String,
+    /// Path to `libglimmer_engine.so` / `glimmer_engine.dll` when `--backend native`
+    #[arg(long)]
+    engine_lib: Option<PathBuf>,
+    /// Target down_proj layers offloaded to pinned host RAM for `--backend native` (auto if omitted)
+    #[arg(long)]
+    offload_mlps: Option<i32>,
+    /// Enable TidalDecode-3L sparse global attention above 16K context for `--backend native`
+    #[arg(long)]
+    tidal: bool,
 }
 
 #[derive(Parser, Clone)]
@@ -110,6 +122,18 @@ struct ServeArgs {
     tokenizer: Option<PathBuf>,
     #[arg(long)]
     worker_dir: Option<PathBuf>,
+    /// Inference backend: `executorch` (default subprocess worker) or `native` (in-process libglimmer_engine, Linux+Windows)
+    #[arg(long, default_value = "executorch")]
+    backend: String,
+    /// Path to `libglimmer_engine.so` / `glimmer_engine.dll` when `--backend native`
+    #[arg(long)]
+    engine_lib: Option<PathBuf>,
+    /// Target down_proj layers offloaded to pinned host RAM for `--backend native` (auto if omitted)
+    #[arg(long)]
+    offload_mlps: Option<i32>,
+    /// Enable TidalDecode-3L sparse global attention above 16K context for `--backend native`
+    #[arg(long)]
+    tidal: bool,
 }
 
 fn resolve_arch(spec: &str, gpu: &GpuInfo) -> Result<Arch, Box<dyn std::error::Error>> {
@@ -213,9 +237,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && !pos_embed_path.as_ref().is_some_and(|p| p.is_file());
             let need_model = !model_path.is_file() || !data_path.is_file() || need_pos_embed;
             let need_tok = !tokenizer_path.is_file();
-            let need_worker = !worker_dir.join("muse_glimmer_batching_worker").is_file();
+            let use_native = args.backend.eq_ignore_ascii_case("native");
+            let need_worker = !use_native && !worker_dir.join("muse_glimmer_batching_worker").is_file();
 
-            if !args.no_auto_pull && (need_model || need_tok || need_worker) {
+            if !args.no_auto_pull && ((need_model && (!use_native || !data_path.is_file())) || need_tok || need_worker) {
                 info!("Missing artifacts detected (model={need_model}, tok={need_tok}, worker={need_worker}); pulling...");
                 let res = pull_all(
                     &home,
@@ -268,7 +293,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 plan.dma_slot_mbs
             );
 
-            let worker = WorkerClient::spawn(&worker_bin, &plan.args, &plan.env).await?;
+            let worker = if use_native {
+                let lib_path = glimmer_serve::native_engine::resolve_engine_lib(
+                    args.engine_lib.as_deref(),
+                    &worker_dir,
+                );
+                let max_ctx = plan.context as i32;
+                let auto_offload = if gpu.vram_total_mib >= 24_000 {
+                    0
+                } else if max_ctx >= 98_304 {
+                    20
+                } else if max_ctx >= 24_576 {
+                    14
+                } else {
+                    12
+                };
+                let offload = args.offload_mlps.unwrap_or(auto_offload);
+                info!(
+                    "Loading native engine {} (ptd={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={})",
+                    lib_path.display(),
+                    data_path.display(),
+                    max_ctx,
+                    offload,
+                    args.tidal
+                );
+                let opts = glimmer_serve::native_engine::NativeEngineOptions {
+                    lib_path,
+                    ptd_path: data_path.clone(),
+                    tokenizer_path: tokenizer_path.clone(),
+                    max_ctx,
+                    offload_mlps: offload,
+                    kv_dtype: 1,
+                    use_tidal: args.tidal,
+                    tidal_topk: 128,
+                };
+                let eng = tokio::task::spawn_blocking(move || {
+                    glimmer_serve::native_engine::NativeEngine::load(opts)
+                })
+                .await??;
+                WorkerClient::from_native(eng)
+            } else {
+                WorkerClient::spawn(&worker_bin, &plan.args, &plan.env).await?
+            };
             info!(
                 "Worker ready (supports_image={}, supports_video={})",
                 worker.capabilities().supports_image,
