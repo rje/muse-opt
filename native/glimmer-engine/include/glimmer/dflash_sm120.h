@@ -47,6 +47,14 @@ cudaError_t swiglu_fp32_bf16(
     int64_t numel,
     cudaStream_t stream);
 
+// 2-D split SwiGLU on interleaved [M, 2*F] -> [M, F] (replaces M per-row launches).
+cudaError_t swiglu_split_2d_bf16(
+    const __nv_bfloat16* gate_up,
+    __nv_bfloat16* out,
+    int M,
+    int F,
+    cudaStream_t stream);
+
 // BF16 residual add: dst[i] += src[i].
 cudaError_t add_inplace_bf16(
     __nv_bfloat16* dst,
@@ -140,6 +148,45 @@ cudaError_t bf16_linear_nt_small(
     int M,
     int N,
     int K,
+    cudaStream_t stream);
+
+// Weighted Q/K RMSNorm (BF16 weight [128]) + Neox half-split RoPE (`rotate_half`) +
+// optional ring-buffer KV write (device-pointer `d_ctx_start` enables persistent CUDA graphs).
+cudaError_t dflash_k_norm_rope_write_bf16_dptr(
+    const __nv_bfloat16* k_in,        // [n_new, Hkv=8, D=128]
+    const __nv_bfloat16* v_in,        // [n_new, Hkv=8, D=128]
+    const __nv_bfloat16* k_norm_w,    // [128]
+    const float* inv_freq,            // [64]
+    const int32_t* d_ctx_start,       // [1] on device
+    int cache_cap,
+    __nv_bfloat16* k_cache,           // [Hkv, cache_cap, D]
+    __nv_bfloat16* v_cache,           // [Hkv, cache_cap, D]
+    int n_new,
+    cudaStream_t stream);
+
+cudaError_t dflash_blk_qk_norm_rope_bf16_dptr(
+    const __nv_bfloat16* q_in,        // [T, 32, 128]
+    const __nv_bfloat16* k_in,        // [T, 8, 128]
+    const __nv_bfloat16* q_norm_w,    // [128]
+    const __nv_bfloat16* k_norm_w,    // [128]
+    const float* inv_freq,            // [64]
+    const int32_t* d_total_ctx,       // [1] on device
+    __nv_bfloat16* q_out,             // [T, 32, 128]
+    __nv_bfloat16* k_out,             // [T, 8, 128]
+    int T,
+    cudaStream_t stream);
+
+cudaError_t dflash_sdpa_noncausal_bf16_dptr(
+    const __nv_bfloat16* q_blk,       // [T, Hq, D]
+    const __nv_bfloat16* k_cache,     // [Hkv, cache_cap, D]
+    const __nv_bfloat16* v_cache,     // [Hkv, cache_cap, D]
+    const __nv_bfloat16* k_blk,       // [T, Hkv, D]
+    const __nv_bfloat16* v_blk,       // [T, Hkv, D]
+    const int32_t* d_total_ctx,       // [1] on device
+    int cache_cap,
+    int window_size,
+    __nv_bfloat16* out,               // [T, Hq*D]
+    int T,
     cudaStream_t stream);
 
 // Per-row top-k=16 over BF16 logits [M, V] (writes values [M, 16] float32 and indices [M, 16] int32).

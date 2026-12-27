@@ -93,42 +93,65 @@ struct DownStageSlot {
   cudaEvent_t done_ev = nullptr;
 };
 
-static float host_ue4m3_to_f32(uint8_t b) {
-  int sign = (b >> 7) & 1;
-  int exp = (b >> 3) & 0x0F;
-  int man = b & 0x07;
-  float v = 0.0f;
-  if (exp == 0) v = std::ldexp(static_cast<float>(man), -9);
-  else if (exp == 15 && man == 7) v = NAN;
-  else v = std::ldexp(1.0f + static_cast<float>(man) * 0.125f, exp - 7);
-  return sign ? -v : v;
+static float g_ue4m3_lut[256];
+
+static void init_ue4m3_lut() {
+  for (int i = 0; i < 256; ++i) {
+    uint8_t b = static_cast<uint8_t>(i);
+    int sign = (b >> 7) & 1;
+    int exp = (b >> 3) & 0x0F;
+    int man = b & 0x07;
+    float v = 0.0f;
+    if (exp == 0) v = std::ldexp(static_cast<float>(man), -9);
+    else if (exp == 15 && man == 7) v = NAN;
+    else v = std::ldexp(1.0f + static_cast<float>(man) * 0.125f, exp - 7);
+    g_ue4m3_lut[i] = sign ? -v : v;
+  }
 }
 
 static void embed_rows_cpu(
     const uint8_t* q_all, const uint8_t* s_all,
     const int32_t* toks, int M, bool apply_norm, float w_pts,
-    std::vector<__nv_bfloat16>& out) {
+    __nv_bfloat16* out) {
   static constexpr float kE2M1[16] = {
       0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
   };
-  out.resize(static_cast<size_t>(M) * kTargetDim);
-  std::vector<float> tmp(kTargetDim);
+  alignas(32) thread_local float tmp[kTargetDim];
   for (int m = 0; m < M; ++m) {
     int32_t tok = toks[m];
     const uint8_t* qr = q_all + static_cast<size_t>(tok) * (kTargetDim / 2);
     const uint8_t* sr = s_all + static_cast<size_t>(tok) * (kTargetDim / 16);
-    double sq = 0.0;
-    for (int c = 0; c < kTargetDim; ++c) {
-      uint8_t byte = qr[c >> 1];
-      uint8_t nib = (c & 1) ? (byte >> 4) : (byte & 0x0Fu);
-      float val = kE2M1[nib] * host_ue4m3_to_f32(sr[c >> 4]) * w_pts;
-      tmp[c] = val;
-      if (apply_norm) sq += static_cast<double>(val) * val;
+    float sq = 0.0f;
+    __nv_bfloat16* dst = out + static_cast<size_t>(m) * kTargetDim;
+    if (apply_norm) {
+      for (int blk = 0; blk < kTargetDim / 16; ++blk) {
+        float sc = g_ue4m3_lut[sr[blk]] * w_pts;
+        int col = blk << 4;
+        const uint8_t* qb = qr + (blk << 3);
+        for (int b = 0; b < 8; ++b) {
+          uint8_t byte = qb[b];
+          float v0 = kE2M1[byte & 0x0Fu] * sc;
+          float v1 = kE2M1[byte >> 4] * sc;
+          tmp[col + b * 2 + 0] = v0;
+          tmp[col + b * 2 + 1] = v1;
+          sq += v0 * v0 + v1 * v1;
+        }
+      }
+      float inv_rms = 1.0f / std::sqrt(sq / static_cast<float>(kTargetDim) + kTargetNormEps);
+      for (int c = 0; c < kTargetDim; ++c) dst[c] = __float2bfloat16_rn(tmp[c] * inv_rms);
+    } else {
+      for (int blk = 0; blk < kTargetDim / 16; ++blk) {
+        float sc = g_ue4m3_lut[sr[blk]] * w_pts;
+        int col = blk << 4;
+        const uint8_t* qb = qr + (blk << 3);
+        for (int b = 0; b < 8; ++b) {
+          uint8_t byte = qb[b];
+          dst[col + b * 2 + 0] = __float2bfloat16_rn(kE2M1[byte & 0x0Fu] * sc);
+          dst[col + b * 2 + 1] = __float2bfloat16_rn(kE2M1[byte >> 4] * sc);
+        }
+      }
     }
-    float inv_rms = apply_norm ? static_cast<float>(1.0 / std::sqrt(sq / kTargetDim + kTargetNormEps)) : 1.0f;
-    __nv_bfloat16* dst = out.data() + static_cast<size_t>(m) * kTargetDim;
-    for (int c = 0; c < kTargetDim; ++c) dst[c] = __float2bfloat16_rn(tmp[c] * inv_rms);
   }
 }
 
@@ -221,7 +244,7 @@ static void* load_raw(const glimmer::PtdArchive& ptd, const std::string& name, s
 static void draft_select_chain_topk_cpu(
     const float top_vals_all[15 * 16],
     const int32_t top_ids_all[15 * 16],
-    const std::vector<float>& h_proj,  // [15, 256]
+    const float* h_proj,               // [15, 256]
     const __nv_bfloat16* pred_cb,      // [V, 256] CPU mmap
     const __nv_bfloat16* succ_cb,      // [V, 256] CPU mmap
     int32_t anchor_tok,
@@ -234,7 +257,7 @@ static void draft_select_chain_topk_cpu(
     const float* tv = top_vals_all + p * K;
     const int32_t* ti = top_ids_all + p * K;
     const __nv_bfloat16* pr = pred_cb + static_cast<size_t>(prev_tok) * R;
-    const float* hp = h_proj.data() + static_cast<size_t>(p) * R;
+    const float* hp = h_proj + static_cast<size_t>(p) * R;
     float best_s = -1e30f;
     int32_t best_id = ti[0];
     for (int c = 0; c < K; ++c) {
@@ -261,6 +284,8 @@ int main(int argc, char** argv) {
   int gen_tokens = 120;
   int max_ctx = 512;
   int offload_mlps = 8;
+  bool do_profile = false;
+  bool use_draft_graph = true;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--tokens" && i + 1 < argc) {
@@ -275,7 +300,11 @@ int main(int argc, char** argv) {
     } else if (a == "--gen" && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
     else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
     else if (a == "--offload-mlps" && i + 1 < argc) offload_mlps = std::atoi(argv[++i]);
+    else if (a == "--profile") do_profile = true;
+    else if (a == "--no-draft-graph") use_draft_graph = false;
   }
+
+  init_ue4m3_lut();
 
   auto t_start = std::chrono::steady_clock::now();
   glimmer::PtdArchive ptd;
@@ -485,18 +514,55 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaEventRecord(S.ready_ev, dma_stream));
   };
 
-  std::vector<__nv_bfloat16> h_embed;
-  std::vector<float> h_proj(15 * kDraftSelectorRank);
-  float h_topk_vals[MAX_M * 16];
-  int32_t h_topk_ids[MAX_M * 16];
-  std::vector<int32_t> h_pos(MAX_M);
+  __nv_bfloat16* h_embed = nullptr;
+  float* h_proj = nullptr;
+  float* h_topk_vals = nullptr;
+  int32_t* h_topk_ids = nullptr;
+  int32_t* h_tgt_ids = nullptr;
+  int32_t* h_pos = nullptr;
+  int32_t* h_draft_ctx = nullptr;
+  CHECK_CUDA(cudaHostAlloc(&h_embed, MAX_M * kTargetDim * 2, cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_proj, 15 * kDraftSelectorRank * sizeof(float), cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_topk_vals, MAX_M * 16 * sizeof(float), cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_topk_ids, MAX_M * 16 * sizeof(int32_t), cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_tgt_ids, MAX_M * sizeof(int32_t), cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_pos, MAX_M * sizeof(int32_t), cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_draft_ctx, 2 * sizeof(int32_t), cudaHostAllocDefault));
+  int32_t* d_tgt_ids = nullptr;
+  CHECK_CUDA(cudaMalloc(&d_tgt_ids, MAX_M * sizeof(int32_t)));
 
-  // Run M tokens through target (writes KV caches, populates tapped[m, 0..4, dim], computes GPU top-16!).
+  // Precompute 15x draft mask-token embeddings directly on GPU (saves 15/16 of draft CPU decode + 200KB H2D/step!).
+  __nv_bfloat16* d_draft_mask_15 = nullptr;
+  CHECK_CUDA(cudaMalloc(&d_draft_mask_15, 15 * kDraftDim * sizeof(__nv_bfloat16)));
+  {
+    int32_t mtok = kDraftMaskTokenId;
+    embed_rows_cpu(embed_q, embed_s, &mtok, 1, false, embed_w_pts, h_embed);
+    for (int r = 0; r < 15; ++r) {
+      CHECK_CUDA(cudaMemcpyAsync(d_draft_mask_15 + size_t(r) * kDraftDim, h_embed,
+                                 kDraftDim * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+  }
+
+  cudaEvent_t ev_a, ev_b;
+  CHECK_CUDA(cudaEventCreate(&ev_a));
+  CHECK_CUDA(cudaEventCreate(&ev_b));
+  auto ev_dt = [&](cudaEvent_t s, cudaEvent_t e) -> float {
+    float ms = 0.0f;
+    CHECK_CUDA(cudaEventSynchronize(e));
+    CHECK_CUDA(cudaEventElapsedTime(&ms, s, e));
+    return ms;
+  };
+  bool prof_this = false;
+
+  // Run M tokens through target (writes KV caches, populates tapped[m, 0..4, dim], computes GPU argmax!).
   auto run_target = [&](const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched = false) {
+    auto te0 = std::chrono::steady_clock::now();
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, h_embed);
     for (int m = 0; m < M; ++m) h_pos[m] = start_pos + m;
-    CHECK_CUDA(cudaMemcpyAsync(x, h_embed.data(), size_t(M) * kTargetDim * 2, cudaMemcpyHostToDevice, stream));
-    CHECK_CUDA(cudaMemcpyAsync(d_pos, h_pos.data(), M * 4, cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(x, h_embed, size_t(M) * kTargetDim * 2, cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_pos, h_pos, M * 4, cudaMemcpyHostToDevice, stream));
+    auto te1 = std::chrono::steady_clock::now();
 
     int next_off = 0;
     if (!offloaded_ids.empty()) {
@@ -510,25 +576,36 @@ int main(int argc, char** argv) {
       }
     }
     int cur_off = 0;
+    float t_qkv = 0, t_sdpa = 0, t_o = 0, t_mlp = 0, t_norm = 0, t_head = 0;
+    auto tick = [&]() { if (prof_this) CHECK_CUDA(cudaEventRecord(ev_a, stream)); };
+    auto tock = [&](float& acc) {
+      if (prof_this) { CHECK_CUDA(cudaEventRecord(ev_b, stream)); acc += ev_dt(ev_a, ev_b); }
+    };
+
+    tick();
+    CHECK_CUDA(marlin_res_rmsnorm_to_fp8(x, nullptr, layers[0].qkv_norm, true, kTargetNormEps, nullptr, a_fp8, a_fp8_sc, M, kTargetDim, stream));
+    tock(t_norm);
+
     for (int i = 0; i < kTargetLayers; ++i) {
       const auto& L = layers[i];
-      if (is_tap[i]) {
-        int slot = tap_slot[i];
-        CHECK_CUDA(cudaMemcpy2DAsync(
-            tapped + size_t(slot) * kTargetDim, size_t(5 * kTargetDim) * 2,
-            x, size_t(kTargetDim) * 2, size_t(kTargetDim) * 2, M,
-            cudaMemcpyDeviceToDevice, stream));
-      }
-      CHECK_CUDA(marlin_res_rmsnorm_to_fp8(x, nullptr, L.qkv_norm, true, kTargetNormEps, nullptr, a_fp8, a_fp8_sc, M, kTargetDim, stream));
+      tick();
       CHECK_CUDA(marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, qkv_out, M, kTargetQkvOut, kTargetDim, stream));
+      tock(t_qkv);
+      tick();
       CHECK_CUDA(qk_norm_rope_kv_write_bf16(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_cache, L.v_cache, M, stream));
       CHECK_CUDA(sdpa_dense_og_bf16(q_rot, qkv_out, L.k_cache, L.v_cache, d_pos, !L.is_global, L.cache_cap, L.is_global ? 0 : kTargetWindow, attn_out, M, stream));
+      tock(t_sdpa);
+      tick();
       CHECK_CUDA(marlin_w4a16_linear(attn_out, reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, o_out, M, kTargetDim, kTargetQDim, stream));
-      CHECK_CUDA(post_norm_res_add_fp32w(o_out, x, L.post_attn_norm, x, M, kTargetDim, kTargetPostNormEps, stream));
+      tock(t_o);
+      tick();
+      CHECK_CUDA(post_norm_res_add_rmsnorm_to_nvfp4_fp32w(
+          o_out, x, L.post_attn_norm, L.mlp_norm, x, L.gate_up.a_gs,
+          a_fp4, a_fp4_sc, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream));
+      tock(t_norm);
 
-      CHECK_CUDA(marlin_res_rmsnorm_to_nvfp4(x, nullptr, L.mlp_norm, true, kTargetNormEps, L.gate_up.a_gs, nullptr, a_fp4, a_fp4_sc, M, kTargetDim, stream));
+      tick();
       CHECK_CUDA(marlin_w4a4_gate_up_swiglu_nvfp4(a_fp4, a_fp4_sc, L.gate_up.a_gs, reinterpret_cast<const uint4*>(L.gate_up.b), reinterpret_cast<const uint4*>(L.gate_up.s), L.gate_up.w_pts, false, L.down.a_gs, mid_fp4, mid_fp4_sc, M, kTargetFfnDim, kTargetDim, stream));
-
       const uint8_t *dn_b = L.down.b, *dn_s = L.down.s;
       int slot = -1;
       if (L.offloaded) {
@@ -545,86 +622,201 @@ int main(int argc, char** argv) {
         }
         ++cur_off;
       }
-      CHECK_CUDA(post_norm_res_add_fp32w(mlp_out, x, L.post_ffn_norm, x, M, kTargetDim, kTargetPostNormEps, stream));
+      tock(t_mlp);
+
+      tick();
+      if (i + 1 < kTargetLayers) {
+        __nv_bfloat16* tap_dst = is_tap[i + 1] ? (tapped + size_t(tap_slot[i + 1]) * kTargetDim) : nullptr;
+        CHECK_CUDA(post_norm_res_add_rmsnorm_to_fp8_fp32w(
+            mlp_out, x, L.post_ffn_norm, layers[i + 1].qkv_norm, x, tap_dst, 5 * kTargetDim,
+            a_fp8, a_fp8_sc, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream));
+      } else if (need_all_logits) {
+        CHECK_CUDA(post_norm_res_add_rmsnorm_to_fp8_fp32w(
+            mlp_out, x, L.post_ffn_norm, output_norm, x, nullptr, 0,
+            a_fp8, a_fp8_sc, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream));
+      } else {
+        CHECK_CUDA(post_norm_res_add_fp32w(mlp_out, x, L.post_ffn_norm, x, M, kTargetDim, kTargetPostNormEps, stream));
+        CHECK_CUDA(marlin_res_rmsnorm_to_fp8(x + size_t(M - 1) * kTargetDim, nullptr, output_norm, true, kTargetNormEps, nullptr, a_fp8, a_fp8_sc, 1, kTargetDim, stream));
+      }
+      tock(t_norm);
     }
 
     int rows_out = need_all_logits ? M : 1;
-    const __nv_bfloat16* x_head = need_all_logits ? x : (x + size_t(M - 1) * kTargetDim);
-    CHECK_CUDA(marlin_res_rmsnorm_to_fp8(x_head, nullptr, output_norm, true, kTargetNormEps, nullptr, a_fp8, a_fp8_sc, rows_out, kTargetDim, stream));
+    tick();
     CHECK_CUDA(marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, kTargetVocabPadded, kTargetDim, stream));
-    CHECK_CUDA(topk16_bf16(logits, rows_out, kTargetVocab, kTargetVocabPadded, d_topk_vals, d_topk_ids, stream));
-    CHECK_CUDA(cudaMemcpyAsync(h_topk_vals, d_topk_vals, size_t(rows_out) * 16 * 4, cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaMemcpyAsync(h_topk_ids, d_topk_ids, size_t(rows_out) * 16 * 4, cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(argmax_bf16(logits, rows_out, kTargetVocab, kTargetVocabPadded, d_tgt_ids, stream));
+    tock(t_head);
+    CHECK_CUDA(cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (prof_this) {
+      std::printf("PROF step3 target: qkv=%.2f sdpa=%.2f o=%.2f mlp=%.2f norm=%.2f head=%.2f (sum=%.2f ms) embed_cpu=%.2fms\n",
+                  t_qkv, t_sdpa, t_o, t_mlp, t_norm, t_head, t_qkv + t_sdpa + t_o + t_mlp + t_norm + t_head,
+                  std::chrono::duration<double, std::milli>(te1 - te0).count());
+    }
+  };
+
+  // Pre-allocate topk16 scratch before CUDA graph capture!
+  CHECK_CUDA(topk16_bf16(logits, 15, kTargetVocab, kTargetVocabPadded, d_topk_vals, d_topk_ids, stream));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+
+  int32_t* d_draft_ctx = nullptr;  // [2] = {ctx_start, total_ctx}
+  CHECK_CUDA(cudaMalloc(&d_draft_ctx, 2 * sizeof(int32_t)));
+  cudaGraphExec_t draft_graphs[16] = {};
+
+  auto emit_draft_body = [&](int n_new, cudaStream_t st) {
+    CHECK_CUDA(cudaMemcpyAsync(dx + kDraftDim, d_draft_mask_15, 15 * kDraftDim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st));
+    CHECK_CUDA(marlin_w4a16_linear(tapped, reinterpret_cast<const uint4*>(draft_fc.b), reinterpret_cast<const uint4*>(draft_fc.s), draft_fc.w_pts, false, dctx, n_new, kDraftDim, 5 * kDraftDim, st));
+    CHECK_CUDA(rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, n_new, kDraftDim, kDraftNormEps, st));
+    const int32_t* d_cs = d_draft_ctx;
+    const int32_t* d_tc = d_draft_ctx + 1;
+    for (int i = 0; i < kDraftLayers; ++i) {
+      const auto& D = dlayers[i];
+      CHECK_CUDA(rmsnorm_bf16w(dx, D.input_ln, dh, 16, kDraftDim, kDraftNormEps, st));
+      CHECK_CUDA(int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st));
+      CHECK_CUDA(dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep, 16, st));
+
+      CHECK_CUDA(marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dkctx, n_new, kDraftKvDim, kDraftDim, st));
+      CHECK_CUDA(marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dvctx, n_new, kDraftKvDim, kDraftDim, st));
+      CHECK_CUDA(dflash_k_norm_rope_write_bf16_dptr(dkctx, dvctx, D.k_norm, D.inv_freq, d_cs, D.cache_cap, D.k_cache, D.v_cache, n_new, st));
+
+      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.q.b), reinterpret_cast<const uint4*>(D.q.s), D.q.w_pts, false, dq, 16, kDraftQDim, kDraftDim, st));
+      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dk, 16, kDraftKvDim, kDraftDim, st));
+      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dv, 16, kDraftKvDim, kDraftDim, st));
+      CHECK_CUDA(dflash_blk_qk_norm_rope_bf16_dptr(dq, dk, D.q_norm, D.k_norm, D.inv_freq, d_tc, dqr, dkr, 16, st));
+      CHECK_CUDA(dflash_sdpa_noncausal_bf16_dptr(dqr, D.k_cache, D.v_cache, dkr, dv, d_tc, D.cache_cap, kDraftWindow, dattn, 16, st));
+      CHECK_CUDA(marlin_w4a16_linear(dattn, reinterpret_cast<const uint4*>(D.o.b), reinterpret_cast<const uint4*>(D.o.s), D.o.w_pts, false, do_out, 16, kDraftDim, kDraftQDim, st));
+      CHECK_CUDA(dflash_grouped_conv_apply(do_out, D.attn_conv_base, dc, 1, dprep, 16, st));
+      CHECK_CUDA(add_inplace_bf16(dx, dprep, 16 * kDraftDim, st));
+
+      CHECK_CUDA(rmsnorm_bf16w(dx, D.post_attn_ln, dh, 16, kDraftDim, kDraftNormEps, st));
+      CHECK_CUDA(int8_w8a16_conv_mm(dh, D.mlp_conv_q, D.mlp_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st));
+      CHECK_CUDA(dflash_grouped_conv_apply(dh, D.mlp_conv_base, dc, 0, dprep, 16, st));
+      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st));
+      CHECK_CUDA(swiglu_split_2d_bf16(dgu, dmid, 16, kDraftFfnDim, st));
+      CHECK_CUDA(marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st));
+      CHECK_CUDA(dflash_grouped_conv_apply(dmlp, D.mlp_conv_base, dc, 1, dprep, 16, st));
+      CHECK_CUDA(add_inplace_bf16(dx, dprep, 16 * kDraftDim, st));
+    }
+    CHECK_CUDA(rmsnorm_bf16w(dx, draft_out_norm, dx, 16, kDraftDim, kDraftNormEps, st));
+    const __nv_bfloat16* h15 = dx + kDraftDim;
+    CHECK_CUDA(quant_fp8_rowwise_bf16(h15, a_fp8, a_fp8_sc, 15, kTargetDim, st));
+    CHECK_CUDA(marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, 15, kTargetVocabPadded, kTargetDim, st));
+    CHECK_CUDA(bf16_linear_nt_small(h15, draft_hproj_w, dhproj, 15, kDraftSelectorRank, kDraftDim, st));
+    CHECK_CUDA(topk16_bf16(logits, 15, kTargetVocab, kTargetVocabPadded, d_topk_vals, d_topk_ids, st));
+    CHECK_CUDA(cudaMemcpyAsync(h_topk_vals, d_topk_vals, 15 * 16 * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaMemcpyAsync(h_topk_ids, d_topk_ids, 15 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaMemcpyAsync(h_proj, dhproj, 15 * kDraftSelectorRank * sizeof(float), cudaMemcpyDeviceToHost, st));
   };
 
   auto run_draft = [&](int32_t anchor_tok, int n_new, int ctx_start, int32_t out_draft[16]) {
-    int32_t blk_toks[16];
-    blk_toks[0] = anchor_tok;
-    for (int i = 1; i < 16; ++i) blk_toks[i] = kDraftMaskTokenId;
-    embed_rows_cpu(embed_q, embed_s, blk_toks, 16, false, embed_w_pts, h_embed);
-    CHECK_CUDA(cudaMemcpyAsync(dx, h_embed.data(), 16 * kDraftDim * 2, cudaMemcpyHostToDevice, stream));
+    auto te0 = std::chrono::steady_clock::now();
+    embed_rows_cpu(embed_q, embed_s, &anchor_tok, 1, false, embed_w_pts, h_embed);
+    h_draft_ctx[0] = ctx_start;
+    h_draft_ctx[1] = ctx_start + n_new;
+    CHECK_CUDA(cudaMemcpyAsync(dx, h_embed, kDraftDim * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_draft_ctx, h_draft_ctx, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    auto te1 = std::chrono::steady_clock::now();
 
-    // Project target tapped hidden states [n_new, 5*D] -> [n_new, D] + BF16 hidden_norm.
-    CHECK_CUDA(marlin_w4a16_linear(tapped, reinterpret_cast<const uint4*>(draft_fc.b), reinterpret_cast<const uint4*>(draft_fc.s), draft_fc.w_pts, false, dctx, n_new, kDraftDim, 5 * kDraftDim, stream));
-    CHECK_CUDA(rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, n_new, kDraftDim, kDraftNormEps, stream));
-
-    int total_ctx = ctx_start + n_new;
-    for (int i = 0; i < kDraftLayers; ++i) {
-      const auto& D = dlayers[i];
-      CHECK_CUDA(rmsnorm_bf16w(dx, D.input_ln, dh, 16, kDraftDim, kDraftNormEps, stream));
-      CHECK_CUDA(int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, stream));
-      CHECK_CUDA(dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep, 16, stream));
-
-      // Context K/V update.
-      CHECK_CUDA(marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dkctx, n_new, kDraftKvDim, kDraftDim, stream));
-      CHECK_CUDA(marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dvctx, n_new, kDraftKvDim, kDraftDim, stream));
-      CHECK_CUDA(dflash_k_norm_rope_write_bf16(dkctx, dvctx, D.k_norm, D.inv_freq, ctx_start, D.cache_cap, D.k_cache, D.v_cache, n_new, stream));
-
-      // Block Q/K/V + non-causal SWA.
-      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.q.b), reinterpret_cast<const uint4*>(D.q.s), D.q.w_pts, false, dq, 16, kDraftQDim, kDraftDim, stream));
-      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dk, 16, kDraftKvDim, kDraftDim, stream));
-      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dv, 16, kDraftKvDim, kDraftDim, stream));
-      CHECK_CUDA(dflash_blk_qk_norm_rope_bf16(dq, dk, D.q_norm, D.k_norm, D.inv_freq, total_ctx, dqr, dkr, 16, stream));
-      CHECK_CUDA(dflash_sdpa_noncausal_bf16(dqr, D.k_cache, D.v_cache, dkr, dv, total_ctx, D.cache_cap, kDraftWindow, dattn, 16, stream));
-      CHECK_CUDA(marlin_w4a16_linear(dattn, reinterpret_cast<const uint4*>(D.o.b), reinterpret_cast<const uint4*>(D.o.s), D.o.w_pts, false, do_out, 16, kDraftDim, kDraftQDim, stream));
-      CHECK_CUDA(dflash_grouped_conv_apply(do_out, D.attn_conv_base, dc, 1, dprep, 16, stream));
-      CHECK_CUDA(add_inplace_bf16(dx, dprep, 16 * kDraftDim, stream));
-
-      // MLP + grouped conv.
-      CHECK_CUDA(rmsnorm_bf16w(dx, D.post_attn_ln, dh, 16, kDraftDim, kDraftNormEps, stream));
-      CHECK_CUDA(int8_w8a16_conv_mm(dh, D.mlp_conv_q, D.mlp_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, stream));
-      CHECK_CUDA(dflash_grouped_conv_apply(dh, D.mlp_conv_base, dc, 0, dprep, 16, stream));
-      CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, stream));
-      // Split gate/up row-major: [16, 2*F] -> compute SwiGLU per row.
-      for (int r = 0; r < 16; ++r) {
-        CHECK_CUDA(swiglu_fp32_bf16(dgu + size_t(r) * 2 * kDraftFfnDim, dgu + size_t(r) * 2 * kDraftFfnDim + kDraftFfnDim, dmid + size_t(r) * kDraftFfnDim, kDraftFfnDim, stream));
+    if (use_draft_graph && !prof_this && n_new >= 1 && n_new <= 16) {
+      int gidx = n_new - 1;
+      if (!draft_graphs[gidx]) {
+        cudaGraph_t gr = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        emit_draft_body(n_new, stream);
+        CHECK_CUDA(cudaStreamEndCapture(stream, &gr));
+        CHECK_CUDA(cudaGraphInstantiate(&draft_graphs[gidx], gr, nullptr, nullptr, 0));
+        CHECK_CUDA(cudaGraphDestroy(gr));
       }
-      CHECK_CUDA(marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, stream));
-      CHECK_CUDA(dflash_grouped_conv_apply(dmlp, D.mlp_conv_base, dc, 1, dprep, 16, stream));
-      CHECK_CUDA(add_inplace_bf16(dx, dprep, 16 * kDraftDim, stream));
+      CHECK_CUDA(cudaGraphLaunch(draft_graphs[gidx], stream));
+    } else if (!prof_this) {
+      emit_draft_body(n_new, stream);
+    } else {
+      float t_fc = 0, t_cmm = 0, t_capp = 0, t_attn_mm = 0, t_sdpa = 0, t_mlp = 0, t_head = 0, t_sel = 0;
+      auto tick = [&]() { CHECK_CUDA(cudaEventRecord(ev_a, stream)); };
+      auto tock = [&](float& acc) { CHECK_CUDA(cudaEventRecord(ev_b, stream)); acc += ev_dt(ev_a, ev_b); };
+      CHECK_CUDA(cudaMemcpyAsync(dx + kDraftDim, d_draft_mask_15, 15 * kDraftDim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+      tick();
+      CHECK_CUDA(marlin_w4a16_linear(tapped, reinterpret_cast<const uint4*>(draft_fc.b), reinterpret_cast<const uint4*>(draft_fc.s), draft_fc.w_pts, false, dctx, n_new, kDraftDim, 5 * kDraftDim, stream));
+      CHECK_CUDA(rmsnorm_bf16w(dctx, draft_hidden_norm, dctx, n_new, kDraftDim, kDraftNormEps, stream));
+      tock(t_fc);
+      const int32_t* d_cs = d_draft_ctx;
+      const int32_t* d_tc = d_draft_ctx + 1;
+      for (int i = 0; i < kDraftLayers; ++i) {
+        const auto& D = dlayers[i];
+        tick();
+        CHECK_CUDA(rmsnorm_bf16w(dx, D.input_ln, dh, 16, kDraftDim, kDraftNormEps, stream));
+        tock(t_capp);
+        tick();
+        CHECK_CUDA(int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, stream));
+        tock(t_cmm);
+        tick();
+        CHECK_CUDA(dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep, 16, stream));
+        tock(t_capp);
+        tick();
+        CHECK_CUDA(marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dkctx, n_new, kDraftKvDim, kDraftDim, stream));
+        CHECK_CUDA(marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dvctx, n_new, kDraftKvDim, kDraftDim, stream));
+        CHECK_CUDA(dflash_k_norm_rope_write_bf16_dptr(dkctx, dvctx, D.k_norm, D.inv_freq, d_cs, D.cache_cap, D.k_cache, D.v_cache, n_new, stream));
+        CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.q.b), reinterpret_cast<const uint4*>(D.q.s), D.q.w_pts, false, dq, 16, kDraftQDim, kDraftDim, stream));
+        CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.k.b), reinterpret_cast<const uint4*>(D.k.s), D.k.w_pts, false, dk, 16, kDraftKvDim, kDraftDim, stream));
+        CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.v.b), reinterpret_cast<const uint4*>(D.v.s), D.v.w_pts, false, dv, 16, kDraftKvDim, kDraftDim, stream));
+        tock(t_attn_mm);
+        tick();
+        CHECK_CUDA(dflash_blk_qk_norm_rope_bf16_dptr(dq, dk, D.q_norm, D.k_norm, D.inv_freq, d_tc, dqr, dkr, 16, stream));
+        CHECK_CUDA(dflash_sdpa_noncausal_bf16_dptr(dqr, D.k_cache, D.v_cache, dkr, dv, d_tc, D.cache_cap, kDraftWindow, dattn, 16, stream));
+        tock(t_sdpa);
+        tick();
+        CHECK_CUDA(marlin_w4a16_linear(dattn, reinterpret_cast<const uint4*>(D.o.b), reinterpret_cast<const uint4*>(D.o.s), D.o.w_pts, false, do_out, 16, kDraftDim, kDraftQDim, stream));
+        tock(t_attn_mm);
+        tick();
+        CHECK_CUDA(dflash_grouped_conv_apply(do_out, D.attn_conv_base, dc, 1, dprep, 16, stream));
+        CHECK_CUDA(add_inplace_bf16(dx, dprep, 16 * kDraftDim, stream));
+        CHECK_CUDA(rmsnorm_bf16w(dx, D.post_attn_ln, dh, 16, kDraftDim, kDraftNormEps, stream));
+        tock(t_capp);
+        tick();
+        CHECK_CUDA(int8_w8a16_conv_mm(dh, D.mlp_conv_q, D.mlp_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, stream));
+        tock(t_cmm);
+        tick();
+        CHECK_CUDA(dflash_grouped_conv_apply(dh, D.mlp_conv_base, dc, 0, dprep, 16, stream));
+        tock(t_capp);
+        tick();
+        CHECK_CUDA(marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, stream));
+        CHECK_CUDA(swiglu_split_2d_bf16(dgu, dmid, 16, kDraftFfnDim, stream));
+        CHECK_CUDA(marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, stream));
+        tock(t_mlp);
+        tick();
+        CHECK_CUDA(dflash_grouped_conv_apply(dmlp, D.mlp_conv_base, dc, 1, dprep, 16, stream));
+        CHECK_CUDA(add_inplace_bf16(dx, dprep, 16 * kDraftDim, stream));
+        tock(t_capp);
+      }
+      CHECK_CUDA(rmsnorm_bf16w(dx, draft_out_norm, dx, 16, kDraftDim, kDraftNormEps, stream));
+      const __nv_bfloat16* h15 = dx + kDraftDim;
+      tick();
+      CHECK_CUDA(quant_fp8_rowwise_bf16(h15, a_fp8, a_fp8_sc, 15, kTargetDim, stream));
+      CHECK_CUDA(marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, 15, kTargetVocabPadded, kTargetDim, stream));
+      tock(t_head);
+      tick();
+      CHECK_CUDA(bf16_linear_nt_small(h15, draft_hproj_w, dhproj, 15, kDraftSelectorRank, kDraftDim, stream));
+      CHECK_CUDA(topk16_bf16(logits, 15, kTargetVocab, kTargetVocabPadded, d_topk_vals, d_topk_ids, stream));
+      tock(t_sel);
+      CHECK_CUDA(cudaMemcpyAsync(h_topk_vals, d_topk_vals, 15 * 16 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+      CHECK_CUDA(cudaMemcpyAsync(h_topk_ids, d_topk_ids, 15 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+      CHECK_CUDA(cudaMemcpyAsync(h_proj, dhproj, 15 * kDraftSelectorRank * sizeof(float), cudaMemcpyDeviceToHost, stream));
+      std::printf("PROF step3 draft: fc=%.2f conv_mm=%.2f conv_ln_add=%.2f attn_mm=%.2f sdpa=%.2f mlp=%.2f head=%.2f sel=%.2f (sum=%.2f ms) embed_cpu=%.2fms\n",
+                  t_fc, t_cmm, t_capp, t_attn_mm, t_sdpa, t_mlp, t_head, t_sel,
+                  t_fc + t_cmm + t_capp + t_attn_mm + t_sdpa + t_mlp + t_head + t_sel,
+                  std::chrono::duration<double, std::milli>(te1 - te0).count());
     }
-
-    CHECK_CUDA(rmsnorm_bf16w(dx, draft_out_norm, dx, 16, kDraftDim, kDraftNormEps, stream));
-    const __nv_bfloat16* h15 = dx + kDraftDim;
-    CHECK_CUDA(quant_fp8_rowwise_bf16(h15, a_fp8, a_fp8_sc, 15, kTargetDim, stream));
-    CHECK_CUDA(marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, 15, kTargetVocabPadded, kTargetDim, stream));
-    CHECK_CUDA(bf16_linear_nt_small(h15, draft_hproj_w, dhproj, 15, kDraftSelectorRank, kDraftDim, stream));
-    CHECK_CUDA(topk16_bf16(logits, 15, kTargetVocab, kTargetVocabPadded, d_topk_vals, d_topk_ids, stream));
-    CHECK_CUDA(cudaMemcpyAsync(h_topk_vals, d_topk_vals, 15 * 16 * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaMemcpyAsync(h_topk_ids, d_topk_ids, 15 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaMemcpyAsync(h_proj.data(), dhproj, h_proj.size() * 4, cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+    auto ts0 = std::chrono::steady_clock::now();
     draft_select_chain_topk_cpu(h_topk_vals, h_topk_ids, h_proj, pred_cb, succ_cb, anchor_tok, out_draft);
+    auto ts1 = std::chrono::steady_clock::now();
+    if (prof_this) {
+      std::printf("PROF step3 draft cpu_sel=%.2fms\n", std::chrono::duration<double, std::milli>(ts1 - ts0).count());
+    }
   };
 
   auto argmax_row = [&](int row) -> int32_t {
-    int best_k = 0;
-    float bv = h_topk_vals[row * 16];
-    for (int k = 1; k < 16; ++k) {
-      if (h_topk_vals[row * 16 + k] > bv) { bv = h_topk_vals[row * 16 + k]; best_k = k; }
-    }
-    return h_topk_ids[row * 16 + best_k];
+    return h_tgt_ids[row];
   };
 
   // Prefill prompt tokens (chunk size <= 16).
@@ -655,6 +847,7 @@ int main(int argc, char** argv) {
   double draft_ms_sum = 0.0, target_ms_sum = 0.0;
   auto t_gen0 = std::chrono::steady_clock::now();
   while (static_cast<int>(generated.size()) < gen_tokens) {
+    prof_this = do_profile && (total_steps == 3);
     auto td0 = std::chrono::steady_clock::now();
     // Overlap first offloaded down_proj H2D DMA with the entire 5-layer draft step!
     bool prefetched0 = false;
@@ -667,6 +860,7 @@ int main(int argc, char** argv) {
     ctx_start += n_new;
     run_target(draft_blk, 16, pos, true, prefetched0);
     auto td2 = std::chrono::steady_clock::now();
+    prof_this = false;
     draft_ms_sum += std::chrono::duration<double, std::milli>(td1 - td0).count();
     target_ms_sum += std::chrono::duration<double, std::milli>(td2 - td1).count();
     int acc = 0;

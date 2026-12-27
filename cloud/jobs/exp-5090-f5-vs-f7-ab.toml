@@ -11,7 +11,7 @@ keep_rolling = 0
 [machine]
 gpus = ["RTX 5090"]
 max_price_per_gpu = 0.80
-max_inet_cost_per_gb = 0.006
+max_inet_cost_per_gb = 0.008
 bid_multiplier = 1.25
 image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
 min_cuda = 13.2
@@ -27,7 +27,7 @@ min_ram_gb = 48
 min_inet_down_mbps = 1000
 
 [budget]
-max_spend = 0.85
+max_spend = 0.90
 max_hours = 0.70
 
 [watch]
