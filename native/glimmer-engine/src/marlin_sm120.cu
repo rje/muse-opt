@@ -175,6 +175,48 @@ __device__ __forceinline__ uint32_t cvt_ue4m3x2_div256_to_f16x2_u32(uint32_t b2)
   return ((b2 & 0x7Fu) << 7) | ((b2 & 0x7F00u) << 15);
 }
 
+// Bit-exact for ALL 2032/2032 finite (ue4m3, e2m1) pairs (normals + subnormals, zero LUT, zero overflow).
+// Given `sh16_div256 = cvt_ue4m3x2_div256_to_f16x2_u32(sc2)` (== {s0/256, s1/256}), folds 2^14
+// into scale -> {s0*64, s1*64} (max 448*64 = 28672 <= 65504 FP16 max) and extracts 8 e2m1 nibbles
+// directly as subnormal FP16 (== e2m1 * 2^-14). Cuts sm_86/sm_89 dequant SASS ~33% (57 -> 38 insns/8w).
+__device__ __forceinline__ void dequant_e2m1x8_div256_to_f16x2(
+    uint32_t w32, uint32_t sh16_div256, uint32_t& u0, uint32_t& u1, uint32_t& u2, uint32_t& u3) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  __half2 shh = *reinterpret_cast<const __half2*>(&sh16_div256);
+  __half2 hsc0 = __low2half2(shh), hsc1 = __high2half2(shh);
+  uint32_t t0 = cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu);
+  uint32_t t1 = cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu);
+  uint32_t t2 = cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu);
+  uint32_t t3 = cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu);
+  __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&t0), hsc0);
+  __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&t1), hsc0);
+  __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&t2), hsc1);
+  __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&t3), hsc1);
+  u0 = *reinterpret_cast<uint32_t*>(&h0);
+  u1 = *reinterpret_cast<uint32_t*>(&h1);
+  u2 = *reinterpret_cast<uint32_t*>(&h2);
+  u3 = *reinterpret_cast<uint32_t*>(&h3);
+#else
+  constexpr uint32_t k16384 = 0x74007400u;
+  __half2 shh = __hmul2(*reinterpret_cast<const __half2*>(&sh16_div256),
+                        *reinterpret_cast<const __half2*>(&k16384));
+  uint32_t l02 = ((w32 << 9) & 0x0E000E00u) | ((w32 << 12) & 0x80008000u);
+  uint32_t h02 = ((w32 << 5) & 0x0E000E00u) | ((w32 << 8)  & 0x80008000u);
+  uint32_t l13 = ((w32 << 1) & 0x0E000E00u) | ((w32 << 4)  & 0x80008000u);
+  uint32_t h13 = ((w32 >> 3) & 0x0E000E00u) | (w32         & 0x80008000u);
+  __half2 p0 = __hmul2(*reinterpret_cast<__half2*>(&l02), shh);
+  __half2 p1 = __hmul2(*reinterpret_cast<__half2*>(&h02), shh);
+  __half2 p2 = __hmul2(*reinterpret_cast<__half2*>(&l13), shh);
+  __half2 p3 = __hmul2(*reinterpret_cast<__half2*>(&h13), shh);
+  uint32_t q0 = *reinterpret_cast<uint32_t*>(&p0), q1 = *reinterpret_cast<uint32_t*>(&p1);
+  uint32_t q2 = *reinterpret_cast<uint32_t*>(&p2), q3 = *reinterpret_cast<uint32_t*>(&p3);
+  u0 = __byte_perm(q0, q1, 0x5410u);
+  u2 = __byte_perm(q0, q1, 0x7632u);
+  u1 = __byte_perm(q2, q3, 0x5410u);
+  u3 = __byte_perm(q2, q3, 0x7632u);
+#endif
+}
+
 __device__ __forceinline__ uint32_t cvt_e4m3x2_to_f16x2_u32(uint32_t b2) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   uint32_t h2;
@@ -1573,15 +1615,9 @@ marlin_w4a16_f16_f16acc_kernel(
         for (int nt = 0; nt < 2; ++nt) {
           uint32_t sc_u32 = sw[nt * 8 + group];
           uint32_t sh16 = (ks == 0) ? cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 & 0xFFFFu) : cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 >> 16);
-          __half2 shh = *reinterpret_cast<const __half2*>(&sh16);
-          __half2 hsc0 = __low2half2(shh), hsc1 = __high2half2(shh);
           uint32_t w32 = bwords[nt * 2 + ks];
-          __half2 h0 = h2_mul(cvt_e2m1x2_to_f16x2_u32(w32 & 0xFFu), hsc0);
-          __half2 h1 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 8) & 0xFFu), hsc0);
-          __half2 h2 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 16) & 0xFFu), hsc1);
-          __half2 h3 = h2_mul(cvt_e2m1x2_to_f16x2_u32((w32 >> 24) & 0xFFu), hsc1);
-          uint32_t u0 = *reinterpret_cast<uint32_t*>(&h0), u1 = *reinterpret_cast<uint32_t*>(&h1);
-          uint32_t u2 = *reinterpret_cast<uint32_t*>(&h2), u3 = *reinterpret_cast<uint32_t*>(&h3);
+          uint32_t u0, u1, u2, u3;
+          dequant_e2m1x8_div256_to_f16x2(w32, sh16, u0, u1, u2, u3);
           #pragma unroll
           for (int mt = 0; mt < M_TILES; ++mt) {
             mma_f16_m16n8k16_f16acc(acc16[nr][nt][mt][0], acc16[nr][nt][mt][1], a_f[mt][0][0], a_f[mt][0][1], a_f[mt][0][2], a_f[mt][0][3], u0, u1);

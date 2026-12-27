@@ -1,0 +1,46 @@
+# RTX 3090 (sm_86) A/B benchmark: v30 bit-exact subnormal e2m1x8 dequant (-151 SASS insns) vs v28 on the exact same GPU.
+[job]
+name = "exp-3090-v30-bench"
+command = "ENGINE_SO=${DATA_DIR:-/workspace/data}/engine_v30/libglimmer_engine.so ENGINE_V27_SO=${DATA_DIR:-/workspace/data}/engine_v28/libglimmer_engine.so bash scripts/run_exp_v28_bench.sh \"$RUN_DIR\" && mv \"$RUN_DIR/v28_summary.json\" \"$RUN_DIR/v30_summary.json\" && test -f \"$RUN_DIR/v30_summary.json\""
+setup = []
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 3090"]
+max_price_per_gpu = 0.35
+max_inet_cost_per_gb = 0.008
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.0
+episode_hours = 0.25
+upload_gb = 0.15
+interruptible = false
+exclude_geo = ["CN", "China"]
+min_reliability = 0.99
+min_disk_gb = 60
+min_gpu_ram_gb = 22
+min_cpu_cores = 8
+min_ram_gb = 32
+min_inet_down_mbps = 800
+
+[budget]
+max_spend = 0.20
+max_hours = 0.30
+
+[watch]
+boot_min = 6
+setup_grace_min = 12
+stall_min = 15
+poll_s = 30
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "artifacts/glimmer_engine_all_v30"
+local = "engine_v30"
+
+[[data]]
+remote = "artifacts/glimmer_engine_all_v28"
+local = "engine_v28"
