@@ -37,6 +37,7 @@ fi
 export ENGINE_SO
 echo "Using ENGINE_SO=$ENGINE_SO"
 ls -lh "$ENGINE_SO"
+ldd "$ENGINE_SO" | tee "$RUN_DIR/ldd.txt" || true
 sha256sum "$ENGINE_SO" | tee "$RUN_DIR/engine_sha256.txt"
 
 echo '[bench] {"step": 40, "stage": "download_hf_sm120_f7"}'
@@ -90,7 +91,8 @@ has_shortlist = hasattr(lib, "glimmer_engine_create_with_shortlist")
 if has_shortlist:
     lib.glimmer_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
     lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
-    vocab = tk.get_vocab(False)
+    tok_json = json.loads(pathlib.Path("/opt/models/hf-sm120/tokenizer.json").read_text())
+    vocab = tok_json["model"]["vocab"]
     allowed = {'Ġ', 'Ċ', 'ċ', 'ĉ', 'č'}
     hi_list = sorted({i for s, i in vocab.items() if i < 200000 and all(ord(c) < 128 or c in allowed for c in s)} | set(range(200000, 202048)))
     hi_arr = (ctypes.c_int32 * len(hi_list))(*hi_list)
@@ -164,7 +166,8 @@ for arm_name, max_ctx, tree, sam, pdl in [
     wids = tk.encode(prompts["PROSE"], add_special_tokens=False).ids
     st = Stats()
     for _ in range(2):
-        lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(wids))(*wids), len(wids), 160, 1, noop, None, ctypes.byref(st), err, 512)
+        rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(wids))(*wids), len(wids), 160, 1, noop, None, ctypes.byref(st), err, 512)
+        assert rc == 0, f"warmup failed rc={rc}: {err.value.decode(errors='replace')}"
     arm_out = {"load_s": round(st.load_s, 3), "vram_gib": round(used.value / 1e9, 2), "vram_total_gib": round(total.value / 1e9, 2), "cases": {}}
     print(f"\n=== {arm_name} load={st.load_s:.2f}s vram={used.value/1e9:.2f}/{total.value/1e9:.2f} GiB ===", flush=True)
     for k, text in prompts.items():
