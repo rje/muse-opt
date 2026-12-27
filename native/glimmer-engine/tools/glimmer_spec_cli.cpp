@@ -61,6 +61,10 @@ struct TargetLayer {
   MarlinLinear qkv, o, gate_up, down;
   __nv_bfloat16* k_cache = nullptr;
   __nv_bfloat16* v_cache = nullptr;
+  uint8_t* k_q_cache = nullptr;
+  uint8_t* k_s_cache = nullptr;
+  uint8_t* v_q_cache = nullptr;
+  uint8_t* v_s_cache = nullptr;
   bool is_global = false;
   bool offloaded = false;
   int cache_cap = 0;
@@ -286,6 +290,9 @@ int main(int argc, char** argv) {
   int offload_mlps = 8;
   bool do_profile = false;
   bool use_draft_graph = true;
+  bool use_nvfp4_kv = false;
+  bool stop_eos = false;
+  int fill_ctx = 0;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--tokens" && i + 1 < argc) {
@@ -300,8 +307,26 @@ int main(int argc, char** argv) {
     } else if (a == "--gen" && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
     else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
     else if (a == "--offload-mlps" && i + 1 < argc) offload_mlps = std::atoi(argv[++i]);
+    else if (a == "--kv-dtype" && i + 1 < argc) {
+      std::string kv = argv[++i];
+      if (kv == "nvfp4") use_nvfp4_kv = true;
+      else if (kv == "bf16") use_nvfp4_kv = false;
+      else { std::fprintf(stderr, "Unknown --kv-dtype %s\n", kv.c_str()); return 2; }
+    } else if (a == "--fill-ctx" && i + 1 < argc) fill_ctx = std::atoi(argv[++i]);
+    else if (a == "--stop-eos") stop_eos = true;
     else if (a == "--profile") do_profile = true;
     else if (a == "--no-draft-graph") use_draft_graph = false;
+  }
+  if (fill_ctx > 0) {
+    std::vector<int32_t> base = prompt_tokens;
+    prompt_tokens.clear();
+    prompt_tokens.push_back(base[0]);
+    while (static_cast<int>(prompt_tokens.size()) < fill_ctx) {
+      for (size_t j = 1; j < base.size() && static_cast<int>(prompt_tokens.size()) < fill_ctx; ++j) {
+        prompt_tokens.push_back(base[j]);
+      }
+    }
+    if (max_ctx < fill_ctx + gen_tokens + 64) max_ctx = fill_ctx + gen_tokens + 64;
   }
 
   init_ue4m3_lut();
@@ -389,9 +414,17 @@ int main(int argc, char** argv) {
     L.gate_up = load_std(ptd, p + ".mlp.gate_up_proj", 2 * kTargetFfnDim, 2 * kTargetFfnDim, kTargetDim, MarlinMode::W4A4, true, true, false, sq, ss, tb, ts, stream);
     // Fine-grained down_proj-only offload (74.7 MB granule vs 241 MB full MLP -> 331 MB smaller staging ring!).
     L.down = load_std(ptd, p + ".mlp.down_proj", kTargetDim, kTargetDim, kTargetFfnDim, MarlinMode::W4A4, false, true, L.offloaded, sq, ss, tb, ts, stream);
-    size_t kv_elems = size_t(kTargetKvHeads) * L.cache_cap * kTargetHeadDim;
-    CHECK_CUDA(cudaMalloc(&L.k_cache, kv_elems * 2));
-    CHECK_CUDA(cudaMalloc(&L.v_cache, kv_elems * 2));
+    if (use_nvfp4_kv) {
+      size_t kv_rows = size_t(kTargetKvHeads) * L.cache_cap;
+      CHECK_CUDA(cudaMalloc(&L.k_q_cache, kv_rows * 64));
+      CHECK_CUDA(cudaMalloc(&L.k_s_cache, kv_rows * 8));
+      CHECK_CUDA(cudaMalloc(&L.v_q_cache, kv_rows * 64));
+      CHECK_CUDA(cudaMalloc(&L.v_s_cache, kv_rows * 8));
+    } else {
+      size_t kv_elems = size_t(kTargetKvHeads) * L.cache_cap * kTargetHeadDim;
+      CHECK_CUDA(cudaMalloc(&L.k_cache, kv_elems * 2));
+      CHECK_CUDA(cudaMalloc(&L.v_cache, kv_elems * 2));
+    }
   }
   float* output_norm = static_cast<float*>(load_raw(ptd, "output_norm.weight", kTargetDim * 4, stream));
 
@@ -452,11 +485,14 @@ int main(int argc, char** argv) {
   size_t free_b = 0, total_b = 0;
   CHECK_CUDA(cudaMemGetInfo(&free_b, &total_b));
   double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-  std::printf("Loaded 52 target + 5 DFlash2 layers (%zu offloaded MLPs) in %.2fs! VRAM=%.2f/%.2f GiB (free=%.2f GiB)\n",
-              offloaded_ids.size(), load_s, (total_b - free_b) / 1e9, total_b / 1e9, free_b / 1e9);
+  std::printf("Loaded 52 target + 5 DFlash2 layers (%zu offloaded MLPs, kv=%s, max_ctx=%d) in %.2fs! VRAM=%.2f/%.2f GiB (free=%.2f GiB)\n",
+              offloaded_ids.size(), use_nvfp4_kv ? "nvfp4" : "bf16", max_ctx, load_s,
+              (total_b - free_b) / 1e9, total_b / 1e9, free_b / 1e9);
 
-  // Scratch buffers for M <= 16 target + T=16 draft.
+  // Scratch buffers: target supports PM=128 fast prefill (skips drafter before final 2048 window),
+  // decode/draft stays M <= 16. Extra PM=128 target scratch is only ~12 MB.
   constexpr int MAX_M = 16;
+  constexpr int MAX_PREFILL_M = 256;
   __nv_bfloat16 *x, *qkv_out, *q_rot, *attn_out, *o_out, *mlp_out, *logits, *tapped;
   __nv_bfloat16 *dx, *dctx, *dh, *dc, *dprep, *dq, *dk, *dv, *dqr, *dkr, *dkctx, *dvctx, *dattn, *do_out, *dgu, *dmid, *dmlp;
   float *dhproj, *d_topk_vals;
@@ -465,22 +501,22 @@ int main(int argc, char** argv) {
   float* a_fp8_sc;
   uint8_t *a_fp4, *a_fp4_sc, *mid_fp4, *mid_fp4_sc;
   int32_t *d_pos, *d_toks;
-  CHECK_CUDA(cudaMalloc(&x, MAX_M * kTargetDim * 2));
-  CHECK_CUDA(cudaMalloc(&qkv_out, MAX_M * kTargetQkvOut * 2));
-  CHECK_CUDA(cudaMalloc(&q_rot, MAX_M * kTargetQDim * 2));
-  CHECK_CUDA(cudaMalloc(&attn_out, MAX_M * kTargetQDim * 2));
-  CHECK_CUDA(cudaMalloc(&o_out, MAX_M * kTargetDim * 2));
-  CHECK_CUDA(cudaMalloc(&mlp_out, MAX_M * kTargetDim * 2));
+  CHECK_CUDA(cudaMalloc(&x, MAX_PREFILL_M * kTargetDim * 2));
+  CHECK_CUDA(cudaMalloc(&qkv_out, MAX_PREFILL_M * kTargetQkvOut * 2));
+  CHECK_CUDA(cudaMalloc(&q_rot, MAX_PREFILL_M * kTargetQDim * 2));
+  CHECK_CUDA(cudaMalloc(&attn_out, MAX_PREFILL_M * kTargetQDim * 2));
+  CHECK_CUDA(cudaMalloc(&o_out, MAX_PREFILL_M * kTargetDim * 2));
+  CHECK_CUDA(cudaMalloc(&mlp_out, MAX_PREFILL_M * kTargetDim * 2));
   CHECK_CUDA(cudaMalloc(&logits, MAX_M * kTargetVocabPadded * 2));
   CHECK_CUDA(cudaMalloc(&tapped, MAX_M * 5 * kTargetDim * 2));
-  CHECK_CUDA(cudaMalloc(&a_fp8, MAX_M * kTargetDim));
-  CHECK_CUDA(cudaMalloc(&a_fp8_sc, MAX_M * 4));
-  CHECK_CUDA(cudaMalloc(&a_fp4, MAX_M * (kTargetDim / 2)));
-  CHECK_CUDA(cudaMalloc(&a_fp4_sc, MAX_M * (kTargetDim / 16)));
-  CHECK_CUDA(cudaMalloc(&mid_fp4, MAX_M * (kTargetFfnDim / 2)));
-  CHECK_CUDA(cudaMalloc(&mid_fp4_sc, MAX_M * (kTargetFfnDim / 16)));
-  CHECK_CUDA(cudaMalloc(&d_pos, MAX_M * 4));
-  CHECK_CUDA(cudaMalloc(&d_toks, MAX_M * 4));
+  CHECK_CUDA(cudaMalloc(&a_fp8, MAX_PREFILL_M * kTargetDim));
+  CHECK_CUDA(cudaMalloc(&a_fp8_sc, MAX_PREFILL_M * 4));
+  CHECK_CUDA(cudaMalloc(&a_fp4, MAX_PREFILL_M * (kTargetDim / 2)));
+  CHECK_CUDA(cudaMalloc(&a_fp4_sc, MAX_PREFILL_M * (kTargetDim / 16)));
+  CHECK_CUDA(cudaMalloc(&mid_fp4, MAX_PREFILL_M * (kTargetFfnDim / 2)));
+  CHECK_CUDA(cudaMalloc(&mid_fp4_sc, MAX_PREFILL_M * (kTargetFfnDim / 16)));
+  CHECK_CUDA(cudaMalloc(&d_pos, MAX_PREFILL_M * 4));
+  CHECK_CUDA(cudaMalloc(&d_toks, MAX_PREFILL_M * 4));
 
   CHECK_CUDA(cudaMalloc(&dx, MAX_M * kDraftDim * 2));
   CHECK_CUDA(cudaMalloc(&dctx, MAX_M * kDraftDim * 2));
@@ -521,12 +557,12 @@ int main(int argc, char** argv) {
   int32_t* h_tgt_ids = nullptr;
   int32_t* h_pos = nullptr;
   int32_t* h_draft_ctx = nullptr;
-  CHECK_CUDA(cudaHostAlloc(&h_embed, MAX_M * kTargetDim * 2, cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_embed, MAX_PREFILL_M * kTargetDim * 2, cudaHostAllocDefault));
   CHECK_CUDA(cudaHostAlloc(&h_proj, 15 * kDraftSelectorRank * sizeof(float), cudaHostAllocDefault));
   CHECK_CUDA(cudaHostAlloc(&h_topk_vals, MAX_M * 16 * sizeof(float), cudaHostAllocDefault));
   CHECK_CUDA(cudaHostAlloc(&h_topk_ids, MAX_M * 16 * sizeof(int32_t), cudaHostAllocDefault));
   CHECK_CUDA(cudaHostAlloc(&h_tgt_ids, MAX_M * sizeof(int32_t), cudaHostAllocDefault));
-  CHECK_CUDA(cudaHostAlloc(&h_pos, MAX_M * sizeof(int32_t), cudaHostAllocDefault));
+  CHECK_CUDA(cudaHostAlloc(&h_pos, MAX_PREFILL_M * sizeof(int32_t), cudaHostAllocDefault));
   CHECK_CUDA(cudaHostAlloc(&h_draft_ctx, 2 * sizeof(int32_t), cudaHostAllocDefault));
   int32_t* d_tgt_ids = nullptr;
   CHECK_CUDA(cudaMalloc(&d_tgt_ids, MAX_M * sizeof(int32_t)));
@@ -542,6 +578,12 @@ int main(int argc, char** argv) {
                                  kDraftDim * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
     }
     CHECK_CUDA(cudaStreamSynchronize(stream));
+  }
+
+  float *d_kv_tmp_acc = nullptr, *d_kv_tmp_ml = nullptr;
+  if (use_nvfp4_kv && max_ctx > 1024) {
+    CHECK_CUDA(cudaMalloc(&d_kv_tmp_acc, size_t(MAX_M) * kTargetHeads * 32 * kTargetHeadDim * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_kv_tmp_ml, size_t(MAX_M) * kTargetHeads * 32 * 2 * sizeof(float)));
   }
 
   cudaEvent_t ev_a, ev_b;
@@ -592,8 +634,25 @@ int main(int argc, char** argv) {
       CHECK_CUDA(marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, qkv_out, M, kTargetQkvOut, kTargetDim, stream));
       tock(t_qkv);
       tick();
-      CHECK_CUDA(qk_norm_rope_kv_write_bf16(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_cache, L.v_cache, M, stream));
-      CHECK_CUDA(sdpa_dense_og_bf16(q_rot, qkv_out, L.k_cache, L.v_cache, d_pos, !L.is_global, L.cache_cap, L.is_global ? 0 : kTargetWindow, attn_out, M, stream));
+      if (use_nvfp4_kv) {
+        int win = L.is_global ? 0 : kTargetWindow;
+        CHECK_CUDA(qk_norm_rope_kv_write_nvfp4(
+            qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap,
+            q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream));
+        for (int mo = 0; mo < M; mo += 16) {
+          int mc = std::min(16, M - mo);
+          int mp = start_pos + mo;
+          int min_p = (win > 0) ? std::max(0, mp - win + 1) : 0;
+          CHECK_CUDA(sdpa_og_nvfp4(
+              q_rot + size_t(mo) * kTargetQDim, qkv_out + size_t(mo) * kTargetQkvOut,
+              L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache,
+              d_pos + mo, !L.is_global, L.cache_cap, win, min_p, mp + mc - 1,
+              d_kv_tmp_acc, d_kv_tmp_ml, attn_out + size_t(mo) * kTargetQDim, mc, stream));
+        }
+      } else {
+        CHECK_CUDA(qk_norm_rope_kv_write_bf16(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_cache, L.v_cache, M, stream));
+        CHECK_CUDA(sdpa_dense_og_bf16(q_rot, qkv_out, L.k_cache, L.v_cache, d_pos, !L.is_global, L.cache_cap, L.is_global ? 0 : kTargetWindow, attn_out, M, stream));
+      }
       tock(t_sdpa);
       tick();
       CHECK_CUDA(marlin_w4a16_linear(attn_out, reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, o_out, M, kTargetDim, kTargetQDim, stream));
@@ -626,7 +685,9 @@ int main(int argc, char** argv) {
 
       tick();
       if (i + 1 < kTargetLayers) {
-        __nv_bfloat16* tap_dst = is_tap[i + 1] ? (tapped + size_t(tap_slot[i + 1]) * kTargetDim) : nullptr;
+        __nv_bfloat16* tap_dst = (need_all_logits || M <= MAX_M)
+            ? (is_tap[i + 1] ? (tapped + size_t(tap_slot[i + 1]) * kTargetDim) : nullptr)
+            : nullptr;
         CHECK_CUDA(post_norm_res_add_rmsnorm_to_fp8_fp32w(
             mlp_out, x, L.post_ffn_norm, layers[i + 1].qkv_norm, x, tap_dst, 5 * kTargetDim,
             a_fp8, a_fp8_sc, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream));
@@ -655,7 +716,8 @@ int main(int argc, char** argv) {
     }
   };
 
-  // Pre-allocate topk16 scratch before CUDA graph capture!
+  // Pre-allocate topk16 + draft Split-KV scratch before CUDA graph capture!
+  CHECK_CUDA(init_dflash_scratch());
   CHECK_CUDA(topk16_bf16(logits, 15, kTargetVocab, kTargetVocabPadded, d_topk_vals, d_topk_ids, stream));
   CHECK_CUDA(cudaStreamSynchronize(stream));
 
@@ -819,23 +881,37 @@ int main(int argc, char** argv) {
     return h_tgt_ids[row];
   };
 
-  // Prefill prompt tokens (chunk size <= 16).
+  // Prefill prompt tokens: use fast M=128 target chunks before the final 2048-token draft window!
   int pos = 0;
   int n_prompt = static_cast<int>(prompt_tokens.size());
   int32_t anchor = 0;
   int ctx_start = 0;
   int n_new = 0;
+  auto t_prefill0 = std::chrono::steady_clock::now();
+  int draft_start_pos = std::max(0, n_prompt - kDraftWindow);
   while (pos < n_prompt) {
+    if (pos < draft_start_pos && n_prompt - pos > 16) {
+      int ch = std::min(MAX_PREFILL_M, draft_start_pos - pos);
+      run_target(prompt_tokens.data() + pos, ch, pos, false);
+      pos += ch;
+      ctx_start = pos;
+      n_new = 0;
+      continue;
+    }
     int ch = std::min(16, n_prompt - pos);
     run_target(prompt_tokens.data() + pos, ch, pos, false);
     pos += ch;
     n_new = ch;
     if (pos < n_prompt) {
-      // Populate draft context cache for intermediate chunks.
+      // Populate draft context cache for the trailing <=2048 window only.
       int32_t dummy[16];
       run_draft(prompt_tokens[pos - 1], n_new, ctx_start, dummy);
       ctx_start += n_new;
     }
+  }
+  double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prefill0).count();
+  if (n_prompt >= 256) {
+    std::printf("Prefill: %d tokens in %.2fs = %.0f tok/s\n", n_prompt, prefill_s, n_prompt / std::max(prefill_s, 1e-6));
   }
   anchor = argmax_row(0);
   std::vector<int32_t> generated;
@@ -844,9 +920,10 @@ int main(int argc, char** argv) {
   int32_t draft_blk[16];
   int total_steps = 0;
   int total_acc = 0;
+  bool hit_eos = false;
   double draft_ms_sum = 0.0, target_ms_sum = 0.0;
   auto t_gen0 = std::chrono::steady_clock::now();
-  while (static_cast<int>(generated.size()) < gen_tokens) {
+  while (static_cast<int>(generated.size()) < gen_tokens && !hit_eos) {
     prof_this = do_profile && (total_steps == 3);
     auto td0 = std::chrono::steady_clock::now();
     // Overlap first offloaded down_proj H2D DMA with the entire 5-layer draft step!
@@ -870,14 +947,18 @@ int main(int argc, char** argv) {
       if (tgt == draft_blk[k + 1]) {
         generated.push_back(tgt);
         ++acc;
+        if (stop_eos && tgt == 200001) { hit_eos = true; break; }
       } else {
         bonus = tgt;
         break;
       }
     }
-    if (acc == 15) bonus = argmax_row(15);
-    generated.push_back(bonus);
-    anchor = bonus;
+    if (!hit_eos) {
+      if (acc == 15) bonus = argmax_row(15);
+      generated.push_back(bonus);
+      if (stop_eos && bonus == 200001) hit_eos = true;
+      anchor = bonus;
+    }
     n_new = acc + 1;
     pos += acc + 1;
     total_acc += acc + 1;

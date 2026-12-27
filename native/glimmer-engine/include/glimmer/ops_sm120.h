@@ -90,6 +90,47 @@ cudaError_t sdpa_dense_og_bf16(
     int M,
     cudaStream_t stream);
 
+// Block-16 NVFP4 KV cache (72 B/tok-head: 64 B packed e2m1x2 + 8 B ue4m3 scale).
+// Writes Q [M, Hq, D] (BF16, RMSNorm + q_scale + optional RoPE), K/V into NVFP4 caches.
+cudaError_t qk_norm_rope_kv_write_nvfp4(
+    const __nv_bfloat16* qkv_out,     // [M, 8704]
+    const int32_t* positions,         // [M]
+    const float* inv_freq_opt,        // [D/2] (required if use_rope)
+    bool use_rope,
+    bool is_ring,
+    int cache_cap,
+    __nv_bfloat16* q_out,             // [M, Hq, D]
+    uint8_t* k_q_cache,               // [Hkv, cache_cap, 64]
+    uint8_t* k_s_cache,               // [Hkv, cache_cap, 8]
+    uint8_t* v_q_cache,               // [Hkv, cache_cap, 64]
+    uint8_t* v_s_cache,               // [Hkv, cache_cap, 8]
+    int M,
+    cudaStream_t stream);
+
+// Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache fused with sigmoid(OG).
+// Automatically uses single-pass kernel for span <= 1024 and Split-KV (M_TILE=8 reuse)
+// for long contexts (up to 256K+). Caller provides workspace for max_splits=32:
+//   tmp_acc: float [M, Hq, max_splits, D] (for M=16: 32 * 16 * 32 * 128 * 4 = 8 MB)
+//   tmp_ml:  float [M, Hq, max_splits, 2] (m_i, l_i per split)
+cudaError_t sdpa_og_nvfp4(
+    const __nv_bfloat16* q,           // [M, Hq, D]
+    const __nv_bfloat16* qkv_out,     // [M, 8704]
+    const uint8_t* k_q_cache,         // [Hkv, cache_cap, 64]
+    const uint8_t* k_s_cache,         // [Hkv, cache_cap, 8]
+    const uint8_t* v_q_cache,         // [Hkv, cache_cap, 64]
+    const uint8_t* v_s_cache,         // [Hkv, cache_cap, 8]
+    const int32_t* positions,         // [M]
+    bool is_ring,
+    int cache_cap,
+    int window_size,                  // 0 = global causal, >0 = sliding window
+    int min_pos_hint,
+    int max_pos_hint,
+    float* tmp_acc,                   // scratch when span > 1024
+    float* tmp_ml,                    // scratch when span > 1024
+    __nv_bfloat16* out,               // [M, 4096]
+    int M,
+    cudaStream_t stream);
+
 // Fused post_norm(x, post_w, post_eps) + residual_in -> residual_out (+ optional strided tap copy),
 // followed by RMSNorm(residual_out, next_w, next_eps) + rowwise FP8 quant.
 // Specialized fast path for K=6656 keeps the entire row in registers (zero dynamic smem).

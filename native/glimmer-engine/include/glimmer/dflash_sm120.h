@@ -150,6 +150,9 @@ cudaError_t bf16_linear_nt_small(
     int K,
     cudaStream_t stream);
 
+// Pre-allocates persistent Split-KV scratch (4 MB) before CUDA graph capture.
+cudaError_t init_dflash_scratch();
+
 // Weighted Q/K RMSNorm (BF16 weight [128]) + Neox half-split RoPE (`rotate_half`) +
 // optional ring-buffer KV write (device-pointer `d_ctx_start` enables persistent CUDA graphs).
 cudaError_t dflash_k_norm_rope_write_bf16_dptr(
