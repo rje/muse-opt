@@ -301,15 +301,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let max_ctx = plan.context as i32;
                 let auto_offload = if gpu.vram_total_mib >= 24_000 {
                     0
+                } else if gpu.vram_total_mib >= 15_000 {
+                    if max_ctx >= 98_304 {
+                        20
+                    } else if max_ctx >= 24_576 {
+                        14
+                    } else {
+                        12
+                    }
                 } else if max_ctx >= 98_304 {
-                    20
-                } else if max_ctx >= 24_576 {
-                    14
+                    82
                 } else {
-                    12
+                    76
                 };
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
-                let tree_size = if args.tree_verify.unwrap_or(16) >= 32 { 32 } else { 16 };
+                let default_tree = match arch {
+                    glimmer_serve::hw::Arch::Sm120 => 32,
+                    glimmer_serve::hw::Arch::Sm89 | glimmer_serve::hw::Arch::Sm86 => 16,
+                };
+                let tree_size = if args.tree_verify.unwrap_or(default_tree) >= 32 { 32 } else { 16 };
                 let sam_in_tree = args.sam_63 || tree_size == 32;
                 info!(
                     "Loading native engine {} (ptd={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={}, tree={}, sam={}, pdl=true)",

@@ -217,6 +217,26 @@ cudaError_t sdpa_og_nvfp4_tidal(
     int M,
     cudaStream_t stream);
 
+// Tensor-Core TidalPrefill-3L for M > 16 global layers: anchor layers attend densely
+// while recording per-block-64 max scores; follower layers attend only to `sel_blocks`.
+cudaError_t sdpa_prefill_og_nvfp4_tidal(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* qkv_out,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    const uint8_t* v_q_cache,
+    const uint8_t* v_s_cache,
+    const int32_t* positions,
+    int cache_cap,
+    float* block_scores_out,
+    int max_blocks,
+    const int32_t* sel_blocks,
+    const int32_t* sel_counts,
+    int max_sel,
+    __nv_bfloat16* out,
+    int M,
+    cudaStream_t stream);
+
 // Tree-verify (M <= 32) Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache.
 // Prefix keys [st_pos, tree_base_pos - 1] attend normally; tree keys [tree_base_pos, tree_base_pos + M - 1]
 // obey `tree_mask[row]` (bit j set iff node j is an ancestor of row, inclusive).
