@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -119,6 +120,37 @@ cudaError_t dflash_sdpa_noncausal_bf16(
     int window_size,
     __nv_bfloat16* out,               // [T, Hq*D]
     int T,
+    cudaStream_t stream);
+
+// Row-wise FP8 (e4m3fn) quantization of BF16 [M, K] (scale = row_amax / 240.0).
+// Matches `marlin_res_rmsnorm_to_fp8` scaling without RMSNorm.
+cudaError_t quant_fp8_rowwise_bf16(
+    const __nv_bfloat16* x,
+    __nv_fp8_e4m3* out_fp8,
+    float* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+// Small BF16 GEMM (out[M, N] = x[M, K] @ w[N, K]^T) for DFlash2 hidden_projection [15, 256].
+cudaError_t bf16_linear_nt_small(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    float* out_f32,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// Per-row top-k=16 over BF16 logits [M, V] (writes values [M, 16] float32 and indices [M, 16] int32).
+// Eliminates copying [15, 202048] BF16 (6 MB) to CPU every draft step.
+cudaError_t topk16_bf16(
+    const __nv_bfloat16* logits,
+    int M,
+    int V,
+    int stride_v,
+    float* out_vals,
+    int32_t* out_ids,
     cudaStream_t stream);
 
 }  // namespace glimmer::cuda
