@@ -226,16 +226,16 @@
     </div>
     <div class="hero-stats">
       <div class="stat">
-        <div class="stat-num">≤ 10 GB</div>
-        <div class="stat-label">VRAM used on a 12 GB RTX 5070 (30B model running at 31–46 tok/s)</div>
+        <div class="stat-num">5.9 GB</div>
+        <div class="stat-label">Minimum VRAM for full 4-bit 30B (6.5 GB @ 128K ctx; 9.9 GB on 12 GB GPUs)</div>
       </div>
       <div class="stat">
-        <div class="stat-num">480K</div>
-        <div class="stat-label">Context length with 100% exact detail recall on 5090, 4090 &amp; 3090</div>
+        <div class="stat-num">7,343 tok/s</div>
+        <div class="stat-label">Flat 480K read speed on RTX 5090 (2.6× Basalt, 19.47 GB VRAM, 100% recall)</div>
       </div>
       <div class="stat">
-        <div class="stat-num">+49.5%</div>
-        <div class="stat-label">Faster real coding-agent speed on RTX 5080 (+83.1% on code edits)</div>
+        <div class="stat-num">1,123 tok/s</div>
+        <div class="stat-label">Code edit speed on RTX 5090 (534 code · 488 reason · 0.92s boot, zero Python)</div>
       </div>
       <div class="stat">
         <div class="stat-num">96.7%</div>
@@ -303,7 +303,7 @@
         <p>A small fast draft model proposes a branching tree of likely next tokens — and during code edits, a fast suffix matcher catches repeated lines directly. The 30B model checks <strong>32 to 64 candidates in one pass</strong>, accepting whole chunks of exact tokens at once.</p>
         <details>
           <summary>Under the hood (for engineers)</summary>
-          <p>Static CUDA-graph-captured <code>forward_tree_32</code> (default on <code>sm_120</code>, parallel sliding-window split-K <code>num_splits=8</code>) and <code>forward_tree_64</code> verifiers pairing DFlash-2 with Hybrid <code>SAM-in-Tree</code> (branch=15, min_match=6, preempt=6, max_proposals=31) in <code>workers/c20</code>.</p>
+          <p>Static CUDA-graph-captured <code>forward_tree_32</code> / <code>forward_tree_64</code> verifiers pairing DFlash-2 with Hybrid <code>SAM-in-Tree</code> (branch=15, min_match=6, preempt=6) in <code>workers/c22</code> — plus our standalone <code>8.0 MB</code> universal native engine (<code>libglimmer_engine.so</code> / <code>.dll</code>, <code>sm_86;89;120a</code>, zero Python/PyTorch/ExecuTorch) with <code>tree32</code>/<code>tree64</code> and <code>TidalPrescore-4x</code>.</p>
         </details>
       </div>
       <div class="card">
@@ -337,14 +337,22 @@
     </div>
 
     <div class="chart-box">
+      <div class="chart-title">480K Ultra-Long Context — Prompt Reading Speed (prefill, higher is better)</div>
+      <div class="chart-sub">Reading ~360,000 words (~480K tokens) on the same RTX 5090 (32 GB). K-only stride-4 anchor scoring keeps speed flat — 100% needle recall in 65s!</div>
+      <div class="bar-row"><span><strong>Native Engine v8 (zero Python)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">7,343 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.3 / f5 + c20)</span><div class="bar-track"><div class="bar-fill opt" style="width:62%; opacity:0.8"></div></div><span class="bar-val">4,518 tok/s</span></div>
+      <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:38%"></div></div><span class="bar-val">2,786 tok/s</span></div>
+      <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:33%"></div></div><span class="bar-val">2,423 tok/s</span></div>
+    </div>
+
+    <div class="chart-box">
       <div class="chart-title">480K Ultra-Long Context — Sustained Decode Speed (turns 2–3, higher is better)</div>
       <div class="chart-sub">Writing answers after reading ~360,000 words on the same RTX 5090 (32 GB). Sparse attention keeps speed flat — with 100% needle recall!</div>
-      <div class="bar-row"><span><strong>This project (v1.3 / f5)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">312–404 tok/s</span></div>
-      <div class="bar-row"><span>This project (v1.2 / f4-v2)</span><div class="bar-track"><div class="bar-fill opt" style="width:85%; opacity:0.75"></div></div><span class="bar-val">245–385 tok/s</span></div>
-      <div class="bar-row"><span>This project (v1.1 / c19)</span><div class="bar-track"><div class="bar-fill opt" style="width:50%; opacity:0.65"></div></div><span class="bar-val">203 tok/s</span></div>
-      <div class="bar-row"><span>This project (v1.0 / c16)</span><div class="bar-track"><div class="bar-fill opt" style="width:38%; opacity:0.55"></div></div><span class="bar-val">154 tok/s</span></div>
-      <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:30%"></div></div><span class="bar-val">121 tok/s</span></div>
-      <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:18%"></div></div><span class="bar-val">73 tok/s</span></div>
+      <div class="bar-row"><span><strong>This project (v1.4 / f7 + c22)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">427–485 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.3 / f5 + c20)</span><div class="bar-track"><div class="bar-fill opt" style="width:83%; opacity:0.8"></div></div><span class="bar-val">312–404 tok/s</span></div>
+      <div class="bar-row"><span>Native Engine v5–v8 (19.5 GB)</span><div class="bar-track"><div class="bar-fill opt" style="width:74%; opacity:0.7"></div></div><span class="bar-val">301–361 tok/s</span></div>
+      <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:25%"></div></div><span class="bar-val">121 tok/s</span></div>
+      <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:15%"></div></div><span class="bar-val">73 tok/s</span></div>
     </div>
 
     <div class="table-wrap">
@@ -371,11 +379,29 @@
             <td><strong>6/6 · 6/6 · 6/6</strong></td>
           </tr>
           <tr>
+            <td><strong>Native Engine v8–v9</strong> (zero Python, <code>sm_86;89;120a</code>)</td>
+            <td class="hl">534 / 488 tok/s <span class="tag">1,123 edit</span></td>
+            <td>— <span class="tag">13.0 ms step · 0.92s boot</span></td>
+            <td class="hl">7,171 / 7,373 / <strong>7,343</strong> tok/s</td>
+            <td>238–301 tok/s*</td>
+            <td>18.6 / <strong>19.5 GB</strong></td>
+            <td class="hl">PASS · PASS · PASS</td>
+          </tr>
+          <tr>
+            <td><strong>This project (v1.4 / f7 + c22)</strong></td>
+            <td>427 / <strong>512</strong> tok/s <span class="tag">437 med</span></td>
+            <td>14.9–17.0 s <span class="tag">15.69 ms step</span></td>
+            <td>4,115–6,083 tok/s</td>
+            <td class="hl">427–485 tok/s</td>
+            <td>23.8 GB</td>
+            <td class="hl">6/6 · 6/6 · 6/6</td>
+          </tr>
+          <tr>
             <td><strong>This project (v1.3 / f5 + c20)</strong></td>
             <td>415 / 408 tok/s <span class="tag">301 med</span></td>
             <td>17.0 s <span class="tag">19.98 ms step</span></td>
-            <td>7,404 / 6,157 / <strong>4,518</strong> tok/s</td>
-            <td class="hl">312–404 tok/s</td>
+            <td>7,404 / 6,157 / 4,518 tok/s</td>
+            <td>312–404 tok/s</td>
             <td>23.2 GB</td>
             <td class="hl">6/6 · 6/6 · 6/6</td>
           </tr>
@@ -453,7 +479,7 @@
   <div class="wrap">
     <h2>What to expect on your GPU (RTX 3060+)</h2>
     <p class="sec-sub">
-      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) now ship <strong><code>v1.3-frontier</code></strong>.
+      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) run both <strong><code>v1.4-frontier</code></strong> (<code>f7 + c22</code> on <code>sm120/</code>) and our single universal <strong>zero-Python native engine</strong> (<code>8.0 MB</code>, Linux + Windows, loading the exact same <code>sm120/aoti_cuda_blob.ptd</code> on RTX 30/40/50 series down to <strong>5.9–6.5 GB VRAM</strong>).
       Every number below is measured on real hardware with exact saved benchmark artifacts — including the <strong>PCIe link speed</strong>, because on 12–16 GB cards your motherboard's PCIe slot matters more than the GPU chip!
     </p>
 
@@ -645,12 +671,12 @@
     <p class="sec-sub">
       Download our standalone, GitHub-attested <strong><code>glimmer-serve</code></strong> binary (<code>16 MB</code>, Ubuntu 22.04+ / <code>GLIBC_2.34</code>). It automatically detects your graphics card, downloads only the matching compiled model from HuggingFace, verifies every file’s checksum, and starts an OpenAI-compatible API server.
     </p>
-    <pre><code>curl -LO https://github.com/rje/muse-opt/releases/download/v1.3-frontier/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
-tar -xzf glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
+    <pre><code>curl -LO https://github.com/rje/muse-opt/releases/download/v1.4-frontier/glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
+tar -xzf glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
 ./glimmer-serve serve
 
 # Optional: verify GitHub SLSA build provenance
-gh attestation verify glimmer-serve-c20-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt</code></pre>
+gh attestation verify glimmer-serve-c22-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt</code></pre>
     <div class="callout" style="margin-top: 16px;">
       <strong>Optional Vision (<code>--vision</code>):</strong> Vision-enabled builds live in separate <code>&lt;arch&gt;-vision/</code> folders on HuggingFace (<code>+1.6 GB</code> VRAM at startup) so text-only 12–16 GB cards stay lean by default. <strong>All three architectures are now live:</strong> <code>sm120-vision/</code> (RTX 5090 / 5080 / 5070 Ti), <code>sm89-vision/</code> (RTX 4090 / 4080 / 4070 Ti S), and <code>sm86-vision/</code> (RTX 3090 / 3080 Ti), each verified end-to-end with zero-Python <code>glimmer-serve --vision</code>.
     </div>
@@ -674,7 +700,7 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 40
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/muse-opt">GitHub Repository</a>
-      <a href="https://github.com/rje/muse-opt/releases/tag/v1.3-frontier">Release v1.3-frontier</a>
+      <a href="https://github.com/rje/muse-opt/releases/tag/v1.4-frontier">Release v1.4-frontier</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
       <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">Technical Patch Log</a>
       <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4">Meta Upstream Model</a>
