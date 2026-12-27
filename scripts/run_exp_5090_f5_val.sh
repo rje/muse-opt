@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Same-host RTX 5090 validation + nsys profiling of glimmer15-f5-frontier-sm120-v1 + workers/c20:
-#   - Arm 0 (f5_lin16_sam6):      tree=0,  SAM min=4, preempt=6, max=31 (bench_muse + agent_32k + parity)
-#   - Arm 1 (f5_tree32_all_sam6): tree=32, gate=65536, SAM min=6, preempt=6, max=31 (bench_muse + agent_32k + parity)
-#   - Arm 2 (f5_longctx_256k):    128K/240K needles + GSM8K n=50
-#   - Arm 3 (f5_longctx_480k):    480K needles
-#   - Arm 4 (nsys):               5090_f5_tree32_med (256 tok med_code) + 5090_f5_lin16_480k (fixed append-only history!)
+# Same-host RTX 5090 validation + nsys profiling of model artifact (default glimmer15-f5-frontier-sm120-v1):
+#   - Arm 0 (<label>_lin16_sam6):      tree=0,  SAM min=4, preempt=6, max=31 (bench_muse + agent_32k + parity)
+#   - Arm 1 (<label>_tree32_all_sam6): tree=32, gate=65536, SAM min=6, preempt=6, max=31 (bench_muse + agent_32k + parity)
+#   - Arm 2 (<label>_longctx_256k):    128K/240K needles + GSM8K n=50
+#   - Arm 3 (<label>_longctx_480k):    480K needles
+#   - Arm 4 (nsys):                    5090_<label>_tree32_med (256 tok med_code) + 5090_<label>_lin16_480k (append-only history)
 set -euo pipefail
 
 RUN_DIR="${1:-${RUN_DIR:?RUN_DIR must be set}}"
 PORT="${BENCH_PORT:-8000}"
 WORK_DIR="${WORK:-/work}"
 WORKER_SRC="$WORK_DIR/data/worker"
-F5_DIR="/opt/models/f5-sm120"
+MODEL_ARTIFACT="${MUSE_OPT_MODEL_ARTIFACT:-glimmer15-f5-frontier-sm120-v1}"
+MODEL_LABEL="${MUSE_OPT_MODEL_LABEL:-f5}"
+MODEL_DIR="/opt/models/${MODEL_LABEL}-sm120"
+MODEL_PTE="$MODEL_DIR/model.pte"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-mkdir -p "$RUN_DIR/parity" "$RUN_DIR/eval/gsm8k" "$RUN_DIR/f5_longctx" "$RUN_DIR/profiles" "$F5_DIR"
+mkdir -p "$RUN_DIR/parity" "$RUN_DIR/eval/gsm8k" "$RUN_DIR/${MODEL_LABEL}_longctx" "$RUN_DIR/profiles" "$MODEL_DIR"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl ca-certificates tar || true
@@ -206,13 +209,12 @@ print(f"[parity] {os.environ['OUT_JSON']}:", {k: v["sha256"] for k, v in out.ite
 PY
 }
 
-# 1. Install venv only (skip HF model download), deploy workers/c20, download f5 from B2.
-echo '[bench] {"step": 5, "stage": "install_venv_and_c20"}'
+# 1. Install venv only (skip HF model download), deploy worker, download model artifact from B2.
+echo '[bench] {"step": 5, "stage": "install_venv_and_worker"}'
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN
 bash scripts/install.sh --arch sm120 --skip-worker --skip-model > "$RUN_DIR/install.log" 2>&1 || bash scripts/install.sh --arch sm120 --skip-worker > "$RUN_DIR/install.log" 2>&1
 OPT_HOME="${GLIMMER_OPT_HOME:-$HOME/.cache/glimmer-opt}"
 OPT_PY="$OPT_HOME/venv/bin/python"
-F5_MODEL="$F5_DIR/model.pte"
 TOK_DIR=$("$OPT_PY" -c "from muse_inference.resources import resource_path; print(resource_path('tokenizers/glimmer_1_5'))")
 INSTALLED_BIN=$("$OPT_PY" -c "import pathlib, muse_inference; print(next(pathlib.Path(muse_inference.__file__).resolve().parent.rglob('muse_glimmer_batching_worker')))")
 INSTALLED_DIR="$(dirname "$INSTALLED_BIN")"
@@ -224,19 +226,20 @@ for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
 done
 sha256sum "$INSTALLED_BIN" "$INSTALLED_DIR/libmuse_dma_stage.so" | tee "$RUN_DIR/worker_sha256.txt"
 
-echo '[bench] {"step": 10, "stage": "download_f5_b2"}'
+echo "[bench] {\"step\": 10, \"stage\": \"download_${MODEL_LABEL}_b2\"}"
 "$OPT_PY" -c "import boto3" >/dev/null 2>&1 || {
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages uv || python3 -m pip install -q uv
   uv pip install --python "$OPT_PY" boto3 >/dev/null 2>&1 || "$OPT_PY" -m pip install -q boto3
 }
-F5_DIR="$F5_DIR" PYTHONPATH="$REPO_ROOT/src" "$OPT_PY" - <<'PY'
+MODEL_DIR="$MODEL_DIR" MODEL_ARTIFACT="$MODEL_ARTIFACT" PYTHONPATH="$REPO_ROOT/src" "$OPT_PY" - <<'PY'
 import os, pathlib
 from cloudrun import b2
 from cloudrun.creds import B2Creds
 
-dst = pathlib.Path(os.environ["F5_DIR"])
+dst = pathlib.Path(os.environ["MODEL_DIR"])
+artifact = os.environ["MODEL_ARTIFACT"]
 root = os.environ.get("CLOUDRUN_ROOT", "").strip("/")
-prefix = f"{root}/artifacts/glimmer15-f5-frontier-sm120-v1" if root else "artifacts/glimmer15-f5-frontier-sm120-v1"
+prefix = f"{root}/artifacts/{artifact}" if root else f"artifacts/{artifact}"
 bucket = os.environ["CLOUDRUN_BUCKET"]
 creds = B2Creds(
     key_id=os.environ["CLOUDRUN_B2_KEY_ID"],
@@ -255,7 +258,7 @@ for obj in resp.get("Contents", []):
     print(f"Downloading {name} ({obj['Size']/1e9:.2f} GB)...", flush=True)
     s3.download_file(bucket, key, str(out), Config=b2._transfer_config())
 PY
-ls -lh "$F5_DIR" | tee "$RUN_DIR/f5_files.txt"
+ls -lh "$MODEL_DIR" | tee "$RUN_DIR/${MODEL_LABEL}_files.txt"
 
 export LD_LIBRARY_PATH="$INSTALLED_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 CUDART_DIR=$(find "$OPT_HOME/venv" -name "libcudart.so.13*" -printf "%h\n" 2>/dev/null | sed -n '1p' || true)
@@ -304,7 +307,7 @@ launch_arm() {
     MUSE_OPT_MEMPOOL_RELEASE_MB=128 \
     MALLOC_ARENA_MAX=2 \
     "$OPT_PY" "$REPO_ROOT/scripts/serve_muse.py" \
-      --model "$F5_MODEL" \
+      --model "$MODEL_PTE" \
       --port "$PORT" \
       --dflash \
       --context "$ctx" \
@@ -332,29 +335,29 @@ run_core_bench() {
     --out "$out_dir/agent_32k.json" || echo "[f5val] WARNING: $arm agent_32k failed"
 }
 
-# 2. Arm 0: linear16 + c20 SAM preempt=6
-echo '[bench] {"step": 18, "stage": "arm0_f5_lin16_sam6"}'
+# 2. Arm 0: linear16 + SAM preempt=6
+echo "[bench] {\"step\": 18, \"stage\": \"arm0_${MODEL_LABEL}_lin16_sam6\"}"
 stop_server
-launch_arm "f5_lin16_sam6" 262144 0 0 4 6
-run_core_bench "f5_lin16_sam6"
+launch_arm "${MODEL_LABEL}_lin16_sam6" 262144 0 0 4 6
+run_core_bench "${MODEL_LABEL}_lin16_sam6"
 stop_server
 
 # 3. Arm 1: tree32 everywhere + SAM preempt=6
-echo '[bench] {"step": 35, "stage": "arm1_f5_tree32_all_sam6"}'
-launch_arm "f5_tree32_all_sam6" 262144 32 65536 6 6
-run_core_bench "f5_tree32_all_sam6"
+echo "[bench] {\"step\": 35, \"stage\": \"arm1_${MODEL_LABEL}_tree32_all_sam6\"}"
+launch_arm "${MODEL_LABEL}_tree32_all_sam6" 262144 32 65536 6 6
+run_core_bench "${MODEL_LABEL}_tree32_all_sam6"
 stop_server
 
 # 4. Arm 2: long context (128K/240K) + GSM8K n=50
-echo '[bench] {"step": 52, "stage": "arm2_f5_longctx_256k_gsm8k"}'
-launch_arm "f5_longctx_256k" 262144 32 65536 6 6
-if MID=$(wait_ready_and_model "f5_longctx_256k" "$RUN_DIR/serve_f5_longctx_256k.log" 240); then
+echo "[bench] {\"step\": 52, \"stage\": \"arm2_${MODEL_LABEL}_longctx_256k_gsm8k\"}"
+launch_arm "${MODEL_LABEL}_longctx_256k" 262144 32 65536 6 6
+if MID=$(wait_ready_and_model "${MODEL_LABEL}_longctx_256k" "$RUN_DIR/serve_${MODEL_LABEL}_longctx_256k.log" 240); then
   warmup_model "$MID" || true
   "$OPT_PY" scripts/bench_256k_agent.py \
     --base-url "http://127.0.0.1:$PORT" --model "$MID" --use-sessions \
     --tiers "128k,240k" --tokenizer "$TOK_DIR" \
     --max-tokens 256 --reasoning-effort low --timeout 1200 \
-    --out "$RUN_DIR/f5_longctx/longctx_256k.json" || echo "[f5val] WARNING: longctx_256k failed"
+    --out "$RUN_DIR/${MODEL_LABEL}_longctx/longctx_256k.json" || echo "[f5val] WARNING: longctx_256k failed"
 
   if [ ! -x /opt/venvs/eval/bin/lm_eval ]; then
     command -v uv >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages uv || python3 -m pip install -q uv
@@ -362,7 +365,7 @@ if MID=$(wait_ready_and_model "f5_longctx_256k" "$RUN_DIR/serve_f5_longctx_256k.
     uv pip install --python /opt/venvs/eval/bin/python "lm-eval[api]" transformers >/dev/null 2>&1 \
       || /opt/venvs/eval/bin/pip install -q "lm-eval[api]" transformers
   fi
-  echo '[bench] {"step": 64, "stage": "arm2_f5_gsm8k_50"}'
+  echo "[bench] {\"step\": 64, \"stage\": \"arm2_${MODEL_LABEL}_gsm8k_50\"}"
   /opt/venvs/eval/bin/lm_eval \
     --model local-chat-completions --tasks gsm8k --limit 50 \
     --model_args "model=${MID},base_url=http://127.0.0.1:$PORT/v1/chat/completions,tokenizer=$TOK_DIR,num_concurrent=1,max_retries=2" \
@@ -373,19 +376,19 @@ fi
 stop_server
 
 # 5. Arm 3: 480K needles
-echo '[bench] {"step": 74, "stage": "arm3_f5_longctx_480k"}'
-launch_arm "f5_longctx_480k" 524288 32 65536 6 6
-if MID=$(wait_ready_and_model "f5_longctx_480k" "$RUN_DIR/serve_f5_longctx_480k.log" 240); then
+echo "[bench] {\"step\": 74, \"stage\": \"arm3_${MODEL_LABEL}_longctx_480k\"}"
+launch_arm "${MODEL_LABEL}_longctx_480k" 524288 32 65536 6 6
+if MID=$(wait_ready_and_model "${MODEL_LABEL}_longctx_480k" "$RUN_DIR/serve_${MODEL_LABEL}_longctx_480k.log" 240); then
   warmup_model "$MID" || true
   "$OPT_PY" scripts/bench_256k_agent.py \
     --base-url "http://127.0.0.1:$PORT" --model "$MID" --use-sessions \
     --tiers "480k" --tokenizer "$TOK_DIR" \
     --max-tokens 256 --reasoning-effort low --timeout 1500 \
-    --out "$RUN_DIR/f5_longctx/longctx_480k.json" || echo "[f5val] WARNING: longctx_480k failed"
+    --out "$RUN_DIR/${MODEL_LABEL}_longctx/longctx_480k.json" || echo "[f5val] WARNING: longctx_480k failed"
 fi
 stop_server
 
-# 6. Arm 4: nsys captures (5090_f5_tree32_med + FIXED append-only 5090_f5_lin16_480k)
+# 6. Arm 4: nsys captures (5090_<label>_tree32_med + FIXED append-only 5090_<label>_lin16_480k)
 echo '[bench] {"step": 82, "stage": "arm4_ensure_nsys"}'
 find_nsys() {
   if command -v nsys >/dev/null 2>&1; then command -v nsys; return 0; fi
@@ -458,7 +461,7 @@ if [ -n "${NSYS_BIN:-}" ]; then
         --trace-fork-before-exec=true \
         --cuda-graph-trace=node \
         "$OPT_PY" "$REPO_ROOT/scripts/serve_muse.py" \
-          --model "$F5_MODEL" --port "$PORT" --dflash --context "$ctx" \
+          --model "$MODEL_PTE" --port "$PORT" --dflash --context "$ctx" \
           --concurrency 1 --prefix-cache-entries 0 \
           > "$RUN_DIR/serve_${name}.log" 2>&1 &
     LAUNCH_PID=$!
@@ -479,26 +482,26 @@ if [ -n "${NSYS_BIN:-}" ]; then
     rm -f "$rep" "$sq"
   }
 
-  # Capture 1: 5090_f5_tree32_med
-  echo '[bench] {"step": 87, "stage": "cap_5090_f5_tree32_med"}'
+  # Capture 1: 5090_<label>_tree32_med
+  echo "[bench] {\"step\": 87, \"stage\": \"cap_5090_${MODEL_LABEL}_tree32_med\"}"
   start_nsys_session "nsys_tree32_med" 262144 32 65536 6
   warmup_model "glimmer_1_5" || true
   "$OPT_PY" "$REPO_ROOT/scripts/bench_muse.py" --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
     --cases "med_code" --reps 1 --warmup 0 --max-tokens-override 64 --temperature 0.0 \
     --tag "warm_med" --out "$RUN_DIR/profiles/warm_med.json" || true
-  timeout 60 "$NSYS_BIN" start --session="$ACTIVE_SESSION" --sample=none --cpuctxsw=none -o /tmp/5090_f5_tree32_med --force-overwrite=true
+  timeout 60 "$NSYS_BIN" start --session="$ACTIVE_SESSION" --sample=none --cpuctxsw=none -o "/tmp/5090_${MODEL_LABEL}_tree32_med" --force-overwrite=true
   "$OPT_PY" "$REPO_ROOT/scripts/bench_muse.py" --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
     --cases "med_code" --reps 1 --warmup 0 --max-tokens-override 256 --temperature 0.0 \
-    --tag "cap_f5_tree32_med" --out "$RUN_DIR/profiles/5090_f5_tree32_med_bench.json" || true
+    --tag "cap_${MODEL_LABEL}_tree32_med" --out "$RUN_DIR/profiles/5090_${MODEL_LABEL}_tree32_med_bench.json" || true
   timeout 180 "$NSYS_BIN" stop --session="$ACTIVE_SESSION"
-  export_and_analyze "5090_f5_tree32_med" || echo "[f5val] WARNING: 5090_f5_tree32_med analyze failed"
+  export_and_analyze "5090_${MODEL_LABEL}_tree32_med" || echo "[f5val] WARNING: 5090_${MODEL_LABEL}_tree32_med analyze failed"
   stop_server
 
-  # Capture 2: 5090_f5_lin16_480k with FIXED append-only conversation history!
-  echo '[bench] {"step": 92, "stage": "cap_5090_f5_lin16_480k"}'
+  # Capture 2: 5090_<label>_lin16_480k with FIXED append-only conversation history!
+  echo "[bench] {\"step\": 92, \"stage\": \"cap_5090_${MODEL_LABEL}_lin16_480k\"}"
   start_nsys_session "nsys_lin16_480k" 524288 32 65536 6
   warmup_model "glimmer_1_5" || true
-  REPO_ROOT="$REPO_ROOT" PORT="$PORT" HIST_JSON="$RUN_DIR/profiles/hist_480k.json" OUT_T1="$RUN_DIR/profiles/warm_f5_480k_t1.json" \
+  REPO_ROOT="$REPO_ROOT" PORT="$PORT" MODEL_LABEL="$MODEL_LABEL" HIST_JSON="$RUN_DIR/profiles/hist_480k.json" OUT_T1="$RUN_DIR/profiles/warm_${MODEL_LABEL}_480k_t1.json" \
     "$OPT_PY" - <<'PY'
 import json, os, sys
 from pathlib import Path
@@ -506,6 +509,7 @@ sys.path.insert(0, os.path.join(os.environ["REPO_ROOT"], "scripts"))
 import bench_256k_agent as b256
 
 base = f"http://127.0.0.1:{os.environ['PORT']}"
+lbl = os.environ["MODEL_LABEL"]
 target_chars = int(480000 * 3.6)
 parts, cur, idx = [], 0, 0
 while cur < target_chars:
@@ -518,15 +522,15 @@ t1_msgs = [
     {"role": "system", "content": b256.SYSTEM_PROMPT},
     {"role": "user", "content": corpus + "\n\nSummarize the retry and batching constants in these modules in 2 concise sentences."},
 ]
-res = b256._post_chat_sse(base, "glimmer_1_5", t1_msgs, max_tokens=24, reasoning_effort="low", timeout=1200, session_id="prof_f5_480k")
+res = b256._post_chat_sse(base, "glimmer_1_5", t1_msgs, max_tokens=24, reasoning_effort="low", timeout=1200, session_id=f"prof_{lbl}_480k")
 t1_text = res.get("text") or res.get("content") or "OK."
 Path(os.environ["HIST_JSON"]).write_text(json.dumps(t1_msgs + [{"role": "assistant", "content": t1_text}]))
 summary = {k: res.get(k) for k in ("ttft_s", "total_s", "completion_tokens", "decode_tok_s", "prompt_tokens", "cached_tokens", "vstep_ms", "acc_per_step")}
 Path(os.environ["OUT_T1"]).write_text(json.dumps(summary, indent=2) + "\n")
 print("[480k t1]", summary, flush=True)
 PY
-  timeout 60 "$NSYS_BIN" start --session="$ACTIVE_SESSION" --sample=none --cpuctxsw=none -o /tmp/5090_f5_lin16_480k --force-overwrite=true
-  REPO_ROOT="$REPO_ROOT" PORT="$PORT" HIST_JSON="$RUN_DIR/profiles/hist_480k.json" OUT_T2="$RUN_DIR/profiles/5090_f5_lin16_480k_bench.json" \
+  timeout 60 "$NSYS_BIN" start --session="$ACTIVE_SESSION" --sample=none --cpuctxsw=none -o "/tmp/5090_${MODEL_LABEL}_lin16_480k" --force-overwrite=true
+  REPO_ROOT="$REPO_ROOT" PORT="$PORT" MODEL_LABEL="$MODEL_LABEL" HIST_JSON="$RUN_DIR/profiles/hist_480k.json" OUT_T2="$RUN_DIR/profiles/5090_${MODEL_LABEL}_lin16_480k_bench.json" \
     "$OPT_PY" - <<'PY'
 import json, os, sys
 from pathlib import Path
@@ -534,11 +538,12 @@ sys.path.insert(0, os.path.join(os.environ["REPO_ROOT"], "scripts"))
 import bench_256k_agent as b256
 
 base = f"http://127.0.0.1:{os.environ['PORT']}"
+lbl = os.environ["MODEL_LABEL"]
 hist = json.loads(Path(os.environ["HIST_JSON"]).read_text())
 t2_msgs = hist + [
     {"role": "user", "content": "Write a clean Python utility module implementing a retry scheduler with exponential backoff, jitter, and metrics counters using the patterns from the files above. Output detailed code and docstrings."},
 ]
-res = b256._post_chat_sse(base, "glimmer_1_5", t2_msgs, max_tokens=128, reasoning_effort="low", timeout=900, session_id="prof_f5_480k")
+res = b256._post_chat_sse(base, "glimmer_1_5", t2_msgs, max_tokens=128, reasoning_effort="low", timeout=900, session_id=f"prof_{lbl}_480k")
 summary = {k: res.get(k) for k in ("ttft_s", "total_s", "completion_tokens", "decode_tok_s", "prompt_tokens", "cached_tokens", "vstep_ms", "acc_per_step")}
 Path(os.environ["OUT_T2"]).write_text(json.dumps(summary, indent=2) + "\n")
 print("[480k t2]", summary, flush=True)
@@ -546,7 +551,7 @@ if (summary.get("cached_tokens") or 0) <= 400000:
     print(f"WARNING: expected cached_tokens > 400000 on 480K follow-up, got {summary.get('cached_tokens')}", flush=True)
 PY
   timeout 180 "$NSYS_BIN" stop --session="$ACTIVE_SESSION"
-  export_and_analyze "5090_f5_lin16_480k" || echo "[f5val] WARNING: 5090_f5_lin16_480k analyze failed"
+  export_and_analyze "5090_${MODEL_LABEL}_lin16_480k" || echo "[f5val] WARNING: 5090_${MODEL_LABEL}_lin16_480k analyze failed"
   rm -f "$RUN_DIR/profiles/hist_480k.json"
   stop_server
 else
@@ -555,9 +560,13 @@ fi
 
 # 7. Summary JSON
 echo '[bench] {"step": 98, "stage": "summarize"}'
-RUN_DIR="$RUN_DIR" python3 - <<'PY'
+RUN_DIR="$RUN_DIR" MODEL_LABEL="$MODEL_LABEL" MODEL_ARTIFACT="$MODEL_ARTIFACT" python3 - <<'PY'
 import csv, glob, json, os, pathlib
 rd = pathlib.Path(os.environ["RUN_DIR"])
+lbl = os.environ.get("MODEL_LABEL", "f5")
+longctx_key = f"{lbl}_longctx"
+arm_lin = f"{lbl}_lin16_sam6"
+arm_tree = f"{lbl}_tree32_all_sam6"
 
 def peak_vram(name):
     cp = rd / f"vram_{name}.csv"
@@ -590,20 +599,22 @@ def log_tails(name):
                 out.append(line.strip())
     return out[-30:]
 
-base_p = rd / "parity" / "f5_lin16_sam6.json"
+base_p = rd / "parity" / f"{arm_lin}.json"
 base_par = json.loads(base_p.read_text()) if base_p.exists() else {}
 
 out = {
+    "model_label": lbl,
+    "model_artifact": os.environ.get("MODEL_ARTIFACT", ""),
     "env": (rd / "env_info.txt").read_text().strip() if (rd / "env_info.txt").exists() else "",
     "worker_sha256": (rd / "worker_sha256.txt").read_text().strip() if (rd / "worker_sha256.txt").exists() else "",
     "arms": {},
     "parity": {},
-    "f5_longctx": {},
+    longctx_key: {},
     "gsm8k": None,
     "nsys_captures": {},
 }
 
-for arm in ("f5_lin16_sam6", "f5_tree32_all_sam6"):
+for arm in (arm_lin, arm_tree):
     pp = rd / "parity" / f"{arm}.json"
     if pp.exists():
         pd = json.loads(pp.read_text())
@@ -647,11 +658,11 @@ for arm in ("f5_lin16_sam6", "f5_tree32_all_sam6"):
         ]
     out["arms"][arm] = rec
 
-for fn, key, vname in (("longctx_256k.json", "longctx_256k", "f5_longctx_256k"), ("longctx_480k.json", "longctx_480k", "f5_longctx_480k")):
-    fp = rd / "f5_longctx" / fn
+for fn, key, vname in (("longctx_256k.json", "longctx_256k", f"{lbl}_longctx_256k"), ("longctx_480k.json", "longctx_480k", f"{lbl}_longctx_480k")):
+    fp = rd / longctx_key / fn
     if fp.exists():
         d = json.loads(fp.read_text())
-        out["f5_longctx"][key] = {
+        out[longctx_key][key] = {
             "peak_vram_mib": peak_vram(vname),
             "tiers": {
                 tier: {
@@ -673,7 +684,7 @@ if gsm_files:
     gd = json.loads(pathlib.Path(gsm_files[-1]).read_text())
     out["gsm8k"] = gd.get("results", {}).get("gsm8k")
 
-for c in ("5090_f5_tree32_med", "5090_f5_lin16_480k"):
+for c in (f"5090_{lbl}_tree32_med", f"5090_{lbl}_lin16_480k"):
     ap = rd / "profiles" / f"{c}_analysis.json"
     bp = rd / "profiles" / f"{c}_bench.json"
     if ap.exists():

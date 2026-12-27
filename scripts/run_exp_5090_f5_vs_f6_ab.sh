@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Same-host RTX 5090 A/B comparison: glimmer15-f5-frontier-sm120-v1 vs glimmer15-f6-frontier-sm120-v1
+# Same-host RTX 5090 A/B comparison: glimmer15-f5-frontier-sm120-v1 vs candidate (default f6)
 # Logs nvidia-smi clocks/power/temp before & during every arm + captures nsys mid80 on BOTH models
 # on the exact same GPU to isolate kernel deltas from host clock/driver variance.
 set -euo pipefail
@@ -8,10 +8,12 @@ RUN_DIR="${1:-${RUN_DIR:?RUN_DIR must be set}}"
 PORT="${BENCH_PORT:-8000}"
 WORK_DIR="${WORK:-/work}"
 WORKER_SRC="$WORK_DIR/data/worker"
+CAND_ARTIFACT="${MUSE_OPT_CANDIDATE_ARTIFACT:-glimmer15-f6-frontier-sm120-v1}"
+CAND_LABEL="${MUSE_OPT_CANDIDATE_LABEL:-f6}"
 F5_DIR="/opt/models/f5-sm120"
-F6_DIR="/opt/models/f6-sm120"
+CAND_DIR="/opt/models/${CAND_LABEL}-sm120"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-mkdir -p "$RUN_DIR/profiles" "$F5_DIR" "$F6_DIR"
+mkdir -p "$RUN_DIR/profiles" "$F5_DIR" "$CAND_DIR"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl ca-certificates tar || true
@@ -112,6 +114,44 @@ warmup_model() {
     >/dev/null 2>&1 || true
 }
 
+run_parity_check() {
+  local tag="$1"
+  PORT="$PORT" OUT_JSON="$RUN_DIR/parity_${tag}.json" "$OPT_PY" - <<'PY'
+import hashlib, json, os, time, urllib.request
+from pathlib import Path
+
+base = f"http://127.0.0.1:{os.environ['PORT']}/v1/chat/completions"
+prompts = {
+    "p1_arith": "Compute 17 * 23 + 19. Answer with just the number.",
+    "p2_quicksort": "Write a concise Python function quicksort(arr) returning a sorted list. Code only, no explanation.",
+    "p3_lru": "Implement a concise O(1) LRU cache class in Python using OrderedDict with get and put methods. Code only.",
+}
+out = {}
+for k, msg in prompts.items():
+    body = json.dumps({
+        "model": "glimmer_1_5",
+        "messages": [{"role": "user", "content": msg}],
+        "max_tokens": 256,
+        "temperature": 0.0,
+    }).encode()
+    req = urllib.request.Request(base, data=body, headers={"Content-Type": "application/json"})
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=180) as r:
+        d = json.loads(r.read().decode())
+    el = time.perf_counter() - t0
+    m = d["choices"][0]["message"]
+    content = m.get("content") or ""
+    out[k] = {
+        "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16],
+        "completion_tokens": (d.get("usage") or {}).get("completion_tokens"),
+        "elapsed_s": round(el, 3),
+        "preview": content[:200],
+    }
+Path(os.environ["OUT_JSON"]).write_text(json.dumps(out, indent=2) + "\n")
+print(f"[parity] {os.environ['OUT_JSON']}:", {k: v["sha256"] for k, v in out.items()}, flush=True)
+PY
+}
+
 # 1. Install venv + c20 worker
 echo '[ab] {"step": 5, "stage": "install_venv_and_c20"}'
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN
@@ -126,13 +166,13 @@ for so in libaoti_cuda_shims.so libextension_cuda.so libmuse_dma_stage.so; do
   [ -f "$WORKER_SRC/$so" ] && cp -p "$WORKER_SRC/$so" "$INSTALLED_DIR/$so" || true
 done
 
-# 2. Download BOTH f5 and f6 from B2
-echo '[ab] {"step": 15, "stage": "download_f5_and_f6"}'
+# 2. Download BOTH f5 and candidate from B2
+echo "[ab] {\"step\": 15, \"stage\": \"download_f5_and_${CAND_LABEL}\"}"
 "$OPT_PY" -c "import boto3" >/dev/null 2>&1 || {
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages uv || python3 -m pip install -q uv
   uv pip install --python "$OPT_PY" boto3 >/dev/null 2>&1 || "$OPT_PY" -m pip install -q boto3
 }
-F5_DIR="$F5_DIR" F6_DIR="$F6_DIR" PYTHONPATH="$REPO_ROOT/src" "$OPT_PY" - <<'PY'
+F5_DIR="$F5_DIR" CAND_DIR="$CAND_DIR" CAND_ARTIFACT="$CAND_ARTIFACT" PYTHONPATH="$REPO_ROOT/src" "$OPT_PY" - <<'PY'
 import os, pathlib
 from cloudrun import b2
 from cloudrun.creds import B2Creds
@@ -147,7 +187,7 @@ creds = B2Creds(
 s3 = b2.client(creds)
 for name, dst_env in [
     ("glimmer15-f5-frontier-sm120-v1", "F5_DIR"),
-    ("glimmer15-f6-frontier-sm120-v1", "F6_DIR"),
+    (os.environ["CAND_ARTIFACT"], "CAND_DIR"),
 ]:
     dst = pathlib.Path(os.environ[dst_env])
     prefix = f"{root}/artifacts/{name}" if root else f"artifacts/{name}"
@@ -228,6 +268,9 @@ run_model_arm() {
   SERVER_PID=$!
   wait_ready "$tag" "$RUN_DIR/serve_${tag}.log" 240
   warmup_model
+  if [ "$tree" != "0" ]; then
+    run_parity_check "$tag" || echo "[ab] WARNING: parity check failed for $tag"
+  fi
   log_gpu "${tag}_before"
   "$OPT_PY" "$REPO_ROOT/scripts/bench_muse.py" \
     --base-url "http://127.0.0.1:$PORT" --model glimmer_1_5 \
@@ -300,7 +343,7 @@ run_nsys_med() {
   stop_server
 }
 
-# Run f5 then f6 back-to-back on the exact same GPU
+# Run f5 then candidate back-to-back on the exact same GPU
 echo '[ab] {"step": 35, "stage": "f5_tree32"}'
 run_model_arm "f5_tree32" "$F5_DIR/model.pte" 32 65536 6 "short_cold,reasoning_cold,med_code" 2 "$RUN_DIR/f5_tree32.json"
 echo '[ab] {"step": 48, "stage": "f5_lin16"}'
@@ -308,20 +351,28 @@ run_model_arm "f5_lin16" "$F5_DIR/model.pte" 0 0 4 "short_cold,reasoning_cold" 2
 echo '[ab] {"step": 60, "stage": "f5_nsys_med"}'
 run_nsys_med "ab_f5_tree32_med" "$F5_DIR/model.pte"
 
-echo '[ab] {"step": 72, "stage": "f6_tree32"}'
-run_model_arm "f6_tree32" "$F6_DIR/model.pte" 32 65536 6 "short_cold,reasoning_cold,med_code" 2 "$RUN_DIR/f6_tree32.json"
-echo '[ab] {"step": 85, "stage": "f6_lin16"}'
-run_model_arm "f6_lin16" "$F6_DIR/model.pte" 0 0 4 "short_cold,reasoning_cold" 2 "$RUN_DIR/f6_lin16.json"
-echo '[ab] {"step": 92, "stage": "f6_nsys_med"}'
-run_nsys_med "ab_f6_tree32_med" "$F6_DIR/model.pte"
+echo "[ab] {\"step\": 72, \"stage\": \"${CAND_LABEL}_tree32\"}"
+run_model_arm "${CAND_LABEL}_tree32" "$CAND_DIR/model.pte" 32 65536 6 "short_cold,reasoning_cold,med_code" 2 "$RUN_DIR/${CAND_LABEL}_tree32.json"
+echo "[ab] {\"step\": 85, \"stage\": \"${CAND_LABEL}_lin16\"}"
+run_model_arm "${CAND_LABEL}_lin16" "$CAND_DIR/model.pte" 0 0 4 "short_cold,reasoning_cold" 2 "$RUN_DIR/${CAND_LABEL}_lin16.json"
+echo "[ab] {\"step\": 92, \"stage\": \"${CAND_LABEL}_nsys_med\"}"
+run_nsys_med "ab_${CAND_LABEL}_tree32_med" "$CAND_DIR/model.pte"
 
 # Summarize exact same-host A/B diff
-RUN_DIR="$RUN_DIR" python3 - <<'PY'
-import json, pathlib
+RUN_DIR="$RUN_DIR" CAND_LABEL="$CAND_LABEL" CAND_ARTIFACT="$CAND_ARTIFACT" python3 - <<'PY'
+import json, os, pathlib
 
-rd = pathlib.Path(__import__("os").environ["RUN_DIR"])
-summary = {"gpu_clocks_log": (rd / "gpu_clocks.log").read_text(), "arms": {}, "nsys_mid80_diff": {}}
-for arm in ["f5_tree32", "f6_tree32", "f5_lin16", "f6_lin16"]:
+rd = pathlib.Path(os.environ["RUN_DIR"])
+cand = os.environ.get("CAND_LABEL", "f6")
+summary = {
+    "cand_label": cand,
+    "cand_artifact": os.environ.get("CAND_ARTIFACT", ""),
+    "gpu_clocks_log": (rd / "gpu_clocks.log").read_text(),
+    "arms": {},
+    "parity": {},
+    "nsys_mid80_diff": {},
+}
+for arm in ["f5_tree32", f"{cand}_tree32", "f5_lin16", f"{cand}_lin16"]:
     p = rd / f"{arm}.json"
     if not p.exists():
         continue
@@ -337,40 +388,54 @@ for arm in ["f5_tree32", "f6_tree32", "f5_lin16", "f6_lin16"]:
         for k, v in d.get("results", {}).items()
     }
 
+pf5 = rd / "parity_f5_tree32.json"
+pfc = rd / f"parity_{cand}_tree32.json"
+if pf5.exists() or pfc.exists():
+    d5 = json.loads(pf5.read_text()) if pf5.exists() else {}
+    dc = json.loads(pfc.read_text()) if pfc.exists() else {}
+    keys = sorted(set(d5.keys()) | set(dc.keys()))
+    matches = sum(1 for k in keys if k in d5 and k in dc and d5[k].get("sha256") == dc[k].get("sha256"))
+    summary["parity"] = {
+        "exact_matches": matches,
+        "total": len(keys),
+        "f5_tree32": d5,
+        f"{cand}_tree32": dc,
+    }
+
 p5 = rd / "profiles/ab_f5_tree32_med_analysis.json"
-p6 = rd / "profiles/ab_f6_tree32_med_analysis.json"
-if p5.exists() and p6.exists():
+pc = rd / f"profiles/ab_{cand}_tree32_med_analysis.json"
+if p5.exists() and pc.exists():
     m5 = json.loads(p5.read_text())["mid80"]
-    m6 = json.loads(p6.read_text())["mid80"]
+    mc = json.loads(pc.read_text())["mid80"]
+    t5 = m5["top_kernels"][:20]
+    tc = mc["top_kernels"][:20]
     k5 = {k["short_name"]: k for k in m5["top_kernels"]}
-    k6 = {k["short_name"]: k for k in m6["top_kernels"]}
+    kc = {k["short_name"]: k for k in mc["top_kernels"]}
+    union_names = sorted(
+        {k["short_name"] for k in t5} | {k["short_name"] for k in tc},
+        key=lambda n: max(
+            (k5[n]["total_ms"] if n in k5 else 0.0),
+            (kc[n]["total_ms"] if n in kc else 0.0),
+        ),
+        reverse=True,
+    )
     summary["nsys_mid80_diff"] = {
-        "wall_ms": [m5["capture_wall_ms"], m6["capture_wall_ms"]],
-        "compute_ms": [m5["compute_union_ms"], m6["compute_union_ms"]],
-        "gpu_busy_pct": [m5["gpu_busy_pct"], m6["gpu_busy_pct"]],
+        "wall_ms": [m5["capture_wall_ms"], mc["capture_wall_ms"]],
+        "compute_ms": [m5["compute_union_ms"], mc["compute_union_ms"]],
+        "gpu_busy_pct": [m5["gpu_busy_pct"], mc["gpu_busy_pct"]],
         "kernels": {},
     }
-    for name in [
-        "_gate_up_to_nvfp4",
-        "_w4a16_permute",
-        "_w4a4",
-        "_mxfp8_gemm",
-        "_sdpa_varlen_tree_split_kernel",
-        "_sdpa_varlen_tree_merge_kernel",
-        "_reduce_partials",
-        "_nvfp4_bf16_gate_up_kernel",
-        "_w8a16_conv_mm_kernel",
-    ]:
-        a, b = k5.get(name), k6.get(name)
+    for name in union_names:
+        a, b = k5.get(name), kc.get(name)
         summary["nsys_mid80_diff"]["kernels"][name] = {
             "f5_ms": a["total_ms"] if a else None,
-            "f6_ms": b["total_ms"] if b else None,
+            f"{cand}_ms": b["total_ms"] if b else None,
             "f5_med_us": a["med_us"] if a else None,
-            "f6_med_us": b["med_us"] if b else None,
+            f"{cand}_med_us": b["med_us"] if b else None,
             "f5_avg_us": a["avg_us"] if a else None,
-            "f6_avg_us": b["avg_us"] if b else None,
+            f"{cand}_avg_us": b["avg_us"] if b else None,
             "f5_n": a["count"] if a else None,
-            "f6_n": b["count"] if b else None,
+            f"{cand}_n": b["count"] if b else None,
         }
 
 (rd / "ab_summary.json").write_text(json.dumps(summary, indent=2))
