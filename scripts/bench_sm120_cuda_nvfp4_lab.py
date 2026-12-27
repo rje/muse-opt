@@ -677,9 +677,9 @@ int main() {
         CHECK_CUDA(cudaMemset(dB, 0x33, b_bytes));
         CHECK_CUDA(cudaMemset(dBS, 0x38, bs_bytes));
 
-        BwCtx bwc{(const uint4*)dB, tot_bytes / 16, sink, 680};
+        BwCtx bwc{(const uint4*)dB, b_bytes / 16, sink, 680};
         double bw_us = bench_fn(8, 30, flush_buf, flush_elems, launch_bw, &bwc);
-        double bw_gbs = (double)tot_bytes / (bw_us * 1e3);
+        double bw_gbs = (double)b_bytes / (bw_us * 1e3);
 
         for (int M : {16, 32}) {
             uint32_t *dA, *dAS;
