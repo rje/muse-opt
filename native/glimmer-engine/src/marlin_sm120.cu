@@ -711,9 +711,11 @@ marlin_w4a4_kernel(
       uint4* dS = dstS + bks * S_VEC_K64;
       #pragma unroll
       for (int idx = threadIdx.x; idx < A_VEC_K64; idx += WARPS * 32) {
-        int r = m_base + (idx >> 1);
-        int half = (idx & 1) << 4;
-        if (r < M) cp_async_16B(dA + idx, A_fp4 + static_cast<size_t>(r) * a_row_bytes + kt * 32 + half);
+        int r_loc = idx >> 1;
+        int half_idx = idx & 1;
+        int r = m_base + r_loc;
+        int swz_idx = (r_loc << 1) | (half_idx ^ ((r_loc >> 2) & 1));
+        if (r < M) cp_async_16B(dA + swz_idx, A_fp4 + static_cast<size_t>(r) * a_row_bytes + kt * 32 + (half_idx << 4));
       }
       if (threadIdx.x < M_MAX) {
         int r = m_base + threadIdx.x;
@@ -768,10 +770,11 @@ marlin_w4a4_kernel(
       for (int mt = 0; mt < M_TILES; ++mt) {
         int r0 = mt * 16 + group;
         int r1 = r0 + 8;
-        a_f[mt][0] = curA[r0 * 8 + tid];
-        a_f[mt][1] = curA[r1 * 8 + tid];
-        a_f[mt][2] = curA[r0 * 8 + tid + 4];
-        a_f[mt][3] = curA[r1 * 8 + tid + 4];
+        int swz_xor = ((r0 >> 2) & 1) << 2;
+        a_f[mt][0] = curA[r0 * 8 + (tid ^ swz_xor)];
+        a_f[mt][1] = curA[r1 * 8 + (tid ^ swz_xor)];
+        a_f[mt][2] = curA[r0 * 8 + ((tid + 4) ^ swz_xor)];
+        a_f[mt][3] = curA[r1 * 8 + ((tid + 4) ^ swz_xor)];
         sfa[mt] = curAS[(tid & 1) ? r1 : r0];
       }
       #pragma unroll
@@ -853,9 +856,11 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     uint4* dstS = sS + st * S_VEC_STG;
     #pragma unroll
     for (int idx = threadIdx.x; idx < A_VEC_STG; idx += WARPS * 32) {
-      int r = m_base + (idx >> 1);
-      int half = (idx & 1) << 4;
-      if (r < M) cp_async_16B(dstA + idx, A_fp4 + static_cast<size_t>(r) * a_row_bytes + kt * 32 + half);
+      int r_loc = idx >> 1;
+      int half_idx = idx & 1;
+      int r = m_base + r_loc;
+      int swz_idx = (r_loc << 1) | (half_idx ^ ((r_loc >> 2) & 1));
+      if (r < M) cp_async_16B(dstA + swz_idx, A_fp4 + static_cast<size_t>(r) * a_row_bytes + kt * 32 + (half_idx << 4));
     }
     if (threadIdx.x < M_MAX) {
       int r = m_base + threadIdx.x;
@@ -904,10 +909,11 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     for (int mt = 0; mt < M_TILES; ++mt) {
       int r0 = mt * 16 + group;
       int r1 = r0 + 8;
-      a_f[mt][0] = curA[r0 * 8 + tid];
-      a_f[mt][1] = curA[r1 * 8 + tid];
-      a_f[mt][2] = curA[r0 * 8 + tid + 4];
-      a_f[mt][3] = curA[r1 * 8 + tid + 4];
+      int swz_xor = ((r0 >> 2) & 1) << 2;
+      a_f[mt][0] = curA[r0 * 8 + (tid ^ swz_xor)];
+      a_f[mt][1] = curA[r1 * 8 + (tid ^ swz_xor)];
+      a_f[mt][2] = curA[r0 * 8 + ((tid + 4) ^ swz_xor)];
+      a_f[mt][3] = curA[r1 * 8 + ((tid + 4) ^ swz_xor)];
       sfa[mt] = curAS[(tid & 1) ? r1 : r0];
     }
     #pragma unroll
@@ -1034,9 +1040,11 @@ marlin_w4a8_kernel(
       int k0 = kt * 64;
       #pragma unroll
       for (int idx = threadIdx.x; idx < A_VEC_K64; idx += WARPS * 32) {
-        int r = m_base + (idx >> 2);
-        int c = (idx & 3) << 4;
-        if (r < M) cp_async_16B(dA + idx, A_fp8 + static_cast<size_t>(r) * K + k0 + c);
+        int r_loc = idx >> 2;
+        int c16 = idx & 3;
+        int r = m_base + r_loc;
+        int swz_idx = (r_loc << 2) | (c16 ^ ((r_loc >> 1) & 3));
+        if (r < M) cp_async_16B(dA + swz_idx, A_fp8 + static_cast<size_t>(r) * K + k0 + (c16 << 4));
       }
       const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
       #pragma unroll
@@ -1088,10 +1096,11 @@ marlin_w4a8_kernel(
         #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
           int col = ks * 32 + tid * 4;
-          a_f[mt][ks][0] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col);
-          a_f[mt][ks][1] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col);
-          a_f[mt][ks][2] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col + 16);
-          a_f[mt][ks][3] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col + 16);
+          int swz_x = ((r0 >> 1) & 3) << 4;
+          a_f[mt][ks][0] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + (col ^ swz_x));
+          a_f[mt][ks][1] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + (col ^ swz_x));
+          a_f[mt][ks][2] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + ((col + 16) ^ swz_x));
+          a_f[mt][ks][3] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + ((col + 16) ^ swz_x));
         }
       }
       #pragma unroll
@@ -1193,21 +1202,24 @@ marlin_w4a16_bf16_kernel(
     if constexpr (ASYNC_A) {
       #pragma unroll
       for (int idx = threadIdx.x; idx < A_VEC_STG; idx += WARPS * 32) {
-        int r = m_base + (idx >> 3);
-        int c = (idx & 7) << 3;
+        int r_loc = idx >> 3;
+        int c8 = idx & 7;
+        int r = m_base + r_loc;
+        int swz_idx = (r_loc << 3) | (c8 ^ (r_loc & 7));
         if (r < M) {
-          cp_async_16B_L2(dstA_u4 + idx, A_bf16 + static_cast<size_t>(r) * K + k0 + c);
+          cp_async_16B_L2(dstA_u4 + swz_idx, A_bf16 + static_cast<size_t>(r) * K + k0 + (c8 << 3));
         }
       }
     } else {
-      // Direct clamped BF16 -> FP16 conversion into smem (prevents Inf/NaN overflow > 65504).
+      // Direct clamped BF16 -> FP16 conversion into bank-conflict-free swizzled smem.
       #pragma unroll
       for (int idx = threadIdx.x; idx < A_VEC_STG; idx += WARPS * 32) {
         int r_loc = idx >> 3;
-        int c = (idx & 7) << 3;
+        int c8 = idx & 7;
         int r = m_base + r_loc;
+        int swz_idx = (r_loc << 3) | (c8 ^ (r_loc & 7));
         if (r < M) {
-          uint4 raw = *reinterpret_cast<const uint4*>(A_bf16 + static_cast<size_t>(r) * K + k0 + c);
+          uint4 raw = *reinterpret_cast<const uint4*>(A_bf16 + static_cast<size_t>(r) * K + k0 + (c8 << 3));
           const __nv_bfloat162* bf = reinterpret_cast<const __nv_bfloat162*>(&raw);
           __half2 hf[4];
           #pragma unroll
@@ -1217,7 +1229,7 @@ marlin_w4a16_bf16_kernel(
             f2.y = fminf(fmaxf(f2.y, -65504.0f), 65504.0f);
             hf[j] = __float22half2_rn(f2);
           }
-          *reinterpret_cast<uint4*>(dstA + idx * 8) = *reinterpret_cast<const uint4*>(hf);
+          *reinterpret_cast<uint4*>(dstA + swz_idx * 8) = *reinterpret_cast<const uint4*>(hf);
         }
       }
     }
@@ -1272,13 +1284,14 @@ marlin_w4a16_bf16_kernel(
       for (int mt = 0; mt < M_TILES; ++mt) {
         int r0 = mt * 16 + group;
         int r1 = r0 + 8;
+        int swz_x = (r0 & 7) << 3;
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
           int col = ks * 16 + tid * 2;
-          a_f[mt][ks][0] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r0 * 64 + col));
-          a_f[mt][ks][1] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r1 * 64 + col));
-          a_f[mt][ks][2] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r0 * 64 + col + 8));
-          a_f[mt][ks][3] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r1 * 64 + col + 8));
+          a_f[mt][ks][0] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r0 * 64 + (col ^ swz_x)));
+          a_f[mt][ks][1] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r1 * 64 + (col ^ swz_x)));
+          a_f[mt][ks][2] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r0 * 64 + ((col + 8) ^ swz_x)));
+          a_f[mt][ks][3] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r1 * 64 + ((col + 8) ^ swz_x)));
         }
       }
     } else {
@@ -1286,13 +1299,14 @@ marlin_w4a16_bf16_kernel(
       for (int mt = 0; mt < M_TILES; ++mt) {
         int r0 = mt * 16 + group;
         int r1 = r0 + 8;
+        int swz_x = (r0 & 7) << 3;
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
           int col = ks * 16 + tid * 2;
-          a_f[mt][ks][0] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col);
-          a_f[mt][ks][1] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col);
-          a_f[mt][ks][2] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col + 8);
-          a_f[mt][ks][3] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col + 8);
+          a_f[mt][ks][0] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + (col ^ swz_x));
+          a_f[mt][ks][1] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + (col ^ swz_x));
+          a_f[mt][ks][2] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + ((col + 8) ^ swz_x));
+          a_f[mt][ks][3] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + ((col + 8) ^ swz_x));
         }
       }
     }

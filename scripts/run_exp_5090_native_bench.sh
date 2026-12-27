@@ -45,7 +45,8 @@ echo "Using ENGINE_SO=$ENGINE_SO"
 ls -lh "$ENGINE_SO"
 ldd "$ENGINE_SO" | tee "$RUN_DIR/ldd.txt" || true
 sha256sum "$ENGINE_SO" | tee "$RUN_DIR/engine_sha256.txt"
-if [ -x "$(dirname "$ENGINE_SO")/bench_3090_bf16mma" ]; then
+if [ -f "$(dirname "$ENGINE_SO")/bench_3090_bf16mma" ]; then
+  chmod +x "$(dirname "$ENGINE_SO")/bench_3090_bf16mma"
   echo '[bench] {"step": 25, "stage": "bf16mma_microbench"}'
   "$(dirname "$ENGINE_SO")/bench_3090_bf16mma" | tee "$RUN_DIR/bf16mma_bench.txt"
 fi
