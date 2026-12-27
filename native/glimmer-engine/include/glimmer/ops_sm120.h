@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -87,6 +88,51 @@ cudaError_t sdpa_dense_og_bf16(
     int window_size,                  // 0 = global causal, >0 = sliding window
     __nv_bfloat16* out,               // [M, 4096]
     int M,
+    cudaStream_t stream);
+
+// Fused post_norm(x, post_w, post_eps) + residual_in -> residual_out (+ optional strided tap copy),
+// followed by RMSNorm(residual_out, next_w, next_eps) + rowwise FP8 quant.
+// Specialized fast path for K=6656 keeps the entire row in registers (zero dynamic smem).
+cudaError_t post_norm_res_add_rmsnorm_to_fp8_fp32w(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* residual_in,
+    const float* post_weight_fp32,
+    const float* next_weight_fp32,
+    __nv_bfloat16* residual_out,
+    __nv_bfloat16* tap_out_opt,
+    int tap_stride_elems,
+    __nv_fp8_e4m3* out_fp8,
+    float* out_sc,
+    int M,
+    int K,
+    float post_eps,
+    float next_eps,
+    cudaStream_t stream);
+
+// Fused post_norm(x, post_w, post_eps) + residual_in -> residual_out,
+// followed by RMSNorm(residual_out, next_w, next_eps) + block-16 NVFP4 quant.
+cudaError_t post_norm_res_add_rmsnorm_to_nvfp4_fp32w(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* residual_in,
+    const float* post_weight_fp32,
+    const float* next_weight_fp32,
+    __nv_bfloat16* residual_out,
+    const float* act_gs_ptr,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    float post_eps,
+    float next_eps,
+    cudaStream_t stream);
+
+// Fast vectorized greedy argmax over logits [M, V] (row stride stride_v).
+cudaError_t argmax_bf16(
+    const __nv_bfloat16* logits,
+    int M,
+    int V,
+    int stride_v,
+    int32_t* out_ids,
     cudaStream_t stream);
 
 // Softcap + greedy argmax over logits [1, V] (writes argmax token id to device int32).
