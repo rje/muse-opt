@@ -203,4 +203,15 @@ cudaError_t topk16_bf16(
     int32_t* out_ids,
     cudaStream_t stream);
 
+// Exact per-row top-k=64 over BF16 logits [M, V] (writes [M, 64] float32 values and int32 indices)
+// for lossless speculative sampling (temperature / top_p / top_k).
+cudaError_t topk64_bf16(
+    const __nv_bfloat16* logits,
+    int M,
+    int V,
+    int stride_v,
+    float* out_vals,
+    int32_t* out_ids,
+    cudaStream_t stream);
+
 }  // namespace glimmer::cuda

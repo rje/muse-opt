@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -559,6 +560,8 @@ struct GlimmerEngine {
   __nv_bfloat16 *dgu = nullptr, *dmid = nullptr, *dmlp = nullptr, *d_draft_mask_15 = nullptr;
   float *dhproj = nullptr, *d_topk_vals = nullptr, *a_fp8_sc = nullptr;
   int32_t *d_topk_ids = nullptr, *d_pos = nullptr, *d_tgt_ids = nullptr, *d_draft_ctx = nullptr;
+  float* d_tgt_top_vals = nullptr;
+  int32_t* d_tgt_top_ids = nullptr;
   __nv_fp8_e4m3* a_fp8 = nullptr;
   uint8_t *a_fp4 = nullptr, *a_fp4_sc = nullptr, *mid_fp4 = nullptr, *mid_fp4_sc = nullptr;
   float *d_kv_tmp_acc = nullptr, *d_kv_tmp_ml = nullptr, *d_tidal_scores = nullptr;
@@ -573,6 +576,8 @@ struct GlimmerEngine {
   float* h_proj = nullptr;
   float* h_topk_vals = nullptr;
   int32_t* h_topk_ids = nullptr;
+  float* h_tgt_top_vals = nullptr;
+  int32_t* h_tgt_top_ids = nullptr;
   int32_t* h_tgt_ids = nullptr;
   int32_t* h_pos = nullptr;
   int32_t* h_draft_ctx = nullptr;
@@ -595,11 +600,13 @@ struct GlimmerEngine {
     ff(dx); ff(dctx); ff(dh); ff(dc); ff(dprep); ff(dq); ff(dk); ff(dv); ff(dqr); ff(dkr);
     ff(dkctx); ff(dvctx); ff(dattn); ff(do_out); ff(dgu); ff(dmid); ff(dmlp); ff(d_draft_mask_15);
     ff(dhproj); ff(d_topk_vals); ff(a_fp8_sc); ff(d_topk_ids); ff(d_pos); ff(d_tgt_ids);
+    ff(d_tgt_top_vals); ff(d_tgt_top_ids);
     ff(d_draft_ctx); ff(a_fp8); ff(a_fp4); ff(a_fp4_sc); ff(mid_fp4); ff(mid_fp4_sc);
     ff(d_kv_tmp_acc); ff(d_kv_tmp_ml); ff(d_tidal_scores); ff(d_tidal_sel); ff(d_tidal_cnt);
     ff(d_tree_mask); ff(d_win_nodes); ff(d_kv_desc);
     auto fh = [](void* p) { if (p) cudaFreeHost(p); };
     fh(h_embed); fh(h_proj); fh(h_topk_vals); fh(h_topk_ids); fh(h_tgt_ids); fh(h_pos); fh(h_draft_ctx);
+    fh(h_tgt_top_vals); fh(h_tgt_top_ids);
     fh(h_tree_mask); fh(h_win_nodes);
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (stream) cudaStreamDestroy(stream);
@@ -661,7 +668,8 @@ struct GlimmerEngine {
 
   cudaError_t run_target(
       const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
-      const int32_t* tree_pos_opt = nullptr, const uint32_t* tree_mask_opt = nullptr) {
+      const int32_t* tree_pos_opt = nullptr, const uint32_t* tree_mask_opt = nullptr,
+      bool want_topk64 = false) {
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, h_embed);
     if (tree_pos_opt) {
       std::memcpy(h_pos, tree_pos_opt, M * sizeof(int32_t));
@@ -752,8 +760,14 @@ struct GlimmerEngine {
     }
     int rows_out = need_all_logits ? M : 1;
     marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, kTargetVocabPadded, kTargetDim, stream);
-    argmax_bf16(logits, rows_out, kTargetVocab, kTargetVocabPadded, d_tgt_ids, stream);
-    cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream);
+    if (want_topk64) {
+      topk64_bf16(logits, rows_out, kTargetVocab, kTargetVocabPadded, d_tgt_top_vals, d_tgt_top_ids, stream);
+      cudaMemcpyAsync(h_tgt_top_vals, d_tgt_top_vals, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+      cudaMemcpyAsync(h_tgt_top_ids, d_tgt_top_ids, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+    } else {
+      argmax_bf16(logits, rows_out, kTargetVocab, kTargetVocabPadded, d_tgt_ids, stream);
+      cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream);
+    }
     return cudaStreamSynchronize(stream);
   }
 
@@ -1016,6 +1030,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
       !ma(&E->dgu, MM * 2 * kDraftFfnDim * 2) || !ma(&E->dmid, MM * kDraftFfnDim * 2) ||
       !ma(&E->dmlp, MM * kDraftDim * 2) || !ma(&E->dhproj, MM * kDraftSelectorRank * 4) ||
       !ma(&E->d_topk_vals, MM * 16 * 4) || !ma(&E->d_topk_ids, MM * 16 * 4) ||
+      !ma(&E->d_tgt_top_vals, MM * 64 * 4) || !ma(&E->d_tgt_top_ids, MM * 64 * 4) ||
       !ma(&E->d_draft_mask_15, 15 * kDraftDim * 2) ||
       !ma(&E->d_tree_mask, MM * sizeof(uint32_t)) ||
       !ma(&E->d_win_nodes, MM * sizeof(int32_t)) ||
@@ -1049,6 +1064,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
       cudaHostAlloc(&E->h_proj, 15 * kDraftSelectorRank * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_topk_vals, MM * 16 * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_topk_ids, MM * 16 * 4, cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_tgt_top_vals, MM * 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_tgt_top_ids, MM * 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_tgt_ids, MM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_pos, PM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_draft_ctx, 8, cudaHostAllocDefault) != cudaSuccess ||
@@ -1075,12 +1092,66 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create(
   return E;
 }
 
-GLIMMER_API int32_t glimmer_engine_generate(
+static void build_probs_top64(
+    const float vals[64], const GlimmerSampleParams& sp, float probs[64], int& n_kept) {
+  float temp = std::max(sp.temperature, 1e-5f);
+  int k = (sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64;
+  float mx = vals[0];
+  float sum = 0.0f;
+  for (int i = 0; i < k; ++i) {
+    float w = std::isfinite(vals[i]) ? std::exp((vals[i] - mx) / temp) : 0.0f;
+    probs[i] = w;
+    sum += w;
+  }
+  if (sum <= 0.0f) {
+    probs[0] = 1.0f;
+    n_kept = 1;
+    return;
+  }
+  float inv = 1.0f / sum;
+  for (int i = 0; i < k; ++i) probs[i] *= inv;
+  n_kept = k;
+  if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+    float cum = 0.0f;
+    float kept_sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+      cum += probs[i];
+      kept_sum += probs[i];
+      if (cum >= sp.top_p) {
+        n_kept = i + 1;
+        break;
+      }
+    }
+    if (kept_sum > 0.0f) {
+      float rinv = 1.0f / kept_sum;
+      for (int i = 0; i < n_kept; ++i) probs[i] *= rinv;
+    }
+  }
+}
+
+static int32_t sample_from_probs(
+    const float probs[64], const int32_t ids[64], int n_kept, float rem, std::mt19937_64& rng) {
+  if (rem <= 1e-7f) return ids[0];
+  std::uniform_real_distribution<float> dist(0.0f, rem);
+  float u = dist(rng);
+  float acc = 0.0f;
+  int32_t last = ids[0];
+  for (int i = 0; i < n_kept; ++i) {
+    if (probs[i] <= 0.0f) continue;
+    last = ids[i];
+    acc += probs[i];
+    if (u <= acc) return ids[i];
+  }
+  return last;
+}
+
+GLIMMER_API int32_t glimmer_engine_generate_sampled(
     GlimmerEngine* E,
     const int32_t* prompt_ids,
     int32_t n_prompt,
     int32_t max_new_tokens,
     int32_t stop_eos,
+    const GlimmerSampleParams* sample_opt,
     GlimmerTokenCb on_token,
     void* user_data,
     GlimmerStats* out_stats,
@@ -1094,6 +1165,11 @@ GLIMMER_API int32_t glimmer_engine_generate(
     set_err(err_buf, err_cap, "prompt + max_new_tokens exceeds configured max_ctx");
     return -2;
   }
+  bool do_sample = (sample_opt != nullptr && sample_opt->temperature > 0.0f);
+  GlimmerSampleParams sp{};
+  if (do_sample) sp = *sample_opt;
+  std::mt19937_64 rng(do_sample && sp.seed != 0 ? sp.seed : std::random_device{}());
+  std::uniform_real_distribution<float> u01(0.0f, 1.0f);
 
   auto t_p0 = std::chrono::steady_clock::now();
   // Exact multi-turn KV prefix reuse (guards both global KV and sliding-window ring buffers).
@@ -1123,7 +1199,8 @@ GLIMMER_API int32_t glimmer_engine_generate(
       continue;
     }
     int ch = std::min(16, n_prompt - pos);
-    cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false);
+    bool last_chunk = (pos + ch >= n_prompt);
+    cudaError_t _ce = E->run_target(prompt_ids + pos, ch, pos, false, false, nullptr, nullptr, do_sample && last_chunk);
     if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in prefill: ") + cudaGetErrorString(_ce)); return -1; }
     E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + ch);
     pos += ch; n_new = ch;
@@ -1139,7 +1216,15 @@ GLIMMER_API int32_t glimmer_engine_generate(
   E->cached_draft_len = ctx_start;
   double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
 
-  int32_t anchor = E->h_tgt_ids[0];
+  int32_t anchor = 0;
+  if (do_sample) {
+    float probs[64];
+    int n_kept = 0;
+    build_probs_top64(E->h_tgt_top_vals, sp, probs, n_kept);
+    anchor = sample_from_probs(probs, E->h_tgt_top_ids, n_kept, 1.0f, rng);
+  } else {
+    anchor = E->h_tgt_ids[0];
+  }
   int gen_count = 1;
   bool hit_eos = false;
   bool stop_loop = false;
@@ -1213,7 +1298,8 @@ GLIMMER_API int32_t glimmer_engine_generate(
     cudaError_t _ce = E->run_target(
         draft_blk, prop_m, pos, true, pf0,
         is_tree_step ? tree_pos : nullptr,
-        is_tree_step ? tree_mask : nullptr);
+        is_tree_step ? tree_mask : nullptr,
+        do_sample);
     if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_target: ") + cudaGetErrorString(_ce)); return -1; }
     E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + prop_m);
     auto s2 = std::chrono::steady_clock::now();
@@ -1229,12 +1315,43 @@ GLIMMER_API int32_t glimmer_engine_generate(
       int cur = 0;
       bool need_compact = false;
       for (int step = 0; step < 15; ++step) {
-        int32_t pred = E->h_tgt_ids[cur];
         int match = -1;
-        for (int i = cur + 1; i < prop_m; ++i) {
-          if (tree_parent[i] == cur && draft_blk[i] == pred) { match = i; break; }
+        int32_t pred = 0;
+        if (do_sample) {
+          const float* rv = E->h_tgt_top_vals + static_cast<size_t>(cur) * 64;
+          const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(cur) * 64;
+          float probs[64];
+          int n_kept = 0;
+          build_probs_top64(rv, sp, probs, n_kept);
+          float rem = 1.0f;
+          for (int i = cur + 1; i < prop_m; ++i) {
+            if (tree_parent[i] != cur) continue;
+            int32_t ctok = draft_blk[i];
+            int idx = -1;
+            for (int j = 0; j < n_kept; ++j) {
+              if (ri[j] == ctok) { idx = j; break; }
+            }
+            if (idx >= 0 && probs[idx] > 0.0f && rem > 1e-7f) {
+              if (u01(rng) < (probs[idx] / rem)) {
+                match = i;
+                pred = ctok;
+                break;
+              }
+              rem -= probs[idx];
+              probs[idx] = 0.0f;
+            }
+          }
+          if (match < 0) {
+            bonus = sample_from_probs(probs, ri, n_kept, rem, rng);
+            break;
+          }
+        } else {
+          pred = E->h_tgt_ids[cur];
+          for (int i = cur + 1; i < prop_m; ++i) {
+            if (tree_parent[i] == cur && draft_blk[i] == pred) { match = i; break; }
+          }
+          if (match < 0) { bonus = pred; break; }
         }
-        if (match < 0) { bonus = pred; break; }
         if (match != n_win) need_compact = true;
         win_nodes[n_win++] = match;
         ++gen_count; ++acc;
@@ -1244,7 +1361,17 @@ GLIMMER_API int32_t glimmer_engine_generate(
         cur = match;
       }
       if (!stop_loop) {
-        if (acc == 15) bonus = E->h_tgt_ids[cur];
+        if (acc == 15) {
+          if (do_sample) {
+            const float* rv = E->h_tgt_top_vals + static_cast<size_t>(cur) * 64;
+            const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(cur) * 64;
+            float probs[64]; int n_kept = 0;
+            build_probs_top64(rv, sp, probs, n_kept);
+            bonus = sample_from_probs(probs, ri, n_kept, 1.0f, rng);
+          } else {
+            bonus = E->h_tgt_ids[cur];
+          }
+        }
         ++gen_count;
         if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
         if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
@@ -1270,19 +1397,51 @@ GLIMMER_API int32_t glimmer_engine_generate(
     } else {
       int n_draft = prop_m - 1;
       for (int k = 0; k < n_draft; ++k) {
-        int32_t tgt = E->h_tgt_ids[k];
-        if (tgt == draft_blk[k + 1]) {
+        int32_t ctok = draft_blk[k + 1];
+        bool accepted = false;
+        int32_t tgt = 0;
+        if (do_sample) {
+          const float* rv = E->h_tgt_top_vals + static_cast<size_t>(k) * 64;
+          const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(k) * 64;
+          float probs[64]; int n_kept = 0;
+          build_probs_top64(rv, sp, probs, n_kept);
+          int idx = -1;
+          for (int j = 0; j < n_kept; ++j) {
+            if (ri[j] == ctok) { idx = j; break; }
+          }
+          if (idx >= 0 && probs[idx] > 0.0f && u01(rng) < probs[idx]) {
+            accepted = true;
+            tgt = ctok;
+          } else {
+            float rem = 1.0f;
+            if (idx >= 0) { rem -= probs[idx]; probs[idx] = 0.0f; }
+            bonus = sample_from_probs(probs, ri, n_kept, rem, rng);
+            break;
+          }
+        } else {
+          tgt = E->h_tgt_ids[k];
+          if (tgt == ctok) { accepted = true; }
+          else { bonus = tgt; break; }
+        }
+        if (accepted) {
           ++gen_count; ++acc;
           if (on_token && on_token(tgt, user_data) != 0) { stop_loop = true; break; }
           if (stop_eos && tgt == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; break; }
           if (gen_count >= max_new_tokens) { stop_loop = true; break; }
-        } else {
-          bonus = tgt;
-          break;
         }
       }
       if (!stop_loop) {
-        if (acc == n_draft) bonus = E->h_tgt_ids[n_draft];
+        if (acc == n_draft) {
+          if (do_sample) {
+            const float* rv = E->h_tgt_top_vals + static_cast<size_t>(n_draft) * 64;
+            const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(n_draft) * 64;
+            float probs[64]; int n_kept = 0;
+            build_probs_top64(rv, sp, probs, n_kept);
+            bonus = sample_from_probs(probs, ri, n_kept, 1.0f, rng);
+          } else {
+            bonus = E->h_tgt_ids[n_draft];
+          }
+        }
         ++gen_count;
         if (on_token && on_token(bonus, user_data) != 0) stop_loop = true;
         if (stop_eos && bonus == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
@@ -1328,6 +1487,22 @@ GLIMMER_API int32_t glimmer_engine_generate(
     out_stats->_reserved = 0;
   }
   return 0;
+}
+
+GLIMMER_API int32_t glimmer_engine_generate(
+    GlimmerEngine* E,
+    const int32_t* prompt_ids,
+    int32_t n_prompt,
+    int32_t max_new_tokens,
+    int32_t stop_eos,
+    GlimmerTokenCb on_token,
+    void* user_data,
+    GlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_cap) {
+  return glimmer_engine_generate_sampled(
+      E, prompt_ids, n_prompt, max_new_tokens, stop_eos, nullptr,
+      on_token, user_data, out_stats, err_buf, err_cap);
 }
 
 GLIMMER_API int32_t glimmer_engine_vram_info(

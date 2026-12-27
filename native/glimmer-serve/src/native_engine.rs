@@ -51,15 +51,26 @@ struct GlimmerStats {
     _reserved: i32,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct GlimmerSampleParams {
+    temperature: f32,
+    top_p: f32,
+    top_k: i32,
+    _pad: i32,
+    seed: u64,
+}
+
 type TokenCb = extern "C" fn(token_id: i32, user_data: *mut std::ffi::c_void) -> i32;
 type FnDefaultConfig = unsafe extern "C" fn(*const std::os::raw::c_char) -> GlimmerEngineConfig;
 type FnCreate = unsafe extern "C" fn(*const GlimmerEngineConfig, *mut std::os::raw::c_char, usize) -> *mut GlimmerEngineOpaque;
-type FnGenerate = unsafe extern "C" fn(
+type FnGenerateSampled = unsafe extern "C" fn(
     *mut GlimmerEngineOpaque,
     *const i32,
     i32,
     i32,
     i32,
+    *const GlimmerSampleParams,
     Option<TokenCb>,
     *mut std::ffi::c_void,
     *mut GlimmerStats,
@@ -371,6 +382,13 @@ impl NativeEngine {
         };
         let stop_eos = if params.ignore_eos { 0 } else { 1 };
         let stop = params.stop;
+        let sample_params = GlimmerSampleParams {
+            temperature: params.temperature.max(0.0) as f32,
+            top_p: params.top_p.unwrap_or(1.0) as f32,
+            top_k: params.top_k.unwrap_or(0),
+            _pad: 0,
+            seed: params.seed.unwrap_or(0),
+        };
 
         tokio::task::spawn_blocking(move || {
             let t0 = Instant::now();
@@ -396,7 +414,7 @@ impl NativeEngine {
                     return;
                 };
                 unsafe {
-                    let gen_fn: Symbol<FnGenerate> = match h.lib.get(b"glimmer_engine_generate\0") {
+                    let gen_fn: Symbol<FnGenerateSampled> = match h.lib.get(b"glimmer_engine_generate_sampled\0") {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = tx.blocking_send(WorkerEvent::Error {
@@ -412,6 +430,11 @@ impl NativeEngine {
                         prompt_ids.len() as i32,
                         max_new,
                         stop_eos,
+                        if sample_params.temperature > 0.0 {
+                            &sample_params
+                        } else {
+                            std::ptr::null()
+                        },
                         Some(on_token_cb),
                         (&mut cb_state as *mut CallbackState).cast(),
                         &mut stats,

@@ -83,6 +83,28 @@ GLIMMER_API int32_t glimmer_engine_generate(
     char* err_buf,
     size_t err_cap);
 
+typedef struct GlimmerSampleParams {
+  float temperature;   /* <= 0.0f => exact greedy argmax fast path. */
+  float top_p;         /* (0.0, 1.0], e.g. 0.95f (ignored if <= 0 or >= 1). */
+  int32_t top_k;       /* <= 0 => disabled (capped to 64). */
+  int32_t _pad;
+  uint64_t seed;       /* 0 => deterministic internal sequence seed. */
+} GlimmerSampleParams;
+
+/* Same as glimmer_engine_generate with lossless SpecInfer sampling when temperature > 0. */
+GLIMMER_API int32_t glimmer_engine_generate_sampled(
+    GlimmerEngine* engine,
+    const int32_t* prompt_ids,
+    int32_t n_prompt,
+    int32_t max_new_tokens,
+    int32_t stop_eos,
+    const GlimmerSampleParams* sample,
+    GlimmerTokenCb on_token,
+    void* user_data,
+    GlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_cap);
+
 /* Queries current device VRAM usage in bytes. */
 GLIMMER_API int32_t glimmer_engine_vram_info(
     const GlimmerEngine* engine,
