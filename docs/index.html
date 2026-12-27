@@ -219,7 +219,7 @@
       Meta’s <strong>Muse Glimmer 1.5 (30B)</strong> is a powerful coding and reasoning model — but running it locally usually requires an expensive 24–32 GB graphics card and slows down sharply on long conversations. This project makes it run up to <strong>2× faster</strong>, remember up to <strong>480,000 tokens</strong> accurately, and fit comfortably on <strong>12 GB and 16 GB gaming GPUs</strong> without sacrificing answer quality.
     </p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="#quickstart">Get Started in 2 Commands</a>
+      <a class="btn btn-primary" href="#quickstart">One-Binary Quickstart</a>
       <a class="btn" href="#compare">See Engine Comparison</a>
       <a class="btn" href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
       <a class="btn" href="https://github.com/rje/muse-opt">GitHub Repo</a>
@@ -641,19 +641,31 @@
 
 <section id="quickstart">
   <div class="wrap">
-    <h2>Try it in 2 commands (Linux + NVIDIA GPU)</h2>
+    <h2>Try it with 1 download (Zero Python, Zero CUDA Toolkit)</h2>
     <p class="sec-sub">
-      The installer automatically detects your graphics card, downloads only the right compiled model from HuggingFace and the matching runtime from GitHub Releases, and verifies every file’s checksum.
+      Download our standalone, GitHub-attested <strong><code>glimmer-serve</code></strong> binary (<code>16 MB</code>, Ubuntu 22.04+ / <code>GLIBC_2.34</code>). It automatically detects your graphics card, downloads only the matching compiled model from HuggingFace, verifies every file’s checksum, and starts an OpenAI-compatible API server.
     </p>
-    <pre><code>git clone https://github.com/rje/muse-opt.git &amp;&amp; cd muse-opt
+    <pre><code>curl -LO https://github.com/rje/muse-opt/releases/download/v1.3-frontier/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
+tar -xzf glimmer-serve-c20-linux-x86_64-glibc234.tar.gz
+./glimmer-serve serve
+
+# Optional: verify GitHub SLSA build provenance
+gh attestation verify glimmer-serve-c20-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt</code></pre>
+    <div class="callout" style="margin-top: 16px;">
+      <strong>Optional Vision (<code>--vision</code>):</strong> Vision-enabled builds live in separate <code>&lt;arch&gt;-vision/</code> folders on HuggingFace (<code>+1.6 GB</code> VRAM at startup) so text-only 12–16 GB cards stay lean by default. <strong><code>sm120-vision/</code> (RTX 5090 / 5080 / 5070 Ti)</strong> is live now with zero text slowdown; <code>sm89-vision/</code> and <code>sm86-vision/</code> are building next.
+    </div>
+    <details style="margin-top: 16px;">
+      <summary>Prefer the bash + Python scripts instead?</summary>
+      <pre><code>git clone https://github.com/rje/muse-opt.git &amp;&amp; cd muse-opt
 bash scripts/install.sh
 
 # Then start an OpenAI-compatible server at http://127.0.0.1:8000/v1:
 bash scripts/serve_local_24gb.sh                              # 24–32 GB (5090 / 4090 / 3090)
 bash scripts/serve_local_16gb.sh --profile balanced-256k      # 16 GB (5080 / 5070 Ti / 5060 Ti / 4080 / 4070 Ti S / 4060 Ti 16G)
 bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 4070 / 4070 S / 3080 Ti / 3060)</code></pre>
-    <p class="sec-sub" style="margin-top: 12px; font-size: 0.92rem;">
-      Works with any OpenAI-compatible coding tool (OpenCode, Cline, Continue, curl, Python SDK). Tested on completely clean anonymous cloud GPUs in under 2–3 minutes from clone to first token.
+    </details>
+    <p class="sec-sub" style="margin-top: 14px; font-size: 0.92rem;">
+      Works with any OpenAI-compatible coding tool (OpenCode, Cline, Continue, curl, Python SDK). Tested on completely clean anonymous cloud GPUs with zero Python and zero CUDA toolkit installed.
     </p>
   </div>
 </section>
@@ -662,7 +674,7 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 40
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/muse-opt">GitHub Repository</a>
-      <a href="https://github.com/rje/muse-opt/releases/tag/v1.2-frontier">Release v1.2-frontier</a>
+      <a href="https://github.com/rje/muse-opt/releases/tag/v1.3-frontier">Release v1.3-frontier</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
       <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">Technical Patch Log</a>
       <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4">Meta Upstream Model</a>
