@@ -1138,7 +1138,7 @@ marlin_w4a8_kernel(
 }
 
 // ---------------- Kernel 4: Marlin-Sm120 W4A16 (BF16 -> clamped FP16 in smem) ----------------
-template <int M_TILES, int WARPS, int N_REPS, int STAGES, int SPLIT_K>
+template <int M_TILES, int WARPS, int N_REPS, int STAGES, int SPLIT_K, bool ASYNC_A = false>
 __global__ void __launch_bounds__(WARPS * 32)
 marlin_w4a16_bf16_kernel(
     const __nv_bfloat16* __restrict__ A_bf16,
@@ -1181,28 +1181,40 @@ marlin_w4a16_bf16_kernel(
 
   auto issue_stage = [&](int kt, int st) {
     if (kt >= kt_end) return;
-    __half* dstA = reinterpret_cast<__half*>(sA + st * A_VEC_STG);
+    uint4* dstA_u4 = sA + st * A_VEC_STG;
+    __half* dstA = reinterpret_cast<__half*>(dstA_u4);
     uint4* dstB = sB + st * B_VEC_STG;
     uint4* dstS = sS + st * S_VEC_STG;
     int k0 = kt * 64;
-    // Direct clamped BF16 -> FP16 conversion into smem (prevents Inf/NaN overflow > 65504).
-    #pragma unroll
-    for (int idx = threadIdx.x; idx < A_VEC_STG; idx += WARPS * 32) {
-      int r_loc = idx >> 3;
-      int c = (idx & 7) << 3;
-      int r = m_base + r_loc;
-      if (r < M) {
-        uint4 raw = *reinterpret_cast<const uint4*>(A_bf16 + static_cast<size_t>(r) * K + k0 + c);
-        const __nv_bfloat162* bf = reinterpret_cast<const __nv_bfloat162*>(&raw);
-        __half2 hf[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          float2 f2 = __bfloat1622float2(bf[j]);
-          f2.x = fminf(fmaxf(f2.x, -65504.0f), 65504.0f);
-          f2.y = fminf(fmaxf(f2.y, -65504.0f), 65504.0f);
-          hf[j] = __float22half2_rn(f2);
+    if constexpr (ASYNC_A) {
+      #pragma unroll
+      for (int idx = threadIdx.x; idx < A_VEC_STG; idx += WARPS * 32) {
+        int r = m_base + (idx >> 3);
+        int c = (idx & 7) << 3;
+        if (r < M) {
+          cp_async_16B_L2(dstA_u4 + idx, A_bf16 + static_cast<size_t>(r) * K + k0 + c);
         }
-        *reinterpret_cast<uint4*>(dstA + idx * 8) = *reinterpret_cast<const uint4*>(hf);
+      }
+    } else {
+      // Direct clamped BF16 -> FP16 conversion into smem (prevents Inf/NaN overflow > 65504).
+      #pragma unroll
+      for (int idx = threadIdx.x; idx < A_VEC_STG; idx += WARPS * 32) {
+        int r_loc = idx >> 3;
+        int c = (idx & 7) << 3;
+        int r = m_base + r_loc;
+        if (r < M) {
+          uint4 raw = *reinterpret_cast<const uint4*>(A_bf16 + static_cast<size_t>(r) * K + k0 + c);
+          const __nv_bfloat162* bf = reinterpret_cast<const __nv_bfloat162*>(&raw);
+          __half2 hf[4];
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float2 f2 = __bfloat1622float2(bf[j]);
+            f2.x = fminf(fmaxf(f2.x, -65504.0f), 65504.0f);
+            f2.y = fminf(fmaxf(f2.y, -65504.0f), 65504.0f);
+            hf[j] = __float22half2_rn(f2);
+          }
+          *reinterpret_cast<uint4*>(dstA + idx * 8) = *reinterpret_cast<const uint4*>(hf);
+        }
       }
     }
     const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
@@ -1243,17 +1255,41 @@ marlin_w4a16_bf16_kernel(
     const uint8_t* curS = reinterpret_cast<const uint8_t*>(sS + cur_s * S_VEC_STG);
 
     uint32_t a_f[M_TILES][4][4];
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-      int r0 = mt * 16 + group;
-      int r1 = r0 + 8;
+    if constexpr (ASYNC_A) {
+      const __nv_bfloat16* curA_bf = reinterpret_cast<const __nv_bfloat16*>(sA + cur_s * A_VEC_STG);
+      auto b2f16 = [](uint32_t u) -> uint32_t {
+        float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+        f.x = fminf(fmaxf(f.x, -65504.0f), 65504.0f);
+        f.y = fminf(fmaxf(f.y, -65504.0f), 65504.0f);
+        __half2 h = __float22half2_rn(f);
+        return *reinterpret_cast<uint32_t*>(&h);
+      };
       #pragma unroll
-      for (int ks = 0; ks < 4; ++ks) {
-        int col = ks * 16 + tid * 2;
-        a_f[mt][ks][0] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col);
-        a_f[mt][ks][1] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col);
-        a_f[mt][ks][2] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col + 8);
-        a_f[mt][ks][3] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col + 8);
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        int r0 = mt * 16 + group;
+        int r1 = r0 + 8;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          int col = ks * 16 + tid * 2;
+          a_f[mt][ks][0] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r0 * 64 + col));
+          a_f[mt][ks][1] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r1 * 64 + col));
+          a_f[mt][ks][2] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r0 * 64 + col + 8));
+          a_f[mt][ks][3] = b2f16(*reinterpret_cast<const uint32_t*>(curA_bf + r1 * 64 + col + 8));
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int mt = 0; mt < M_TILES; ++mt) {
+        int r0 = mt * 16 + group;
+        int r1 = r0 + 8;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          int col = ks * 16 + tid * 2;
+          a_f[mt][ks][0] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col);
+          a_f[mt][ks][1] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col);
+          a_f[mt][ks][2] = *reinterpret_cast<const uint32_t*>(curA + r0 * 64 + col + 8);
+          a_f[mt][ks][3] = *reinterpret_cast<const uint32_t*>(curA + r1 * 64 + col + 8);
+        }
       }
     }
     #pragma unroll
@@ -1574,46 +1610,53 @@ cudaError_t marlin_w4a16_linear(
 
   if (M <= 16) {
     int gn = N / 64;
+    size_t smem = 2ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
     if (N <= 2048) {
-      // Narrow projections (e.g. draft K/V N=1024): SPLIT_K=8 + STAGES=4 fills 128 CTAs (-30% latency).
-      size_t smem = 4ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
-      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 4, 8>, smem);
+      // Narrow projections (fused draft KV N=2048): S=2 SPLIT_K=16 hits 20.8 us vs 36.2 us.
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 16, false>, smem);
       return launch_marlin_kernel(
-          marlin_w4a16_bf16_kernel<1, 4, 1, 4, 8>, dim3(gn, 8, 1), dim3(128), smem, stream,
+          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 16, false>, dim3(gn, 16, 1), dim3(128), smem, stream,
           a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
     }
-    size_t smem = 2ULL * (((16 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
-    if (N <= 16384 && K >= 16384) {
-      // Deep-K projections (e.g. draft fc K=33280, draft down K=19968): SPLIT_K=8 hits ~804-818 GB/s.
-      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8>, smem);
+    if (N <= 4096 && K <= 8192) {
+      // Draft Q (N=4096, K=6656): cp.async raw BF16 + SPLIT_K=8 hits 31.8 us vs 48.5 us.
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8, true>, smem);
       return launch_marlin_kernel(
-          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8>, dim3(gn, 8, 1), dim3(128), smem, stream,
+          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8, true>, dim3(gn, 8, 1), dim3(128), smem, stream,
+          a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
+    }
+    if (N <= 16384 && K >= 16384) {
+      // Deep-K projections (e.g. draft fc K=33280, draft down K=19968): SPLIT_K=8 hits ~735-818 GB/s.
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8, false>, smem);
+      return launch_marlin_kernel(
+          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8, false>, dim3(gn, 8, 1), dim3(128), smem, stream,
           a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
     }
     if (N <= 16384) {
-      // Mid projections (e.g. target o N=6656, draft q N=4096): SPLIT_K=4 beats SPLIT_K=1 by ~14 us.
-      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, smem);
+      // Mid projections (target o / draft o N=6656, K=4096): cp.async raw BF16 + SPLIT_K=4 hits 29.4 us vs 38.7 us (-483 us/step!).
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4, true>, smem);
       return launch_marlin_kernel(
-          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 4, true>, dim3(gn, 4, 1), dim3(128), smem, stream,
           a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
     }
     // Wide projections (e.g. draft gate_up N=39936, lm_head N=202112): SPLIT_K=1 avoids workspace/lock overflow.
-    ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1>, smem);
+    ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1, false>, smem);
     return launch_marlin_kernel(
-        marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1>, dim3(gn, 1, 1), dim3(128), smem, stream,
+        marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1, false>, dim3(gn, 1, 1), dim3(128), smem, stream,
         a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
   }
   int gn = N / 64, gm = (M + 31) / 32;
   size_t smem = 2ULL * (((32 * 64) / 8) + 4 * 32 + 4 * 4) * sizeof(uint4);
   if (N <= 16384 && gm == 1) {
-    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4>, smem);
+    // M<=32 mid projections (tree32 target o): cp.async raw BF16 + SPLIT_K=4 hits 44.3 us vs 53.1 us (-458 us/step!).
+    ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, smem);
     return launch_marlin_kernel(
-        marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4>, dim3(gn, 4, 1), dim3(128), smem, stream,
+        marlin_w4a16_bf16_kernel<2, 4, 1, 2, 4, true>, dim3(gn, 4, 1), dim3(128), smem, stream,
         a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
   }
-  ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1>, smem);
+  ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1, false>, smem);
   return launch_marlin_kernel(
-      marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1>, dim3(gn, 1, gm), dim3(128), smem, stream,
+      marlin_w4a16_bf16_kernel<2, 4, 1, 2, 1, false>, dim3(gn, 1, gm), dim3(128), smem, stream,
       a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K);
 }
 
