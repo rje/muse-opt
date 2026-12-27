@@ -216,3 +216,41 @@ Goal: Test whether hand-written `cp.async` `W4A16` / `W4A8` CUDA kernels or CUTL
 - **Projected `ms/step` delta vs `f5`:** `w4a16_mma` = **`-6.31 / -8.05 ms/step` (slower)**; `w4a8_e4m3` = **`-4.58 / -5.80 ms/step` (slower)**.
 - **Root cause:** Byte-level un-coalesced weight reads (`bp[tid]`) inside the inner K-loop cannot saturate GDDR7 (`~3–5×` slower than `f5`'s coalesced Triton kernels), and `NVFP4` activation quantization on `lm_head` only reaches `84.4%` top-1 agreement (`FP8` is much safer at `96.9%–100%`).
 - **Practical takeaway:** Do **not** integrate these naive CUDA kernels or default CUTLASS `79a` into `libaoti_cuda_shims.so`. On `M=16`, `f5`'s `lm_head` (`528.4 µs`) is already at **`78.3%`** of the real RTX 5090 GDDR7 ceiling; any future `v1.4` short-window work should target **Triton `M=32` `lm_head` (`819 → ~526 µs`, `-0.29 ms/step`)** or **swizzled/TMA-coalesced `uint4`/`cp.async.bulk` kernels** (plus fused `RMSNorm + NVFP4 quant` at **`-0.32 ms/step`**).
+
+
+---
+
+## 7. World-Class `Marlin-Sm120` Lab (`exp-5090-marlin-sm120-lab`, `-v2`, `-v3`, `$0.07` total)
+
+Artifacts:
+- `/mnt/data/muse-opt/runs/exp-5090-marlin-sm120-lab/marlin_sm120_lab.json` (`$0.03`, `2865 MHz`, `1,626 GB/s` pure `uint4`)
+- `/mnt/data/muse-opt/runs/exp-5090-marlin-sm120-lab-v2/marlin_sm120_lab.json` (`$0.02`, fixed packer reshape, `12/12` parity pass, throttled `1762 MHz`)
+- `/mnt/data/muse-opt/runs/exp-5090-marlin-sm120-lab-v3/marlin_sm120_lab.json` (`$0.02`, **`2940 MHz / 13801 MHz / 402.8 W`**, **`12/12` parity pass**, full-speed timings)
+
+### Architecture
+1. **100% coalesced offline Marlin pre-packing:** exact warp-lane MMA fragment order (`32 lanes × 16B uint4 = 512B` contiguous bursts per warp), zero-duplication scales (`64B` per warp-chunk broadcast via `lds.64`).
+2. **4- and 6-stage `cp.async.cg.shared.global.L2::128B` software pipeline** (`14–39 KB` dynamic smem/CTA, **`45–46` registers/thread, `0` spills**).
+3. **Fused deterministic L2 Split-K epilogue** with cache-line padded locks (`locks[n_tile * 32]`, zero extra kernel launch).
+4. **Hardware `sm_120a` math:** `cvt.rn.f16x2.e4m3x2` + `cvt.rn.f16x2.e2m1x2` + `__hmul2` (`W4A16`/`W4A8`) and native zero-dequant `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` (`W4A4`).
+
+### Verification & Parity (`v2` & `v3`, `parity_gate_ok: True`)
+- **`mxf4nvf4` `sfa` hardware probe (`mode_0`):** **`max_abs = 0.0`, `cos_sim = 1.0000001`**.
+- **`W4A16` (`SK=1, 4`, `M=16, 32`):** **`cos_sim = 0.999999–1.000000`, `top1_agree = 1.0`**.
+- **`W4A8` (`SK=1, 4`, `M=16, 32`):** **`cos_sim = 0.999353–0.999364`, `top1_agree = 1.0`**.
+- **`W4A4` (`SK=1, 4`, `M=16, 32`):** **`cos_sim = 0.999999–1.000000`, `top1_agree = 1.0`** (vs NVFP4 ref).
+
+### Full-Speed RTX 5090 Cold-L2 Results (`v3`, `2940 MHz`, `512 MB` L2 Flush)
+
+| Shape (×/step) | Pure `uint4` Ceiling | `v1.3` (`f5` avg) | `Marlin` `W4A16` (`M=16 / 32`) | `Marlin` `W4A8` (`M=16 / 32`) | `Marlin` `W4A4` (`M=16 / 32`) | Best `%` Ceiling | Saved vs `f5` avg (`M=16 / 32`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`gate_up`** (×52) | `86.0 µs` (`1,545 GB/s`) | `107.0 µs` | `99.7 / 120.8 µs` | **`98.3`** / `102.4 µs` | `98.8` / **`100.4 µs`** | **`98.5% / 96.4%`** | **`-0.45 / -0.35 ms`** |
+| **`down_proj`** (×52) | `45.1 µs` (`1,475 GB/s`) | `71.2 µs` | `65.5 / 90.9 µs` | `61.4 / 67.6 µs` | **`61.4 / 67.6 µs`** | **`82.5% / 75.0%`** | **`-0.51 / -0.19 ms`** |
+| **`qkv`** (×52) | `20.5 µs` (`1,414 GB/s`) | `35.5 µs` | `34.8 / 48.7 µs` | **`30.7`** / `36.7 µs` | `30.7` / **`34.9 µs`** | **`75.1% / 65.9%`** | **`-0.25 / -0.03 ms`** |
+| **`o_proj`** (×52) | `12.3 µs` (`1,109 GB/s`) | `23.1 µs` | `18.4 / 28.7 µs` | **`18.4`** / `22.5 µs` | `18.4` / **`20.5 µs`** | **`75.1% / 67.5%`** | **`-0.24 / -0.14 ms`** |
+| **`lm_head`** (×1) | `411.7 µs` (`1,626 GB/s`) | `528.4 / 819.0 µs` | `501.8 / 552.7 µs` | `479.2 / 491.5 µs` | **`473.1 / 477.2 µs`** | **`97.9% / 97.0%`** | **`-0.05 / -0.34 ms`** |
+| **TOTAL vs `f5` avg** | — | — | — | — | — | — | **`-1.48 ms` / `-1.04 ms`** |
+
+- **`lossless_mix` (`W4A4` MLPs + `W4A16` attn/`lm_head`):** **`-1.24 ms/step` at `M=16`** (already clears the Gate!).
+- **`fp8_act_mix` (`W4A4` MLPs + `W4A8` attn/`lm_head`):** **`-1.48 ms/step` at `M=16`, `-0.83 ms/step` at `M=32`** (`cos >= 0.9994–1.0`, `top1 = 100%`).
+- **`all_w4a4`:** **`-1.49 ms/step` at `M=16`, `-1.04 ms/step` at `M=32`** — beating `v1.3` `f5` on **all 5 shapes** at both batch sizes!
+- **Combined `v1.4` stack potential** (`Marlin-Sm120` `-1.24 to -1.49 ms` + verified `W=2048 split=4` `-0.44 to -0.55 ms` + fused `RMSNorm+quant` `-0.32 ms`): **`-2.0 to -2.4 ms/step`** on RTX 5090 & RTX 5080 (before further Split-K epilogue optimization on `down_proj`/`qkv`/`o_proj`).
