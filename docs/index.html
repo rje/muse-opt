@@ -230,12 +230,12 @@
         <div class="stat-label">Minimum VRAM for full 4-bit 30B (6.5 GB @ 128K ctx; 9.9 GB on 12 GB GPUs)</div>
       </div>
       <div class="stat">
-        <div class="stat-num">11,391 tok/s</div>
-        <div class="stat-label">Flat 480K read speed on RTX 5090 (4.1× Basalt, 42s total, 19.9 GB VRAM, 100% recall)</div>
+        <div class="stat-num">11,720 tok/s</div>
+        <div class="stat-label">Flat 480K read speed on RTX 5090 (4.2× Basalt, 41s total, 20.2 GB VRAM, 100% recall)</div>
       </div>
       <div class="stat">
         <div class="stat-num">1,104 tok/s</div>
-        <div class="stat-label">Code edit speed on RTX 5090 (515 code · 536 reason · 12,145 tok/s 128K, zero Python)</div>
+        <div class="stat-label">Code edit speed on RTX 5090 (515 code · 536 reason · 12,564 tok/s 128K, zero Python)</div>
       </div>
       <div class="stat">
         <div class="stat-num">96.7%</div>
@@ -338,9 +338,9 @@
 
     <div class="chart-box">
       <div class="chart-title">480K Ultra-Long Context — Prompt Reading Speed (prefill, higher is better)</div>
-      <div class="chart-sub">Reading ~360,000 words (~480K tokens) on the same RTX 5090 (32 GB). Bounded FP16-accum + NVFP4 Tensor Cores + TidalPrefill hit 480K in 42s with 100% needle recall!</div>
-      <div class="bar-row"><span><strong>Native Engine v25 (600W, zero Python)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">11,391 tok/s</span></div>
-      <div class="bar-row"><span>This project (v1.3 / f5 + c20)</span><div class="bar-track"><div class="bar-fill opt" style="width:40%; opacity:0.8"></div></div><span class="bar-val">4,518 tok/s</span></div>
+      <div class="chart-sub">Reading ~360,000 words (~480K tokens) on the same RTX 5090 (32 GB). Bounded FP16-accum + NVFP4 Tensor Cores + TidalPrefill hit 480K in 41s with 100% needle recall!</div>
+      <div class="bar-row"><span><strong>Native Engine v27 (600W, zero Python)</strong></span><div class="bar-track"><div class="bar-fill opt" style="width:100%"></div></div><span class="bar-val">11,720 tok/s</span></div>
+      <div class="bar-row"><span>This project (v1.3 / f5 + c20)</span><div class="bar-track"><div class="bar-fill opt" style="width:39%; opacity:0.8"></div></div><span class="bar-val">4,518 tok/s</span></div>
       <div class="bar-row"><span>Basalt v0.11.0</span><div class="bar-track"><div class="bar-fill basalt" style="width:24%"></div></div><span class="bar-val">2,786 tok/s</span></div>
       <div class="bar-row"><span>Meta stock runtime</span><div class="bar-track"><div class="bar-fill stock" style="width:21%"></div></div><span class="bar-val">2,423 tok/s</span></div>
     </div>
@@ -379,12 +379,12 @@
             <td><strong>6/6 · 6/6 · 6/6</strong></td>
           </tr>
           <tr>
-            <td><strong>Native Engine v25</strong> (zero Python, <code>sm_86;89;120a</code>, 600W)</td>
+            <td><strong>Native Engine v27</strong> (zero Python, <code>sm_86;89;120a</code>, 600W)</td>
             <td class="hl">515 / 536 tok/s <span class="tag">1,104 edit</span></td>
             <td>17.3 s <span class="tag">v20 400W · 12.5 ms step</span></td>
-            <td class="hl">12,145 / 11,863 / <strong>11,391</strong> tok/s</td>
+            <td class="hl">12,564 / 12,264 / <strong>11,720</strong> tok/s</td>
             <td>285 tok/s (240K)*</td>
-            <td>19.0 / <strong>19.9 GB</strong></td>
+            <td>18.5 / <strong>20.2 GB</strong></td>
             <td class="hl">PASS · PASS · PASS</td>
           </tr>
           <tr>
