@@ -254,3 +254,27 @@ Artifacts:
 - **`fp8_act_mix` (`W4A4` MLPs + `W4A8` attn/`lm_head`):** **`-1.48 ms/step` at `M=16`, `-0.83 ms/step` at `M=32`** (`cos >= 0.9994–1.0`, `top1 = 100%`).
 - **`all_w4a4`:** **`-1.49 ms/step` at `M=16`, `-1.04 ms/step` at `M=32`** — beating `v1.3` `f5` on **all 5 shapes** at both batch sizes!
 - **Combined `v1.4` stack potential** (`Marlin-Sm120` `-1.24 to -1.49 ms` + verified `W=2048 split=4` `-0.44 to -0.55 ms` + fused `RMSNorm+quant` `-0.32 ms`): **`-2.0 to -2.4 ms/step`** on RTX 5090 & RTX 5080 (before further Split-K epilogue optimization on `down_proj`/`qkv`/`o_proj`).
+
+
+---
+
+## 8. `Marlin-Sm120 Pro` Full-Cost Lab (`exp-5090-marlin-sm120-pro-lab-v2`, `$0.05`)
+
+Artifact: `/mnt/data/muse-opt/runs/exp-5090-marlin-sm120-pro-lab-v2/marlin_sm120_pro_lab.json`  
+Environment: healthy RTX 5090 (`2910 MHz / 13801 MHz / 397.4 W`, driver `610.57.04`), `512 MB` L2 flush.
+
+### Key Wins
+- **Bit-exact fused `gate_up + SwiGLU → NVFP4` (zero smem, zero intermediate BF16):**
+  - `M=16` & `M=32` parity: **`cos_sim = 1.0`, `max_abs = 0.0`, `scale_eq = 1.0`** (`56` regs, `0` spills).
+  - Speed: `96.26 µs` (`M=1`), `106.50 µs` (`M=16`, `STAGES=4`), `110.59 µs` (`M=32`), **`106.46 µs` (`M=64`, `1.79×` faster than unfused `190.46 µs`)**.
+- **Prefill (`M=4096`, `a4_m64_r4_s3`, zero weight duplication!):**
+  - **`down_proj`:** **`1,012.6 TFLOPS`** (`1.075 ms`) — **>1 PFLOP on a single RTX 5090!**
+  - **`qkv`:** **`965.6 TFLOPS`** (`0.492 ms`)
+  - **`o_proj`:** **`948.3 TFLOPS`** (`0.236 ms`)
+  - *(Note: `gate_up` `M=4096` reached `419.4 TFLOPS` / `5.19 ms` — likely L2/grid-tail contention on `N=39936` without `M`-tile swizzling; needs quick tune or keep `f5` prefill on `gate_up`.)*
+- **Full-Cost Activation Quantization Accounting (`M=16 / 32`):**
+  - Standalone `bf16_to_fp8_rowwise`: `4.06–4.26 µs`/call (`0.437 ms/step` across `qkv + o_proj + lm_head`).
+  - Standalone `bf16_to_nvfp4_block16`: `2.91 µs`/call (`0.151 ms/step` across `52 × gate_up`; `down_proj` is `0 µs` via fused SwiGLU).
+  - **Raw `saved_gemm_only_ms` vs `f5` avg:** **`+1.072 ms` (`M=16`) / `+0.609 ms` (`M=32`)**.
+  - **If paying standalone unfused quant:** **`+0.484 ms` (`M=16`) / `+0.021 ms` (`M=32`)** *(below `1.0 ms` trigger — **must** fuse `RMSNorm + quant` to keep net win intact, plus note `f5` already pays its own unfused `RMSNorm`/`nvfp4_quant`/`SwiGLU`!).*
+- **True Apples-to-Apples `v1.4` Projected Gain** (`Marlin-Sm120 Pro` + **fused `RMSNorm + quant`** + verified `W=2048 split=4`): **`~1.5–1.9 ms/step`** net on RTX 5090 (plus **>1 PFLOP** `M=4096` prefill on `down_proj`/`qkv`/`o_proj`).
