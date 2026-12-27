@@ -1,0 +1,43 @@
+# Same-host RTX 5090 A/B of native v21 o_proj & qkv_proj W4A4 vs base (o=W4A16, qkv=W4A8).
+# Tests 128K/240K/480K needles, 5 coding/reasoning prompts, and 32 MATH-500 L5 problems.
+[job]
+name = "exp-5090-w4a4-ab-v21"
+command = "bash scripts/run_exp_5090_w4a4_ab.sh \"$RUN_DIR\" && test -f \"$RUN_DIR/w4a4_ab_summary.json\""
+setup = []
+progress_regex = '"step": (\d+)'
+rolling = ""
+keep_rolling = 0
+
+[machine]
+gpus = ["RTX 5090"]
+max_price_per_gpu = 0.85
+max_inet_cost_per_gb = 0.008
+bid_multiplier = 1.25
+image = "pytorch/pytorch:2.10.0-cuda13.0-cudnn9-runtime"
+min_cuda = 13.2
+episode_hours = 0.40
+upload_gb = 0.25
+interruptible = false
+exclude_geo = ["CN", "China", "ES", "Spain", "JP", "Japan"]
+min_reliability = 0.99
+min_disk_gb = 80
+min_gpu_ram_gb = 30
+min_cpu_cores = 12
+min_ram_gb = 48
+min_inet_down_mbps = 1200
+
+[budget]
+max_spend = 0.45
+max_hours = 0.45
+
+[watch]
+boot_min = 6
+setup_grace_min = 12
+stall_min = 15
+poll_s = 30
+max_failures = 1
+min_steps_per_min = 0
+
+[[data]]
+remote = "artifacts/glimmer_engine_all_v21"
+local = "engine"

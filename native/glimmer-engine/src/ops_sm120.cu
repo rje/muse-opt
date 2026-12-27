@@ -2451,4 +2451,61 @@ cudaError_t softcap_argmax_bf16(
   return cudaGetLastError();
 }
 
+__global__ void quant_bf16_to_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ act_gs_ptr,
+    uint8_t* __restrict__ out_fp4,
+    uint8_t* __restrict__ out_sc,
+    int M, int K) {
+  int n_blocks16 = K >> 4;
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int total = M * n_blocks16;
+  if (idx >= total) return;
+  int m = idx / n_blocks16;
+  int b = idx - m * n_blocks16;
+  int col = b << 4;
+  float act_gs = act_gs_ptr ? act_gs_ptr[0] : 1.0f;
+  const __nv_bfloat16* xr = x + static_cast<size_t>(m) * K + col;
+  uint4 xv0 = *reinterpret_cast<const uint4*>(xr);
+  uint4 xv1 = *reinterpret_cast<const uint4*>(xr + 8);
+  const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+  const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+  float vals[16];
+  float amax = 0.0f;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float2 f0 = __bfloat1622float2(xb0[j]);
+    float2 f1 = __bfloat1622float2(xb1[j]);
+    vals[j * 2 + 0] = f0.x; vals[j * 2 + 1] = f0.y;
+    vals[8 + j * 2 + 0] = f1.x; vals[8 + j * 2 + 1] = f1.y;
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+  }
+  uint8_t sc_u8 = ops_f32_to_ue4m3((amax * (1.0f / 6.0f)) * act_gs);
+  float sc_f = ops_ue4m3_to_f32(sc_u8);
+  float inv_sc = (sc_f > 0.0f) ? (act_gs / sc_f) : 0.0f;
+  uint8_t p8[8];
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    p8[j] = ops_cvt_f32x2_to_e2m1x2(vals[j * 2 + 0] * inv_sc, vals[j * 2 + 1] * inv_sc);
+  }
+  *reinterpret_cast<uint2*>(out_fp4 + static_cast<size_t>(m) * (K >> 1) + (b << 3)) =
+      *reinterpret_cast<const uint2*>(p8);
+  out_sc[static_cast<size_t>(m) * n_blocks16 + b] = sc_u8;
+}
+
+cudaError_t quant_bf16_to_nvfp4(
+    const __nv_bfloat16* x,
+    const float* act_gs_ptr,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream) {
+  if (!x || !out_fp4 || !out_sc || M <= 0 || K <= 0 || (K & 15) != 0) return cudaErrorInvalidValue;
+  int total = M * (K >> 4);
+  int blocks = (total + 255) / 256;
+  quant_bf16_to_nvfp4_kernel<<<blocks, 256, 0, stream>>>(x, act_gs_ptr, out_fp4, out_sc, M, K);
+  return cudaGetLastError();
+}
+
 }  // namespace glimmer::cuda

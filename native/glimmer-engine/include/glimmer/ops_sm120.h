@@ -168,6 +168,16 @@ cudaError_t post_norm_res_add_rmsnorm_to_nvfp4_fp32w(
     float next_eps,
     cudaStream_t stream);
 
+// Block-16 NVFP4 activation quantization (BF16 [M, K] -> E2M1 [M, K/2] + UE4M3 [M, K/16]).
+cudaError_t quant_bf16_to_nvfp4(
+    const __nv_bfloat16* x,
+    const float* act_gs_ptr,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream);
+
 // TidalDecode-3L sparse global attention support (block_size = 64 tokens).
 // Anchor layers ({3, 19, 35}) run dense Split-KV while recording max block scores
 // into `block_scores` [Hkv=2, max_blocks]. `tidal_select_blocks` picks sink + local + top-K
