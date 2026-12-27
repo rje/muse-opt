@@ -2,6 +2,7 @@
 #include "glimmer/marlin_sm120.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -1344,6 +1345,7 @@ __global__ void dflash_sdpa_noncausal_bf16_kernel(
   }
 }
 
+template <bool OUT_F16>
 __global__ void swiglu_interleaved16_bf16_kernel(
     const __nv_bfloat16* __restrict__ gate_up,
     __nv_bfloat16* __restrict__ out,
@@ -1358,16 +1360,31 @@ __global__ void swiglu_interleaved16_bf16_kernel(
   uint4 uv = *reinterpret_cast<const uint4*>(row + 16);
   const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&gv);
   const __nv_bfloat162* ub = reinterpret_cast<const __nv_bfloat162*>(&uv);
-  __nv_bfloat162 ob[4];
-  #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    float2 g = __bfloat1622float2(gb[j]);
-    float2 u = __bfloat1622float2(ub[j]);
-    ob[j] = __floats2bfloat162_rn(
-        (g.x / (1.0f + expf(-g.x))) * u.x,
-        (g.y / (1.0f + expf(-g.y))) * u.y);
+  if constexpr (OUT_F16) {
+    __half2 oh[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 g = __bfloat1622float2(gb[j]);
+      float2 u = __bfloat1622float2(ub[j]);
+      float ox = (g.x / (1.0f + expf(-g.x))) * u.x;
+      float oy = (g.y / (1.0f + expf(-g.y))) * u.y;
+      oh[j] = __floats2half2_rn(
+          fminf(fmaxf(ox, -65504.0f), 65504.0f),
+          fminf(fmaxf(oy, -65504.0f), 65504.0f));
+    }
+    *reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * F + c8) = *reinterpret_cast<const uint4*>(oh);
+  } else {
+    __nv_bfloat162 ob[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 g = __bfloat1622float2(gb[j]);
+      float2 u = __bfloat1622float2(ub[j]);
+      ob[j] = __floats2bfloat162_rn(
+          (g.x / (1.0f + expf(-g.x))) * u.x,
+          (g.y / (1.0f + expf(-g.y))) * u.y);
+    }
+    *reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * F + c8) = *reinterpret_cast<const uint4*>(ob);
   }
-  *reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * F + c8) = *reinterpret_cast<const uint4*>(ob);
 }
 
 __global__ void swiglu_interleaved16_quant_fp8_f19968_kernel(
@@ -1436,6 +1453,7 @@ __global__ void swiglu_interleaved16_quant_fp8_f19968_kernel(
   }
 }
 
+template <bool OUT_F16>
 __global__ void post_norm_res_add_rmsnorm_bf16_fp32w_k6656_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ residual_opt,
@@ -1513,23 +1531,45 @@ __global__ void post_norm_res_add_rmsnorm_bf16_fp32w_k6656_kernel(
   }
   float inv_rms = rsqrtf(block_sum_512_d(sq, red) / static_cast<float>(K) + eps);
   if (b < n_blocks16) {
-    __nv_bfloat162 ob0[4], ob1[4];
-    #pragma unroll
-    for (int chunk = 0; chunk < 2; ++chunk) {
-      int off = chunk << 3;
-      __nv_bfloat162* ob = (chunk == 0) ? ob0 : ob1;
-      float4 w0 = *reinterpret_cast<const float4*>(norm_w + col + off);
-      float4 w1 = *reinterpret_cast<const float4*>(norm_w + col + off + 4);
-      float ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    if constexpr (OUT_F16) {
+      __half2 oh0[4], oh1[4];
       #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        ob[j] = __floats2bfloat162_rn(
-            vals[off + j * 2 + 0] * inv_rms * ws[j * 2 + 0],
-            vals[off + j * 2 + 1] * inv_rms * ws[j * 2 + 1]);
+      for (int chunk = 0; chunk < 2; ++chunk) {
+        int off = chunk << 3;
+        __half2* oh = (chunk == 0) ? oh0 : oh1;
+        float4 w0 = *reinterpret_cast<const float4*>(norm_w + col + off);
+        float4 w1 = *reinterpret_cast<const float4*>(norm_w + col + off + 4);
+        float ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float vx = vals[off + j * 2 + 0] * inv_rms * ws[j * 2 + 0];
+          float vy = vals[off + j * 2 + 1] * inv_rms * ws[j * 2 + 1];
+          oh[j] = __floats2half2_rn(
+              fminf(fmaxf(vx, -65504.0f), 65504.0f),
+              fminf(fmaxf(vy, -65504.0f), 65504.0f));
+        }
       }
+      *reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(m) * K + col) = *reinterpret_cast<const uint4*>(oh0);
+      *reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(m) * K + col + 8) = *reinterpret_cast<const uint4*>(oh1);
+    } else {
+      __nv_bfloat162 ob0[4], ob1[4];
+      #pragma unroll
+      for (int chunk = 0; chunk < 2; ++chunk) {
+        int off = chunk << 3;
+        __nv_bfloat162* ob = (chunk == 0) ? ob0 : ob1;
+        float4 w0 = *reinterpret_cast<const float4*>(norm_w + col + off);
+        float4 w1 = *reinterpret_cast<const float4*>(norm_w + col + off + 4);
+        float ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          ob[j] = __floats2bfloat162_rn(
+              vals[off + j * 2 + 0] * inv_rms * ws[j * 2 + 0],
+              vals[off + j * 2 + 1] * inv_rms * ws[j * 2 + 1]);
+        }
+      }
+      *reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(m) * K + col) = *reinterpret_cast<const uint4*>(ob0);
+      *reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(m) * K + col + 8) = *reinterpret_cast<const uint4*>(ob1);
     }
-    *reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(m) * K + col) = *reinterpret_cast<const uint4*>(ob0);
-    *reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(m) * K + col + 8) = *reinterpret_cast<const uint4*>(ob1);
   }
 }
 
@@ -2028,10 +2068,14 @@ cudaError_t swiglu_split_2d_quant_fp8(
 }
 
 cudaError_t swiglu_interleaved16_bf16(
-    const __nv_bfloat16* gate_up, __nv_bfloat16* out, int M, int F, cudaStream_t stream) {
+    const __nv_bfloat16* gate_up, __nv_bfloat16* out, int M, int F, cudaStream_t stream, bool out_f16) {
   if (!gate_up || !out || M <= 0 || F <= 0 || (F % 16) != 0) return cudaErrorInvalidValue;
   dim3 grid(static_cast<unsigned>(((F >> 3) + 255) / 256), static_cast<unsigned>(M));
-  swiglu_interleaved16_bf16_kernel<<<grid, 256, 0, stream>>>(gate_up, out, M, F);
+  if (out_f16) {
+    swiglu_interleaved16_bf16_kernel<true><<<grid, 256, 0, stream>>>(gate_up, out, M, F);
+  } else {
+    swiglu_interleaved16_bf16_kernel<false><<<grid, 256, 0, stream>>>(gate_up, out, M, F);
+  }
   return cudaGetLastError();
 }
 
@@ -2050,10 +2094,15 @@ cudaError_t post_norm_res_add_rmsnorm_bf16_fp32w(
     const float* post_norm_w_opt, const float* norm_w,
     __nv_bfloat16* out_residual_opt, __nv_bfloat16* out_norm,
     __nv_bfloat16* tap_dst_opt, int tap_stride,
-    int M, int K, float post_eps, float eps, cudaStream_t stream) {
+    int M, int K, float post_eps, float eps, cudaStream_t stream, bool out_f16) {
   if (!x || !norm_w || !out_norm || M <= 0 || K != kDraftDim) return cudaErrorInvalidValue;
-  post_norm_res_add_rmsnorm_bf16_fp32w_k6656_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(
-      x, residual_opt, post_norm_w_opt, norm_w, out_residual_opt, out_norm, tap_dst_opt, tap_stride, post_eps, eps);
+  if (out_f16) {
+    post_norm_res_add_rmsnorm_bf16_fp32w_k6656_kernel<true><<<static_cast<unsigned>(M), 512, 0, stream>>>(
+        x, residual_opt, post_norm_w_opt, norm_w, out_residual_opt, out_norm, tap_dst_opt, tap_stride, post_eps, eps);
+  } else {
+    post_norm_res_add_rmsnorm_bf16_fp32w_k6656_kernel<false><<<static_cast<unsigned>(M), 512, 0, stream>>>(
+        x, residual_opt, post_norm_w_opt, norm_w, out_residual_opt, out_norm, tap_dst_opt, tap_stride, post_eps, eps);
+  }
   return cudaGetLastError();
 }
 

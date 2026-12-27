@@ -883,12 +883,13 @@ struct GlimmerEngine {
     }
     int cur_off = 0, cur_gu = 0;
     bool use_qkv_a4_here = (qkv_mode_active == MarlinMode::W4A4);
+    bool w4a16_f16_prefill = (!has_w4a8 && get_marlin_prefill_f16acc_enabled() && M >= 128);
     if (use_qkv_a4_here) {
       marlin_res_rmsnorm_to_nvfp4(x, nullptr, layers[0].qkv_norm, true, kTargetNormEps, d_prefill_ags, nullptr, a_fp4, a_fp4_sc, M, kTargetDim, stream);
     } else if (has_w4a8) {
       marlin_res_rmsnorm_to_fp8(x, nullptr, layers[0].qkv_norm, true, kTargetNormEps, nullptr, a_fp8, a_fp8_sc, M, kTargetDim, stream);
     } else {
-      post_norm_res_add_rmsnorm_bf16_fp32w(x, nullptr, nullptr, layers[0].qkv_norm, nullptr, o_out, nullptr, 0, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream);
+      post_norm_res_add_rmsnorm_bf16_fp32w(x, nullptr, nullptr, layers[0].qkv_norm, nullptr, o_out, nullptr, 0, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream, w4a16_f16_prefill);
     }
     bool nvfp4_kv = (cfg.kv_dtype == 1);
     bool sdpa_out_f16 = (nvfp4_kv && get_marlin_prefill_f16acc_enabled() && o_mode == MarlinMode::W4A16 &&
@@ -901,6 +902,8 @@ struct GlimmerEngine {
         marlin_w4a4_linear(a_fp4, a_fp4_sc, d_prefill_ags, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, qkv_out, M, kTargetQkvOut, kTargetDim, stream);
       } else if (has_w4a8) {
         marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, qkv_out, M, kTargetQkvOut, kTargetDim, stream);
+      } else if (w4a16_f16_prefill) {
+        marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(o_out), reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, qkv_out, M, kTargetQkvOut, kTargetDim, stream);
       } else {
         marlin_w4a16_linear(o_out, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, qkv_out, M, kTargetQkvOut, kTargetDim, stream);
       }
@@ -1011,25 +1014,33 @@ struct GlimmerEngine {
         }
         marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream);
       } else {
-        post_norm_res_add_rmsnorm_bf16_fp32w(o_out, x, L.post_attn_norm, L.mlp_norm, x, o_out, nullptr, 0, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream);
+        post_norm_res_add_rmsnorm_bf16_fp32w(o_out, x, L.post_attn_norm, L.mlp_norm, x, o_out, nullptr, 0, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream, w4a16_f16_prefill);
         if (L.gu_offloaded) {
           gu_slot = cur_gu & 1;
           cudaStreamWaitEvent(stream, gu_slots[gu_slot].ready_ev, 0);
           gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
         }
-        marlin_w4a16_linear(o_out, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, dgu, M, 2 * kTargetFfnDim, kTargetDim, stream);
+        if (w4a16_f16_prefill) {
+          marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(o_out), reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, dgu, M, 2 * kTargetFfnDim, kTargetDim, stream);
+        } else {
+          marlin_w4a16_linear(o_out, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, dgu, M, 2 * kTargetFfnDim, kTargetDim, stream);
+        }
         if (L.gu_offloaded) {
           cudaEventRecord(gu_slots[gu_slot].done_ev, stream);
           if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1); ++next_gu; }
           ++cur_gu;
         }
-        swiglu_interleaved16_bf16(dgu, dmid, M, kTargetFfnDim, stream);
+        swiglu_interleaved16_bf16(dgu, dmid, M, kTargetFfnDim, stream, w4a16_f16_prefill);
         if (L.offloaded) {
           slot = cur_off & 1;
           cudaStreamWaitEvent(stream, slots[slot].ready_ev, 0);
           dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
         }
-        marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream);
+        if (w4a16_f16_prefill) {
+          marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(dmid), reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream);
+        } else {
+          marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream);
+        }
       }
       if (L.offloaded) {
         cudaEventRecord(slots[slot].done_ev, stream);
@@ -1052,7 +1063,7 @@ struct GlimmerEngine {
           post_norm_res_add_rmsnorm_to_fp8_fp32w(mlp_out, x, L.post_ffn_norm, layers[i + 1].qkv_norm, x, tap_dst, 5 * kTargetDim, a_fp8, a_fp8_sc, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream);
           qkv_prev_a4 = false;
         } else {
-          post_norm_res_add_rmsnorm_bf16_fp32w(mlp_out, x, L.post_ffn_norm, layers[i + 1].qkv_norm, x, o_out, tap_dst, 5 * kTargetDim, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream);
+          post_norm_res_add_rmsnorm_bf16_fp32w(mlp_out, x, L.post_ffn_norm, layers[i + 1].qkv_norm, x, o_out, tap_dst, 5 * kTargetDim, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream, w4a16_f16_prefill);
           qkv_prev_a4 = false;
         }
       } else if (need_all_logits) {
