@@ -132,11 +132,16 @@ results = {}
 arms = [
     ("lin16_pdl_262k", 4096 if local_smoke else 262144, 16, 0, 1),
 ]
-if not local_smoke:
+if not local_smoke and os.environ.get("GLIMMER_QUICK_ARCH", "0") != "1":
     arms += [
         ("tree32_pdl_262k", 262144, 32, 0, 1),
         ("tree32_sam_pdl_262k", 262144, 32, 1, 1),
         ("lin16_nopdl_131k", 131072, 16, 0, 0),
+    ]
+elif os.environ.get("GLIMMER_QUICK_ARCH", "0") == "1":
+    arms = [
+        ("lin16_pdl_131k", 131072, 16, 0, 1),
+        ("tree32_pdl_131k", 131072, 32, 0, 1),
     ]
 
 for arm_name, max_ctx, tree, sam, pdl in arms:
@@ -203,6 +208,8 @@ def run_needle(name, target_toks, max_ctx):
 
 if local_smoke:
     run_needle("4k", 3500, 4096)
+elif os.environ.get("GLIMMER_QUICK_ARCH", "0") == "1":
+    run_needle("128k", 130000, 140000)
 else:
     run_needle("128k", 130000, 140000)
     run_needle("240k", 245760, 262144)
