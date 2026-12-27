@@ -37,6 +37,7 @@ if(GLIMMER_ENABLE_CUDA)
         src/marlin_sm120.cu
         src/marlin_repack.cu
         src/ops_sm120.cu
+        src/dflash_sm120.cu
     )
     target_include_directories(glimmer_cuda PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
