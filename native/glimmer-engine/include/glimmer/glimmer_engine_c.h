@@ -1,0 +1,93 @@
+#pragma once
+
+/*
+ * Cross-platform C99 ABI for the native Muse Glimmer 1.5 (30B) + DFlash2 CUDA engine.
+ * Designed for direct in-process linking from Rust (`glimmer-serve`), C++, Python ctypes,
+ * or Go on both Linux (libglimmer_engine.so) and Windows (glimmer_engine.dll).
+ * Zero Python, zero PyTorch, zero ExecuTorch, zero OS-specific .pte files.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#  if defined(GLIMMER_ENGINE_BUILD_SHARED)
+#    define GLIMMER_API __declspec(dllexport)
+#  elif defined(GLIMMER_ENGINE_USE_SHARED)
+#    define GLIMMER_API __declspec(dllimport)
+#  else
+#    define GLIMMER_API
+#  endif
+#else
+#  define GLIMMER_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct GlimmerEngine GlimmerEngine;
+
+typedef struct GlimmerEngineConfig {
+  const char* ptd_path;      /* Path to OS-independent `aoti_cuda_blob.ptd`. */
+  int32_t max_ctx;           /* Max context length (e.g. 8192, 32768, 131072). */
+  int32_t offload_mlps;      /* Number of target down_proj matrices offloaded to pinned host RAM (0 = full VRAM). */
+  int32_t kv_dtype;          /* 0 = bf16, 1 = nvfp4 (72 B/tok-head, recommended for >= 8K on 16 GB GPUs). */
+  int32_t use_tidal;         /* 1 = enable TidalDecode-3L sparse global attention above 16K context. */
+  int32_t tidal_topk;        /* Top-K 64-token global blocks for TidalDecode-3L (default 128). */
+  int32_t use_draft_graph;   /* 1 = capture persistent CUDA graphs for DFlash2 drafter. */
+  int32_t eos_token_id;      /* Default 200001 for Glimmer 1.5. */
+  int32_t sam_in_tree;       /* 1 = enable SuffixAutomaton continuation grafting (reserved). */
+  int32_t _reserved[3];
+} GlimmerEngineConfig;
+
+typedef struct GlimmerStats {
+  int32_t prompt_tokens;
+  int32_t generated_tokens;
+  int32_t draft_steps;
+  int32_t hit_eos;
+  double load_s;
+  double prefill_s;
+  double decode_s;
+  double avg_accept;
+  double avg_draft_ms;
+  double avg_target_ms;
+} GlimmerStats;
+
+/* Called once per newly accepted token ID. Return 0 to continue, non-zero to abort generation. */
+typedef int32_t (*GlimmerTokenCb)(int32_t token_id, void* user_data);
+
+/* Returns default-initialized config (nvfp4 KV, TidalDecode-3L on, draft CUDA graphs on). */
+GLIMMER_API GlimmerEngineConfig glimmer_default_config(const char* ptd_path);
+
+/* Loads model weights directly from `.ptd` onto GPU (+ optional pinned-host down_proj offload). */
+GLIMMER_API GlimmerEngine* glimmer_engine_create(
+    const GlimmerEngineConfig* cfg,
+    char* err_buf,
+    size_t err_cap);
+
+/* Runs prefill + DFlash2 speculative decode synchronously, streaming tokens via `on_token`. */
+GLIMMER_API int32_t glimmer_engine_generate(
+    GlimmerEngine* engine,
+    const int32_t* prompt_ids,
+    int32_t n_prompt,
+    int32_t max_new_tokens,
+    int32_t stop_eos,
+    GlimmerTokenCb on_token,
+    void* user_data,
+    GlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_cap);
+
+/* Queries current device VRAM usage in bytes. */
+GLIMMER_API int32_t glimmer_engine_vram_info(
+    const GlimmerEngine* engine,
+    uint64_t* used_bytes,
+    uint64_t* total_bytes);
+
+/* Frees all GPU and pinned-host allocations held by the engine. */
+GLIMMER_API void glimmer_engine_destroy(GlimmerEngine* engine);
+
+#ifdef __cplusplus
+}  /* extern "C" */
+#endif

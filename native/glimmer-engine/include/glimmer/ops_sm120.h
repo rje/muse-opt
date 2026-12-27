@@ -167,6 +167,55 @@ cudaError_t post_norm_res_add_rmsnorm_to_nvfp4_fp32w(
     float next_eps,
     cudaStream_t stream);
 
+// TidalDecode-3L sparse global attention support (block_size = 64 tokens).
+// Anchor layers ({3, 19, 35}) run dense Split-KV while recording max block scores
+// into `block_scores` [Hkv=2, max_blocks]. `tidal_select_blocks` picks sink + local + top-K
+// blocks per KV head. Follower global layers attend ONLY to the selected blocks!
+inline constexpr bool is_tidal_anchor_layer(int layer_idx) {
+  return layer_idx == 3 || layer_idx == 19 || layer_idx == 35;
+}
+
+cudaError_t tidal_clear_scores(
+    float* block_scores,
+    int total_entries,
+    cudaStream_t stream);
+
+cudaError_t tidal_select_blocks(
+    const float* block_scores,    // [Hkv=2, max_blocks]
+    int n_blocks,
+    int max_blocks,
+    int sink_blocks,
+    int local_blocks,
+    int topk_blocks,
+    int32_t* sel_blocks,          // [Hkv=2, max_sel]
+    int32_t* sel_counts,          // [Hkv=2]
+    int max_sel,
+    cudaStream_t stream);
+
+cudaError_t sdpa_og_nvfp4_tidal(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* qkv_out,
+    const uint8_t* k_q_cache,
+    const uint8_t* k_s_cache,
+    const uint8_t* v_q_cache,
+    const uint8_t* v_s_cache,
+    const int32_t* positions,
+    int cache_cap,
+    int min_pos_hint,
+    int max_pos_hint,
+    float* tmp_acc,
+    float* tmp_ml,
+    // Anchor mode: block_scores_out != nullptr, sel_blocks == nullptr
+    // Follower mode: block_scores_out == nullptr, sel_blocks != nullptr
+    float* block_scores_out,
+    int max_blocks,
+    const int32_t* sel_blocks,
+    const int32_t* sel_counts,
+    int max_sel,
+    __nv_bfloat16* out,
+    int M,
+    cudaStream_t stream);
+
 // Fast vectorized greedy argmax over logits [M, V] (row stride stride_v).
 cudaError_t argmax_bf16(
     const __nv_bfloat16* logits,

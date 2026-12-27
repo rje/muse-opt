@@ -291,6 +291,8 @@ int main(int argc, char** argv) {
   bool do_profile = false;
   bool use_draft_graph = true;
   bool use_nvfp4_kv = false;
+  bool use_tidal = false;
+  int tidal_topk = 128;
   bool stop_eos = false;
   int fill_ctx = 0;
   for (int i = 2; i < argc; ++i) {
@@ -326,6 +328,8 @@ int main(int argc, char** argv) {
       else if (kv == "bf16") use_nvfp4_kv = false;
       else { std::fprintf(stderr, "Unknown --kv-dtype %s\n", kv.c_str()); return 2; }
     } else if (a == "--fill-ctx" && i + 1 < argc) fill_ctx = std::atoi(argv[++i]);
+    else if (a == "--tidal") use_tidal = true;
+    else if (a == "--tidal-topk" && i + 1 < argc) tidal_topk = std::atoi(argv[++i]);
     else if (a == "--stop-eos") stop_eos = true;
     else if (a == "--profile") do_profile = true;
     else if (a == "--no-draft-graph") use_draft_graph = false;
@@ -597,9 +601,18 @@ int main(int argc, char** argv) {
   }
 
   float *d_kv_tmp_acc = nullptr, *d_kv_tmp_ml = nullptr;
+  float* d_tidal_scores = nullptr;
+  int32_t *d_tidal_sel = nullptr, *d_tidal_cnt = nullptr;
+  int tidal_max_blocks = (max_ctx + 64) / 64 + 1;
+  int tidal_max_sel = std::min(tidal_max_blocks, 4 + 16 + tidal_topk);
   if (use_nvfp4_kv && max_ctx > 1024) {
     CHECK_CUDA(cudaMalloc(&d_kv_tmp_acc, size_t(MAX_M) * kTargetHeads * 32 * kTargetHeadDim * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_kv_tmp_ml, size_t(MAX_M) * kTargetHeads * 32 * 2 * sizeof(float)));
+    if (use_tidal && tidal_max_blocks <= 4096) {
+      CHECK_CUDA(cudaMalloc(&d_tidal_scores, size_t(kTargetKvHeads) * tidal_max_blocks * sizeof(float)));
+      CHECK_CUDA(cudaMalloc(&d_tidal_sel, size_t(kTargetKvHeads) * tidal_max_sel * sizeof(int32_t)));
+      CHECK_CUDA(cudaMalloc(&d_tidal_cnt, size_t(kTargetKvHeads) * sizeof(int32_t)));
+    }
   }
 
   cudaEvent_t ev_a, ev_b;
@@ -655,15 +668,38 @@ int main(int argc, char** argv) {
         CHECK_CUDA(qk_norm_rope_kv_write_nvfp4(
             qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap,
             q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream));
-        for (int mo = 0; mo < M; mo += 16) {
-          int mc = std::min(16, M - mo);
-          int mp = start_pos + mo;
-          int min_p = (win > 0) ? std::max(0, mp - win + 1) : 0;
-          CHECK_CUDA(sdpa_og_nvfp4(
-              q_rot + size_t(mo) * kTargetQDim, qkv_out + size_t(mo) * kTargetQkvOut,
-              L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache,
-              d_pos + mo, !L.is_global, L.cache_cap, win, min_p, mp + mc - 1,
-              d_kv_tmp_acc, d_kv_tmp_ml, attn_out + size_t(mo) * kTargetQDim, mc, stream));
+        bool tidal_active = use_tidal && L.is_global && d_tidal_scores && (M <= MAX_M) &&
+                            ((start_pos + M) > 16384);
+        if (tidal_active && is_tidal_anchor_layer(i)) {
+          int n_blks = (start_pos + M + 63) / 64;
+          CHECK_CUDA(tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream));
+          CHECK_CUDA(sdpa_og_nvfp4_tidal(
+              q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache,
+              d_pos, L.cache_cap, 0, start_pos + M - 1,
+              d_kv_tmp_acc, d_kv_tmp_ml,
+              d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0,
+              attn_out, M, stream));
+          CHECK_CUDA(tidal_select_blocks(
+              d_tidal_scores, n_blks, tidal_max_blocks,
+              4, 16, tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream));
+        } else if (tidal_active) {
+          CHECK_CUDA(sdpa_og_nvfp4_tidal(
+              q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache,
+              d_pos, L.cache_cap, 0, start_pos + M - 1,
+              d_kv_tmp_acc, d_kv_tmp_ml,
+              nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel,
+              attn_out, M, stream));
+        } else {
+          for (int mo = 0; mo < M; mo += 16) {
+            int mc = std::min(16, M - mo);
+            int mp = start_pos + mo;
+            int min_p = (win > 0) ? std::max(0, mp - win + 1) : 0;
+            CHECK_CUDA(sdpa_og_nvfp4(
+                q_rot + size_t(mo) * kTargetQDim, qkv_out + size_t(mo) * kTargetQkvOut,
+                L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache,
+                d_pos + mo, !L.is_global, L.cache_cap, win, min_p, mp + mc - 1,
+                d_kv_tmp_acc, d_kv_tmp_ml, attn_out + size_t(mo) * kTargetQDim, mc, stream));
+          }
         }
       } else {
         CHECK_CUDA(qk_norm_rope_kv_write_bf16(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_cache, L.v_cache, M, stream));
