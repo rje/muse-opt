@@ -875,6 +875,8 @@ struct GlimmerEngine {
       post_norm_res_add_rmsnorm_bf16_fp32w(x, nullptr, nullptr, layers[0].qkv_norm, nullptr, o_out, nullptr, 0, M, kTargetDim, kTargetPostNormEps, kTargetNormEps, stream);
     }
     bool nvfp4_kv = (cfg.kv_dtype == 1);
+    bool sdpa_out_f16 = (nvfp4_kv && get_marlin_prefill_f16acc_enabled() && o_mode == MarlinMode::W4A16 &&
+                         M >= 128 && !tree_mask_opt && M > 16);
     int kv_slot_base = tree_mask_opt ? start_pos : -1;
     bool qkv_prev_a4 = use_qkv_a4_here;
     for (int i = 0; i < kTargetLayers; ++i) {
@@ -911,17 +913,17 @@ struct GlimmerEngine {
               int n_score = n_blks - local_blks;
               ae = tidal_prescore_nvfp4_stride4(q_rot, L.k_q_cache, L.k_s_cache, L.cache_cap, n_score, d_tidal_scores, tidal_max_blocks, M, stream);
               if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, local_blks, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
-              if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+              if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream, sdpa_out_f16);
             } else {
               ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
-              if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
+              if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream, sdpa_out_f16);
               if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, local_blks, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
             }
           } else if (use_tidal_here && tidal_prefill) {
-            ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+            ae = sdpa_prefill_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream, sdpa_out_f16);
           } else {
             int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
-            ae = sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream);
+            ae = sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream, sdpa_out_f16);
           }
         } else if (use_tidal_here && is_tidal_anchor_layer(i)) {
           int n_blks = (start_pos + M + 63) / 64;
@@ -945,6 +947,8 @@ struct GlimmerEngine {
       } else if (o_mode == MarlinMode::W4A8) {
         quant_fp8_rowwise_bf16(attn_out, a_fp8, a_fp8_sc, M, kTargetQDim, stream);
         marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, o_out, M, kTargetDim, kTargetQDim, stream);
+      } else if (sdpa_out_f16) {
+        marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(attn_out), reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, o_out, M, kTargetDim, kTargetQDim, stream);
       } else {
         marlin_w4a16_linear(attn_out, reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, o_out, M, kTargetDim, kTargetQDim, stream);
       }
@@ -1208,6 +1212,11 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (E->cfg.eos_token_id <= 0) E->cfg.eos_token_id = 200001;
   if (E->cfg.tree_size != 32 && E->cfg.tree_size != 64) E->cfg.tree_size = 16;
   set_marlin_pdl_enabled(E->cfg.use_pdl != 0);
+  if (const char* fa = std::getenv("GLIMMER_PREFILL_F16ACC")) {
+    set_marlin_prefill_f16acc_enabled(std::atoi(fa) != 0);
+  } else {
+    set_marlin_prefill_f16acc_enabled(true);
+  }
   {
     int cc_maj = 0, cc_min = 0, dev = 0;
     cudaGetDevice(&dev);

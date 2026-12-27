@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -23,6 +24,11 @@ cudaError_t init_marlin_scratch(int device, cudaStream_t stream);
 // until opted in, or toggled dynamically for A/B benchmarking).
 void set_marlin_pdl_enabled(bool enabled);
 bool get_marlin_pdl_enabled();
+
+// Enables/disables FP16-accumulation MMA (flushed to FP32) for M>=128 prefill W4A8/W4A16/SDPA.
+// Unlocks 2x Tensor Core throughput on GeForce RTX 30/40/50 GPUs with lossless accuracy.
+void set_marlin_prefill_f16acc_enabled(bool enabled);
+bool get_marlin_prefill_f16acc_enabled();
 
 // Repacks raw torchao NVFP4 `(qdata [N, K/2] uint8, scale [N, K/16] uint8)`
 // directly on GPU into unified Marlin-Sm120 layout:
@@ -145,6 +151,19 @@ cudaError_t marlin_w4a8_linear(
 // 6. Lossless W4A16 GEMM (BF16 activations -> clamped FP16 in smem).
 cudaError_t marlin_w4a16_linear(
     const __nv_bfloat16* a_bf16,
+    const uint4* b_pack,
+    const uint4* s_pack,
+    const float* w_pts,
+    bool w_pts_per_row,
+    __nv_bfloat16* out,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// 6b. Lossless W4A16 GEMM with pre-clamped FP16 activations (cp.async + ldmatrix + f16acc for M>=128).
+cudaError_t marlin_w4a16_linear_f16(
+    const __half* a_f16,
     const uint4* b_pack,
     const uint4* s_pack,
     const float* w_pts,

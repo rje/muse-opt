@@ -130,7 +130,8 @@ cudaError_t sdpa_og_nvfp4(
     float* tmp_ml,                    // scratch when span > 1024
     __nv_bfloat16* out,               // [M, 4096]
     int M,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool out_f16 = false);
 
 // Fused post_norm(x, post_w, post_eps) + residual_in -> residual_out (+ optional strided tap copy),
 // followed by RMSNorm(residual_out, next_w, next_eps) + rowwise FP8 quant.
@@ -258,7 +259,8 @@ cudaError_t sdpa_prefill_og_nvfp4_tidal(
     int max_sel,
     __nv_bfloat16* out,
     int M,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool out_f16 = false);
 
 // Tree-verify (M <= 64) Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache.
 // Prefix keys [st_pos, tree_base_pos - 1] attend normally; tree keys [tree_base_pos, tree_base_pos + M - 1]

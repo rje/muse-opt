@@ -1,4 +1,5 @@
 #include "glimmer/ops_sm120.h"
+#include "glimmer/marlin_sm120.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -222,6 +223,17 @@ __device__ __forceinline__ void ops_mma_f16_m16n8k16(
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void ops_mma_f16_m16n8k16_f16acc(
+    uint32_t& d0, uint32_t& d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ void ops_mma_bf16_m16n8k16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -263,7 +275,8 @@ __global__ void post_norm_res_add_rmsnorm_to_fp8_k6656_kernel(
     __nv_fp8_e4m3* __restrict__ out_fp8,
     float* __restrict__ out_sc,
     float post_eps,
-    float next_eps) {
+    float next_eps,
+    float fp8_max) {
   int m = blockIdx.x;
   int b = threadIdx.x;
   constexpr int K = kTargetDim;
@@ -355,8 +368,8 @@ __global__ void post_norm_res_add_rmsnorm_to_fp8_k6656_kernel(
     }
   }
   float row_max = fmaxf(block_max_512(amax, red), 1e-12f);
-  float inv_sc = 240.0f / row_max;
-  if (b == 0) out_sc[m] = row_max / 240.0f;
+  float inv_sc = fp8_max / row_max;
+  if (b == 0) out_sc[m] = row_max / fp8_max;
   if (b < n_blocks16) {
     uint8_t p16[16];
     #pragma unroll
@@ -898,8 +911,8 @@ __device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
 // Uses portable mma.m16n8k16.f16 + vectorized 16B KV loads + Q kept in registers (18.5 KB smem, no attr needed).
 // Optional TidalPrefill-3L: anchor layers pass `block_scores_out != nullptr`; follower layers pass `sel_blocks != nullptr`.
 // Grid: (kTargetKvHeads * (16 / WARPS), ceil(M / 16)), Block: WARPS * 32.
-template <int WARPS, int TILE_K>
-__global__ void __launch_bounds__(WARPS * 32, 3)
+template <int WARPS, int TILE_K, bool F16_ACC = true>
+__global__ void __launch_bounds__(WARPS * 32, F16_ACC ? 4 : 3)
 sdpa_prefill_og_nvfp4_mma_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ qkv_out,
@@ -917,7 +930,8 @@ sdpa_prefill_og_nvfp4_mma_kernel(
     const int32_t* __restrict__ sel_counts,
     int max_sel,
     __nv_bfloat16* __restrict__ out,
-    int M) {
+    int M,
+    bool out_f16) {
   static_assert(WARPS == 4 && TILE_K == 32, "sdpa_prefill_og_nvfp4_mma_kernel tuned for WARPS=4, TILE_K=32");
   constexpr float kLog2E = 1.4426950408889634f;
   constexpr float qs = kTargetAttnScale * kLog2E;
@@ -1046,6 +1060,7 @@ sdpa_prefill_og_nvfp4_mma_kernel(
     float s_acc[N_TILES_K][4];
     #pragma unroll
     for (int nt = 0; nt < N_TILES_K; ++nt) s_acc[nt][0] = s_acc[nt][1] = s_acc[nt][2] = s_acc[nt][3] = 0.0f;
+    uint32_t s_h[N_TILES_K][2] = {};
 
     uint32_t b00, b01, b02, b03, b10, b11, b12, b13;
     ops_ldm_x4(b00, b01, b02, b03, &sK[kr0][kc0]);
@@ -1058,13 +1073,28 @@ sdpa_prefill_og_nvfp4_mma_kernel(
         ops_ldm_x4(n10, n11, n12, n13, &sK[16 + kr0][(ks + 1) * 16 + kc0]);
       }
       uint32_t a0 = a_reg[ks][0], a1 = a_reg[ks][1], a2 = a_reg[ks][2], a3 = a_reg[ks][3];
-      ops_mma_f16_m16n8k16(s_acc[0][0], s_acc[0][1], s_acc[0][2], s_acc[0][3], a0, a1, a2, a3, b00, b01);
-      ops_mma_f16_m16n8k16(s_acc[1][0], s_acc[1][1], s_acc[1][2], s_acc[1][3], a0, a1, a2, a3, b02, b03);
-      ops_mma_f16_m16n8k16(s_acc[2][0], s_acc[2][1], s_acc[2][2], s_acc[2][3], a0, a1, a2, a3, b10, b11);
-      ops_mma_f16_m16n8k16(s_acc[3][0], s_acc[3][1], s_acc[3][2], s_acc[3][3], a0, a1, a2, a3, b12, b13);
+      if constexpr (F16_ACC) {
+        ops_mma_f16_m16n8k16_f16acc(s_h[0][0], s_h[0][1], a0, a1, a2, a3, b00, b01);
+        ops_mma_f16_m16n8k16_f16acc(s_h[1][0], s_h[1][1], a0, a1, a2, a3, b02, b03);
+        ops_mma_f16_m16n8k16_f16acc(s_h[2][0], s_h[2][1], a0, a1, a2, a3, b10, b11);
+        ops_mma_f16_m16n8k16_f16acc(s_h[3][0], s_h[3][1], a0, a1, a2, a3, b12, b13);
+      } else {
+        ops_mma_f16_m16n8k16(s_acc[0][0], s_acc[0][1], s_acc[0][2], s_acc[0][3], a0, a1, a2, a3, b00, b01);
+        ops_mma_f16_m16n8k16(s_acc[1][0], s_acc[1][1], s_acc[1][2], s_acc[1][3], a0, a1, a2, a3, b02, b03);
+        ops_mma_f16_m16n8k16(s_acc[2][0], s_acc[2][1], s_acc[2][2], s_acc[2][3], a0, a1, a2, a3, b10, b11);
+        ops_mma_f16_m16n8k16(s_acc[3][0], s_acc[3][1], s_acc[3][2], s_acc[3][3], a0, a1, a2, a3, b12, b13);
+      }
       if (ks + 1 < 8) {
         b00 = n00; b01 = n01; b02 = n02; b03 = n03;
         b10 = n10; b11 = n11; b12 = n12; b13 = n13;
+      }
+    }
+    if constexpr (F16_ACC) {
+      #pragma unroll
+      for (int nt = 0; nt < N_TILES_K; ++nt) {
+        float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&s_h[nt][0]));
+        float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&s_h[nt][1]));
+        s_acc[nt][0] = f0.x; s_acc[nt][1] = f0.y; s_acc[nt][2] = f1.x; s_acc[nt][3] = f1.y;
       }
     }
 
@@ -1129,30 +1159,55 @@ sdpa_prefill_og_nvfp4_mma_kernel(
     l0 = l0 * al0 + psum0; m0 = mn0;
     l1 = l1 * al1 + psum1; m1 = mn1;
 
-    #pragma unroll
-    for (int kt = 0; kt < K_STEPS_PV; ++kt) {
-      int kb = kt * 16 + vk0;
-      uint32_t v00, v01, v02, v03, v10, v11, v12, v13;
-      ops_ldm_x4_trans(v00, v01, v02, v03, &sV[kb][0 + vc0]);
-      ops_ldm_x4_trans(v10, v11, v12, v13, &sV[kb][16 + vc0]);
+    if constexpr (F16_ACC) {
       #pragma unroll
       for (int dh = 0; dh < 8; dh += 2) {
-        uint32_t n00, n01, n02, n03, n10, n11, n12, n13;
-        if (dh + 2 < 8) {
-          ops_ldm_x4_trans(n00, n01, n02, n03, &sV[kb][(dh + 2) * 16 + vc0]);
-          ops_ldm_x4_trans(n10, n11, n12, n13, &sV[kb][(dh + 3) * 16 + vc0]);
+        uint32_t pv[4][2] = {};
+        #pragma unroll
+        for (int kt = 0; kt < K_STEPS_PV; ++kt) {
+          int kb = kt * 16 + vk0;
+          uint32_t v00, v01, v02, v03, v10, v11, v12, v13;
+          ops_ldm_x4_trans(v00, v01, v02, v03, &sV[kb][(dh + 0) * 16 + vc0]);
+          ops_ldm_x4_trans(v10, v11, v12, v13, &sV[kb][(dh + 1) * 16 + vc0]);
+          ops_mma_f16_m16n8k16_f16acc(pv[0][0], pv[0][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v00, v01);
+          ops_mma_f16_m16n8k16_f16acc(pv[1][0], pv[1][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v02, v03);
+          ops_mma_f16_m16n8k16_f16acc(pv[2][0], pv[2][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v10, v11);
+          ops_mma_f16_m16n8k16_f16acc(pv[3][0], pv[3][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v12, v13);
         }
-        ops_mma_f16_m16n8k16(o_acc[(dh + 0) * 2 + 0][0], o_acc[(dh + 0) * 2 + 0][1], o_acc[(dh + 0) * 2 + 0][2], o_acc[(dh + 0) * 2 + 0][3],
-                             p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v00, v01);
-        ops_mma_f16_m16n8k16(o_acc[(dh + 0) * 2 + 1][0], o_acc[(dh + 0) * 2 + 1][1], o_acc[(dh + 0) * 2 + 1][2], o_acc[(dh + 0) * 2 + 1][3],
-                             p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v02, v03);
-        ops_mma_f16_m16n8k16(o_acc[(dh + 1) * 2 + 0][0], o_acc[(dh + 1) * 2 + 0][1], o_acc[(dh + 1) * 2 + 0][2], o_acc[(dh + 1) * 2 + 0][3],
-                             p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v10, v11);
-        ops_mma_f16_m16n8k16(o_acc[(dh + 1) * 2 + 1][0], o_acc[(dh + 1) * 2 + 1][1], o_acc[(dh + 1) * 2 + 1][2], o_acc[(dh + 1) * 2 + 1][3],
-                             p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v12, v13);
-        if (dh + 2 < 8) {
-          v00 = n00; v01 = n01; v02 = n02; v03 = n03;
-          v10 = n10; v11 = n11; v12 = n12; v13 = n13;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&pv[j][0]));
+          float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&pv[j][1]));
+          o_acc[dh * 2 + j][0] += f0.x; o_acc[dh * 2 + j][1] += f0.y;
+          o_acc[dh * 2 + j][2] += f1.x; o_acc[dh * 2 + j][3] += f1.y;
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int kt = 0; kt < K_STEPS_PV; ++kt) {
+        int kb = kt * 16 + vk0;
+        uint32_t v00, v01, v02, v03, v10, v11, v12, v13;
+        ops_ldm_x4_trans(v00, v01, v02, v03, &sV[kb][0 + vc0]);
+        ops_ldm_x4_trans(v10, v11, v12, v13, &sV[kb][16 + vc0]);
+        #pragma unroll
+        for (int dh = 0; dh < 8; dh += 2) {
+          uint32_t n00, n01, n02, n03, n10, n11, n12, n13;
+          if (dh + 2 < 8) {
+            ops_ldm_x4_trans(n00, n01, n02, n03, &sV[kb][(dh + 2) * 16 + vc0]);
+            ops_ldm_x4_trans(n10, n11, n12, n13, &sV[kb][(dh + 3) * 16 + vc0]);
+          }
+          ops_mma_f16_m16n8k16(o_acc[(dh + 0) * 2 + 0][0], o_acc[(dh + 0) * 2 + 0][1], o_acc[(dh + 0) * 2 + 0][2], o_acc[(dh + 0) * 2 + 0][3],
+                               p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v00, v01);
+          ops_mma_f16_m16n8k16(o_acc[(dh + 0) * 2 + 1][0], o_acc[(dh + 0) * 2 + 1][1], o_acc[(dh + 0) * 2 + 1][2], o_acc[(dh + 0) * 2 + 1][3],
+                               p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v02, v03);
+          ops_mma_f16_m16n8k16(o_acc[(dh + 1) * 2 + 0][0], o_acc[(dh + 1) * 2 + 0][1], o_acc[(dh + 1) * 2 + 0][2], o_acc[(dh + 1) * 2 + 0][3],
+                               p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v10, v11);
+          ops_mma_f16_m16n8k16(o_acc[(dh + 1) * 2 + 1][0], o_acc[(dh + 1) * 2 + 1][1], o_acc[(dh + 1) * 2 + 1][2], o_acc[(dh + 1) * 2 + 1][3],
+                               p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], v12, v13);
+          if (dh + 2 < 8) {
+            v00 = n00; v01 = n01; v02 = n02; v03 = n03;
+            v10 = n10; v11 = n11; v12 = n12; v13 = n13;
+          }
         }
       }
     }
@@ -1175,20 +1230,35 @@ sdpa_prefill_og_nvfp4_mma_kernel(
 
   float il0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   float il1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+  __half* out_h = reinterpret_cast<__half*>(out);
   #pragma unroll
   for (int dt = 0; dt < 16; ++dt) {
     int c = dt * 8 + tid * 2;
     if (r0 < M) {
       float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
           qkv_out + static_cast<size_t>(r0) * kTargetQkvOut + kTargetQDim + 2 * kTargetKvDim + h * kTargetHeadDim + c));
-      *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r0) * kTargetQDim + h * kTargetHeadDim + c) =
-          __floats2bfloat162_rn(o_acc[dt][0] * il0 / (1.0f + expf(-g.x)), o_acc[dt][1] * il0 / (1.0f + expf(-g.y)));
+      float ox = o_acc[dt][0] * il0 / (1.0f + expf(-g.x));
+      float oy = o_acc[dt][1] * il0 / (1.0f + expf(-g.y));
+      if (out_f16) {
+        *reinterpret_cast<__half2*>(out_h + static_cast<size_t>(r0) * kTargetQDim + h * kTargetHeadDim + c) =
+            __floats2half2_rn(fminf(fmaxf(ox, -65504.0f), 65504.0f), fminf(fmaxf(oy, -65504.0f), 65504.0f));
+      } else {
+        *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r0) * kTargetQDim + h * kTargetHeadDim + c) =
+            __floats2bfloat162_rn(ox, oy);
+      }
     }
     if (r1 < M) {
       float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
           qkv_out + static_cast<size_t>(r1) * kTargetQkvOut + kTargetQDim + 2 * kTargetKvDim + h * kTargetHeadDim + c));
-      *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r1) * kTargetQDim + h * kTargetHeadDim + c) =
-          __floats2bfloat162_rn(o_acc[dt][2] * il1 / (1.0f + expf(-g.x)), o_acc[dt][3] * il1 / (1.0f + expf(-g.y)));
+      float ox = o_acc[dt][2] * il1 / (1.0f + expf(-g.x));
+      float oy = o_acc[dt][3] * il1 / (1.0f + expf(-g.y));
+      if (out_f16) {
+        *reinterpret_cast<__half2*>(out_h + static_cast<size_t>(r1) * kTargetQDim + h * kTargetHeadDim + c) =
+            __floats2half2_rn(fminf(fmaxf(ox, -65504.0f), 65504.0f), fminf(fmaxf(oy, -65504.0f), 65504.0f));
+      } else {
+        *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r1) * kTargetQDim + h * kTargetHeadDim + c) =
+            __floats2bfloat162_rn(ox, oy);
+      }
     }
   }
 }
@@ -1918,9 +1988,10 @@ cudaError_t post_norm_res_add_rmsnorm_to_fp8_fp32w(
       !out_fp8 || !out_sc || M <= 0 || K != kTargetDim) {
     return cudaErrorInvalidValue;
   }
+  float fp8_max = (M >= 128 && get_marlin_prefill_f16acc_enabled()) ? 16.0f : 240.0f;
   post_norm_res_add_rmsnorm_to_fp8_k6656_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(
       x, residual_in, post_weight_fp32, next_weight_fp32, residual_out,
-      tap_out_opt, tap_stride_elems, out_fp8, out_sc, post_eps, next_eps);
+      tap_out_opt, tap_stride_elems, out_fp8, out_sc, post_eps, next_eps, fp8_max);
   return cudaGetLastError();
 }
 
@@ -2029,7 +2100,8 @@ cudaError_t sdpa_og_nvfp4(
     float* tmp_acc,
     float* tmp_ml,
     __nv_bfloat16* out,
-    int M, cudaStream_t stream) {
+    int M, cudaStream_t stream,
+    bool out_f16) {
   if (!q || !qkv_out || !k_q_cache || !k_s_cache || !v_q_cache || !v_s_cache ||
       !positions || !out || M <= 0) {
     return cudaErrorInvalidValue;
@@ -2037,10 +2109,17 @@ cudaError_t sdpa_og_nvfp4(
   int span = max_pos_hint - min_pos_hint + 1;
   if (M > 16) {
     dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>((M + 15) / 16));
-    sdpa_prefill_og_nvfp4_mma_kernel<4, 32><<<grid, 128, 0, stream>>>(
-        q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
-        positions, is_ring, cache_cap, window_size,
-        nullptr, 0, nullptr, nullptr, 0, out, M);
+    if (get_marlin_prefill_f16acc_enabled()) {
+      sdpa_prefill_og_nvfp4_mma_kernel<4, 32, true><<<grid, 128, 0, stream>>>(
+          q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
+          positions, is_ring, cache_cap, window_size,
+          nullptr, 0, nullptr, nullptr, 0, out, M, out_f16);
+    } else {
+      sdpa_prefill_og_nvfp4_mma_kernel<4, 32, false><<<grid, 128, 0, stream>>>(
+          q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
+          positions, is_ring, cache_cap, window_size,
+          nullptr, 0, nullptr, nullptr, 0, out, M, out_f16);
+    }
     return cudaGetLastError();
   }
   if (!tmp_acc || !tmp_ml) {
@@ -2280,16 +2359,24 @@ cudaError_t sdpa_prefill_og_nvfp4_tidal(
     int max_sel,
     __nv_bfloat16* out,
     int M,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool out_f16) {
   if (!q || !qkv_out || !k_q_cache || !k_s_cache || !v_q_cache || !v_s_cache ||
       !positions || !out || M <= 0) {
     return cudaErrorInvalidValue;
   }
   dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>((M + 15) / 16));
-  sdpa_prefill_og_nvfp4_mma_kernel<4, 32><<<grid, 128, 0, stream>>>(
-      q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
-      positions, false, cache_cap, 0,
-      block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, out, M);
+  if (get_marlin_prefill_f16acc_enabled()) {
+    sdpa_prefill_og_nvfp4_mma_kernel<4, 32, true><<<grid, 128, 0, stream>>>(
+        q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
+        positions, false, cache_cap, 0,
+        block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, out, M, out_f16);
+  } else {
+    sdpa_prefill_og_nvfp4_mma_kernel<4, 32, false><<<grid, 128, 0, stream>>>(
+        q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
+        positions, false, cache_cap, 0,
+        block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, out, M, out_f16);
+  }
   return cudaGetLastError();
 }
 
