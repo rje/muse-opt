@@ -3192,6 +3192,87 @@ GLIMMER_API int32_t glimmer_engine_generate(
       on_token, user_data, out_stats, err_buf, err_cap);
 }
 
+GLIMMER_API int32_t glimmer_engine_extract_taps_topk(
+    GlimmerEngine* E,
+    const int32_t* token_ids,
+    int32_t n_tokens,
+    void* d_out_taps_bf16,
+    float* d_out_top64_vals,
+    int32_t* d_out_top64_ids,
+    char* err_buf,
+    size_t err_cap) {
+  if (!E || !token_ids || n_tokens <= 0 || !d_out_taps_bf16) {
+    set_err(err_buf, err_cap, "invalid arguments to glimmer_engine_extract_taps_topk");
+    return -1;
+  }
+  if (n_tokens > E->cfg.max_ctx) {
+    set_err(err_buf, err_cap, "n_tokens exceeds engine max_ctx");
+    return -1;
+  }
+  if (E->use_split_head) {
+    set_err(err_buf, err_cap, "glimmer_engine_extract_taps_topk requires an engine created without shortlist");
+    return -1;
+  }
+  bool want_topk = (d_out_top64_vals != nullptr && d_out_top64_ids != nullptr);
+  const int32_t max_chunk = (E->cfg.tree_size == 64) ? 64 : 32;
+  E->reset_kv_prefix();
+  for (int32_t pos = 0; pos < n_tokens; pos += max_chunk) {
+    int chunk = std::min(max_chunk, n_tokens - pos);
+    cudaError_t ce = E->run_target(
+        token_ids + pos, chunk, pos,
+        /*need_all_logits=*/want_topk,
+        /*slot0_prefetched=*/false,
+        /*tree_pos_opt=*/nullptr,
+        /*tree_mask_opt=*/nullptr,
+        /*want_topk64=*/want_topk,
+        /*tap_all=*/true,
+        /*skip_lm_head=*/!want_topk);
+    if (ce != cudaSuccess) {
+      E->reset_kv_prefix();
+      set_err(err_buf, err_cap, std::string("CUDA error in extract_taps_topk run_target: ") + cudaGetErrorString(ce));
+      return -1;
+    }
+    uint8_t* tap_dst = static_cast<uint8_t*>(d_out_taps_bf16) +
+                       static_cast<size_t>(pos) * (5 * kTargetDim) * 2;
+    ce = cudaMemcpyAsync(
+        tap_dst, E->tapped,
+        static_cast<size_t>(chunk) * (5 * kTargetDim) * 2,
+        cudaMemcpyDeviceToDevice, E->stream);
+    if (ce == cudaSuccess && want_topk) {
+      ce = cudaMemcpyAsync(
+          d_out_top64_vals + static_cast<size_t>(pos) * 64, E->d_tgt_top_vals,
+          static_cast<size_t>(chunk) * 64 * sizeof(float),
+          cudaMemcpyDeviceToDevice, E->stream);
+    }
+    if (ce == cudaSuccess && want_topk) {
+      ce = cudaMemcpyAsync(
+          d_out_top64_ids + static_cast<size_t>(pos) * 64, E->d_tgt_top_ids,
+          static_cast<size_t>(chunk) * 64 * sizeof(int32_t),
+          cudaMemcpyDeviceToDevice, E->stream);
+    }
+    if (ce != cudaSuccess) {
+      E->reset_kv_prefix();
+      set_err(err_buf, err_cap, std::string("CUDA error copying extract_taps_topk output: ") + cudaGetErrorString(ce));
+      return -1;
+    }
+    if (!want_topk) {
+      ce = cudaStreamSynchronize(E->stream);
+      if (ce != cudaSuccess) {
+        E->reset_kv_prefix();
+        set_err(err_buf, err_cap, std::string("CUDA sync error in extract_taps_topk: ") + cudaGetErrorString(ce));
+        return -1;
+      }
+    }
+  }
+  cudaError_t se = cudaStreamSynchronize(E->stream);
+  E->reset_kv_prefix();
+  if (se != cudaSuccess) {
+    set_err(err_buf, err_cap, std::string("CUDA final sync error in extract_taps_topk: ") + cudaGetErrorString(se));
+    return -1;
+  }
+  return 0;
+}
+
 GLIMMER_API int32_t glimmer_engine_vram_info(
     const GlimmerEngine* engine, uint64_t* used_bytes, uint64_t* total_bytes) {
   (void)engine;
