@@ -206,8 +206,8 @@ def compute_losses(
 
     # Optional hard CE on pure on-policy Glimmer rollouts.
     if is_onpolicy and lambda_ce > 0.0:
-        gold = target_ids[:, 1:].long()  # [B, 15]
-        ce_tok = F.cross_entropy(logits_f.view(-1, VOCAB_SIZE), gold.view(-1), reduction="none").view(B, L15)
+        gold = target_ids[:, 1:].long().contiguous()  # [B, 15]
+        ce_tok = F.cross_entropy(logits_f.reshape(-1, VOCAB_SIZE), gold.reshape(-1), reduction="none").view(B, L15)
         loss_ce = (ce_tok * w_pos.unsqueeze(0)).mean()
     else:
         loss_ce = logits_f.new_zeros(())
@@ -215,7 +215,7 @@ def compute_losses(
     # CandidateSelector pairwise conditional CE over top-16 unary candidates (+ target injected if missing).
     with torch.no_grad():
         top16_vals, top16_ids = torch.topk(logits_f, SEL_TOPK, dim=-1)  # [B, 15, 16]
-        gold = target_ids[:, 1:].long()  # [B, 15]
+        gold = target_ids[:, 1:].long().contiguous()  # [B, 15]
         hit = (top16_ids == gold.unsqueeze(-1))  # [B, 15, 16]
         has_hit = hit.any(dim=-1)  # [B, 15]
         cand_ids = top16_ids.clone()
@@ -227,9 +227,9 @@ def compute_losses(
         )
     cand_unary = torch.gather(logits_f, dim=-1, index=cand_ids)  # [B, 15, 16] (differentiable!)
     h_proj = model.candidate_selector.project_hidden(h_prop)     # [B, 15, R]
-    pred_ids = target_ids[:, :-1].long()                         # [B, 15]
+    pred_ids = target_ids[:, :-1].long().contiguous()            # [B, 15]
     pair_scores = model.candidate_selector.score_candidates(cand_unary, cand_ids, pred_ids, h_proj)
-    pair_ce = F.cross_entropy(pair_scores.view(-1, SEL_TOPK), tgt_idx.view(-1), reduction="none").view(B, L15)
+    pair_ce = F.cross_entropy(pair_scores.reshape(-1, SEL_TOPK), tgt_idx.reshape(-1), reduction="none").view(B, L15)
     loss_pair = (pair_ce * w_pos.unsqueeze(0)).mean()
 
     total = loss_kl + lambda_ce * loss_ce + lambda_pair * loss_pair
