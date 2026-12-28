@@ -83,22 +83,31 @@ We benchmarked `reasoning_effort`, zero-shot latent looping, and test-time scali
 
 ---
 
-## Quickstart (One Binary — Zero Python, Zero CUDA Toolkit)
+## Quickstart (One Download — Zero Python, Zero CUDA Toolkit, Linux + Windows)
 
-Download the **`glimmer-serve`** bundle (`17 MB`, Ubuntu 22.04+ / `GLIBC_2.34`) from **[GitHub Releases `v1.4-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.4-frontier)**:
+Download the attested **`v1.5-frontier`** universal native bundle (`sm_86;89;120a`, RTX 30/40/50) from **[GitHub Releases `v1.5-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.5-frontier)**:
 
+**Linux (`12 MB`, Ubuntu 22.04+ / `GLIBC_2.35`):**
 ```bash
-curl -LO https://github.com/rje/muse-opt/releases/download/v1.4-frontier/glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
-tar -xzf glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
-./glimmer-serve serve
+curl -LO https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
+tar -xzf glimmer-native-linux-x86_64-glibc235.tar.gz
+./glimmer-native-linux-x86_64/glimmer-serve serve
 ```
 
-`glimmer-serve` auto-detects your GPU, downloads **only** the matching compiled weights (`sm120/`, `sm89/`, or `sm86/`) from **[rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)** (Apache-2.0), verifies SHA-256 checksums, and starts an OpenAI-compatible server at `http://127.0.0.1:8000/v1`.
+**Windows x64 (`11 MB`, PowerShell):**
+```powershell
+Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
+Expand-Archive glimmer-native-windows-x86_64.zip -DestinationPath .
+.\glimmer-native-windows-x86_64\glimmer-serve.exe serve
+```
 
-To verify build provenance (requires GitHub CLI with attestation support):
+`glimmer-serve` auto-detects your GPU, auto-selects the native zero-Python engine (`libglimmer_engine.so` / `glimmer_engine.dll`), auto-picks `K8V4` (`>= 22 GB`) or `NVFP4` (`< 22 GB`) and the optimal tree width (`tree32` on Blackwell/Ada, `tree16` on Ampere), downloads the universal `f7` weights from **[rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA)** (Apache-2.0), verifies SHA-256 checksums, and starts an OpenAI-compatible server at `http://127.0.0.1:8000/v1`.
+
+To verify SLSA build provenance (requires GitHub CLI `gh >= 2.49`):
 
 ```bash
-gh attestation verify glimmer-serve-c22-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt
+gh attestation verify glimmer-native-linux-x86_64-glibc235.tar.gz --repo rje/muse-opt
+gh attestation verify glimmer-native-windows-x86_64.zip --repo rje/muse-opt
 ```
 
 ### Opt-In Vision (`--vision`)

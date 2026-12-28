@@ -730,14 +730,21 @@
   <div class="wrap">
     <h2>Try it with 1 download (Zero Python, Zero CUDA Toolkit)</h2>
     <p class="sec-sub">
-      Download our standalone, GitHub-attested <strong><code>glimmer-serve</code></strong> binary (<code>16 MB</code>, Ubuntu 22.04+ / <code>GLIBC_2.34</code>). It automatically detects your graphics card, downloads only the matching compiled model from HuggingFace, verifies every file’s checksum, and starts an OpenAI-compatible API server.
+      Download our standalone, GitHub-attested <strong><code>v1.5-frontier</code></strong> native bundle (<strong>Linux <code>12 MB</code></strong> or <strong>Windows <code>11 MB</code></strong>, works on all RTX 30/40/50 GPUs). It automatically detects your graphics card, selects optimal <code>K8V4</code>/<code>NVFP4</code> + tree settings, downloads the universal weights from HuggingFace, verifies checksums, and starts an OpenAI-compatible API server.
     </p>
-    <pre><code>curl -LO https://github.com/rje/muse-opt/releases/download/v1.4-frontier/glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
-tar -xzf glimmer-serve-c22-linux-x86_64-glibc234.tar.gz
-./glimmer-serve serve
+    <pre><code># Linux (Ubuntu 22.04+ / GLIBC_2.35)
+curl -LO https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
+tar -xzf glimmer-native-linux-x86_64-glibc235.tar.gz
+./glimmer-native-linux-x86_64/glimmer-serve serve
 
-# Optional: verify GitHub SLSA build provenance
-gh attestation verify glimmer-serve-c22-linux-x86_64-glibc234.tar.gz --repo rje/muse-opt</code></pre>
+# Windows x64 (PowerShell)
+Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
+Expand-Archive glimmer-native-windows-x86_64.zip -DestinationPath .
+.\glimmer-native-windows-x86_64\glimmer-serve.exe serve
+
+# Optional: verify GitHub SLSA build provenance (gh >= 2.49)
+gh attestation verify glimmer-native-linux-x86_64-glibc235.tar.gz --repo rje/muse-opt
+gh attestation verify glimmer-native-windows-x86_64.zip --repo rje/muse-opt</code></pre>
     <div class="callout" style="margin-top: 16px;">
       <strong>Optional Vision (<code>--vision</code>):</strong> Vision-enabled builds live in separate <code>&lt;arch&gt;-vision/</code> folders on HuggingFace so text-only 12–16 GB cards stay lean by default. On the universal native engine (<code>v29</code>, zero Python / zero cuBLAS), the 50-layer ViT runs in <strong>62.6 ms</strong> resident (<code>+1.62 GiB</code>) or <strong>114.8 ms</strong> streaming in just <strong>240 MiB</strong> on 16 GB cards — verified end-to-end over OpenAI <code>/v1/chat/completions</code> (<code>image_url</code> PNG/JPEG/WebP, OCR &amp; color/shape parity beating PyTorch BF16 vs FP32). All three ExecuTorch vision archives (<code>sm120-vision/</code>, <code>sm89-vision/</code>, <code>sm86-vision/</code>) are also live.
     </div>
@@ -761,7 +768,7 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 40
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/muse-opt">GitHub Repository</a>
-      <a href="https://github.com/rje/muse-opt/releases/tag/v1.4-frontier">Release v1.4-frontier</a>
+      <a href="https://github.com/rje/muse-opt/releases/tag/v1.5-frontier">Release v1.5-frontier</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
       <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">Technical Patch Log</a>
       <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4">Meta Upstream Model</a>
