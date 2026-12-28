@@ -89,6 +89,9 @@ if(GLIMMER_BUILD_TOOLS)
         target_link_libraries(glimmer_engine PRIVATE
             glimmer_cuda
         )
+        if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+            target_compile_options(glimmer_engine PRIVATE -mavx2 -mfma)
+        endif()
 
         add_executable(glimmer_spec_cli tools/glimmer_spec_cli.cpp)
         target_link_libraries(glimmer_spec_cli PRIVATE glimmer_cuda)

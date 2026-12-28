@@ -741,33 +741,52 @@ static int build_tree_optimal_cpu(
     int sam_branches,
     int max_nodes,
     float tree_temp,
+    float tree_alpha,
+    bool use_dscale,
+    double ema_dft_ms,
+    double ema_tgt16_ms,
+    double ema_tgt32_ms,
     int32_t out_tok[64],
     int32_t out_parent[64],
     int32_t out_depth[64],
     uint64_t out_mask[64]) {
   constexpr int K = kDraftSelectorTopK;
   constexpr int R = kDraftSelectorRank;
-  const float inv_temp = 1.0f / std::max(tree_temp, 0.05f);
-  auto score_one = [&](int p, int32_t prev_tok, int32_t cand_tok, float tv) -> float {
-    const __nv_bfloat16* pr = pred_cb + static_cast<size_t>(prev_tok) * R;
-    const __nv_bfloat16* sr = succ_cb + static_cast<size_t>(cand_tok) * R;
-    const float* hp = h_proj + static_cast<size_t>(p) * R;
-    float dot = 0.0f;
-    for (int r = 0; r < R; ++r) {
-      dot += (__bfloat162float(pr[r]) * hp[r]) * __bfloat162float(sr[r]);
+  const float base_temp = std::max(tree_temp, 0.05f);
+
+  // Pre-unpack 15*16=240 BF16 successor rows once per step into an L2-hot FP32 buffer
+  // (avoids 32x redundant reads & BF16 conversions from the 100 MB mmapped codebook).
+  alignas(32) thread_local float succ_buf[15 * K * R];
+  for (int p = 0; p < 15; ++p) {
+    const int32_t* ti = top_ids_all + p * K;
+    for (int c = 0; c < K; ++c) {
+      const __nv_bfloat16* sr = succ_cb + static_cast<size_t>(ti[c]) * R;
+      float* dst = succ_buf + (p * K + c) * R;
+      for (int r = 0; r < R; ++r) dst[r] = __bfloat162float(sr[r]);
     }
-    return tv + dot;
-  };
+  }
+
   auto score_dist = [&](int p, int32_t prev_tok, float out_lp[K], int32_t out_ids[K]) {
     const float* tv = top_vals_all + p * K;
     const int32_t* ti = top_ids_all + p * K;
+    const __nv_bfloat16* pr = pred_cb + static_cast<size_t>(prev_tok) * R;
+    const float* hp = h_proj + static_cast<size_t>(p) * R;
+    // Hoist pr[r] * hp[r] ONCE per score_dist call instead of 16x redundantly.
+    alignas(32) float ph[R];
+    for (int r = 0; r < R; ++r) ph[r] = __bfloat162float(pr[r]) * hp[r];
     float s[K];
     float max_s = -1e30f;
     for (int c = 0; c < K; ++c) {
-      s[c] = score_one(p, prev_tok, ti[c], tv[c]);
+      const float* sr = succ_buf + (p * K + c) * R;
+      float dot = 0.0f;
+      for (int r = 0; r < R; ++r) dot += ph[r] * sr[r];
+      float val = tv[c] + dot;
+      s[c] = val;
       out_ids[c] = ti[c];
-      if (s[c] > max_s) max_s = s[c];
+      if (val > max_s) max_s = val;
     }
+    const float eff_temp = std::max(base_temp * (1.0f + tree_alpha * static_cast<float>(p)), 0.05f);
+    const float inv_temp = 1.0f / eff_temp;
     float sum_e = 0.0f;
     for (int c = 0; c < K; ++c) {
       float z = (s[c] - max_s) * inv_temp;
@@ -775,9 +794,7 @@ static int build_tree_optimal_cpu(
       sum_e += std::exp(z);
     }
     float lse = std::log(std::max(sum_e, 1e-30f));
-    for (int c = 0; c < K; ++c) {
-      out_lp[c] = s[c] - lse;
-    }
+    for (int c = 0; c < K; ++c) out_lp[c] = s[c] - lse;
   };
   auto has_child = [&](int n_nodes, int parent, int32_t tok) -> int {
     for (int i = parent + 1; i < n_nodes; ++i) {
@@ -786,39 +803,65 @@ static int build_tree_optimal_cpu(
     return -1;
   };
 
+  float node_cum_lp[64] = {};
   out_tok[0] = anchor_tok;
   out_parent[0] = -1;
   out_depth[0] = 0;
   out_mask[0] = 1ULL;
+  node_cum_lp[0] = 0.0f;
   int n_nodes = 1;
   bool expanded[64] = {};
 
-  // Multi-branch SAM-in-Tree grafting (branch 0 preserves acc=16.0 on verbatim repeats).
+  // Compute depth-0 DFlash confidence once if needed to gate weak mlen=4..5 SAM grafts.
+  float d0_lp[K];
+  int32_t d0_ids[K];
+  score_dist(0, anchor_tok, d0_lp, d0_ids);
+  float d0_top1_p = 0.0f;
+  for (int c = 0; c < K; ++c) d0_top1_p = std::max(d0_top1_p, std::exp(d0_lp[c]));
+
+  // Multi-branch SAM-in-Tree grafting (upgraded caps: up to 18 spine nodes on tree32 + alt branch b=1).
   if (sam_branches > 0 && sam_mlen && sam_mlen[0] >= 4 && n_nodes < max_nodes) {
-    int total_sam_cap = std::min(max_nodes / 2, max_nodes - 1);
-    int sam_added = 0;
-    for (int b = 0; b < sam_branches && sam_added < total_sam_cap && n_nodes < max_nodes; ++b) {
-      if (sam_mlen[b] < 4 || sam_n[b] <= 0) continue;
-      if (b > 0 && (max_nodes < 48 || sam_mlen[b] < 5)) continue;
-      int branch_cap = (b == 0)
-          ? ((sam_mlen[0] >= 6) ? ((max_nodes >= 48) ? 15 : 8) : 4)
-          : 5;
-      int cur = 0;
-      int added_b = 0;
-      int limit = std::min(sam_n[b], 15);
-      for (int d = 0; d < limit && added_b < branch_cap && sam_added < total_sam_cap && n_nodes < max_nodes; ++d) {
-        int existing = has_child(n_nodes, cur, sam_toks[b][d]);
-        if (existing >= 0) {
-          cur = existing;
+    bool allow_weak = true;
+    if (sam_mlen[0] < 6) {
+      bool in_top16 = false;
+      for (int c = 0; c < K; ++c) {
+        if (d0_ids[c] == sam_toks[0][0]) { in_top16 = true; break; }
+      }
+      allow_weak = (d0_top1_p < 0.85f) || in_top16;
+    }
+    if (allow_weak) {
+      int total_sam_cap = (max_nodes >= 48) ? (max_nodes / 2) : 20;
+      int sam_added = 0;
+      for (int b = 0; b < sam_branches && sam_added < total_sam_cap && n_nodes < max_nodes; ++b) {
+        if (sam_mlen[b] < 4 || sam_n[b] <= 0) continue;
+        if (b > 0 && sam_mlen[b] < 6) continue;
+        int branch_cap = 4;
+        if (b == 0) {
+          if (sam_mlen[0] >= 8) branch_cap = (max_nodes >= 48) ? 22 : 18;
+          else if (sam_mlen[0] >= 6) branch_cap = (max_nodes >= 48) ? 15 : 12;
+          else branch_cap = 4;
         } else {
-          int idx = n_nodes++;
-          out_tok[idx] = sam_toks[b][d];
-          out_parent[idx] = cur;
-          out_depth[idx] = out_depth[cur] + 1;
-          out_mask[idx] = out_mask[cur] | (1ULL << idx);
-          cur = idx;
-          ++added_b;
-          ++sam_added;
+          branch_cap = (max_nodes >= 48) ? 6 : 4;
+        }
+        float step_lp = (sam_mlen[b] >= 8) ? -0.13f : ((sam_mlen[b] >= 6) ? -0.29f : -0.60f);
+        int cur = 0;
+        int added_b = 0;
+        int limit = std::min(sam_n[b], 22);
+        for (int d = 0; d < limit && added_b < branch_cap && sam_added < total_sam_cap && n_nodes < max_nodes; ++d) {
+          int existing = has_child(n_nodes, cur, sam_toks[b][d]);
+          if (existing >= 0) {
+            cur = existing;
+          } else {
+            int idx = n_nodes++;
+            out_tok[idx] = sam_toks[b][d];
+            out_parent[idx] = cur;
+            out_depth[idx] = out_depth[cur] + 1;
+            out_mask[idx] = out_mask[cur] | (1ULL << idx);
+            node_cum_lp[idx] = node_cum_lp[cur] + step_lp;
+            cur = idx;
+            ++added_b;
+            ++sam_added;
+          }
         }
       }
     }
@@ -844,13 +887,8 @@ static int build_tree_optimal_cpu(
       if (cum_lp > pool[min_i].cum_lp) pool[min_i] = {parent, depth_p, tok, cum_lp};
     }
   };
-  auto expand_node = [&](int node_idx, int depth_p, int32_t tok, float node_lp) {
-    if (depth_p >= 15) return;
-    float lp[K];
-    int32_t ids[K];
-    score_dist(depth_p, tok, lp, ids);
+  auto expand_with_dist = [&](int node_idx, int depth_p, const float lp[K], const int32_t ids[K], float node_lp) {
     int top_k = (depth_p == 0) ? 6 : 4;
-    // Partial selection of top_k log-probs without sorting all 16.
     bool used[K] = {};
     for (int t = 0; t < top_k; ++t) {
       int bi = -1;
@@ -863,9 +901,16 @@ static int build_tree_optimal_cpu(
       push_cand(node_idx, depth_p, ids[bi], node_lp + bv);
     }
   };
+  auto expand_node = [&](int node_idx, int depth_p, int32_t tok, float node_lp) {
+    if (depth_p >= 15) return;
+    float lp[K];
+    int32_t ids[K];
+    score_dist(depth_p, tok, lp, ids);
+    expand_with_dist(node_idx, depth_p, lp, ids, node_lp);
+  };
 
   expanded[0] = true;
-  expand_node(0, 0, anchor_tok, 0.0f);
+  expand_with_dist(0, 0, d0_lp, d0_ids, 0.0f);
 
   while (n_nodes < max_nodes && pool_n > 0) {
     int best_i = 0;
@@ -879,7 +924,8 @@ static int build_tree_optimal_cpu(
     if (existing >= 0) {
       if (!expanded[existing]) {
         expanded[existing] = true;
-        expand_node(existing, c.depth_p + 1, c.tok, c.cum_lp);
+        node_cum_lp[existing] = std::max(node_cum_lp[existing], c.cum_lp);
+        expand_node(existing, c.depth_p + 1, c.tok, node_cum_lp[existing]);
       }
       continue;
     }
@@ -888,8 +934,31 @@ static int build_tree_optimal_cpu(
     out_parent[idx] = c.parent;
     out_depth[idx] = c.depth_p + 1;
     out_mask[idx] = out_mask[c.parent] | (1ULL << idx);
+    node_cum_lp[idx] = c.cum_lp;
     expanded[idx] = true;
     expand_node(idx, c.depth_p + 1, c.tok, c.cum_lp);
+  }
+
+  // Optional DScale discrete-bucket sizing (M=16 vs M=32) maximizing E[acc(M)] / (draft_ms + target_ms[M]).
+  int target_m = max_nodes;
+  if (use_dscale && max_nodes == 32 && n_nodes > 16 && ema_tgt16_ms > 0.0 && ema_tgt32_ms > 0.0) {
+    double e16 = 1.0;
+    for (int i = 1; i < 16; ++i) e16 += std::exp(static_cast<double>(node_cum_lp[i]));
+    double e32 = e16;
+    for (int i = 16; i < n_nodes; ++i) e32 += std::exp(static_cast<double>(node_cum_lp[i]));
+    double tps16 = e16 / std::max(ema_dft_ms + ema_tgt16_ms, 0.1);
+    double tps32 = e32 / std::max(ema_dft_ms + ema_tgt32_ms, 0.1);
+    if (tps16 > tps32) target_m = 16;
+  }
+  if (n_nodes > target_m) n_nodes = target_m;
+
+  // Pad to exact discrete bucket (16/32/64) with unreachable dummy leaves so target_graphs never thrashes.
+  while (n_nodes < target_m) {
+    int idx = n_nodes++;
+    out_tok[idx] = anchor_tok;
+    out_parent[idx] = -2;  // unreachable during verification
+    out_depth[idx] = 1;
+    out_mask[idx] = 1ULL << idx;
   }
   return n_nodes;
 }
@@ -957,6 +1026,11 @@ struct GlimmerEngine {
   bool early_dma = true;
   int tree_mode = 1;
   float tree_temp = 1.0f;
+  float tree_alpha = 0.0f;
+  bool enable_dscale = true;
+  double ema_dft_ms = 2.08;
+  double ema_tgt16_ms = 18.4;
+  double ema_tgt32_ms = 19.7;
   bool enable_sam32 = true;
   bool enable_draft_2b = true;
   int target_graph_mode = 1;  // 0=off, 1=auto (offload_mlps==0), 2=force (including offload_mlps>0)
@@ -980,9 +1054,11 @@ struct GlimmerEngine {
   int tgt_ring_cap = 0;
   int draft_ring_cap = 0;
 
-  // Cross-platform SAM-preempt verbatim continuation drafter
-  glimmer::SuffixAutomaton sam{65536};
+  // Cross-platform two-tier flat Suffix Automaton (session 256K + persistent Repo-SAM 1M, 0 VRAM)
+  glimmer::SuffixAutomaton sam{262144};
+  glimmer::SuffixAutomaton corpus_sam{1048576};
   std::vector<int32_t> sam_hist;
+  std::vector<int32_t> sam_last_prompt;
   bool sam_synced = false;
 
   void reset_kv_prefix() {
@@ -1576,7 +1652,7 @@ struct GlimmerEngine {
       if (git != target_graphs.end()) {
         cudaError_t le = cudaGraphLaunch(git->second, stream);
         if (le != cudaSuccess) return le;
-      } else if (target_graph_seen.count(gkey) && target_graphs.size() < 16) {
+      } else if (target_graph_seen.count(gkey) && target_graphs.size() < 64) {
         cudaGraph_t gr = nullptr;
         cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
         if (ce == cudaSuccess) {
@@ -1808,6 +1884,13 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (const char* tt = std::getenv("GLIMMER_TREE_TEMP")) {
     float v = std::strtof(tt, nullptr);
     if (v >= 0.05f && v <= 10.0f) E->tree_temp = v;
+  }
+  if (const char* ta = std::getenv("GLIMMER_TREE_ALPHA")) {
+    float v = std::strtof(ta, nullptr);
+    if (v >= 0.0f && v <= 1.0f) E->tree_alpha = v;
+  }
+  if (const char* ds = std::getenv("GLIMMER_DSCALE")) {
+    E->enable_dscale = (std::atoi(ds) != 0);
   }
   const MarlinMode qkv_mode = (E->prefill_qkv_a4 && E->has_w4a4) ? MarlinMode::W4A4 : (E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16);
   const MarlinMode o_mode = (E->prefill_o_mode == 2 && E->has_w4a4) ? MarlinMode::W4A4 : ((E->prefill_o_mode >= 1 && E->has_w4a8) ? MarlinMode::W4A8 : MarlinMode::W4A16);
@@ -2698,18 +2781,28 @@ static int32_t generate_core(
   if (on_token && on_token(anchor, user_data) != 0) stop_loop = true;
   if (stop_eos && anchor == E->cfg.eos_token_id) { hit_eos = true; stop_loop = true; }
 
-  // Sync SAM history for SAM-preempt (only when enabled; capped at last 65536 tokens).
+  // Sync two-tier flat SAM decoupled from KV prefix reuse (keeps prior turns across compaction/reasoning strip).
   if (E->cfg.sam_in_tree && !stop_loop) {
-    int hist_start = std::max(0, n_prompt - 32768);
+    int p_lcp = 0;
+    int max_pl = std::min(static_cast<int>(E->sam_last_prompt.size()), n_prompt);
+    while (p_lcp < max_pl && E->sam_last_prompt[p_lcp] == prompt_ids[p_lcp]) ++p_lcp;
     if (E->sam_synced && E->sam_hist.size() == static_cast<size_t>(reused) &&
-        reused > 0 && n_prompt - reused <= 65536) {
+        reused > 0 && n_prompt - reused <= 131072) {
       E->sam.extend(prompt_ids + reused, static_cast<size_t>(n_prompt - reused));
       E->sam_hist.insert(E->sam_hist.end(), prompt_ids + reused, prompt_ids + n_prompt);
+    } else if (p_lcp >= 64 && E->sam.size() > 0) {
+      // Prompt diverged (e.g. reasoning stripped or compaction) — keep prior context separated by kDocSep!
+      E->sam.push(glimmer::SuffixAutomaton::kDocSep);
+      int tail_start = std::max(p_lcp, n_prompt - 65536);
+      E->sam.extend(prompt_ids + tail_start, static_cast<size_t>(n_prompt - tail_start));
+      E->sam_hist.assign(prompt_ids + std::max(0, n_prompt - 65536), prompt_ids + n_prompt);
     } else {
+      int hist_start = std::max(0, n_prompt - 131072);
       E->sam.reset();
       E->sam.extend(prompt_ids + hist_start, static_cast<size_t>(n_prompt - hist_start));
       E->sam_hist.assign(prompt_ids + hist_start, prompt_ids + n_prompt);
     }
+    E->sam_last_prompt.assign(prompt_ids, prompt_ids + n_prompt);
     E->sam.push(anchor);
     E->sam_hist.push_back(anchor);
     E->sam_synced = true;
@@ -2742,12 +2835,46 @@ static int32_t generate_core(
     int32_t sam_br_toks[3][32];
     int sam_br_n[3] = {0, 0, 0};
     int sam_br_mlen[3] = {0, 0, 0};
+    int sam_br_hits[3] = {0, 0, 0};
     int sam_branches = 0;
     if (E->cfg.sam_in_tree) {
+      int max_sam_out = E->enable_sam32 ? 31 : 15;
       if (use_tree && E->tree_mode == 1) {
         sam_branches = E->sam.match_continuations(
             E->sam_hist.data(), static_cast<int>(E->sam_hist.size()),
-            3, E->enable_sam32 ? 31 : 15, sam_br_toks, sam_br_n, sam_br_mlen);
+            3, max_sam_out, sam_br_toks, sam_br_n, sam_br_mlen, sam_br_hits);
+        // Query persistent Repo-SAM when session match is missing or short (<8).
+        if (E->corpus_sam.size() > 0 && (sam_branches == 0 || sam_br_mlen[0] < 8)) {
+          int32_t c_toks[2][32];
+          int c_n[2] = {0, 0}, c_ml[2] = {0, 0}, c_h[2] = {0, 0};
+          int cn = E->corpus_sam.match_continuations(
+              E->sam_hist.data(), static_cast<int>(E->sam_hist.size()),
+              2, max_sam_out, c_toks, c_n, c_ml, c_h);
+          if (cn > 0) {
+            if (sam_branches == 0 || c_ml[0] > sam_br_mlen[0]) {
+              // Promote corpus match to branch 0, preserve old branch 0 as branch 1 if present.
+              if (sam_branches > 0) {
+                sam_br_n[1] = sam_br_n[0];
+                sam_br_mlen[1] = sam_br_mlen[0];
+                sam_br_hits[1] = sam_br_hits[0];
+                std::memcpy(sam_br_toks[1], sam_br_toks[0], sam_br_n[0] * sizeof(int32_t));
+                sam_branches = 2;
+              } else {
+                sam_branches = 1;
+              }
+              sam_br_n[0] = c_n[0];
+              sam_br_mlen[0] = c_ml[0];
+              sam_br_hits[0] = c_h[0];
+              std::memcpy(sam_br_toks[0], c_toks[0], c_n[0] * sizeof(int32_t));
+            } else if (sam_branches < 2 && c_ml[0] >= 6) {
+              sam_br_n[1] = c_n[0];
+              sam_br_mlen[1] = c_ml[0];
+              sam_br_hits[1] = c_h[0];
+              std::memcpy(sam_br_toks[1], c_toks[0], c_n[0] * sizeof(int32_t));
+              sam_branches = 2;
+            }
+          }
+        }
         if (sam_branches > 0) {
           mlen = sam_br_mlen[0];
           sam_n = sam_br_n[0];
@@ -2756,34 +2883,55 @@ static int32_t generate_core(
       } else {
         mlen = E->sam.match_continuation(
             E->sam_hist.data(), static_cast<int>(E->sam_hist.size()), 15, sam_toks, &sam_n);
+        if (E->corpus_sam.size() > 0 && mlen < 8) {
+          int32_t ct[32]; int cn = 0;
+          int cml = E->corpus_sam.match_continuation(
+              E->sam_hist.data(), static_cast<int>(E->sam_hist.size()), 15, ct, &cn);
+          if (cml > mlen) {
+            mlen = cml; sam_n = cn;
+            std::memcpy(sam_toks, ct, cn * sizeof(int32_t));
+          }
+        }
       }
     }
 
-    if (use_tree && E->enable_sam32 && E->cfg.sam_in_tree && mlen >= 10 && sam_n >= 24) {
+    bool trigger_sam32 = use_tree && E->enable_sam32 && E->cfg.sam_in_tree &&
+        ((mlen >= 9 && sam_n >= 20) || (mlen >= 7 && sam_n >= 24 && sam_br_hits[0] <= 2));
+    if (trigger_sam32) {
       cudaError_t _fe = E->flush_draft_ctx(n_new, ctx_start, false);
       if (_fe != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in sam32 flush: ") + cudaGetErrorString(_fe)); return -1; }
-      prop_m = std::min(32, sam_n + 1);
+      int live_m = std::min(32, sam_n + 1);
+      prop_m = 32;  // always pad to exact discrete bucket 32 so target_graphs never thrashes
       draft_blk[0] = anchor;
       tree_parent[0] = -1;
       tree_depth[0] = 0;
       tree_mask[0] = 1ULL;
       tree_pos[0] = pos;
-      for (int i = 1; i < prop_m; ++i) {
+      for (int i = 1; i < live_m; ++i) {
         draft_blk[i] = sam_toks[i - 1];
         tree_parent[i] = i - 1;
         tree_depth[i] = i;
         tree_mask[i] = tree_mask[i - 1] | (1ULL << i);
         tree_pos[i] = pos + i;
       }
+      for (int i = live_m; i < prop_m; ++i) {
+        draft_blk[i] = anchor;
+        tree_parent[i] = -2;
+        tree_depth[i] = 1;
+        tree_mask[i] = 1ULL << i;
+        tree_pos[i] = pos + 1;
+      }
       is_tree_step = true;
     } else if (use_tree) {
       cudaError_t _ce = E->run_draft_raw(anchor, n_new, ctx_start);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft_raw: ") + cudaGetErrorString(_ce)); return -1; }
       if (E->tree_mode == 1) {
+        float eff_base_temp = do_sample ? std::max(E->tree_temp, sp.temperature) : E->tree_temp;
         prop_m = build_tree_optimal_cpu(
             E->h_topk_vals, E->h_topk_ids, E->h_proj, E->pred_cb, E->succ_cb,
             anchor, E->cfg.sam_in_tree ? sam_br_toks : nullptr, sam_br_n, sam_br_mlen,
-            E->cfg.sam_in_tree ? sam_branches : 0, req_tree, E->tree_temp,
+            E->cfg.sam_in_tree ? sam_branches : 0, req_tree, eff_base_temp, E->tree_alpha,
+            E->enable_dscale, E->ema_dft_ms, E->ema_tgt16_ms, E->ema_tgt32_ms,
             draft_blk, tree_parent, tree_depth, tree_mask);
       } else {
         prop_m = build_tree32_cpu(
@@ -2816,8 +2964,18 @@ static int32_t generate_core(
     if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_target: ") + cudaGetErrorString(_ce)); return -1; }
     E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + prop_m);
     auto s2 = std::chrono::steady_clock::now();
-    draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
-    target_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+    double step_dft_ms = std::chrono::duration<double, std::milli>(s1 - s0).count();
+    double step_tgt_ms = std::chrono::duration<double, std::milli>(s2 - s1).count();
+    draft_ms += step_dft_ms;
+    target_ms += step_tgt_ms;
+    if (!trigger_sam32 && step_dft_ms > 0.2 && step_dft_ms < 20.0) {
+      E->ema_dft_ms = 0.9 * E->ema_dft_ms + 0.1 * step_dft_ms;
+    }
+    if (prop_m == 16 && step_tgt_ms > 1.0 && step_tgt_ms < 200.0) {
+      E->ema_tgt16_ms = 0.9 * E->ema_tgt16_ms + 0.1 * step_tgt_ms;
+    } else if (prop_m == 32 && step_tgt_ms > 1.0 && step_tgt_ms < 200.0) {
+      E->ema_tgt32_ms = 0.9 * E->ema_tgt32_ms + 0.1 * step_tgt_ms;
+    }
 
     int acc = 0;
     int32_t bonus = 0;
@@ -3286,6 +3444,22 @@ GLIMMER_API int32_t glimmer_engine_extract_taps_topk(
     return -1;
   }
   return 0;
+}
+
+GLIMMER_API int64_t glimmer_engine_sam_ingest(
+    GlimmerEngine* engine,
+    const int32_t* token_ids,
+    int32_t n_tokens,
+    int32_t reset_existing) {
+  if (!engine || (n_tokens > 0 && !token_ids) || n_tokens < 0) return -1;
+  if (reset_existing) engine->corpus_sam.reset();
+  if (n_tokens > 0) engine->corpus_sam.ingest_document(token_ids, static_cast<size_t>(n_tokens));
+  return static_cast<int64_t>(engine->corpus_sam.size());
+}
+
+GLIMMER_API void glimmer_engine_sam_clear(GlimmerEngine* engine) {
+  if (!engine) return;
+  engine->corpus_sam.reset();
 }
 
 GLIMMER_API int32_t glimmer_engine_vram_info(

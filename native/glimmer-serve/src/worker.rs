@@ -384,6 +384,27 @@ impl WorkerClient {
         rx.await.map_err(|_| WorkerError::Disconnected)?
     }
 
+    pub async fn sam_ingest(&self, texts: &[String], reset: bool) -> Result<i64, String> {
+        let Some(n) = &self.native else {
+            return Err("Repo-SAM ingestion requires --backend native".into());
+        };
+        let n = Arc::clone(n);
+        let texts = texts.to_vec();
+        tokio::task::spawn_blocking(move || n.sam_ingest(&texts, reset))
+            .await
+            .map_err(|e| format!("sam_ingest task failed: {e}"))?
+    }
+
+    pub async fn sam_clear(&self) -> Result<(), String> {
+        let Some(n) = &self.native else {
+            return Err("Repo-SAM clear requires --backend native".into());
+        };
+        let n = Arc::clone(n);
+        tokio::task::spawn_blocking(move || n.sam_clear())
+            .await
+            .map_err(|e| format!("sam_clear task failed: {e}"))?
+    }
+
     pub async fn shutdown(&self) {
         if let Some(n) = &self.native {
             n.shutdown();
