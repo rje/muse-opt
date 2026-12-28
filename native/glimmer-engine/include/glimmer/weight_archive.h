@@ -92,6 +92,8 @@ struct ModelConfig {
   float norm_eps = 1e-5f;
   float post_norm_eps = 1e-8f;
   float rope_theta = 500000.0f;
+  float output_multiplier = 0.19611613513f;
+  float logit_softcap = 20.0f;
   int eos_token_id = 200001;
   int eot_token_id = 200008;
   int image_start_token_id = 200080;

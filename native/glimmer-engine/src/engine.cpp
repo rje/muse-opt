@@ -2485,13 +2485,28 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
 }
 
 static void build_probs_top64(
-    const float vals[64], const GlimmerSampleParams& sp, float probs[64], int& n_kept) {
+    const float vals[64], const GlimmerSampleParams& sp,
+    float output_multiplier, float logit_softcap,
+    float probs[64], int& n_kept) {
   float temp = std::max(sp.temperature, 1e-5f);
   int k = (sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64;
-  float mx = vals[0];
+  float sc[64];
+  float mx = -1e30f;
+  for (int i = 0; i < k; ++i) {
+    if (!std::isfinite(vals[i])) {
+      sc[i] = -1e30f;
+      continue;
+    }
+    float z = vals[i] * output_multiplier;
+    if (logit_softcap > 0.0f) {
+      z = logit_softcap * std::tanh(z / logit_softcap);
+    }
+    sc[i] = z;
+    if (z > mx) mx = z;
+  }
   float sum = 0.0f;
   for (int i = 0; i < k; ++i) {
-    float w = std::isfinite(vals[i]) ? std::exp((vals[i] - mx) / temp) : 0.0f;
+    float w = std::isfinite(sc[i]) && sc[i] > -1e20f ? std::exp((sc[i] - mx) / temp) : 0.0f;
     probs[i] = w;
     sum += w;
   }
@@ -2661,7 +2676,7 @@ static int32_t generate_core(
   if (do_sample) {
     float probs[64];
     int n_kept = 0;
-    build_probs_top64(E->h_tgt_top_vals, sp, probs, n_kept);
+    build_probs_top64(E->h_tgt_top_vals, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
     anchor = sample_from_probs(probs, E->h_tgt_top_ids, n_kept, 1.0f, rng);
   } else {
     anchor = E->h_tgt_ids[0];
@@ -2821,7 +2836,7 @@ static int32_t generate_core(
           const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(cur) * 64;
           float probs[64];
           int n_kept = 0;
-          build_probs_top64(rv, sp, probs, n_kept);
+          build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
           float rem = 1.0f;
           for (int i = cur + 1; i < prop_m; ++i) {
             if (tree_parent[i] != cur) continue;
@@ -2866,7 +2881,7 @@ static int32_t generate_core(
             const float* rv = E->h_tgt_top_vals + static_cast<size_t>(cur) * 64;
             const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(cur) * 64;
             float probs[64]; int n_kept = 0;
-            build_probs_top64(rv, sp, probs, n_kept);
+            build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
             bonus = sample_from_probs(probs, ri, n_kept, 1.0f, rng);
           } else {
             bonus = E->h_tgt_ids[cur];
@@ -2906,7 +2921,7 @@ static int32_t generate_core(
           const float* rv = E->h_tgt_top_vals + static_cast<size_t>(k) * 64;
           const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(k) * 64;
           float probs[64]; int n_kept = 0;
-          build_probs_top64(rv, sp, probs, n_kept);
+          build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
           int idx = -1;
           for (int j = 0; j < n_kept; ++j) {
             if (ri[j] == ctok) { idx = j; break; }
@@ -2939,7 +2954,7 @@ static int32_t generate_core(
             const float* rv = E->h_tgt_top_vals + static_cast<size_t>(n_draft) * 64;
             const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(n_draft) * 64;
             float probs[64]; int n_kept = 0;
-            build_probs_top64(rv, sp, probs, n_kept);
+            build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
             bonus = sample_from_probs(probs, ri, n_kept, 1.0f, rng);
           } else {
             bonus = E->h_tgt_ids[n_draft];

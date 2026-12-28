@@ -66,29 +66,48 @@ impl Default for ChatRenderer {
     }
 }
 
+fn utc_today_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 impl ChatRenderer {
     pub fn new() -> Self {
+        let pinned_date = match std::env::var("GLIMMER_PIN_DATE") {
+            Ok(v) => {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("null") {
+                    String::new()
+                } else {
+                    t.to_string()
+                }
+            }
+            // Pin UTC YYYY-MM-DD once at startup so sessions spanning UTC midnight never bust KV cache.
+            Err(_) => utc_today_ymd(),
+        };
+        Self::with_pinned_date(pinned_date)
+    }
+
+    pub fn with_pinned_date(pinned_date: String) -> Self {
         let mut env = Environment::new();
         env.add_function("raise_exception", |msg: String| -> Result<MjValue, MjError> {
             Err(MjError::new(ErrorKind::InvalidOperation, msg))
         });
-        env.add_function("strftime_now", |_fmt: String| -> String {
-            // Pure-std YYYY-MM-DD UTC date (matches Glimmer 1.5 chat_template default).
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let z = secs.div_euclid(86_400) + 719_468;
-            let era = z.div_euclid(146_097);
-            let doe = z - era * 146_097;
-            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-            let y = yoe + era * 400;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let d = doy - (153 * mp + 2) / 5 + 1;
-            let m = if mp < 10 { mp + 3 } else { mp - 9 };
-            let y = if m <= 2 { y + 1 } else { y };
-            format!("{y:04}-{m:02}-{d:02}")
+        env.add_function("strftime_now", move |_fmt: String| -> String {
+            pinned_date.clone()
         });
         env.add_test("sameas", |val: MjValue, target: MjValue| -> bool {
             if val.is_none() && target.is_none() {
@@ -564,5 +583,31 @@ mod tests {
         assert!(p.contains("\"commentary\""), "{p}");
         assert!(p.contains("Check < |eot|> token"), "{p}");
         assert!(!p.contains("Check <|eot|> token"), "{p}");
+    }
+
+    #[test]
+    fn pins_and_overrides_current_date() {
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: Some(Value::String("hi".into())),
+            name: None,
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        let r_pin = ChatRenderer::with_pinned_date("2026-01-15".into());
+        let p_pin = r_pin.render(&msgs, None, None, None).unwrap().prompt.unwrap();
+        assert!(p_pin.contains("Current date: 2026-01-15."), "{p_pin}");
+
+        // Per-request override still wins.
+        let mut kwargs = Map::new();
+        kwargs.insert("current_date".into(), Value::String("2026-06-01".into()));
+        let p_ov = r_pin.render(&msgs, None, None, Some(&kwargs)).unwrap().prompt.unwrap();
+        assert!(p_ov.contains("Current date: 2026-06-01."), "{p_ov}");
+
+        // Empty pinned date omits the line entirely.
+        let r_off = ChatRenderer::with_pinned_date(String::new());
+        let p_off = r_off.render(&msgs, None, None, None).unwrap().prompt.unwrap();
+        assert!(!p_off.contains("Current date:"), "{p_off}");
     }
 }

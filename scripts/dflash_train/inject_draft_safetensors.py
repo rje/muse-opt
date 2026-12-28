@@ -83,12 +83,12 @@ def build_draft_replacement_tensors(
         put(f"{dp}.self_attn.inv_freq", sd[f"{sp}.self_attn.inv_freq"].to(torch.float32))
 
         put(f"{dp}.attention_conv.base_kernel", sd[f"{sp}.attention_conv.base_kernel"].view(4, D).to(torch.bfloat16))
-        aq, asc = quantize_conv_i8(sd[f"{sp}.attention_conv.kernel_projection.weight"].to(device=device))
+        aq, asc = quantize_conv_i8(sd[f"{sp}.attention_conv.kernel_projection.weight"].cpu())
         put(f"{dp}.attention_conv.kernel_projection.q", aq)
         put(f"{dp}.attention_conv.kernel_projection.scale", asc)
 
         put(f"{dp}.mlp_conv.base_kernel", sd[f"{sp}.mlp_conv.base_kernel"].view(4, D).to(torch.bfloat16))
-        mq, msc = quantize_conv_i8(sd[f"{sp}.mlp_conv.kernel_projection.weight"].to(device=device))
+        mq, msc = quantize_conv_i8(sd[f"{sp}.mlp_conv.kernel_projection.weight"].cpu())
         put(f"{dp}.mlp_conv.kernel_projection.q", mq)
         put(f"{dp}.mlp_conv.kernel_projection.scale", msc)
 
@@ -243,8 +243,42 @@ def main() -> None:
     ap.add_argument("--draft-packed", type=Path, default=None, help="Standalone packed draft safetensors from train_dflash2_pilot.py")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--roundtrip-test", action="store_true")
+    ap.add_argument("--extract-draft-only", action="store_true", help="Copy raw draft.* tensors out of --base-model into --out")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
+
+    if args.extract_draft_only:
+        with open(args.base_model, "rb") as fin:
+            hdr_len = struct.unpack("<Q", fin.read(8))[0]
+            base_hdr = json.loads(fin.read(hdr_len).decode("utf-8"))
+            data_start = 8 + hdr_len
+            base_hdr.pop("__metadata__", None)
+            draft_keys = sorted(k for k in base_hdr.keys() if k.startswith("draft."))
+            out_hdr: Dict[str, object] = {"__metadata__": {"format": "glimmer-draft-packed-v1"}}
+            cur = 0
+            for k in draft_keys:
+                info = base_hdr[k]
+                sz = info["data_offsets"][1] - info["data_offsets"][0]
+                out_hdr[k] = {"dtype": info["dtype"], "shape": info["shape"], "data_offsets": [cur, cur + sz]}
+                cur += sz
+            hdr_bytes = json.dumps(out_hdr, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            pad = (-(8 + len(hdr_bytes))) % 64
+            if pad:
+                hdr_bytes += b" " * pad
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = args.out.with_suffix(args.out.suffix + ".part")
+            with open(tmp_path, "wb") as fout:
+                fout.write(struct.pack("<Q", len(hdr_bytes)))
+                fout.write(hdr_bytes)
+                for k in draft_keys:
+                    s, e = base_hdr[k]["data_offsets"]
+                    fin.seek(data_start + s)
+                    fout.write(fin.read(e - s))
+                fout.flush()
+                os.fsync(fout.fileno())
+            os.replace(tmp_path, args.out)
+        print(f"[extract] wrote {args.out} ({len(draft_keys)} draft.* tensors, {cur / (1024**3):.2f} GiB)", flush=True)
+        return
 
     if args.draft_packed is not None:
         print(f"[inject] loading packed draft tensors from {args.draft_packed}", flush=True)
