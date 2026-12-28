@@ -10,6 +10,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -83,6 +86,71 @@ static void embed_rows_cpu(
       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
   };
   alignas(32) thread_local float tmp[kTargetDim];
+#if defined(__AVX2__) && defined(__FMA__)
+  const __m128i lut_2x = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+  const __m128i mask_0f = _mm_set1_epi8(0x0F);
+  const __m256i rne_base = _mm256_set1_epi32(0x7FFF);
+  const __m256i one32 = _mm256_set1_epi32(1);
+  auto f32x16_to_bf16x16 = [&](__m256 v0, __m256 v1, __nv_bfloat16* dst16) {
+    __m256i u0 = _mm256_castps_si256(v0);
+    __m256i u1 = _mm256_castps_si256(v1);
+    __m256i b0 = _mm256_add_epi32(rne_base, _mm256_and_si256(_mm256_srli_epi32(u0, 16), one32));
+    __m256i b1 = _mm256_add_epi32(rne_base, _mm256_and_si256(_mm256_srli_epi32(u1, 16), one32));
+    __m256i r0 = _mm256_srli_epi32(_mm256_add_epi32(u0, b0), 16);
+    __m256i r1 = _mm256_srli_epi32(_mm256_add_epi32(u1, b1), 16);
+    __m256i pk = _mm256_permute4x64_epi64(_mm256_packus_epi32(r0, r1), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst16), pk);
+  };
+  for (int m = 0; m < M; ++m) {
+    int32_t tok = toks[m];
+    if (tok < 0 || tok >= vocab_size) tok = 0;
+    const uint8_t* qr = q_all + static_cast<size_t>(tok) * (kTargetDim / 2);
+    const uint8_t* sr = s_all + static_cast<size_t>(tok) * (kTargetDim / 16);
+    __nv_bfloat16* dst = out + static_cast<size_t>(m) * kTargetDim;
+    const float w_half = w_pts * 0.5f;
+    if (apply_norm) {
+      __m256 sq0 = _mm256_setzero_ps();
+      __m256 sq1 = _mm256_setzero_ps();
+      for (int blk = 0; blk < kTargetDim / 16; ++blk) {
+        __m256 sc = _mm256_set1_ps(g_ue4m3_lut[sr[blk]] * w_half);
+        __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qr + (blk << 3)));
+        __m128i lo = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw8, mask_0f));
+        __m128i hi = _mm_shuffle_epi8(lut_2x, _mm_and_si128(_mm_srli_epi16(raw8, 4), mask_0f));
+        __m128i interleaved = _mm_unpacklo_epi8(lo, hi);
+        __m256 v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(interleaved)), sc);
+        __m256 v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(interleaved, 8))), sc);
+        _mm256_store_ps(tmp + (blk << 4), v0);
+        _mm256_store_ps(tmp + (blk << 4) + 8, v1);
+        sq0 = _mm256_fmadd_ps(v0, v0, sq0);
+        sq1 = _mm256_fmadd_ps(v1, v1, sq1);
+      }
+      __m256 sqv = _mm256_add_ps(sq0, sq1);
+      __m128 lo4 = _mm256_castps256_ps128(sqv);
+      __m128 hi4 = _mm256_extractf128_ps(sqv, 1);
+      __m128 s4 = _mm_add_ps(lo4, hi4);
+      s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+      s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+      float sq = _mm_cvtss_f32(s4);
+      __m256 inv_rms = _mm256_set1_ps(1.0f / std::sqrt(sq / static_cast<float>(kTargetDim) + norm_eps));
+      for (int c = 0; c < kTargetDim; c += 16) {
+        __m256 v0 = _mm256_mul_ps(_mm256_load_ps(tmp + c), inv_rms);
+        __m256 v1 = _mm256_mul_ps(_mm256_load_ps(tmp + c + 8), inv_rms);
+        f32x16_to_bf16x16(v0, v1, dst + c);
+      }
+    } else {
+      for (int blk = 0; blk < kTargetDim / 16; ++blk) {
+        __m256 sc = _mm256_set1_ps(g_ue4m3_lut[sr[blk]] * w_half);
+        __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qr + (blk << 3)));
+        __m128i lo = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw8, mask_0f));
+        __m128i hi = _mm_shuffle_epi8(lut_2x, _mm_and_si128(_mm_srli_epi16(raw8, 4), mask_0f));
+        __m128i interleaved = _mm_unpacklo_epi8(lo, hi);
+        __m256 v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(interleaved)), sc);
+        __m256 v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(interleaved, 8))), sc);
+        f32x16_to_bf16x16(v0, v1, dst + (blk << 4));
+      }
+    }
+  }
+#else
   for (int m = 0; m < M; ++m) {
     int32_t tok = toks[m];
     if (tok < 0 || tok >= vocab_size) tok = 0;
@@ -119,6 +187,7 @@ static void embed_rows_cpu(
       }
     }
   }
+#endif
 }
 
 static void draft_select_chain_topk_cpu(
@@ -1307,7 +1376,7 @@ struct GlimmerEngine {
     h_tgt_step[1] = start_pos;
     h_tgt_step[2] = (start_pos + M + 63) / 64;
 
-    bool can_graph = (target_graph_mode >= 2 || (target_graph_mode == 1 && offloaded_ids.empty() && offloaded_gu_ids.empty())) &&
+    bool can_graph = (target_graph_mode >= 2 || (target_graph_mode == 1 && offloaded_ids.size() <= 8 && offloaded_gu_ids.empty())) &&
                      need_all_logits && !skip_lm_head &&
                      !overlays_opt && nvfp4_kv && (M <= kMaxM) &&
                      (prefetched_down_mask == 0) && (prefetched_gu_mask == 0) &&
@@ -2822,7 +2891,7 @@ static int32_t generate_core(
   bool use_tree = (req_tree == 32 || req_tree == 64);
   auto t_d0 = std::chrono::steady_clock::now();
   bool use_tgraph_here = (E->target_graph_mode >= 2) ||
-                         (E->target_graph_mode == 1 && E->offloaded_ids.empty() && E->offloaded_gu_ids.empty());
+                         (E->target_graph_mode == 1 && E->offloaded_ids.size() <= 8 && E->offloaded_gu_ids.empty());
   while (gen_count < max_new_tokens && !stop_loop) {
     auto s0 = std::chrono::steady_clock::now();
     bool pf0 = (E->prefetched_down_mask != 0 || E->prefetched_gu_mask != 0);
