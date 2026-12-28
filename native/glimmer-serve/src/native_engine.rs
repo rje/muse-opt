@@ -315,7 +315,7 @@ pub struct NativeEngine {
     has_vision: AtomicBool,
     healthy: AtomicBool,
     next_id: AtomicU64,
-    active_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
+    active_cancel: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 impl Drop for NativeEngine {
@@ -480,7 +480,7 @@ impl NativeEngine {
             has_vision: AtomicBool::new(has_vision),
             healthy: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
-            active_cancel: Mutex::new(None),
+            active_cancel: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -566,7 +566,7 @@ impl NativeEngine {
         let (tx, rx) = mpsc::channel(256);
         let cancelled = Arc::new(AtomicBool::new(false));
         if let Ok(mut ac) = self.active_cancel.lock() {
-            *ac = Some((id, cancelled.clone()));
+            ac.insert(id, cancelled.clone());
         }
 
         let engine = self.clone();
@@ -588,6 +588,21 @@ impl NativeEngine {
         };
 
         tokio::task::spawn_blocking(move || {
+            struct CancelGuard {
+                engine: Arc<NativeEngine>,
+                id: u64,
+            }
+            impl Drop for CancelGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut ac) = self.engine.active_cancel.lock() {
+                        ac.remove(&self.id);
+                    }
+                }
+            }
+            let _cancel_guard = CancelGuard {
+                engine: engine.clone(),
+                id,
+            };
             let t0 = Instant::now();
             let mut cb_state = CallbackState {
                 decoder: SpecialAwareDecoder::new(tokenizer, special_map),
@@ -680,11 +695,7 @@ impl NativeEngine {
                     }
                 }
             };
-            if let Ok(mut ac) = engine.active_cancel.lock() {
-                if ac.as_ref().is_some_and(|(cur, _)| *cur == id) {
-                    *ac = None;
-                }
-            }
+            drop(_cancel_guard);
             if rc != 0 {
                 let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
                 let code = if rc == -2 || msg.contains("exceeds configured max_ctx") {
@@ -742,18 +753,16 @@ impl NativeEngine {
 
     pub fn cancel(&self, target_id: u64) {
         if let Ok(ac) = self.active_cancel.lock() {
-            if let Some((cur, flag)) = ac.as_ref() {
-                if *cur == target_id {
-                    flag.store(true, Ordering::Relaxed);
-                }
+            if let Some(flag) = ac.get(&target_id) {
+                flag.store(true, Ordering::Relaxed);
             }
         }
     }
 
     pub fn shutdown(&self) {
         self.healthy.store(false, Ordering::SeqCst);
-        if let Ok(ac) = self.active_cancel.lock() {
-            if let Some((_, flag)) = ac.as_ref() {
+        if let Ok(mut ac) = self.active_cancel.lock() {
+            for (_, flag) in ac.drain() {
                 flag.store(true, Ordering::Relaxed);
             }
         }
@@ -855,5 +864,26 @@ mod tests {
         }
         assert_eq!(reasoning, "Thinking");
         assert_eq!(content, "Done");
+    }
+
+    #[test]
+    fn active_cancel_map_handles_overlapping_ids() {
+        let map: Mutex<HashMap<u64, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+        let f1 = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::new(AtomicBool::new(false));
+        {
+            let mut ac = map.lock().unwrap();
+            ac.insert(1, f1.clone());
+            ac.insert(2, f2.clone());
+        }
+        // Cancel request 1 only; request 2 must stay active.
+        if let Some(flag) = map.lock().unwrap().get(&1) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        assert!(f1.load(Ordering::Relaxed));
+        assert!(!f2.load(Ordering::Relaxed));
+        // Removing request 2 must not affect request 1.
+        map.lock().unwrap().remove(&2);
+        assert!(map.lock().unwrap().contains_key(&1));
     }
 }
