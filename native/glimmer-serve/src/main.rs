@@ -143,9 +143,86 @@ struct ServeArgs {
     /// Force dense global attention above 16K context for `--backend native`
     #[arg(long)]
     no_tidal: bool,
-    /// KV cache dtype for `--backend native`: `nvfp4` (default), `k8v4`, or `bf16`
-    #[arg(long, default_value = "nvfp4")]
+    /// KV cache dtype for `--backend native`: `auto` (k8v4 on >=22 GB, nvfp4 on <22 GB), `nvfp4`, `k8v4`, or `bf16`
+    #[arg(long, default_value = "auto")]
     kv_dtype: String,
+}
+
+fn resolve_native_kv_dtype(spec: &str, vram_total_mib: u64) -> Result<(i32, &'static str), String> {
+    match spec.to_ascii_lowercase().as_str() {
+        "auto" => {
+            if vram_total_mib >= 22_000 {
+                Ok((2, "k8v4"))
+            } else {
+                Ok((1, "nvfp4"))
+            }
+        }
+        "bf16" => Ok((0, "bf16")),
+        "nvfp4" => Ok((1, "nvfp4")),
+        "k8v4" => Ok((2, "k8v4")),
+        other => Err(format!(
+            "invalid --kv-dtype `{other}` (expected auto, nvfp4, k8v4, or bf16)"
+        )),
+    }
+}
+
+fn resolve_native_auto_offload(
+    arch: Arch,
+    vram_total_mib: u64,
+    max_ctx: i32,
+    want_vis: bool,
+    kv_dtype: i32,
+) -> i32 {
+    let mut off = if vram_total_mib >= 22_000 {
+        0
+    } else if vram_total_mib >= 15_000 {
+        let base = if max_ctx >= 196_608 {
+            21
+        } else if max_ctx >= 98_304 {
+            15
+        } else if max_ctx >= 24_576 {
+            11
+        } else {
+            8
+        };
+        match arch {
+            Arch::Sm120 => base,
+            Arch::Sm89 | Arch::Sm86 => base + 2, // 10 / 13 / 17 / 23 on 16 GB Ada/Ampere
+        }
+    } else if vram_total_mib >= 11_000 {
+        if max_ctx >= 196_608 {
+            70
+        } else if max_ctx >= 98_304 {
+            66 // verified on RTX 3060 12 GB (424 MiB alloc free, 128K needle PASS)
+        } else {
+            64 // verified on RTX 3060 12 GB (412 MiB alloc free; desktop-safe)
+        }
+    } else {
+        104
+    };
+    if vram_total_mib < 22_000 && kv_dtype == 2 {
+        let kv_bump = if max_ctx >= 196_608 {
+            5
+        } else if max_ctx >= 98_304 {
+            3
+        } else if max_ctx >= 24_576 {
+            2
+        } else {
+            1
+        };
+        off = (off + kv_bump).min(104);
+    }
+    if want_vis && vram_total_mib < 22_000 {
+        off = (off + 4).min(104);
+    }
+    off
+}
+
+fn resolve_native_default_tree(arch: Arch) -> u32 {
+    match arch {
+        Arch::Sm120 | Arch::Sm89 => 32, // verified faster on RTX 5090, 5080, and 4080
+        Arch::Sm86 => 16,               // verified faster on RTX 3090 (tree32 +47% target latency)
+    }
 }
 
 fn resolve_arch(spec: &str, gpu: &GpuInfo) -> Result<Arch, Box<dyn std::error::Error>> {
@@ -335,35 +412,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let max_ctx = plan.context as i32;
                 let want_vis = args.vision || args.vision_path.is_some();
-                let mut auto_offload = if gpu.vram_total_mib >= 24_000 {
-                    0
-                } else if gpu.vram_total_mib >= 15_000 {
-                    if max_ctx >= 196_608 {
-                        21
-                    } else if max_ctx >= 98_304 {
-                        15
-                    } else if max_ctx >= 24_576 {
-                        11
-                    } else {
-                        8
-                    }
-                } else if gpu.vram_total_mib >= 11_000 {
-                    if max_ctx >= 98_304 {
-                        77
-                    } else {
-                        71
-                    }
-                } else {
-                    104
-                };
-                if want_vis && gpu.vram_total_mib < 22_000 {
-                    auto_offload = (auto_offload + 4).min(104);
-                }
+                let (kv_dtype, kv_label) = resolve_native_kv_dtype(&args.kv_dtype, gpu.vram_total_mib)?;
+                let auto_offload = resolve_native_auto_offload(
+                    arch,
+                    gpu.vram_total_mib,
+                    max_ctx,
+                    want_vis,
+                    kv_dtype,
+                );
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
-                let default_tree = match arch {
-                    glimmer_serve::hw::Arch::Sm120 => 32,
-                    glimmer_serve::hw::Arch::Sm89 | glimmer_serve::hw::Arch::Sm86 => 16,
-                };
+                let default_tree = resolve_native_default_tree(arch);
                 let req_tree = args.tree_verify.unwrap_or(default_tree);
                 let tree_size = if req_tree >= 64 { 64 } else if req_tree >= 32 { 32 } else { 16 };
                 let sam_in_tree = true;
@@ -372,17 +430,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pos_embed_path.clone().filter(|p| p.is_file())
                 } else {
                     None
-                };
-                let (kv_dtype, kv_label) = match args.kv_dtype.to_ascii_lowercase().as_str() {
-                    "bf16" => (0, "bf16"),
-                    "nvfp4" => (1, "nvfp4"),
-                    "k8v4" => (2, "k8v4"),
-                    other => {
-                        return Err(format!(
-                            "invalid --kv-dtype `{other}` (expected nvfp4, k8v4, or bf16)"
-                        )
-                        .into());
-                    }
                 };
                 info!(
                     "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv={}, tidal={}, tree={}, sam={}, pdl=true)",
@@ -453,5 +500,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             worker.shutdown().await;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_dtype_auto_and_explicit() {
+        assert_eq!(resolve_native_kv_dtype("auto", 32_607).unwrap(), (2, "k8v4"));
+        assert_eq!(resolve_native_kv_dtype("auto", 24_576).unwrap(), (2, "k8v4"));
+        assert_eq!(resolve_native_kv_dtype("auto", 16_303).unwrap(), (1, "nvfp4"));
+        assert_eq!(resolve_native_kv_dtype("auto", 12_288).unwrap(), (1, "nvfp4"));
+        assert_eq!(resolve_native_kv_dtype("nvfp4", 32_607).unwrap(), (1, "nvfp4"));
+        assert_eq!(resolve_native_kv_dtype("k8v4", 16_303).unwrap(), (2, "k8v4"));
+        assert_eq!(resolve_native_kv_dtype("bf16", 24_576).unwrap(), (0, "bf16"));
+        assert!(resolve_native_kv_dtype("int8", 24_576).is_err());
+    }
+
+    #[test]
+    fn auto_offload_tiers_calibrated() {
+        // 24-32 GB VRAM-resident
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 32_607, 491_520, false, 2), 0);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 24_576, 262_144, false, 2), 0);
+
+        // 16 GB Blackwell (Sm120)
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 16_384, false, 1), 8);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 65_536, false, 1), 11);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 131_072, false, 1), 15);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 262_144, false, 1), 21);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 262_144, false, 2), 26);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 65_536, true, 1), 15);
+
+        // 16 GB Ada / Ampere (Sm89 / Sm86) need +2 layers vs Blackwell
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 16_384, false, 1), 10);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 65_536, false, 1), 13);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 131_072, false, 1), 17);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 16_384, 262_144, false, 1), 23);
+
+        // 12 GB Ampere (RTX 3060)
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, false, 1), 64);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 131_072, false, 1), 66);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 262_144, false, 1), 70);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, true, 1), 68);
+    }
+
+    #[test]
+    fn default_tree_by_arch() {
+        assert_eq!(resolve_native_default_tree(Arch::Sm120), 32);
+        assert_eq!(resolve_native_default_tree(Arch::Sm89), 32);
+        assert_eq!(resolve_native_default_tree(Arch::Sm86), 16);
     }
 }
