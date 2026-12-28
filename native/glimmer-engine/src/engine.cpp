@@ -1322,8 +1322,9 @@ struct GlimmerEngine {
     } else {
       post_norm_res_add_rmsnorm_bf16_fp32w(x, nullptr, nullptr, layers[0].qkv_norm, nullptr, o_out, nullptr, 0, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream, w4a16_f16_prefill);
     }
-    bool sdpa_out_f16 = (nvfp4_kv && get_marlin_prefill_f16acc_enabled() && o_mode == MarlinMode::W4A16 &&
-                         M >= 128 && !tree_mask_opt && M > 16);
+    bool sdpa_out_f16 = (nvfp4_kv && o_mode == MarlinMode::W4A16 &&
+                         ((get_marlin_prefill_f16acc_enabled() && M >= 128 && !tree_mask_opt && M > 16) ||
+                          M <= 64));
     const int32_t* d_kv_slot_opt = graph_mode ? (d_tgt_step + 0) : nullptr;
     const int32_t* d_tree_base_opt = graph_mode ? (d_tgt_step + 1) : nullptr;
     const int32_t* d_n_blks_opt = graph_mode ? (d_tgt_step + 2) : nullptr;
@@ -1349,12 +1350,12 @@ struct GlimmerEngine {
           if (use_tidal_here && is_tidal_anchor_layer(i)) {
             int n_blks = (start_pos + M + 63) / 64;
             ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
-            if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream, d_tree_base_opt);
+            if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream, d_tree_base_opt, sdpa_out_f16);
             if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream, d_n_blks_opt);
           } else if (use_tidal_here) {
-            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream, d_tree_base_opt);
+            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream, d_tree_base_opt, sdpa_out_f16);
           } else {
-            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, attn_out, M, stream, d_tree_base_opt);
+            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, attn_out, M, stream, d_tree_base_opt, sdpa_out_f16);
           }
         } else if (M > 16) {
           if (use_tidal_here && tidal_prefill && is_tidal_anchor_layer(i)) {
@@ -1379,13 +1380,13 @@ struct GlimmerEngine {
         } else if (use_tidal_here && is_tidal_anchor_layer(i)) {
           int n_blks = (start_pos + M + 63) / 64;
           ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
-          if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
+          if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream, sdpa_out_f16);
           if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream, d_n_blks_opt);
         } else if (use_tidal_here) {
-          ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+          ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream, sdpa_out_f16);
         } else {
           int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
-          ae = sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream);
+          ae = sdpa_og_nvfp4(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, attn_out, M, stream, sdpa_out_f16);
         }
         if (ae != cudaSuccess) return ae;
       } else {
@@ -2276,15 +2277,11 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     E->own_logits = true;
   }
 
-  // Reserve tidal buffers (upper-bounded for PM_max=2048 so PM sizing below sees exact free_b).
+  // Reserve tidal buffers (upper-bounded for PM_max so PM sizing below sees exact free_b).
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
   int PM_max = GlimmerEngine::kMaxPrefillM;
-  if (free_b < 512ULL * 1024 * 1024) PM_max = 256;
-  else if (free_b < 768ULL * 1024 * 1024 ||
-           (total_b <= 18ULL * 1024 * 1024 * 1024 && cfg->offload_mlps > 0 && free_b < 1536ULL * 1024 * 1024)) PM_max = 512;
-  else if (free_b < 2560ULL * 1024 * 1024) PM_max = 1024;
-  if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM_max = 256;
+  if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM_max = 512;
   if (const char* pc = std::getenv("GLIMMER_PREFILL_CHUNK")) {
     int v = std::atoi(pc);
     if (v >= 128) PM_max = std::min(PM_max, (v / 64) * 64);
@@ -2348,7 +2345,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     return pool + sep + size_t(tap_c) * 5 * kTargetDim * 2;
   };
 
-  constexpr size_t kDriverReserve = 148ULL * 1024 * 1024;
+  constexpr size_t kDriverReserve = 160ULL * 1024 * 1024;
   size_t avail_b = (free_b > kDriverReserve) ? (free_b - kDriverReserve) : 0;
   int PM = 256;
   int tap_cap = MM;
@@ -2564,15 +2561,6 @@ static int32_t generate_core(
   max_new_tokens = std::min(max_new_tokens, E->cfg.max_ctx - n_prompt - 40);
   bool do_sample = (sample_opt != nullptr && sample_opt->temperature > 0.0f);
   E->draft_full_head_turn = false;
-  if (E->use_split_head) {
-    for (int i = 0; i < n_prompt; ++i) {
-      int32_t tid = prompt_ids[i];
-      if (tid < 0 || tid >= E->mc.vocab_size || E->h_inv_perm[tid] >= E->lm_head_hi_n) {
-        E->draft_full_head_turn = true;
-        break;
-      }
-    }
-  }
   GlimmerSampleParams sp{};
   if (do_sample) sp = *sample_opt;
   std::mt19937_64 rng(do_sample && sp.seed != 0 ? sp.seed : std::random_device{}());
@@ -2678,10 +2666,14 @@ static int32_t generate_core(
   } else {
     anchor = E->h_tgt_ids[0];
   }
+  uint16_t miss_ring = 0;
   auto mark_emitted = [&](int32_t tok) {
-    if (E->use_split_head && !E->draft_full_head_turn &&
-        (tok < 0 || tok >= E->mc.vocab_size || E->h_inv_perm[tok] >= E->lm_head_hi_n)) {
-      E->draft_full_head_turn = true;
+    if (E->use_split_head && !E->draft_full_head_turn) {
+      bool is_miss = (tok < 0 || tok >= E->mc.vocab_size || E->h_inv_perm[tok] >= E->lm_head_hi_n);
+      miss_ring = static_cast<uint16_t>((miss_ring << 1) | (is_miss ? 1u : 0u));
+      if (__builtin_popcount(static_cast<unsigned>(miss_ring)) >= 4) {
+        E->draft_full_head_turn = true;
+      }
     }
   };
   mark_emitted(anchor);

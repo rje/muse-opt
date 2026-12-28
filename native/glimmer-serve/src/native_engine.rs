@@ -333,24 +333,48 @@ impl Drop for NativeEngine {
     }
 }
 
-/// Collects ASCII-only base vocab IDs plus added/control tokens (`200000..202048`)
-/// for the zero-extra-VRAM lossless split `lm_head` fast path (`-0.33 ms/step` on RTX 5080).
-/// Non-ASCII prompts/outputs automatically fall back to the full vocabulary inside the engine.
+/// Collects decoded ASCII plus common typography/punctuation and added/control tokens
+/// (`200000..202048`) for the zero-extra-VRAM lossless split `lm_head` fast path.
+/// Non-ASCII outputs automatically fall back to the full vocabulary inside the engine.
 fn build_ascii_special_shortlist(tokenizer: &Tokenizer) -> Vec<i32> {
-    let mut ids: Vec<i32> = tokenizer
-        .get_vocab(false)
-        .into_iter()
-        .filter_map(|(tok, id)| {
-            if id < 200_000
-                && tok.chars().all(|c| (c as u32) < 128 || matches!(c, 'Ġ' | 'Ċ' | 'ċ' | 'ĉ' | 'č'))
-            {
+    let is_extra = |c: char| {
+        matches!(
+            c,
+            '–' | '—'
+                | '…'
+                | '‘'
+                | '’'
+                | '“'
+                | '”'
+                | '•'
+                | '·'
+                | '×'
+                | '÷'
+                | '±'
+                | '≤'
+                | '≥'
+                | '≠'
+                | '→'
+                | '←'
+                | '↔'
+                | '≈'
+                | '°'
+                | '§'
+                | '©'
+                | '®'
+                | '™'
+        )
+    };
+    let mut ids: Vec<i32> = (0u32..200_000u32)
+        .filter_map(|id| {
+            let s = tokenizer.decode(&[id], false).ok()?;
+            if !s.is_empty() && s.chars().all(|c| (c as u32) < 128 || is_extra(c)) {
                 Some(id as i32)
             } else {
                 None
             }
         })
         .collect();
-    ids.sort_unstable();
     ids.extend(200_000i32..202_048i32);
     ids
 }

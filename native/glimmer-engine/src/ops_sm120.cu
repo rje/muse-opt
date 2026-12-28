@@ -596,8 +596,8 @@ __global__ void sdpa_dense_og_bf16_kernel(
     int cache_cap,
     int window_size,
     __nv_bfloat16* __restrict__ out,
-    int M) {
-  // Warp-cooperative GQA SDPA:
+    int M,
+    bool out_f16 = false) {
   //   Grid: x = 4 (2 KV heads * 2 groups of 8 Q heads), y = M -> 64 blocks at M=16 (1 wave on 84 SMs).
   //   Block: 256 threads (8 warps, 1 warp per Q head sharing the same KV tile in smem!).
   constexpr int TILE_K = 32;
@@ -678,15 +678,29 @@ __global__ void sdpa_dense_og_bf16_kernel(
   const __nv_bfloat162* ogb = reinterpret_cast<const __nv_bfloat162*>(&ogv);
   float2 og0 = __bfloat1622float2(ogb[0]);
   float2 og1 = __bfloat1622float2(ogb[1]);
-  __nv_bfloat162 out2[2] = {
-      __floats2bfloat162_rn(acc0 * inv_l / (1.0f + expf(-og0.x)),
-                            acc1 * inv_l / (1.0f + expf(-og0.y))),
-      __floats2bfloat162_rn(acc2 * inv_l / (1.0f + expf(-og1.x)),
-                            acc3 * inv_l / (1.0f + expf(-og1.y))),
-  };
-  *reinterpret_cast<uint2*>(
-      out + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
-      *reinterpret_cast<const uint2*>(out2);
+  float og_x = acc0 * inv_l / (1.0f + expf(-og0.x));
+  float og_y = acc1 * inv_l / (1.0f + expf(-og0.y));
+  float og_z = acc2 * inv_l / (1.0f + expf(-og1.x));
+  float og_w = acc3 * inv_l / (1.0f + expf(-og1.y));
+  if (out_f16) {
+    __half2 h2[2] = {
+        __floats2half2_rn(fminf(fmaxf(og_x, -65504.0f), 65504.0f),
+                          fminf(fmaxf(og_y, -65504.0f), 65504.0f)),
+        __floats2half2_rn(fminf(fmaxf(og_z, -65504.0f), 65504.0f),
+                          fminf(fmaxf(og_w, -65504.0f), 65504.0f)),
+    };
+    *reinterpret_cast<uint2*>(
+        reinterpret_cast<__half*>(out) + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
+        *reinterpret_cast<const uint2*>(h2);
+  } else {
+    __nv_bfloat162 out2[2] = {
+        __floats2bfloat162_rn(og_x, og_y),
+        __floats2bfloat162_rn(og_z, og_w),
+    };
+    *reinterpret_cast<uint2*>(
+        out + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
+        *reinterpret_cast<const uint2*>(out2);
+  }
 }
 
 template <bool K_FP8 = false>
@@ -820,7 +834,8 @@ __global__ void sdpa_dense_og_nvfp4_kernel(
     int cache_cap,
     int window_size,
     __nv_bfloat16* __restrict__ out,
-    int M) {
+    int M,
+    bool out_f16 = false) {
   constexpr int TILE_K = 64;
   constexpr float kLog2E = 1.4426950408889634f;
   int grp = blockIdx.x;
@@ -929,15 +944,29 @@ __global__ void sdpa_dense_og_nvfp4_kernel(
   const __nv_bfloat162* ogb = reinterpret_cast<const __nv_bfloat162*>(&ogv);
   float2 og0 = __bfloat1622float2(ogb[0]);
   float2 og1 = __bfloat1622float2(ogb[1]);
-  __nv_bfloat162 out2[2] = {
-      __floats2bfloat162_rn(acc0 * inv_l / (1.0f + expf(-og0.x)),
-                            acc1 * inv_l / (1.0f + expf(-og0.y))),
-      __floats2bfloat162_rn(acc2 * inv_l / (1.0f + expf(-og1.x)),
-                            acc3 * inv_l / (1.0f + expf(-og1.y))),
-  };
-  *reinterpret_cast<uint2*>(
-      out + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
-      *reinterpret_cast<const uint2*>(out2);
+  float og_x = acc0 * inv_l / (1.0f + expf(-og0.x));
+  float og_y = acc1 * inv_l / (1.0f + expf(-og0.y));
+  float og_z = acc2 * inv_l / (1.0f + expf(-og1.x));
+  float og_w = acc3 * inv_l / (1.0f + expf(-og1.y));
+  if (out_f16) {
+    __half2 h2[2] = {
+        __floats2half2_rn(fminf(fmaxf(og_x, -65504.0f), 65504.0f),
+                          fminf(fmaxf(og_y, -65504.0f), 65504.0f)),
+        __floats2half2_rn(fminf(fmaxf(og_z, -65504.0f), 65504.0f),
+                          fminf(fmaxf(og_w, -65504.0f), 65504.0f)),
+    };
+    *reinterpret_cast<uint2*>(
+        reinterpret_cast<__half*>(out) + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
+        *reinterpret_cast<const uint2*>(h2);
+  } else {
+    __nv_bfloat162 out2[2] = {
+        __floats2bfloat162_rn(og_x, og_y),
+        __floats2bfloat162_rn(og_z, og_w),
+    };
+    *reinterpret_cast<uint2*>(
+        out + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
+        *reinterpret_cast<const uint2*>(out2);
+  }
 }
 
 __device__ __forceinline__ int32_t float_to_ordered_int(float f) {
@@ -1823,7 +1852,8 @@ __global__ void sdpa_splitkv_combine_og_kernel(
     const __nv_bfloat16* __restrict__ qkv_out,
     int n_splits,
     __nv_bfloat16* __restrict__ out,
-    int M) {
+    int M,
+    bool out_f16 = false) {
   int h = blockIdx.x;
   int m = blockIdx.y;
   int lane = threadIdx.x;  // 32 lanes, 4 dims/lane
@@ -1855,15 +1885,29 @@ __global__ void sdpa_splitkv_combine_og_kernel(
   const __nv_bfloat162* ogb = reinterpret_cast<const __nv_bfloat162*>(&ogv);
   float2 og0 = __bfloat1622float2(ogb[0]);
   float2 og1 = __bfloat1622float2(ogb[1]);
-  __nv_bfloat162 out2[2] = {
-      __floats2bfloat162_rn(acc.x * inv_l / (1.0f + expf(-og0.x)),
-                            acc.y * inv_l / (1.0f + expf(-og0.y))),
-      __floats2bfloat162_rn(acc.z * inv_l / (1.0f + expf(-og1.x)),
-                            acc.w * inv_l / (1.0f + expf(-og1.y))),
-  };
-  *reinterpret_cast<uint2*>(
-      out + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
-      *reinterpret_cast<const uint2*>(out2);
+  float ox = acc.x * inv_l / (1.0f + expf(-og0.x));
+  float oy = acc.y * inv_l / (1.0f + expf(-og0.y));
+  float oz = acc.z * inv_l / (1.0f + expf(-og1.x));
+  float ow = acc.w * inv_l / (1.0f + expf(-og1.y));
+  if (out_f16) {
+    __half2 h2[2] = {
+        __floats2half2_rn(fminf(fmaxf(ox, -65504.0f), 65504.0f),
+                          fminf(fmaxf(oy, -65504.0f), 65504.0f)),
+        __floats2half2_rn(fminf(fmaxf(oz, -65504.0f), 65504.0f),
+                          fminf(fmaxf(ow, -65504.0f), 65504.0f)),
+    };
+    *reinterpret_cast<uint2*>(
+        reinterpret_cast<__half*>(out) + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
+        *reinterpret_cast<const uint2*>(h2);
+  } else {
+    __nv_bfloat162 out2[2] = {
+        __floats2bfloat162_rn(ox, oy),
+        __floats2bfloat162_rn(oz, ow),
+    };
+    *reinterpret_cast<uint2*>(
+        out + static_cast<size_t>(m) * kTargetQDim + h * kTargetHeadDim + d0) =
+        *reinterpret_cast<const uint2*>(out2);
+  }
 }
 
 __global__ void argmax_bf16_kernel(
@@ -2236,11 +2280,11 @@ cudaError_t sdpa_og_nvfp4(
     if (k_fp8) {
       sdpa_dense_og_nvfp4_kernel<true><<<grid, 256, 0, stream>>>(
           q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
-          positions, is_ring, cache_cap, window_size, out, M);
+          positions, is_ring, cache_cap, window_size, out, M, out_f16);
     } else {
       sdpa_dense_og_nvfp4_kernel<false><<<grid, 256, 0, stream>>>(
           q, qkv_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
-          positions, is_ring, cache_cap, window_size, out, M);
+          positions, is_ring, cache_cap, window_size, out, M, out_f16);
     }
     return cudaGetLastError();
   }
@@ -2260,7 +2304,7 @@ cudaError_t sdpa_og_nvfp4(
   }
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
-      tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+      tmp_acc, tmp_ml, qkv_out, n_splits, out, M, out_f16);
   return cudaGetLastError();
 }
 
@@ -2306,7 +2350,8 @@ cudaError_t sdpa_og_nvfp4_tidal(
     int max_sel,
     __nv_bfloat16* out,
     int M,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool out_f16) {
   if (!q || !qkv_out || !k_q_cache || !v_q_cache || !v_s_cache ||
       !positions || !tmp_acc || !tmp_ml || !out || M <= 0 || M > 16) {
     return cudaErrorInvalidValue;
@@ -2327,7 +2372,7 @@ cudaError_t sdpa_og_nvfp4_tidal(
   }
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
-      tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+      tmp_acc, tmp_ml, qkv_out, n_splits, out, M, out_f16);
   return cudaGetLastError();
 }
 
@@ -2643,7 +2688,8 @@ cudaError_t sdpa_og_nvfp4_tree(
     __nv_bfloat16* out,
     int M,
     cudaStream_t stream,
-    const int32_t* d_tree_base_pos) {
+    const int32_t* d_tree_base_pos,
+    bool out_f16) {
   if (!q || !qkv_out || !k_q_cache || !v_q_cache || !v_s_cache ||
       !positions || !tree_mask || !tmp_acc || !tmp_ml || !out || M <= 0 || M > 64) {
     return cudaErrorInvalidValue;
@@ -2666,7 +2712,7 @@ cudaError_t sdpa_og_nvfp4_tree(
   }
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
-      tmp_acc, tmp_ml, qkv_out, n_splits, out, M);
+      tmp_acc, tmp_ml, qkv_out, n_splits, out, M, out_f16);
   return cudaGetLastError();
 }
 
