@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use glimmer_serve::hw::{
     build_launch_plan, default_home, resolve_worker_dir, Arch, GpuInfo, PlanOptions, Tier,
 };
-use glimmer_serve::pull::{model_subdir, pull_all, DEFAULT_HF_REPO};
+use glimmer_serve::pull::{model_subdir, pull_all, pull_subdir_for_backend, DEFAULT_HF_REPO};
 use glimmer_serve::server::{build_router, AppState, SessionTable};
 use glimmer_serve::template::ChatRenderer;
 use glimmer_serve::worker::WorkerClient;
@@ -50,6 +50,12 @@ struct PullArgs {
     skip_worker: bool,
     #[arg(long)]
     skip_model: bool,
+    /// Inference backend: `auto` (native if libglimmer_engine is present or on Windows), `native`, or `executorch`
+    #[arg(long, default_value = "auto")]
+    backend: String,
+    /// Path to `libglimmer_engine.so` / `glimmer_engine.dll` when checking `--backend auto`
+    #[arg(long)]
+    engine_lib: Option<PathBuf>,
 }
 
 #[derive(Parser, Clone)]
@@ -70,8 +76,8 @@ struct InfoArgs {
     home: Option<PathBuf>,
     #[arg(long)]
     worker_dir: Option<PathBuf>,
-    /// Inference backend: `executorch` (default subprocess worker) or `native` (in-process libglimmer_engine, Linux+Windows)
-    #[arg(long, default_value = "executorch")]
+    /// Inference backend: `auto` (native if libglimmer_engine is present or on Windows), `native`, or `executorch`
+    #[arg(long, default_value = "auto")]
     backend: String,
     /// Path to `libglimmer_engine.so` / `glimmer_engine.dll` when `--backend native`
     #[arg(long)]
@@ -128,8 +134,8 @@ struct ServeArgs {
     tokenizer: Option<PathBuf>,
     #[arg(long)]
     worker_dir: Option<PathBuf>,
-    /// Inference backend: `executorch` (default subprocess worker) or `native` (in-process libglimmer_engine, Linux+Windows)
-    #[arg(long, default_value = "executorch")]
+    /// Inference backend: `auto` (native if libglimmer_engine is present or on Windows), `native`, or `executorch`
+    #[arg(long, default_value = "auto")]
     backend: String,
     /// Path to `libglimmer_engine.so` / `glimmer_engine.dll` when `--backend native`
     #[arg(long)]
@@ -146,6 +152,17 @@ struct ServeArgs {
     /// KV cache dtype for `--backend native`: `auto` (k8v4 on >=22 GB, nvfp4 on <22 GB), `nvfp4`, `k8v4`, or `bf16`
     #[arg(long, default_value = "auto")]
     kv_dtype: String,
+}
+
+fn resolve_use_native(spec: &str, engine_lib_exists: bool) -> Result<bool, String> {
+    match spec.to_ascii_lowercase().as_str() {
+        "native" => Ok(true),
+        "executorch" => Ok(false),
+        "auto" => Ok(cfg!(windows) || engine_lib_exists),
+        other => Err(format!(
+            "invalid --backend `{other}` (expected auto, native, or executorch)"
+        )),
+    }
 }
 
 fn resolve_native_kv_dtype(spec: &str, vram_total_mib: u64) -> Result<(i32, &'static str), String> {
@@ -282,6 +299,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Pull(args) => {
             let home = args.home.unwrap_or_else(default_home);
+            let worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
+            let resolved_engine_lib = glimmer_serve::native_engine::resolve_engine_lib(
+                args.engine_lib.as_deref(),
+                &worker_dir,
+            );
+            let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
             let arch = if args.arch.eq_ignore_ascii_case("auto") {
                 Arch::from_compute_cap(GpuInfo::detect()?.compute_cap)
             } else {
@@ -292,9 +315,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 arch,
                 &args.hf_repo,
                 args.vision,
-                args.worker_dir.as_deref(),
+                Some(&worker_dir),
                 args.skip_worker,
                 args.skip_model,
+                use_native,
             )
             .await?;
             info!("Model ready at {}", res.model_path.display());
@@ -309,8 +333,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let home = args.home.unwrap_or_else(default_home);
             let mut worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
 
-            let use_native = args.backend.eq_ignore_ascii_case("native");
-            let model_dir = home.join("models").join(model_subdir(arch, args.vision));
+            let resolved_engine_lib = glimmer_serve::native_engine::resolve_engine_lib(
+                args.engine_lib.as_deref(),
+                &worker_dir,
+            );
+            let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
+            let model_dir = home
+                .join("models")
+                .join(pull_subdir_for_backend(arch, args.vision, use_native));
             let mut model_path = args.model.unwrap_or_else(|| model_dir.join("model.pte"));
             let mut data_path = args.data_path.unwrap_or_else(|| {
                 let parent = model_path.parent().unwrap_or(model_dir.as_path());
@@ -362,6 +392,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(&worker_dir),
                     !need_worker,
                     !need_model,
+                    use_native,
                 )
                 .await?;
                 if need_model {
@@ -551,5 +582,14 @@ mod tests {
         assert_eq!(resolve_native_default_tree(Arch::Sm120), 32);
         assert_eq!(resolve_native_default_tree(Arch::Sm89), 32);
         assert_eq!(resolve_native_default_tree(Arch::Sm86), 16);
+    }
+
+    #[test]
+    fn resolve_backend_auto_and_explicit() {
+        assert_eq!(resolve_use_native("native", false).unwrap(), true);
+        assert_eq!(resolve_use_native("executorch", true).unwrap(), false);
+        assert_eq!(resolve_use_native("auto", true).unwrap(), true);
+        assert_eq!(resolve_use_native("auto", false).unwrap(), cfg!(windows));
+        assert!(resolve_use_native("bogus", false).is_err());
     }
 }

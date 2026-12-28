@@ -200,6 +200,13 @@ fn extract_worker_tarball(tarball: &Path, worker_dir: &Path) -> Result<(), PullE
     Ok(())
 }
 
+/// Returns the HuggingFace/local model subdirectory for a backend + architecture.
+/// Native `libglimmer_engine` uses the universal NVFP4 `f7` `sm120` archive on all RTX 30/40/50 GPUs.
+pub fn pull_subdir_for_backend(arch: Arch, vision: bool, native_only: bool) -> String {
+    let target_arch = if native_only { Arch::Sm120 } else { arch };
+    model_subdir(target_arch, vision)
+}
+
 pub async fn pull_all(
     home: &Path,
     arch: Arch,
@@ -208,12 +215,13 @@ pub async fn pull_all(
     worker_dir_override: Option<&Path>,
     skip_worker: bool,
     skip_model: bool,
+    native_only: bool,
 ) -> Result<PullResult, PullError> {
     let client = reqwest::Client::builder()
         .user_agent("glimmer-serve/0.1.0")
         .build()?;
 
-    let subdir = model_subdir(arch, vision);
+    let subdir = pull_subdir_for_backend(arch, vision, native_only);
     let model_dir = home.join("models").join(&subdir);
     let model_path = model_dir.join("model.pte");
     let data_path = model_dir.join("aoti_cuda_blob.ptd");
@@ -230,7 +238,12 @@ pub async fn pull_all(
         let checksums = parse_sha256sums(&sha_text);
         fs::write(home.join("models").join("SHA256SUMS"), &sha_text)?;
 
-        for fname in ["model.pte", "aoti_cuda_blob.ptd"] {
+        let files: &[&str] = if native_only {
+            &["aoti_cuda_blob.ptd"]
+        } else {
+            &["model.pte", "aoti_cuda_blob.ptd"]
+        };
+        for fname in files {
             let key = format!("{subdir}/{fname}");
             let expected = checksums
                 .get(&key)
@@ -254,7 +267,7 @@ pub async fn pull_all(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join("workers"));
     let worker_bin = worker_dir.join("muse_glimmer_batching_worker");
-    if !skip_worker && !worker_bin.is_file() {
+    if !native_only && !skip_worker && !worker_bin.is_file() {
         let tar_path = home.join("downloads").join(DEFAULT_WORKER_TARBALL);
         let tar_url = format!(
             "https://github.com/{DEFAULT_GH_REPO}/releases/download/{DEFAULT_RELEASE_TAG}/{DEFAULT_WORKER_TARBALL}"
@@ -302,5 +315,13 @@ mod tests {
         assert_eq!(model_subdir(Arch::Sm120, true), "sm120-vision");
         assert_eq!(model_subdir(Arch::Sm89, true), "sm89-vision");
         assert_eq!(model_subdir(Arch::Sm86, true), "sm86-vision");
+    }
+
+    #[test]
+    fn pull_subdir_uses_universal_sm120_for_native() {
+        assert_eq!(pull_subdir_for_backend(Arch::Sm86, false, true), "sm120");
+        assert_eq!(pull_subdir_for_backend(Arch::Sm89, true, true), "sm120-vision");
+        assert_eq!(pull_subdir_for_backend(Arch::Sm86, false, false), "sm86");
+        assert_eq!(pull_subdir_for_backend(Arch::Sm89, true, false), "sm89-vision");
     }
 }
