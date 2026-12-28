@@ -162,6 +162,21 @@ GLIMMER_API int32_t glimmer_engine_generate_vision(
     char* err_buf,
     size_t err_cap);
 
+/* Runs target-only chunked forward (M<=64) on `token_ids[0..n_tokens-1]`, writing
+ * 5-layer tapped hidden states [n_tokens, 5*6656] (BF16) and optional top-64 target logits
+ * ([n_tokens, 64] FP32 vals, [n_tokens, 64] INT32 ids) directly to caller-provided
+ * CUDA device pointers (vals/ids optional if NULL). Resets KV prefix before/after.
+ * Requires an engine created without shortlist (use_split_head == false). */
+GLIMMER_API int32_t glimmer_engine_extract_taps_topk(
+    GlimmerEngine* engine,
+    const int32_t* token_ids,
+    int32_t n_tokens,
+    void* d_out_taps_bf16,
+    float* d_out_top64_vals,
+    int32_t* d_out_top64_ids,
+    char* err_buf,
+    size_t err_cap);
+
 /* Queries current device VRAM usage in bytes. */
 GLIMMER_API int32_t glimmer_engine_vram_info(
     const GlimmerEngine* engine,
