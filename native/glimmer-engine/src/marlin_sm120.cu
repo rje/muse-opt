@@ -1049,7 +1049,7 @@ marlin_w4a4_kernel(
 
 // ---------------- Kernel 2: Fused W4A4 gate_up + SwiGLU -> NVFP4 ----------------
 template <int M_TILES, int WARPS, int STAGES, int OUT_REPS = 1, bool S_6B = false>
-__global__ void __launch_bounds__(WARPS * 32)
+__global__ void __launch_bounds__(WARPS * 32, 2)
 marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     const uint8_t* __restrict__ A_fp4,
     const uint8_t* __restrict__ A_sc,
@@ -1076,7 +1076,6 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
   uint4* sAS = sA + STAGES * A_VEC_STG;
   uint4* sB = sAS + STAGES * AS_VEC_STG;
   uint4* sS = sB + STAGES * B_VEC_STG;
-  __shared__ uint32_t sS_u32[(S_6B && M_TILES == 4) ? (BN_WARPS * 16) : 1];
 
   int warp_id = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -1147,13 +1146,6 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
     const uint32_t* curAS = reinterpret_cast<const uint32_t*>(sAS + cur_s * AS_VEC_STG);
     const uint4* curB = sB + cur_s * B_VEC_STG;
     const uint32_t* curS = reinterpret_cast<const uint32_t*>(sS + cur_s * S_VEC_STG);
-    if constexpr (S_6B && M_TILES == 4) {
-      #pragma unroll
-      for (int idx = threadIdx.x; idx < BN_WARPS * 16; idx += WARPS * 32) {
-        sS_u32[idx] = load_s6_word(curS + (idx >> 2) * 3, idx & 3, s_base4);
-      }
-      __syncthreads();
-    }
 
     uint32_t a_f[M_TILES][4];
     uint32_t sfa[M_TILES];
@@ -1182,10 +1174,7 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
       int wc = warp_id * N_REPS + nr;
       uint4 bv = curB[wc * 32 + lane];
       uint32_t sfb0, sfb1;
-      if constexpr (S_6B && M_TILES == 4) {
-        sfb0 = sS_u32[wc * 16 + group];
-        sfb1 = sS_u32[wc * 16 + 8 + group];
-      } else if constexpr (S_6B) {
+      if constexpr (S_6B) {
         const uint32_t* sp = curS + wc * 12;
         sfb0 = load_s6_word(sp + (group >> 2) * 3, group & 3, s_base4);
         sfb1 = load_s6_word(sp + ((group >> 2) + 2) * 3, group & 3, s_base4);
@@ -2233,10 +2222,10 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
           a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, false, s_base4);
     }
     if (M <= 32) {
-      size_t smem = 3ULL * (((32 * 32) / 16) + ((32 * 4 + 15) / 16) + 8 * 32 + 8 * SVC) * sizeof(uint4);
-      ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 3, 1, S6>, smem);
+      size_t smem = 4ULL * (((32 * 32) / 16) + ((32 * 4 + 15) / 16) + 8 * 32 + 8 * SVC) * sizeof(uint4);
+      ensure_max_smem(marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 4, 1, S6>, smem);
       return launch_marlin_kernel(
-          marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 3, 1, S6>, dim3(gn, 1, 1), dim3(128), smem, stream,
+          marlin_w4a4_gate_up_swiglu_nvfp4_kernel<2, 4, 4, 1, S6>, dim3(gn, 1, 1), dim3(128), smem, stream,
           a_fp4, a_sc, a_gs, b_pack, s_pack, w_pts, w_pts_per_row, act_gs, out_fp4, out_sc, M, N_out, K, false, s_base4);
     }
     int gm = (M + 63) / 64;
