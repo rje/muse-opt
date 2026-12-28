@@ -90,8 +90,10 @@ cudaError_t sdpa_dense_og_bf16(
     int M,
     cudaStream_t stream);
 
-// Block-16 NVFP4 KV cache (72 B/tok-head: 64 B packed e2m1x2 + 8 B ue4m3 scale).
-// Writes Q [M, Hq, D] (BF16, RMSNorm + q_scale + optional RoPE), K/V into NVFP4 caches.
+// Block-16 NVFP4 KV cache (144 B/tok-head: K+V 64 B e2m1x2 + 8 B ue4m3 scale each).
+// Pass `k_s_cache == nullptr` for K8V4 mode (200 B/tok-head: K is [Hkv, cache_cap, 128]
+// unscaled 16x FP8 e4m3fn; V stays NVFP4).
+// Writes Q [M, Hq, D] (BF16, RMSNorm + q_scale + optional RoPE), K/V into caches.
 cudaError_t qk_norm_rope_kv_write_nvfp4(
     const __nv_bfloat16* qkv_out,     // [M, 8704]
     const int32_t* positions,         // [M]
@@ -100,8 +102,8 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
     bool is_ring,
     int cache_cap,
     __nv_bfloat16* q_out,             // [M, Hq, D]
-    uint8_t* k_q_cache,               // [Hkv, cache_cap, 64]
-    uint8_t* k_s_cache,               // [Hkv, cache_cap, 8]
+    uint8_t* k_q_cache,               // [Hkv, cache_cap, 64] (NVFP4) or [Hkv, cache_cap, 128] (K8V4)
+    uint8_t* k_s_cache,               // [Hkv, cache_cap, 8] (NVFP4) or nullptr (K8V4)
     uint8_t* v_q_cache,               // [Hkv, cache_cap, 64]
     uint8_t* v_s_cache,               // [Hkv, cache_cap, 8]
     int M,
@@ -116,8 +118,8 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
 cudaError_t sdpa_og_nvfp4(
     const __nv_bfloat16* q,           // [M, Hq, D]
     const __nv_bfloat16* qkv_out,     // [M, 8704]
-    const uint8_t* k_q_cache,         // [Hkv, cache_cap, 64]
-    const uint8_t* k_s_cache,         // [Hkv, cache_cap, 8]
+    const uint8_t* k_q_cache,         // [Hkv, cache_cap, 64] (NVFP4) or [Hkv, cache_cap, 128] (K8V4)
+    const uint8_t* k_s_cache,         // [Hkv, cache_cap, 8] (NVFP4) or nullptr (K8V4)
     const uint8_t* v_q_cache,         // [Hkv, cache_cap, 64]
     const uint8_t* v_s_cache,         // [Hkv, cache_cap, 8]
     const int32_t* positions,         // [M]
@@ -293,8 +295,8 @@ cudaError_t sdpa_og_nvfp4_tree(
     cudaStream_t stream);
 
 struct KvCompactLayerDesc {
-  uint8_t* kq;
-  uint8_t* ks;
+  uint8_t* kq;   // [Hkv, cache_cap, 64] (NVFP4) or [Hkv, cache_cap, 128] (K8V4)
+  uint8_t* ks;   // [Hkv, cache_cap, 8] (NVFP4) or nullptr (K8V4)
   uint8_t* vq;
   uint8_t* vs;
   int32_t cache_cap;
