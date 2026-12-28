@@ -1722,10 +1722,21 @@ marlin_w4a16_f16_f16acc_kernel(
     const uint8_t* curS = reinterpret_cast<const uint8_t*>(sS + cur_s * S_VEC_STG);
     int rn = lane & 7, ti = lane >> 3;
     uint4 bv_all[N_REPS];
+    uint32_t sc_all[N_REPS][2];
     #pragma unroll
     for (int nr = 0; nr < N_REPS; ++nr) {
       int wc = warp_id * N_REPS + nr;
       bv_all[nr] = curB[wc * 32 + lane];
+      const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
+      const uint32_t* sp = reinterpret_cast<const uint32_t*>(curS) + wc * 12;
+      #pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        if constexpr (S_6B) {
+          sc_all[nr][nt] = load_s6_word(sp + ((group >> 2) + nt * 2) * 3, group & 3, s_base4);
+        } else {
+          sc_all[nr][nt] = sw[nt * 8 + group];
+        }
+      }
     }
     #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
@@ -1743,19 +1754,11 @@ marlin_w4a16_f16_f16acc_kernel(
       }
       #pragma unroll
       for (int nr = 0; nr < N_REPS; ++nr) {
-        int wc = warp_id * N_REPS + nr;
         uint4 bv = bv_all[nr];
         uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
-        const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
-        const uint32_t* sp = reinterpret_cast<const uint32_t*>(curS) + wc * 12;
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-          uint32_t sc_u32;
-          if constexpr (S_6B) {
-            sc_u32 = load_s6_word(sp + ((group >> 2) + nt * 2) * 3, group & 3, s_base4);
-          } else {
-            sc_u32 = sw[nt * 8 + group];
-          }
+          uint32_t sc_u32 = sc_all[nr][nt];
           uint32_t sh16 = (ks == 0) ? cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 & 0xFFFFu) : cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 >> 16);
           uint32_t w32 = bwords[nt * 2 + ks];
           uint32_t u0, u1, u2, u3;
@@ -2455,7 +2458,7 @@ cudaError_t marlin_w4a16_linear(
     int gn = N / 64, gm = (M + 31) / 32;
     size_t smem = 2ULL * (((32 * 64) / 8) + 4 * 32 + 4 * SVC) * sizeof(uint4);
     if (N <= 2048 && gm == 1) {
-      // Narrow batched draft KV (M=17..32, N=2048): SPLIT_K=16 fills 512 CTAs vs 128 at SK=4.
+      // Narrow batched draft KV (M=17..32, N=2048): SPLIT_K=16 fills 512 CTAs (6.1 waves on 84 SMs).
       ensure_max_smem(marlin_w4a16_bf16_kernel<2, 4, 1, 2, 16, false, S6>, smem);
       return launch_marlin_kernel(
           marlin_w4a16_bf16_kernel<2, 4, 1, 2, 16, false, S6>, dim3(gn, 16, 1), dim3(128), smem, stream,
@@ -2603,10 +2606,21 @@ marlin_w4a16_f16_decode_kernel(
     const uint8_t* curS = reinterpret_cast<const uint8_t*>(sS + cur_s * S_VEC_STG);
     int rn = lane & 7, ti = lane >> 3;
     uint4 bv_all[N_REPS];
+    uint32_t sc_all[N_REPS][2];
     #pragma unroll
     for (int nr = 0; nr < N_REPS; ++nr) {
       int wc = warp_id * N_REPS + nr;
       bv_all[nr] = curB[wc * 32 + lane];
+      const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
+      const uint32_t* sp = reinterpret_cast<const uint32_t*>(curS) + wc * 12;
+      #pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        if constexpr (S_6B) {
+          sc_all[nr][nt] = load_s6_word(sp + ((group >> 2) + nt * 2) * 3, group & 3, s_base4);
+        } else {
+          sc_all[nr][nt] = sw[nt * 8 + group];
+        }
+      }
     }
     #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
@@ -2624,19 +2638,11 @@ marlin_w4a16_f16_decode_kernel(
       }
       #pragma unroll
       for (int nr = 0; nr < N_REPS; ++nr) {
-        int wc = warp_id * N_REPS + nr;
         uint4 bv = bv_all[nr];
         uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
-        const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
-        const uint32_t* sp = reinterpret_cast<const uint32_t*>(curS) + wc * 12;
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-          uint32_t sc_u32;
-          if constexpr (S_6B) {
-            sc_u32 = load_s6_word(sp + ((group >> 2) + nt * 2) * 3, group & 3, s_base4);
-          } else {
-            sc_u32 = sw[nt * 8 + group];
-          }
+          uint32_t sc_u32 = sc_all[nr][nt];
           uint32_t sh16 = (ks == 0) ? cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 & 0xFFFFu) : cvt_ue4m3x2_div256_to_f16x2_u32(sc_u32 >> 16);
           uint32_t w32 = bwords[nt * 2 + ks];
           uint32_t u0, u1, u2, u3;
