@@ -985,6 +985,22 @@ __device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
   }
 }
 
+__device__ __forceinline__ void ops_cp_async_16B(void* dst, const void* src) {
+  uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(src));
+}
+__device__ __forceinline__ void ops_cp_async_8B(void* dst, const void* src) {
+  uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(s), "l"(src));
+}
+__device__ __forceinline__ void ops_cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::);
+}
+template <int N>
+__device__ __forceinline__ void ops_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+
 // Tensor-Core NVFP4 FlashAttention prefill (11.7x faster than scalar dense @ 120K, exact rms_err ~8e-5).
 // Uses portable mma.m16n8k16.f16 + vectorized 16B KV loads + Q kept in registers (18.5 KB smem, no attr needed).
 // Optional TidalPrefill-3L: anchor layers pass `block_scores_out != nullptr`; follower layers pass `sel_blocks != nullptr`.
@@ -1026,9 +1042,15 @@ sdpa_prefill_og_nvfp4_mma_kernel(
   int tid = lane & 3;
   int h = kvh * 16 + h_grp * WARPS + wid;
 
-  // Row-major sK/sV with +8 pad (17.4 KB total, 0 bank conflicts for ldmatrix.x4(.trans)).
+  // Row-major sK/sV with +8 pad (17.0 KB total, 0 bank conflicts for ldmatrix.x4(.trans)).
+  // 1-stage raw NVFP4 prefetch buffer (4.5 KB) overlaps global KV loads with MMA while keeping 4 CTAs/SM.
+  constexpr int RAW_K = K_FP8 ? 1 : TILE_K;
   __shared__ __half sK[TILE_K][kTargetHeadDim + 8];
   __shared__ __half sV[TILE_K][kTargetHeadDim + 8];
+  __shared__ uint4 sKq[RAW_K][4];
+  __shared__ uint4 sVq[RAW_K][4];
+  __shared__ uint64_t sKs[RAW_K];
+  __shared__ uint64_t sVs[RAW_K];
 
   int blk_min = 0x7FFFFFFF, blk_max = -1;
   for (int rm = 0; rm < 16; ++rm) {
@@ -1083,21 +1105,53 @@ sdpa_prefill_og_nvfp4_mma_kernel(
   int vk0 = (tile_id & 1) * 8 + rn;
   int vc0 = (tile_id >> 1) * 8;
 
-  auto run_tile = [&](int tile_start) {
+  auto stage_raw = [&](int tile_start) {
+    if constexpr (!K_FP8) {
+      int tile_len = min(TILE_K, blk_max - tile_start + 1);
+      int tk = threadIdx.x >> 2;
+      int g4 = threadIdx.x & 3;
+      if (tk < tile_len) {
+        int p = tile_start + tk;
+        int slot = is_ring ? (p % cache_cap) : p;
+        ops_cp_async_16B(&sKq[tk][g4], kq_base + static_cast<size_t>(slot) * 64 + (g4 << 4));
+        ops_cp_async_16B(&sVq[tk][g4], vq_base + static_cast<size_t>(slot) * 64 + (g4 << 4));
+        if (g4 == 0) {
+          ops_cp_async_8B(&sKs[tk], ks_base + static_cast<size_t>(slot) * 8);
+          ops_cp_async_8B(&sVs[tk], vs_base + static_cast<size_t>(slot) * 8);
+        }
+      }
+      ops_cp_async_commit();
+    }
+  };
+
+  auto run_tile = [&](int tile_start, int next_tile_start) {
     int tile_len = min(TILE_K, blk_max - tile_start + 1);
     int tk = threadIdx.x >> 2;
     int g4 = threadIdx.x & 3;
     int d_base = g4 << 5;
+    if constexpr (!K_FP8) {
+      ops_cp_async_wait<0>();
+      __syncthreads();
+    }
     if (tk < tile_len) {
-      int p = tile_start + tk;
-      int slot = is_ring ? (p % cache_cap) : p;
-      uint4 vvec = *reinterpret_cast<const uint4*>(vq_base + static_cast<size_t>(slot) * 64 + (g4 << 4));
-      uint16_t vsc2 = *reinterpret_cast<const uint16_t*>(vs_base + static_cast<size_t>(slot) * 8 + (g4 << 1));
+      uint4 vvec;
+      uint16_t vsc2;
+      if constexpr (K_FP8) {
+        int p = tile_start + tk;
+        int slot = is_ring ? (p % cache_cap) : p;
+        vvec = *reinterpret_cast<const uint4*>(vq_base + static_cast<size_t>(slot) * 64 + (g4 << 4));
+        vsc2 = *reinterpret_cast<const uint16_t*>(vs_base + static_cast<size_t>(slot) * 8 + (g4 << 1));
+      } else {
+        vvec = sVq[tk][g4];
+        vsc2 = reinterpret_cast<const uint16_t*>(&sVs[tk])[g4];
+      }
       uint32_t vh_sc = ops_cvt_e4m3x2_to_f16x2_u32(vsc2);
       __half2 v_sc0 = __low2half2(*reinterpret_cast<const __half2*>(&vh_sc));
       __half2 v_sc1 = __high2half2(*reinterpret_cast<const __half2*>(&vh_sc));
       const uint8_t* vb = reinterpret_cast<const uint8_t*>(&vvec);
       if constexpr (K_FP8) {
+        int p = tile_start + tk;
+        int slot = is_ring ? (p % cache_cap) : p;
         const uint4* ksrc = reinterpret_cast<const uint4*>(kq_base + static_cast<size_t>(slot) * 128 + d_base);
         uint4 k0 = ksrc[0];
         uint4 k1 = ksrc[1];
@@ -1112,8 +1166,8 @@ sdpa_prefill_og_nvfp4_mma_kernel(
           *reinterpret_cast<uint4*>(&sK[tk][d_base + g * 8]) = make_uint4(kh[0], kh[1], kh[2], kh[3]);
         }
       } else {
-        uint4 kvec = *reinterpret_cast<const uint4*>(kq_base + static_cast<size_t>(slot) * 64 + (g4 << 4));
-        uint16_t ksc2 = *reinterpret_cast<const uint16_t*>(ks_base + static_cast<size_t>(slot) * 8 + (g4 << 1));
+        uint4 kvec = sKq[tk][g4];
+        uint16_t ksc2 = reinterpret_cast<const uint16_t*>(&sKs[tk])[g4];
         uint32_t kh_sc = ops_cvt_e4m3x2_to_f16x2_u32(ksc2);
         __half2 k_sc0 = __low2half2(*reinterpret_cast<const __half2*>(&kh_sc));
         __half2 k_sc1 = __high2half2(*reinterpret_cast<const __half2*>(&kh_sc));
@@ -1151,6 +1205,9 @@ sdpa_prefill_og_nvfp4_mma_kernel(
       }
     }
     __syncthreads();
+    if constexpr (!K_FP8) {
+      if (next_tile_start >= 0) stage_raw(next_tile_start);
+    }
 
     float s_acc[N_TILES_K][4];
     #pragma unroll
@@ -1312,14 +1369,27 @@ sdpa_prefill_og_nvfp4_mma_kernel(
   if (sel_blocks) {
     int n_sel = sel_counts[kvh];
     const int32_t* sel_row = sel_blocks + static_cast<size_t>(kvh) * max_sel;
-    for (int si = 0; si < n_sel; ++si) {
-      int base_p = sel_row[si] << 6;
-      if (base_p <= blk_max) run_tile(base_p);
-      if (base_p + TILE_K <= blk_max) run_tile(base_p + TILE_K);
+    if (n_sel > 0) {
+      int p0 = sel_row[0] << 6;
+      if (p0 <= blk_max) stage_raw(p0);
+      for (int si = 0; si < n_sel; ++si) {
+        int base_p = sel_row[si] << 6;
+        int next_blk = (si + 1 < n_sel) ? (sel_row[si + 1] << 6) : -1;
+        if (next_blk > blk_max) next_blk = -1;
+        if (base_p <= blk_max) {
+          int next_t = (base_p + TILE_K <= blk_max) ? (base_p + TILE_K) : next_blk;
+          run_tile(base_p, next_t);
+        }
+        if (base_p + TILE_K <= blk_max) {
+          run_tile(base_p + TILE_K, next_blk);
+        }
+      }
     }
   } else {
+    if (blk_min <= blk_max) stage_raw(blk_min);
     for (int tile_start = blk_min; tile_start <= blk_max; tile_start += TILE_K) {
-      run_tile(tile_start);
+      int next_t = (tile_start + TILE_K <= blk_max) ? (tile_start + TILE_K) : -1;
+      run_tile(tile_start, next_t);
     }
   }
 

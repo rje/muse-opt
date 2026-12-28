@@ -1439,7 +1439,7 @@ struct GlimmerEngine {
           if (use_tidal_here && tidal_prefill && is_tidal_anchor_layer(i)) {
             int n_blks = (start_pos + M + 63) / 64;
             int local_blks = (M + 63) / 64 + 16;
-            if (tidal_prescore && M >= 128 && (start_pos + M) > 32768 && n_blks > 4 + local_blks + cfg.tidal_topk) {
+            if (tidal_prescore && M >= 128 && (start_pos + M) > 16384 && n_blks > 4 + local_blks + cfg.tidal_topk) {
               int n_score = n_blks - local_blks;
               ae = tidal_prescore_nvfp4_stride4(q_rot, L.k_q_cache, L.k_s_cache, L.cache_cap, n_score, d_tidal_scores, tidal_max_blocks, M, stream);
               if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, local_blks, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
