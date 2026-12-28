@@ -703,7 +703,8 @@ __global__ void qk_norm_rope_kv_write_nvfp4_kernel(
     uint8_t* __restrict__ v_q_cache,
     uint8_t* __restrict__ v_s_cache,
     int M,
-    int kv_slot_base) {
+    int kv_slot_base,
+    const int32_t* d_kv_slot_base = nullptr) {
   // 4 warps/block = 4 heads/block; zero smem, zero __syncthreads().
   // 4 adjacent lanes (lane & ~3) hold exactly 16 elements = 1 NVFP4 scale block!
   int wid = threadIdx.x >> 5;
@@ -714,7 +715,8 @@ __global__ void qk_norm_rope_kv_write_nvfp4_kernel(
 
   const __nv_bfloat16* row = qkv + static_cast<size_t>(m) * kTargetQkvOut;
   int pos = positions[m];
-  int raw_slot = (kv_slot_base >= 0) ? (kv_slot_base + m) : pos;
+  int slot_base = d_kv_slot_base ? *d_kv_slot_base : kv_slot_base;
+  int raw_slot = (slot_base >= 0) ? (slot_base + m) : pos;
   int slot = is_ring ? (raw_slot % cache_cap) : raw_slot;
   int d0 = lane * 4;
 
@@ -1343,8 +1345,10 @@ __global__ void tidal_select_blocks_kernel(
     int sink_blocks, int local_blocks, int topk_blocks,
     int32_t* __restrict__ sel_blocks,
     int32_t* __restrict__ sel_counts,
-    int max_sel) {
+    int max_sel,
+    const int32_t* __restrict__ d_n_blocks = nullptr) {
   // 1 block per KV head (256 threads). Keeps up to 8192 blocks (512K ctx) 100% in registers!
+  if (d_n_blocks) n_blocks = *d_n_blocks;
   int kvh = blockIdx.x;
   int tid = threadIdx.x;
   const int32_t* row = block_scores_i + static_cast<size_t>(kvh) * max_blocks;
@@ -1447,9 +1451,11 @@ sdpa_splitkv_nvfp4_kernel(
     const int32_t* __restrict__ sel_counts,
     int max_sel,
     const uint64_t* __restrict__ tree_mask = nullptr,
-    int tree_base_pos = 0) {
+    int tree_base_pos = 0,
+    const int32_t* __restrict__ d_tree_base_pos = nullptr) {
   constexpr int TILE_K = 32;
   constexpr float kLog2E = 1.4426950408889634f;
+  if (d_tree_base_pos) tree_base_pos = *d_tree_base_pos;
   int grp = blockIdx.x;
   int sp = blockIdx.y;
   int m_off = blockIdx.z * 16;
@@ -2153,7 +2159,8 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
     uint8_t* v_s_cache,
     int M,
     cudaStream_t stream,
-    int kv_slot_base) {
+    int kv_slot_base,
+    const int32_t* d_kv_slot_base) {
   if (!qkv_out || !positions || !q_out || !k_q_cache ||
       !v_q_cache || !v_s_cache || M <= 0) {
     return cudaErrorInvalidValue;
@@ -2163,11 +2170,11 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
   if (k_s_cache == nullptr) {
     qk_norm_rope_kv_write_nvfp4_kernel<true><<<grid, 128, 0, stream>>>(
         qkv_out, positions, inv_freq_opt, use_rope, is_ring, cache_cap,
-        q_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, M, kv_slot_base);
+        q_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, M, kv_slot_base, d_kv_slot_base);
   } else {
     qk_norm_rope_kv_write_nvfp4_kernel<false><<<grid, 128, 0, stream>>>(
         qkv_out, positions, inv_freq_opt, use_rope, is_ring, cache_cap,
-        q_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, M, kv_slot_base);
+        q_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, M, kv_slot_base, d_kv_slot_base);
   }
   return cudaGetLastError();
 }
@@ -2268,13 +2275,14 @@ cudaError_t tidal_clear_scores(float* block_scores, int total_entries, cudaStrea
 cudaError_t tidal_select_blocks(
     const float* block_scores, int n_blocks, int max_blocks,
     int sink_blocks, int local_blocks, int topk_blocks,
-    int32_t* sel_blocks, int32_t* sel_counts, int max_sel, cudaStream_t stream) {
-  if (!block_scores || !sel_blocks || !sel_counts || n_blocks <= 0 || max_blocks > 8192) {
+    int32_t* sel_blocks, int32_t* sel_counts, int max_sel, cudaStream_t stream,
+    const int32_t* d_n_blocks) {
+  if (!block_scores || !sel_blocks || !sel_counts || (n_blocks <= 0 && !d_n_blocks) || max_blocks > 8192) {
     return cudaErrorInvalidValue;
   }
   tidal_select_blocks_kernel<<<kTargetKvHeads, 256, 0, stream>>>(
       reinterpret_cast<const int32_t*>(block_scores), n_blocks, max_blocks,
-      sink_blocks, local_blocks, topk_blocks, sel_blocks, sel_counts, max_sel);
+      sink_blocks, local_blocks, topk_blocks, sel_blocks, sel_counts, max_sel, d_n_blocks);
   return cudaGetLastError();
 }
 
@@ -2634,7 +2642,8 @@ cudaError_t sdpa_og_nvfp4_tree(
     int max_sel,
     __nv_bfloat16* out,
     int M,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* d_tree_base_pos) {
   if (!q || !qkv_out || !k_q_cache || !v_q_cache || !v_s_cache ||
       !positions || !tree_mask || !tmp_acc || !tmp_ml || !out || M <= 0 || M > 64) {
     return cudaErrorInvalidValue;
@@ -2648,12 +2657,12 @@ cudaError_t sdpa_og_nvfp4_tree(
     sdpa_splitkv_nvfp4_kernel<true><<<grid, 128, 0, stream>>>(
         q, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
         positions, is_ring, cache_cap, window_size, n_splits, tmp_acc, tmp_ml, M,
-        block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, tree_mask, tree_base_pos);
+        block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, tree_mask, tree_base_pos, d_tree_base_pos);
   } else {
     sdpa_splitkv_nvfp4_kernel<false><<<grid, 128, 0, stream>>>(
         q, k_q_cache, k_s_cache, v_q_cache, v_s_cache,
         positions, is_ring, cache_cap, window_size, n_splits, tmp_acc, tmp_ml, M,
-        block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, tree_mask, tree_base_pos);
+        block_scores_out, max_blocks, sel_blocks, sel_counts, max_sel, tree_mask, tree_base_pos, d_tree_base_pos);
   }
   dim3 grid_c(kTargetHeads, static_cast<unsigned>(M));
   sdpa_splitkv_combine_og_kernel<<<grid_c, 32, 0, stream>>>(
