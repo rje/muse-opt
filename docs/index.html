@@ -379,13 +379,13 @@
             <td><strong>6/6 · 6/6 · 6/6</strong></td>
           </tr>
           <tr>
-            <td><strong>Native Engine v31</strong> (zero Python, <code>sm_86;89;120a</code>, vision)</td>
-            <td class="hl">515 / 536 tok/s <span class="tag">1,104 edit</span></td>
+            <td><strong>Native Engine v37</strong> (zero Python, <code>sm_86;89;120a</code>, <code>K8V4</code> + vision)</td>
+            <td class="hl">481 / 551 tok/s <span class="tag">974 edit · v27 1,104</span></td>
             <td>17.3 s <span class="tag">v20 400W · 12.5 ms step</span></td>
-            <td class="hl">12,564 / 12,264 / <strong>11,720</strong> tok/s <span class="tag">3090: 1,661 · 4090: 3,767@350W</span></td>
-            <td>285 tok/s (240K)*</td>
-            <td>18.5 / <strong>20.2 GB</strong></td>
-            <td class="hl">PASS · PASS · PASS</td>
+            <td class="hl">9,642 / 9,467 / <strong>9,147</strong> tok/s <span class="tag">v27 600W: 11,720</span></td>
+            <td>236 tok/s (480K)</td>
+            <td>18.1 / <strong>19.1 GiB</strong> <span class="tag">12.2 GiB free</span></td>
+            <td class="hl">18/18 (100% through 480K)</td>
           </tr>
           <tr>
             <td><strong>This project (v1.4 / f7 + c22)</strong></td>
@@ -479,7 +479,7 @@
   <div class="wrap">
     <h2>What to expect on your GPU (RTX 3060+)</h2>
     <p class="sec-sub">
-      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) run both <strong><code>v1.4-frontier</code></strong> (<code>f7 + c22</code> on <code>sm120/</code>) and our single universal <strong>zero-Python native engine</strong> (<code>12 MB</code>, Linux + Windows, <code>v32</code>/<code>v33</code> self-describing <strong><code>.safetensors</code> + composable <code>vision.safetensors</code></strong>, lossless 6-bit <code>s_pack</code> + per-slot early DMA — <strong><code>+41.2%</code> live 256K SWE-bench speed</strong> and <strong><code>52/60</code> (<code>86.7%</code>) SWE-bench Verified at 256K context</strong> on a single 16 GB RTX 5080, down to <strong>5.9–6.5 GB VRAM</strong>; legacy <code>.ptd</code> still supported).
+      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) run both <strong><code>v1.4-frontier</code></strong> (<code>f7 + c22</code> on <code>sm120/</code>) and our single universal <strong>zero-Python native engine</strong> (<code>16 MB</code>, Linux + Windows, <code>v32</code>–<code>v37</code> self-describing <strong><code>.safetensors</code> + composable <code>vision.safetensors</code></strong>, lossless 6-bit <code>s_pack</code>, <code>v36</code> VRAM scratch compaction + workspace aliasing, and <code>v37</code> mixed-precision <strong><code>K8V4</code> KV cache</strong> auto-enabled on 24–32 GB GPUs — <strong><code>52/60</code> (<code>86.7%</code>) SWE-bench Verified at 256K context</strong> on a single 16 GB RTX 5080, down to <strong>5.9–6.5 GB VRAM</strong>; legacy <code>.ptd</code> still supported).
       Every number below is measured on real hardware with exact saved benchmark artifacts — including the <strong>PCIe link speed</strong>, because on 12–16 GB cards your motherboard's PCIe slot matters more than the GPU chip!
     </p>
 
@@ -492,6 +492,67 @@
         Note that <code>RTX 4060 Ti 16 GB</code> and <code>RTX 5060 Ti 16 GB</code> are physically wired <strong>x8</strong> (so a 4060 Ti caps at Gen4 x8 ~13.3 GB/s; a 5060 Ti doubles on a Gen5 motherboard).
       </p>
     </div>
+
+    <h3>Universal Native Engine (<code>v37</code>, zero Python) — Verified 5-Card Sweep</h3>
+    <div class="table-wrap" style="margin-bottom: 26px;">
+      <table>
+        <thead>
+          <tr>
+            <th>GPU</th>
+            <th>Arch</th>
+            <th>Defaults (KV / Tree / Offload)</th>
+            <th>Speed (Edit / Code / Reason)</th>
+            <th>Long Context &amp; Recall</th>
+            <th>Free VRAM</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RTX 5090</strong> (32 GB, 500W)</td>
+            <td><code>sm_120</code></td>
+            <td><code>K8V4</code> / <code>tree32</code> / <code>0</code></td>
+            <td class="hl">974 / 481 / 551 tok/s <span class="tag">506 long</span></td>
+            <td>128K–480K: <strong>9,642–9,147 tok/s</strong> · <strong>18/18</strong> needles</td>
+            <td><strong>12.2 GiB</strong> @ 480K</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 5080</strong> (16 GB, Gen5)</td>
+            <td><code>sm_120</code></td>
+            <td><code>NVFP4</code> / <code>tree32</code> / <code>8–21</code></td>
+            <td class="hl">225 tok/s @ 64K · 182 @ 256K <span class="tag">20-prompt avg</span></td>
+            <td>6× faster 256K startup (0.69s) · <strong>52/60 SWE-bench</strong> · <code>K8V4</code> <strong>12/12</strong> needles</td>
+            <td>40–88 MiB alloc</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4080</strong> (<code>sm_89</code>, 225W)*</td>
+            <td><code>sm_89</code></td>
+            <td><code>NVFP4</code> / <code>tree32</code> / <code>10–23</code></td>
+            <td class="hl">364 / 171 / 172 tok/s <span class="tag">64K · +19% reason</span></td>
+            <td>256K: <strong>227 edit / 123 code</strong> (26.2 GB/s H2D)</td>
+            <td>+2 layers vs 5080</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3090</strong> (24 GB, 350W)</td>
+            <td><code>sm_86</code></td>
+            <td><code>K8V4</code> / <code>tree16</code> / <code>0</code></td>
+            <td class="hl">330 / 133 / 130 tok/s <span class="tag">tree16 NVFP4</span></td>
+            <td>128K–240K: 1,448–1,542 tok/s · <strong>8/8</strong> needles (<code>NVFP4</code>+<code>K8V4</code>)</td>
+            <td><strong>5.8 GiB</strong> @ 240K</td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3060</strong> (12 GB, 170W)</td>
+            <td><code>sm_86</code></td>
+            <td><code>NVFP4</code> / <code>tree16</code> / <code>64–66</code></td>
+            <td class="hl">60.7 / 26.6 / 26.1 tok/s <span class="tag">off=62 · 64K</span></td>
+            <td>128K (<code>off=66</code>): 54.7 edit / 24.0 code · <strong>PASS</strong> needle</td>
+            <td><strong>412–424 MiB</strong> alloc</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="sec-sub" style="margin-top: -16px; margin-bottom: 24px; font-size: 0.85rem;">
+      *RTX 4080 tested on a 32 GB modded card constrained to 16 GB VRAM budget (<code>225W</code>, <code>26.2 GB/s</code> H2D); <code>glimmer-serve</code> auto-adds <code>+2</code> offload layers on 16 GB <code>sm_89</code>/<code>sm_86</code> cards (<code>10/13/17/23</code>) versus Blackwell (<code>8/11/15/21</code>). RTX 3060 defaults to <code>64</code>/<code>66</code> (desktop-safe); <code>62</code> verified headless (<code>124 MiB</code> free).
+    </p>
 
     <h3>24–32 GB GPUs (100% VRAM resident — fastest &amp; full 480K)</h3>
     <div class="table-wrap" style="margin-bottom: 26px;">
