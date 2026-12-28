@@ -200,8 +200,8 @@ jobs:
         run: |
           set -euxo pipefail
           TAG="${TAG_INPUT:?release_tag is required when publish_release=true}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "$TAG" dist/* --title "$TAG" --notes "Manual attested native Linux & Windows release build for \`${TAG}\` (\`sm_86;89;120a\`, zero Python)."
+            gh release create "$TAG" dist/* --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "$TAG" --notes "Manual attested native Linux & Windows release build for \`${TAG}\` (\`sm_86;89;120a\`, zero Python)."
           fi
