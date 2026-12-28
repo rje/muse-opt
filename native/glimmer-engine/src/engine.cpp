@@ -1850,6 +1850,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
 
   int ring_slack = (cfg->max_ctx >= 16384 && cfg->offload_mlps == 0) ? 4096
                  : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 8) ? 1024
+                 : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 16) ? 512
+                 : (cfg->max_ctx >= 8192) ? 256
                  : 64;
 
   // Load draft weights FIRST while VRAM is nearly empty to avoid peak staging spikes after target layers.
@@ -2401,12 +2403,20 @@ static int32_t generate_core(
 
   auto t_p0 = std::chrono::steady_clock::now();
   bool has_overlays = (overlays_opt != nullptr && !overlays_opt->empty());
-  // Exact multi-turn KV prefix reuse (disabled for multimodal prompts so <|patch|> rows never alias).
-  int lcp = 0;
-  if (!has_overlays) {
-    int max_lcp = std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1);
-    while (lcp < max_lcp && E->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+  int min_ov_start = n_prompt;
+  if (has_overlays) {
+    for (const auto& ov : *overlays_opt) {
+      min_ov_start = std::min(min_ov_start, ov.start);
+    }
+    if (min_ov_start < 0) min_ov_start = 0;
   }
+  // Exact multi-turn KV prefix reuse. For multimodal prompts, reuse text strictly before the first image overlay.
+  int max_lcp = std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1);
+  if (has_overlays) {
+    max_lcp = std::min(max_lcp, min_ov_start);
+  }
+  int lcp = 0;
+  while (lcp < max_lcp && E->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
   bool tgt_ring_ok = (E->cached_tgt_dirty <= E->tgt_ring_cap) ||
                      (E->cached_tgt_dirty - lcp <= E->tgt_ring_cap - E->mc.sliding_window);
   bool draft_ring_ok = (E->cached_draft_dirty <= E->draft_ring_cap) ||
@@ -2678,6 +2688,7 @@ static int32_t generate_core(
         anchor = bonus;
       }
       if (need_compact) {
+        // Async on E->stream (no extra sync); its short tail completes before step t+1's draft sync.
         std::memcpy(E->h_win_nodes, win_nodes, n_win * sizeof(int32_t));
         cudaMemcpyAsync(E->d_win_nodes, E->h_win_nodes, n_win * sizeof(int32_t), cudaMemcpyHostToDevice, E->stream);
         compact_kv_nvfp4_all_layers(E->d_kv_desc, E->mc.num_layers, pos, E->d_win_nodes, n_win, E->stream);
@@ -2769,7 +2780,16 @@ static int32_t generate_core(
   double decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_d0).count();
   // Flush the final step's tapped hidden states so draft KV matches target KV for the next turn.
   if (has_overlays) {
-    E->reset_kv_prefix();
+    if (min_ov_start <= 0) {
+      E->reset_kv_prefix();
+    } else {
+      // Keep text KV strictly before the first <|patch|> overlay so subsequent turns reuse the system/text prefix.
+      E->cached_tokens.resize(std::min(static_cast<int>(E->cached_tokens.size()), min_ov_start));
+      E->cached_draft_len = std::min(E->cached_draft_len, min_ov_start);
+      E->cached_tgt_dirty = std::min(E->cached_tgt_dirty, pos);
+      E->cached_draft_dirty = std::min(E->cached_draft_dirty, std::max(ctx_start, min_ov_start));
+      E->sam_synced = false;
+    }
   } else if (n_new > 0 && ctx_start + n_new == pos && E->flush_draft_ctx(n_new, ctx_start) == cudaSuccess) {
     E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
     E->cached_draft_len = ctx_start + n_new;
