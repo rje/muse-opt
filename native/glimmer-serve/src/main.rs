@@ -194,17 +194,17 @@ fn resolve_native_auto_offload(
         0
     } else if vram_total_mib >= 15_000 {
         let base = if max_ctx >= 196_608 {
-            21
+            15 // verified on RTX 5080 16 GB (v38b: 100 MiB alloc free, 243.0 tok/s coding20)
         } else if max_ctx >= 98_304 {
-            15
+            8  // verified on RTX 5080 16 GB (v38b: 80 MiB alloc free, 248.5 tok/s coding20)
         } else if max_ctx >= 24_576 {
-            11
+            4  // verified on RTX 5080 16 GB (v38b: 64 MiB alloc free, 250.8 tok/s coding20)
         } else {
-            8
+            0  // verified on RTX 5080 16 GB (v38b: 128 MiB alloc free, 253.7 tok/s coding20)
         };
         match arch {
             Arch::Sm120 => base,
-            Arch::Sm89 | Arch::Sm86 => base + 2, // 10 / 13 / 17 / 23 on 16 GB Ada/Ampere
+            Arch::Sm89 | Arch::Sm86 => base + 2, // 2 / 6 / 10 / 17 on 16 GB Ada/Ampere
         }
     } else if vram_total_mib >= 11_000 {
         if max_ctx >= 196_608 {
@@ -556,19 +556,19 @@ mod tests {
         assert_eq!(resolve_native_auto_offload(Arch::Sm120, 32_607, 491_520, false, 2), 0);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 24_576, 262_144, false, 2), 0);
 
-        // 16 GB Blackwell (Sm120)
-        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 16_384, false, 1), 8);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 65_536, false, 1), 11);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 131_072, false, 1), 15);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 262_144, false, 1), 21);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 262_144, false, 2), 26);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 65_536, true, 1), 15);
+        // 16 GB Blackwell (Sm120, v38b 2-bit Draft MLPs)
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 16_384, false, 1), 0);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 65_536, false, 1), 4);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 131_072, false, 1), 8);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 262_144, false, 1), 15);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 262_144, false, 2), 20);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 65_536, true, 1), 8);
 
         // 16 GB Ada / Ampere (Sm89 / Sm86) need +2 layers vs Blackwell
-        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 16_384, false, 1), 10);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 65_536, false, 1), 13);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 131_072, false, 1), 17);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 16_384, 262_144, false, 1), 23);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 16_384, false, 1), 2);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 65_536, false, 1), 6);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 131_072, false, 1), 10);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 16_384, 262_144, false, 1), 17);
 
         // 12 GB Ampere (RTX 3060)
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, false, 1), 64);

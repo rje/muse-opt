@@ -456,4 +456,124 @@ cudaError_t marlin_pack_s6b_device(
   return cudaGetLastError();
 }
 
+namespace {
+__device__ __forceinline__ float lm2b_e2m1_val(uint8_t nib) {
+  static constexpr float kTab[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  float v = kTab[nib & 7u];
+  return (nib & 8u) ? -v : v;
+}
+
+__device__ __forceinline__ float lm2b_ue4m3_to_f32(uint8_t b) {
+  int e = (b >> 3) & 0xFu;
+  int m = b & 0x7u;
+  if (e == 15 && m == 7) return 0.0f;
+  return (e == 0) ? ldexpf(float(m), -9) : ldexpf(1.0f + float(m) * 0.125f, e - 7);
+}
+
+__device__ __forceinline__ uint8_t lm2b_f32_to_ue4m3(float x) {
+  if (x <= 0.0f) return 0u;
+  if (x >= 448.0f) return 126u;
+  uint8_t best = 0u;
+  float bd = 1e30f;
+  #pragma unroll 4
+  for (int i = 0; i < 127; ++i) {
+    float v = lm2b_ue4m3_to_f32(static_cast<uint8_t>(i));
+    float d = fabsf(v - x);
+    if (d < bd) { bd = d; best = static_cast<uint8_t>(i); }
+  }
+  return best;
+}
+
+__global__ void marlin_quant_nvfp4_to_lm2b_kernel(
+    uint8_t* __restrict__ qdata,
+    uint8_t* __restrict__ scale,
+    size_t n_groups) {
+  size_t g = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (g >= n_groups) return;
+  uint8_t* qp = qdata + (g << 3);
+  uint2 raw = *reinterpret_cast<const uint2*>(qp);
+  uint8_t bytes[8];
+  *reinterpret_cast<uint2*>(bytes) = raw;
+  float s0 = lm2b_ue4m3_to_f32(scale[g]);
+  float v[16];
+  float sum2 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float a = lm2b_e2m1_val(bytes[i] & 0xFu) * s0;
+    float b = lm2b_e2m1_val(bytes[i] >> 4) * s0;
+    v[i * 2 + 0] = a;
+    v[i * 2 + 1] = b;
+    sum2 += a * a + b * b;
+  }
+  if (sum2 <= 0.0f) {
+    scale[g] = 0u;
+    *reinterpret_cast<uint2*>(qp) = make_uint2(0x44444444u, 0x44444444u);
+    return;
+  }
+  float rms = sqrtf(sum2 * (1.0f / 16.0f));
+  uint8_t ns = lm2b_f32_to_ue4m3((1.5104f * rms) * (1.0f / 6.0f));
+  float thr = 0.9816f * rms;
+  uint8_t out_b[8];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float a = v[i * 2 + 0], b = v[i * 2 + 1];
+    uint8_t na = ((a < 0.0f) ? 8u : 0u) | 4u | ((fabsf(a) >= thr) ? 3u : 0u);
+    uint8_t nb = ((b < 0.0f) ? 8u : 0u) | 4u | ((fabsf(b) >= thr) ? 3u : 0u);
+    out_b[i] = static_cast<uint8_t>(na | (nb << 4));
+  }
+  scale[g] = ns;
+  *reinterpret_cast<uint2*>(qp) = *reinterpret_cast<const uint2*>(out_b);
+}
+
+__global__ void marlin_compress_b4_to_b2_kernel(
+    const uint4* __restrict__ b4,
+    uint2* __restrict__ b2,
+    size_t n_vec) {
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_vec) return;
+  uint4 bv = b4[idx];
+  auto pack2 = [](uint32_t a, uint32_t b) -> uint32_t {
+    uint32_t pa = ((a >> 2) & 0x22222222u) | (a & 0x11111111u);
+    uint32_t pb = ((b >> 2) & 0x22222222u) | (b & 0x11111111u);
+    return pa | (pb << 2);
+  };
+  b2[idx] = make_uint2(pack2(bv.x, bv.y), pack2(bv.z, bv.w));
+}
+}  // namespace
+
+cudaError_t marlin_quant_nvfp4_to_lm2b_device(
+    uint8_t* qdata_n_khalf,
+    uint8_t* scale_n_k16,
+    int N,
+    int K,
+    cudaStream_t stream) {
+  if (!qdata_n_khalf || !scale_n_k16 || N <= 0 || K <= 0 || (K % 16) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  size_t n_groups = static_cast<size_t>(N) * static_cast<size_t>(K / 16);
+  int threads = 256;
+  int blocks = static_cast<int>((n_groups + threads - 1) / threads);
+  marlin_quant_nvfp4_to_lm2b_kernel<<<blocks, threads, 0, stream>>>(
+      qdata_n_khalf, scale_n_k16, n_groups);
+  return cudaGetLastError();
+}
+
+cudaError_t marlin_compress_b4_to_b2_device(
+    const uint8_t* b4_pack,
+    uint8_t* b2_pack_out,
+    size_t b4_bytes,
+    cudaStream_t stream) {
+  if (!b4_pack || !b2_pack_out || b4_bytes == 0 || (b4_bytes % 16) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  size_t n_vec = b4_bytes >> 4;
+  int threads = 256;
+  int blocks = static_cast<int>((n_vec + threads - 1) / threads);
+  marlin_compress_b4_to_b2_kernel<<<blocks, threads, 0, stream>>>(
+      reinterpret_cast<const uint4*>(b4_pack),
+      reinterpret_cast<uint2*>(b2_pack_out),
+      n_vec);
+  return cudaGetLastError();
+}
+
 }  // namespace glimmer::cuda

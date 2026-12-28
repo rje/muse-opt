@@ -163,6 +163,7 @@ struct MarlinLinear {
   size_t s_bytes = 0;
   int s_base = -1;
   bool offloaded = false;
+  bool is_b2 = false;
   void free_all() {
     if (b) cudaFree(b);
     if (s) cudaFree(s);
@@ -268,7 +269,7 @@ static bool load_linear(
     MarlinMode mode, bool interleave_gu, bool has_act_gs, bool offload_to_host,
     uint8_t* stage_q, uint8_t* stage_s, uint8_t* tmp_b, uint8_t* tmp_s,
     cudaStream_t stream, MarlinLinear& ml, char* err_buf, size_t err_cap,
-    bool try_s6b = false) {
+    bool try_s6b = false, bool quant_2b = false) {
   std::string err;
   uint64_t q_src = static_cast<uint64_t>(N_src) * (K / 2);
   uint64_t s_src = static_cast<uint64_t>(N_src) * (K / 16);
@@ -320,6 +321,41 @@ static bool load_linear(
   if (!ck(cudaMemcpyAsync(stage_q, qh, q_src, cudaMemcpyHostToDevice, stream), "memcpy sq")) return false;
   if (!ck(cudaMemcpyAsync(stage_s, sh, s_src, cudaMemcpyHostToDevice, stream), "memcpy ss")) return false;
 
+  if (quant_2b && !offload_to_host && (q_dst % 16) == 0 && (K % 16) == 0) {
+    if (!ck(marlin_quant_nvfp4_to_lm2b_device(stage_q, stage_s, N_dst, K, stream), "quant lm2b")) return false;
+    std::vector<uint8_t> s_tmp(s_dst);
+    if (!ck(cudaMemcpyAsync(s_tmp.data(), stage_s, s_dst, cudaMemcpyDeviceToHost, stream), "d2h lm2b s")) return false;
+    if (!ck(cudaStreamSynchronize(stream), "sync lm2b s")) return false;
+    int s2_base = -1;
+    bool use_s2_6b = try_s6b && (s_dst % 64) == 0 &&
+                     marlin_can_pack_s6b_raw(s_tmp.data(), s_dst, &s2_base, /*ignore_zeros=*/(N_dst > N_src));
+    uint64_t s2_use = use_s2_6b ? ((s_dst / 4) * 3) : s_dst;
+    uint64_t b2_bytes = q_dst >> 1;
+    uint8_t* d_b4 = nullptr;
+    uint8_t* d_s8 = tmp_s;
+    bool own_s8 = false;
+    if (!ck(cudaMalloc(&d_b4, q_dst), "cudaMalloc d_b4")) return false;
+    if (use_s2_6b && !d_s8) {
+      if (!ck(cudaMalloc(&d_s8, s_dst), "cudaMalloc d_s8 lm2b")) { cudaFree(d_b4); return false; }
+      own_s8 = true;
+    }
+    if (!ck(cudaMalloc(&ml.b, b2_bytes), "cudaMalloc ml.b2")) { cudaFree(d_b4); if (own_s8) cudaFree(d_s8); return false; }
+    if (!ck(cudaMalloc(&ml.s, s2_use), "cudaMalloc ml.s2")) { cudaFree(ml.b); ml.b = nullptr; cudaFree(d_b4); if (own_s8) cudaFree(d_s8); return false; }
+    bool ok2 = ck(marlin_repack_nvfp4(stage_q, stage_s, d_b4, use_s2_6b ? d_s8 : ml.s, N_dst, K, mode, interleave_gu, stream), "repack lm2b")
+            && ck(marlin_compress_b4_to_b2_device(d_b4, ml.b, q_dst, stream), "compress b2")
+            && (!use_s2_6b || ck(marlin_pack_s6b_device(d_s8, s_dst, ml.s, s2_base, N_dst > N_src, stream), "pack s6b lm2b"))
+            && ck(cudaStreamSynchronize(stream), "sync lm2b");
+    cudaFree(d_b4);
+    if (own_s8) cudaFree(d_s8);
+    if (!ok2) return false;
+    ml.b_bytes = b2_bytes;
+    ml.s_bytes = s2_use;
+    ml.s_base = use_s2_6b ? s2_base : -1;
+    ml.offloaded = false;
+    ml.is_b2 = true;
+    return true;
+  }
+
   if (offload_to_host) {
     if (!ck(marlin_repack_nvfp4(stage_q, stage_s, tmp_b, tmp_s, N_dst, K, mode, interleave_gu, stream), "repack off")) return false;
     if (!ck(cudaHostAlloc(&ml.h_b, q_dst, cudaHostAllocDefault), "cudaHostAlloc h_b")) return false;
@@ -366,7 +402,7 @@ static bool load_std(
     int N_src, int N_dst, int K, MarlinMode mode, bool gu, bool ags, bool off,
     uint8_t* sq, uint8_t* ss, uint8_t* tb, uint8_t* ts, cudaStream_t st,
     MarlinLinear& out, char* err_buf, size_t err_cap, MarlinMode file_mode = MarlinMode::W4A4,
-    bool has_file_mode = false, bool try_s6b = false) {
+    bool has_file_mode = false, bool try_s6b = false, bool quant_2b = false) {
   // Auto-detect pre-packed Marlin-Sm120 Pro tensors (f7 / safetensors) vs raw torchao (f5).
   if (ar.find(p + ".b_pack") != nullptr) {
     MarlinMode src_mode = has_file_mode ? file_mode : mode;
@@ -452,7 +488,7 @@ static bool load_std(
         p + ".scale",
         p + ".w_pts",
         ags ? (p + ".inv_scale") : "",
-        N_src, N_dst, K, mode, gu, ags, off, sq, ss, tb, ts, st, out, err_buf, err_cap, try_s6b);
+        N_src, N_dst, K, mode, gu, ags, off, sq, ss, tb, ts, st, out, err_buf, err_cap, try_s6b, quant_2b);
   }
   return load_linear(
       ar,
@@ -460,7 +496,7 @@ static bool load_std(
       p + ".parametrizations.weight.original1",
       p + ".parametrizations.weight.original2",
       ags ? (p + ".parametrizations.weight.original3") : "",
-      N_src, N_dst, K, mode, gu, ags, off, sq, ss, tb, ts, st, out, err_buf, err_cap, try_s6b);
+      N_src, N_dst, K, mode, gu, ags, off, sq, ss, tb, ts, st, out, err_buf, err_cap, try_s6b, quant_2b);
 }
 
 static bool load_draft_kv(
@@ -697,7 +733,7 @@ static int build_tree_optimal_cpu(
     const __nv_bfloat16* pred_cb,
     const __nv_bfloat16* succ_cb,
     int32_t anchor_tok,
-    const int32_t sam_toks[][16],
+    const int32_t sam_toks[][32],
     const int sam_n[],
     const int sam_mlen[],
     int sam_branches,
@@ -919,6 +955,8 @@ struct GlimmerEngine {
   bool early_dma = true;
   int tree_mode = 1;
   float tree_temp = 1.0f;
+  bool enable_sam32 = true;
+  bool enable_draft_2b = true;
   cudaGraphExec_t draft_graphs[16] = {};
 
   // Multi-turn exact KV prefix reuse tracking
@@ -1098,14 +1136,14 @@ struct GlimmerEngine {
       int8_w8a16_conv_mm(dh, D.mlp_conv_q, D.mlp_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
       if (has_w4a8) {
         dflash_conv_apply_quant_fp8_k6656(dh, D.mlp_conv_base, dc, 0, a_fp8, a_fp8_sc, 16, st);
-        marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st, D.gate_up.s_base);
+        marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st, D.gate_up.s_base, D.gate_up.is_b2);
         swiglu_split_2d_quant_fp8(dgu, a_fp8, a_fp8_sc, 16, kDraftFfnDim, st);
-        marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st, D.down.s_base);
+        marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st, D.down.s_base, D.down.is_b2);
       } else {
         dflash_grouped_conv_apply(dh, D.mlp_conv_base, dc, 0, dprep, 16, st);
-        marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st, D.gate_up.s_base);
+        marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st, D.gate_up.s_base, D.gate_up.is_b2);
         swiglu_split_2d_bf16(dgu, dmid, 16, kDraftFfnDim, st);
-        marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st, D.down.s_base);
+        marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st, D.down.s_base, D.down.is_b2);
       }
       if (i + 1 < mc.draft_layers) {
         dflash_conv_apply_add_rmsnorm_bf16w(dmlp, D.mlp_conv_base, dc, 1, dx, dlayers[i + 1].input_ln, dh, 16, mc.draft_norm_eps, st);
@@ -1635,6 +1673,12 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (const char* s6 = std::getenv("GLIMMER_S6B")) {
     E->enable_s6b = (std::atoi(s6) != 0);
   }
+  if (const char* s32 = std::getenv("GLIMMER_SAM32")) {
+    E->enable_sam32 = (std::atoi(s32) != 0);
+  }
+  if (const char* d2 = std::getenv("GLIMMER_DRAFT_2B")) {
+    E->enable_draft_2b = (std::atoi(d2) != 0);
+  }
   if (const char* ed = std::getenv("GLIMMER_EARLY_DMA")) {
     E->early_dma = (std::atoi(ed) != 0);
   }
@@ -1848,8 +1892,10 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   cudaFree(sq); cudaFree(ss);
   sq = ss = nullptr;
 
-  int ring_slack = (cfg->max_ctx >= 16384 && cfg->offload_mlps == 0) ? 4096
-                 : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 8) ? 1024
+  size_t free_init_rs = 0, total_vram_rs = 0;
+  cudaMemGetInfo(&free_init_rs, &total_vram_rs);
+  int ring_slack = (total_vram_rs >= (22ULL << 30) && cfg->max_ctx >= 16384 && cfg->offload_mlps == 0) ? 4096
+                 : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 8) ? 512
                  : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 16) ? 512
                  : (cfg->max_ctx >= 8192) ? 256
                  : 64;
@@ -1901,8 +1947,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
                      has_new_gu ? (p + ".mlp.gate_up.qdata") : (p + ".mlp.gate_up_q"),
                      has_new_gu ? (p + ".mlp.gate_up.scale") : (p + ".mlp.gate_up_s"),
                      has_new_gu ? (p + ".mlp.gate_up.w_pts") : (p + ".mlp.pts_g"),
-                     "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.gate_up, err_buf, err_cap, E->enable_s6b) ||
-        !load_std(E->archive, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.down, err_buf, err_cap, marlin_mode_from_int(mc.draft_down_marlin_mode), true, E->enable_s6b)) {
+                     "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.gate_up, err_buf, err_cap, E->enable_s6b, E->enable_draft_2b) ||
+        !load_std(E->archive, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.down, err_buf, err_cap, marlin_mode_from_int(mc.draft_down_marlin_mode), true, E->enable_s6b, E->enable_draft_2b)) {
       cudaFree(sq); cudaFree(ss); return fail();
     }
   }
@@ -2536,7 +2582,7 @@ static int32_t generate_core(
   int32_t draft_blk[64];
   int32_t tree_parent[64], tree_depth[64], tree_pos[64];
   uint64_t tree_mask[64];
-  int32_t sam_toks[16];
+  int32_t sam_toks[32];
   int total_steps = 0, total_acc = 0;
   double draft_ms = 0.0, target_ms = 0.0;
   int req_tree = ((E->cfg.kv_dtype == 1 || E->cfg.kv_dtype == 2) && E->d_kv_tmp_acc != nullptr) ? E->cfg.tree_size : 16;
@@ -2551,7 +2597,7 @@ static int32_t generate_core(
     int prop_m = 16;
     bool is_tree_step = false;
     int sam_n = 0, mlen = 0;
-    int32_t sam_br_toks[3][16];
+    int32_t sam_br_toks[3][32];
     int sam_br_n[3] = {0, 0, 0};
     int sam_br_mlen[3] = {0, 0, 0};
     int sam_branches = 0;
@@ -2559,7 +2605,7 @@ static int32_t generate_core(
       if (use_tree && E->tree_mode == 1) {
         sam_branches = E->sam.match_continuations(
             E->sam_hist.data(), static_cast<int>(E->sam_hist.size()),
-            3, 15, sam_br_toks, sam_br_n, sam_br_mlen);
+            3, E->enable_sam32 ? 31 : 15, sam_br_toks, sam_br_n, sam_br_mlen);
         if (sam_branches > 0) {
           mlen = sam_br_mlen[0];
           sam_n = sam_br_n[0];
@@ -2571,7 +2617,24 @@ static int32_t generate_core(
       }
     }
 
-    if (use_tree) {
+    if (use_tree && E->enable_sam32 && E->cfg.sam_in_tree && mlen >= 10 && sam_n >= 24) {
+      cudaError_t _fe = E->flush_draft_ctx(n_new, ctx_start, false);
+      if (_fe != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in sam32 flush: ") + cudaGetErrorString(_fe)); return -1; }
+      prop_m = std::min(32, sam_n + 1);
+      draft_blk[0] = anchor;
+      tree_parent[0] = -1;
+      tree_depth[0] = 0;
+      tree_mask[0] = 1ULL;
+      tree_pos[0] = pos;
+      for (int i = 1; i < prop_m; ++i) {
+        draft_blk[i] = sam_toks[i - 1];
+        tree_parent[i] = i - 1;
+        tree_depth[i] = i;
+        tree_mask[i] = tree_mask[i - 1] | (1ULL << i);
+        tree_pos[i] = pos + i;
+      }
+      is_tree_step = true;
+    } else if (use_tree) {
       cudaError_t _ce = E->run_draft_raw(anchor, n_new, ctx_start);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft_raw: ") + cudaGetErrorString(_ce)); return -1; }
       if (E->tree_mode == 1) {
@@ -2617,12 +2680,13 @@ static int32_t generate_core(
     int acc = 0;
     int32_t bonus = 0;
     if (is_tree_step) {
-      int32_t win_nodes[16];
+      int32_t win_nodes[32];
       int n_win = 0;
       win_nodes[n_win++] = 0;
       int cur = 0;
       bool need_compact = false;
-      for (int step = 0; step < 15; ++step) {
+      const int max_vstep = E->enable_sam32 ? 31 : 15;
+      for (int step = 0; step < max_vstep; ++step) {
         int match = -1;
         int32_t pred = 0;
         if (do_sample) {
@@ -2670,7 +2734,7 @@ static int32_t generate_core(
         cur = match;
       }
       if (!stop_loop) {
-        if (acc == 15) {
+        if (acc == max_vstep) {
           if (do_sample) {
             const float* rv = E->h_tgt_top_vals + static_cast<size_t>(cur) * 64;
             const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(cur) * 64;

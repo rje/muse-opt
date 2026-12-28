@@ -73,10 +73,10 @@ class SuffixAutomaton {
   int match_continuation(
       const int32_t* query, int qlen,
       int max_out, int32_t* out_toks, int* out_n) const {
-    int32_t branches[1][16];
+    int32_t branches[1][32];
     int bn[1] = {0};
     int bml[1] = {0};
-    int nb = match_continuations(query, qlen, 1, std::min(max_out, 16), branches, bn, bml);
+    int nb = match_continuations(query, qlen, 1, std::min(max_out, 32), branches, bn, bml);
     if (nb <= 0) {
       *out_n = 0;
       return 0;
@@ -93,7 +93,7 @@ class SuffixAutomaton {
   int match_continuations(
       const int32_t* query, int qlen,
       int max_branches, int max_out,
-      int32_t out_toks[][16], int out_n[], int out_mlen[]) const {
+      int32_t out_toks[][32], int out_n[], int out_mlen[]) const {
     for (int b = 0; b < max_branches; ++b) {
       out_n[b] = 0;
       out_mlen[b] = 0;
@@ -106,7 +106,7 @@ class SuffixAutomaton {
     int best_end = -1;
     int32_t best_state = -1;
     int total = static_cast<int>(tokens_.size());
-    int cap_out = std::min(max_out, 16);
+    int cap_out = std::min(max_out, 32);
 
     auto earlier_end = [&](int32_t st, bool need_next) -> int {
       int limit = need_next ? (total - 1) : total;

@@ -1237,8 +1237,26 @@ marlin_w4a4_gate_up_swiglu_nvfp4_kernel(
   pdl_trigger();
 }
 
+// Expand 2-bit Lloyd-Max packed Marlin tile ({0x4, 0x7, 0xC, 0xF} == {+2, +6, -2, -6}) back to uint4 b4 words.
+__device__ __forceinline__ uint4 load_b2_as_b4(const uint4* curB, int wc, int lane) {
+  const uint2 bv2 = reinterpret_cast<const uint2*>(curB + wc * 16)[lane];
+  auto exp2 = [](uint32_t p, uint32_t& o0, uint32_t& o1) {
+    uint32_t s0 = (p & 0x22222222u) << 2;
+    uint32_t m0 = p & 0x11111111u;
+    o0 = s0 | 0x44444444u | m0 | (m0 << 1);
+    uint32_t q = p >> 2;
+    uint32_t s1 = (q & 0x22222222u) << 2;
+    uint32_t m1 = q & 0x11111111u;
+    o1 = s1 | 0x44444444u | m1 | (m1 << 1);
+  };
+  uint4 out;
+  exp2(bv2.x, out.x, out.y);
+  exp2(bv2.y, out.z, out.w);
+  return out;
+}
+
 // ---------------- Kernel 3: Marlin-Sm120 W4A8 ----------------
-template <int M_TILES, int WARPS, int N_REPS, int BK_STEPS, int STAGES, int SPLIT_K, bool S_6B = false>
+template <int M_TILES, int WARPS, int N_REPS, int BK_STEPS, int STAGES, int SPLIT_K, bool S_6B = false, bool B_2B = false>
 __global__ void __launch_bounds__(WARPS * 32)
 marlin_w4a8_kernel(
     const __nv_fp8_e4m3* __restrict__ A_fp8,
@@ -1253,9 +1271,10 @@ marlin_w4a8_kernel(
     int M, int N, int K, bool swizzle, uint32_t s_base4 = 0) {
   constexpr int M_MAX = M_TILES * 16;
   constexpr int BN_WARPS = WARPS * N_REPS;
+  constexpr int BV_PER_CHUNK = B_2B ? 16 : 32;
   constexpr int SV_PER_CHUNK = S_6B ? 3 : 4;
   constexpr int A_VEC_K64 = (M_MAX * 64) / 16;
-  constexpr int B_VEC_K64 = BN_WARPS * 32;
+  constexpr int B_VEC_K64 = BN_WARPS * BV_PER_CHUNK;
   constexpr int S_VEC_K64 = BN_WARPS * SV_PER_CHUNK;
   constexpr int A_VEC_STG = A_VEC_K64 * BK_STEPS;
   constexpr int B_VEC_STG = B_VEC_K64 * BK_STEPS;
@@ -1305,11 +1324,18 @@ marlin_w4a8_kernel(
         int swz_idx = (r_loc << 2) | (c16 ^ ((r_loc >> 1) & 3));
         if (r < M) cp_async_16B(dA + swz_idx, A_fp8 + static_cast<size_t>(r) * K + k0 + (c16 << 4));
       }
-      const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
+      const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * BV_PER_CHUNK;
       #pragma unroll
       for (int nr = 0; nr < N_REPS; ++nr) {
-        int idx = (warp_id * N_REPS + nr) * 32 + lane;
-        cp_async_16B_L2(dB + idx, gB + idx);
+        if constexpr (B_2B) {
+          if (lane < 16) {
+            int idx = (warp_id * N_REPS + nr) * 16 + lane;
+            cp_async_16B_L2(dB + idx, gB + idx);
+          }
+        } else {
+          int idx = (warp_id * N_REPS + nr) * 32 + lane;
+          cp_async_16B_L2(dB + idx, gB + idx);
+        }
       }
       const uint4* gS = S_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * SV_PER_CHUNK;
       if (threadIdx.x < S_VEC_K64) cp_async_16B_L2(dS + threadIdx.x, gS + threadIdx.x);
@@ -1364,7 +1390,7 @@ marlin_w4a8_kernel(
       #pragma unroll
       for (int nr = 0; nr < N_REPS; ++nr) {
         int wc = warp_id * N_REPS + nr;
-        uint4 bv = curB[wc * 32 + lane];
+        uint4 bv = B_2B ? load_b2_as_b4(curB, wc, lane) : curB[wc * 32 + lane];
         uint32_t bwords[4] = {bv.x, bv.y, bv.z, bv.w};
         const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
         const uint32_t* sp = reinterpret_cast<const uint32_t*>(curS) + wc * 12;
@@ -1758,7 +1784,7 @@ marlin_w4a16_f16_f16acc_kernel(
 }
 
 // ---------------- Kernel 4: Marlin-Sm120 W4A16 (BF16 -> clamped FP16 in smem) ----------------
-template <int M_TILES, int WARPS, int N_REPS, int STAGES, int SPLIT_K, bool ASYNC_A = false, bool S_6B = false>
+template <int M_TILES, int WARPS, int N_REPS, int STAGES, int SPLIT_K, bool ASYNC_A = false, bool S_6B = false, bool B_2B = false>
 __global__ void __launch_bounds__(WARPS * 32)
 marlin_w4a16_bf16_kernel(
     const __nv_bfloat16* __restrict__ A_bf16,
@@ -1772,9 +1798,10 @@ marlin_w4a16_bf16_kernel(
     int M, int N, int K, uint32_t s_base4 = 0) {
   constexpr int M_MAX = M_TILES * 16;
   constexpr int BN_WARPS = WARPS * N_REPS;
+  constexpr int BV_PER_CHUNK = B_2B ? 16 : 32;
   constexpr int SV_PER_CHUNK = S_6B ? 3 : 4;
   constexpr int A_VEC_STG = (M_MAX * 64) / 8;
-  constexpr int B_VEC_STG = BN_WARPS * 32;
+  constexpr int B_VEC_STG = BN_WARPS * BV_PER_CHUNK;
   constexpr int S_VEC_STG = BN_WARPS * SV_PER_CHUNK;
 
   extern __shared__ uint4 smem[];
@@ -1841,11 +1868,18 @@ marlin_w4a16_bf16_kernel(
         }
       }
     }
-    const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
+    const uint4* gB = B_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * BV_PER_CHUNK;
     #pragma unroll
     for (int nr = 0; nr < N_REPS; ++nr) {
-      int idx = (warp_id * N_REPS + nr) * 32 + lane;
-      cp_async_16B_L2(dstB + idx, gB + idx);
+      if constexpr (B_2B) {
+        if (lane < 16) {
+          int idx = (warp_id * N_REPS + nr) * 16 + lane;
+          cp_async_16B_L2(dstB + idx, gB + idx);
+        }
+      } else {
+        int idx = (warp_id * N_REPS + nr) * 32 + lane;
+        cp_async_16B_L2(dstB + idx, gB + idx);
+      }
     }
     const uint4* gS = S_pack + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * SV_PER_CHUNK;
     if (threadIdx.x < S_VEC_STG) cp_async_16B_L2(dstS + threadIdx.x, gS + threadIdx.x);
@@ -1921,7 +1955,7 @@ marlin_w4a16_bf16_kernel(
     #pragma unroll
     for (int nr = 0; nr < N_REPS; ++nr) {
       int wc = warp_id * N_REPS + nr;
-      uint4 bv = curB[wc * 32 + lane];
+      uint4 bv = B_2B ? load_b2_as_b4(curB, wc, lane) : curB[wc * 32 + lane];
       const uint32_t* sw = reinterpret_cast<const uint32_t*>(curS + wc * 64);
       const uint32_t* sp = reinterpret_cast<const uint32_t*>(curS) + wc * 12;
       #pragma unroll
@@ -2214,10 +2248,12 @@ cudaError_t marlin_w4a8_linear(
     int N,
     int K,
     cudaStream_t stream,
-    int s_base) {
+    int s_base,
+    bool is_b2) {
   if (!a_fp8 || !a_sc || !b_pack || !s_pack || !out || (N % 128) != 0 || (K % 64) != 0) {
     return cudaErrorInvalidValue;
   }
+  if (is_b2 && M > 16) return cudaErrorInvalidValue;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return cudaErrorInvalidDevice;
   MarlinScratch* sc = get_or_init_scratch(dev, stream);
@@ -2226,6 +2262,23 @@ cudaError_t marlin_w4a8_linear(
   const uint32_t s_base4 = (s_base >= 0) ? (static_cast<uint32_t>(s_base & 0xFF) * 0x01010101u) : 0u;
   auto dispatch = [&]<bool S6>() -> cudaError_t {
     constexpr int SVC = S6 ? 3 : 4;
+    if (is_b2) {
+      constexpr int BVC = 16;
+      if (N <= 16384) {
+        int gn = N / 64;
+        size_t smem = 2ULL * (((16 * 64) / 16) + 4 * BVC + 4 * SVC) * sizeof(uint4);
+        ensure_max_smem(marlin_w4a8_kernel<1, 4, 1, 1, 2, 4, S6, true>, smem);
+        return launch_marlin_kernel(
+            marlin_w4a8_kernel<1, 4, 1, 1, 2, 4, S6, true>, dim3(gn, 4, 1), dim3(128), smem, stream,
+            a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false, s_base4);
+      }
+      int gn = N / 128;
+      size_t smem = 4ULL * (((16 * 64) / 16) + 8 * BVC + 8 * SVC) * sizeof(uint4);
+      ensure_max_smem(marlin_w4a8_kernel<1, 4, 2, 1, 4, 1, S6, true>, smem);
+      return launch_marlin_kernel(
+          marlin_w4a8_kernel<1, 4, 2, 1, 4, 1, S6, true>, dim3(gn, 1, 1), dim3(128), smem, stream,
+          a_fp8, a_sc, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, false, s_base4);
+    }
     if (M <= 16) {
       if (N <= 16384) {
         int gn = N / 64;
@@ -2315,10 +2368,12 @@ cudaError_t marlin_w4a16_linear(
     int N,
     int K,
     cudaStream_t stream,
-    int s_base) {
+    int s_base,
+    bool is_b2) {
   if (!a_bf16 || !b_pack || !s_pack || !out || (N % 64) != 0 || (K % 64) != 0) {
     return cudaErrorInvalidValue;
   }
+  if (is_b2 && M > 16) return cudaErrorInvalidValue;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return cudaErrorInvalidDevice;
   MarlinScratch* sc = get_or_init_scratch(dev, stream);
@@ -2327,6 +2382,21 @@ cudaError_t marlin_w4a16_linear(
   const uint32_t s_base4 = (s_base >= 0) ? (static_cast<uint32_t>(s_base & 0xFF) * 0x01010101u) : 0u;
   auto dispatch = [&]<bool S6>() -> cudaError_t {
     constexpr int SVC = S6 ? 3 : 4;
+    if (is_b2) {
+      constexpr int BVC = 16;
+      int gn = N / 64;
+      size_t smem = 2ULL * (((16 * 64) / 8) + 4 * BVC + 4 * SVC) * sizeof(uint4);
+      if (N <= 16384 && K >= 16384) {
+        ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8, false, S6, true>, smem);
+        return launch_marlin_kernel(
+            marlin_w4a16_bf16_kernel<1, 4, 1, 2, 8, false, S6, true>, dim3(gn, 8, 1), dim3(128), smem, stream,
+            a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, s_base4);
+      }
+      ensure_max_smem(marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1, false, S6, true>, smem);
+      return launch_marlin_kernel(
+          marlin_w4a16_bf16_kernel<1, 4, 1, 2, 1, false, S6, true>, dim3(gn, 1, 1), dim3(128), smem, stream,
+          a_bf16, b_pack, s_pack, w_pts, w_pts_per_row, sc->workspace, sc->locks, out, M, N, K, s_base4);
+    }
     if (M <= 16) {
       int gn = N / 64;
       size_t smem = 2ULL * (((16 * 64) / 8) + 4 * 32 + 4 * SVC) * sizeof(uint4);

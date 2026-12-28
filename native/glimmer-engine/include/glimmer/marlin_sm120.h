@@ -106,6 +106,23 @@ cudaError_t marlin_pack_s6b_device(
     bool map_zero_to_base,
     cudaStream_t stream);
 
+// In-place 2-bit Lloyd-Max group-16 quantization of raw NVFP4 `(qdata [N, K/2], scale [N, K/16])`.
+// Maps every nibble into `{+2, +6, -2, -6}` (`{0x4, 0x7, 0xC, 0xF}`) so `marlin_compress_b4_to_b2_device`
+// can losslessly pack `b_pack` to half size (`b4_bytes / 2`).
+cudaError_t marlin_quant_nvfp4_to_lm2b_device(
+    uint8_t* qdata_n_khalf,
+    uint8_t* scale_n_k16,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// Packs a Marlin `b_pack` containing only `{0x4, 0x7, 0xC, 0xF}` nibbles to half size (`b4_bytes / 2`).
+cudaError_t marlin_compress_b4_to_b2_device(
+    const uint8_t* b4_pack,
+    uint8_t* b2_pack_out,
+    size_t b4_bytes,
+    cudaStream_t stream);
+
 // 1. Optional residual add + RMSNorm (BF16 or FP32 weight) + block-16 NVFP4 quant.
 cudaError_t marlin_res_rmsnorm_to_nvfp4(
     const __nv_bfloat16* x,
@@ -173,6 +190,7 @@ cudaError_t marlin_w4a4_gate_up_swiglu_nvfp4(
 
 // 5. Exact-scale W4A8 GEMM (FP8 e4m3 x NVFP4 dequantized in registers to e4m3).
 // `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
+// `is_b2 == true` selects 2-bit Lloyd-Max packed `b_pack` (`b4_bytes / 2`, M <= 16).
 cudaError_t marlin_w4a8_linear(
     const __nv_fp8_e4m3* a_fp8,
     const float* a_sc,
@@ -185,10 +203,12 @@ cudaError_t marlin_w4a8_linear(
     int N,
     int K,
     cudaStream_t stream,
-    int s_base = -1);
+    int s_base = -1,
+    bool is_b2 = false);
 
 // 6. Lossless W4A16 GEMM (BF16 activations -> clamped FP16 in smem).
 // `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
+// `is_b2 == true` selects 2-bit Lloyd-Max packed `b_pack` (`b4_bytes / 2`, M <= 16).
 cudaError_t marlin_w4a16_linear(
     const __nv_bfloat16* a_bf16,
     const uint4* b_pack,
@@ -200,7 +220,8 @@ cudaError_t marlin_w4a16_linear(
     int N,
     int K,
     cudaStream_t stream,
-    int s_base = -1);
+    int s_base = -1,
+    bool is_b2 = false);
 
 // 6b. Lossless W4A16 GEMM with pre-clamped FP16 activations (cp.async + ldmatrix + f16acc for M>=128).
 // `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
