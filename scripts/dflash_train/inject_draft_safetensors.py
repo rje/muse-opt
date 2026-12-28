@@ -189,14 +189,68 @@ def inject_draft(base_path: Path, replacements: Dict[str, Tuple[str, List[int], 
     )
 
 
+def save_packed_draft_safetensors(
+    sd: Dict[str, torch.Tensor], out_path: Path, device: torch.device, base_wpts: Dict[str, float] | None = None
+) -> None:
+    """Write standalone safetensors containing ONLY the 153 packed draft.* tensors (~1.85 GB)."""
+    reps = build_draft_replacement_tensors(sd, device, base_wpts=base_wpts)
+    ordered = sorted(reps.keys())
+    hdr: Dict[str, object] = {"__metadata__": {"format": "glimmer-draft-packed-v1"}}
+    cur = 0
+    for name in ordered:
+        dt, sh, buf = reps[name]
+        hdr[name] = {"dtype": dt, "shape": sh, "data_offsets": [cur, cur + len(buf)]}
+        cur += len(buf)
+    hdr_bytes = json.dumps(hdr, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    pad = (-(8 + len(hdr_bytes))) % 64
+    if pad:
+        hdr_bytes += b" " * pad
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".part")
+    with open(tmp_path, "wb") as fout:
+        fout.write(struct.pack("<Q", len(hdr_bytes)))
+        fout.write(hdr_bytes)
+        for name in ordered:
+            fout.write(reps[name][2])
+        fout.flush()
+        os.fsync(fout.fileno())
+    os.replace(tmp_path, out_path)
+    print(f"[pack] wrote {out_path} ({len(ordered)} tensors, {cur / (1024**3):.2f} GiB)", flush=True)
+
+
+def load_packed_draft_safetensors(packed_path: Path) -> Dict[str, Tuple[str, List[int], bytes]]:
+    """Read raw tensor entries (dtype, shape, bytes) from a standalone packed draft safetensors."""
+    out: Dict[str, Tuple[str, List[int], bytes]] = {}
+    with open(packed_path, "rb") as fin:
+        hdr_len = struct.unpack("<Q", fin.read(8))[0]
+        hdr = json.loads(fin.read(hdr_len).decode("utf-8"))
+        data_start = 8 + hdr_len
+        hdr.pop("__metadata__", None)
+        for name, info in hdr.items():
+            s, e = info["data_offsets"]
+            fin.seek(data_start + s)
+            buf = fin.read(e - s)
+            if len(buf) != (e - s):
+                raise IOError(f"short read on {name} from {packed_path}")
+            out[name] = (info["dtype"], info["shape"], buf)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-model", type=Path, required=True)
     ap.add_argument("--draft-ckpt", type=Path, default=None)
+    ap.add_argument("--draft-packed", type=Path, default=None, help="Standalone packed draft safetensors from train_dflash2_pilot.py")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--roundtrip-test", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
+
+    if args.draft_packed is not None:
+        print(f"[inject] loading packed draft tensors from {args.draft_packed}", flush=True)
+        reps = load_packed_draft_safetensors(args.draft_packed)
+        inject_draft(args.base_model, reps, args.out)
+        return
 
     dev = torch.device(args.device)
     if args.roundtrip_test:
@@ -205,7 +259,7 @@ def main() -> None:
         sd = m.export_merged_state_dict()
         del m
     else:
-        assert args.draft_ckpt is not None, "--draft-ckpt required unless --roundtrip-test"
+        assert args.draft_ckpt is not None, "--draft-ckpt or --draft-packed required unless --roundtrip-test"
         sd = torch.load(args.draft_ckpt, map_location="cpu", weights_only=True)
 
     from safetensors import safe_open

@@ -31,6 +31,7 @@ from model_dflash2 import (
     SEL_TOPK,
     VOCAB_SIZE,
 )
+from inject_draft_safetensors import save_packed_draft_safetensors
 from nvfp4_utils import dequant_nvfp4
 
 
@@ -338,12 +339,16 @@ def main() -> None:
 
     val0 = evaluate_val_acc(model, teacher, embed_w, lm_head_w, val_seqs, blocks_per_seq=8, max_seqs=40)
     print(f"[eval] step=0 val_acc={val0:.4f}", flush=True)
+    eval_curve = [{"step": 0, "val_acc": round(val0, 4)}]
     best_acc = val0
+    best_step = 0
     mask_emb = embed_w[MASK_ID]
+    torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
 
     try:
         for step in range(1, total_steps + 1):
+            t_step0 = time.time()
             if step == ste_start + 1 and args.ste_frac > 0:
                 model.set_ste(True)
                 print(f"[train] step={step} enabled NVFP4 STE", flush=True)
@@ -383,25 +388,53 @@ def main() -> None:
 
             gn = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
             opt.step()
+            step_s = time.time() - t_step0
             if step % 10 == 0 or step == 1 or step == total_steps:
+                peak_gb = torch.cuda.max_memory_allocated() / 1e9
                 print(
                     f"[train] step={step:4d}/{total_steps} lr={cur_lr:.2e} gn={float(gn):.2f} "
                     f"loss={acc_m['loss']:.4f} kl={acc_m['kl']:.4f} ce={acc_m['ce']:.4f} pair={acc_m['pair']:.4f} "
-                    f"dt={time.time()-t0:.1f}s",
+                    f"step_s={step_s:.2f} peak_gb={peak_gb:.1f} dt={time.time()-t0:.1f}s",
                     flush=True,
                 )
 
             if args.smoke_steps == 0 and (step % args.eval_every == 0 or step == total_steps):
                 va = evaluate_val_acc(model, teacher, embed_w, lm_head_w, val_seqs, blocks_per_seq=8, max_seqs=40)
-                print(f"[eval] step={step:4d} val_acc={va:.4f} (best={best_acc:.4f}, delta={va-val0:+.4f})", flush=True)
+                eval_curve.append({"step": step, "val_acc": round(va, 4), "ste": step > ste_start})
+                print(f"[eval] step={step:4d} val_acc={va:.4f} (best={best_acc:.4f}@{best_step}, delta={va-val0:+.4f})", flush=True)
                 if va > best_acc:
                     best_acc = va
-                    torch.save(model.export_merged_state_dict(), args.out_dir / "draft_merged_best.pt")
-                    print(f"[save] new best val_acc={best_acc:.4f} -> {args.out_dir / 'draft_merged_best.pt'}", flush=True)
+                    best_step = step
+                    save_packed_draft_safetensors(
+                        model.export_merged_state_dict(),
+                        args.out_dir / "draft_packed_best.safetensors",
+                        dev,
+                    )
 
-        # Always save final merged checkpoint for comparison
-        torch.save(model.export_merged_state_dict(), args.out_dir / "draft_merged_final.pt")
-        summary = {"val_acc_base": val0, "val_acc_best": best_acc, "delta": best_acc - val0, "steps": total_steps}
+        # Always save final packed checkpoint if smoke_steps == 0
+        if args.smoke_steps == 0:
+            save_packed_draft_safetensors(
+                model.export_merged_state_dict(),
+                args.out_dir / "draft_packed_final.safetensors",
+                dev,
+            )
+            if not (args.out_dir / "draft_packed_best.safetensors").exists():
+                save_packed_draft_safetensors(
+                    model.export_merged_state_dict(),
+                    args.out_dir / "draft_packed_best.safetensors",
+                    dev,
+                )
+        peak_gb = torch.cuda.max_memory_allocated() / 1e9
+        summary = {
+            "val_acc_base": round(val0, 4),
+            "val_acc_best": round(best_acc, 4),
+            "best_step": best_step,
+            "delta": round(best_acc - val0, 4),
+            "steps": total_steps,
+            "peak_gb": round(peak_gb, 2),
+            "elapsed_s": round(time.time() - t0, 1),
+            "eval_curve": eval_curve,
+        }
         (args.out_dir / "pilot_summary.json").write_text(json.dumps(summary, indent=2))
         print(json.dumps(summary, indent=2), flush=True)
     finally:

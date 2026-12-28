@@ -111,17 +111,18 @@ class LoRALinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.use_ste and self.rank > 0 and self.lora_A is not None and self.lora_B is not None:
-            base = F.linear(x, self.weight)
-            lora = F.linear(F.linear(x, self.lora_A), self.lora_B) * self.scaling
+            base = F.linear(x, self.weight.to(x.dtype))
+            lora = F.linear(F.linear(x, self.lora_A.to(x.dtype)), self.lora_B.to(x.dtype)) * self.scaling
             return base + lora.to(base.dtype)
-        return F.linear(x, self.effective_weight())
+        return F.linear(x, self.effective_weight().to(x.dtype))
 
     def enable_lora(self, rank: int = 64, alpha: float = 64.0) -> None:
         self.rank = rank
         self.scaling = alpha / rank
         dev = self.weight.device
-        self.lora_A = nn.Parameter(torch.empty(rank, self.in_features, dtype=torch.bfloat16, device=dev))
-        self.lora_B = nn.Parameter(torch.zeros(self.out_features, rank, dtype=torch.bfloat16, device=dev))
+        # FP32 master weights so AdamW updates at lr=2e-4 never underflow BF16 ULP.
+        self.lora_A = nn.Parameter(torch.empty(rank, self.in_features, dtype=torch.float32, device=dev))
+        self.lora_B = nn.Parameter(torch.zeros(self.out_features, rank, dtype=torch.float32, device=dev))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
     @torch.no_grad()
@@ -145,7 +146,7 @@ class DFlashGroupedConv(nn.Module):
 
     def compute_coeff(self, h: torch.Tensor) -> torch.Tensor:
         # h: [..., D] -> coeff: [..., 2, 2, 416]
-        c = F.linear(h, self.kernel_projection)
+        c = F.linear(h, self.kernel_projection.to(h.dtype))
         return c.view(*h.shape[:-1], 2, self.taps, self.groups)
 
     def apply(self, x: torch.Tensor, coeff: torch.Tensor, side: int) -> torch.Tensor:
@@ -253,7 +254,7 @@ class CandidateSelector(nn.Module):
         self.successor_codebook = nn.Parameter(torch.zeros(vocab_size, rank, dtype=torch.bfloat16))
 
     def project_hidden(self, h: torch.Tensor) -> torch.Tensor:
-        return F.linear(h, self.hidden_projection).float()
+        return F.linear(h, self.hidden_projection.to(h.dtype)).float()
 
     def score_candidates(
         self,
@@ -339,12 +340,16 @@ class DFlash2DraftModel(nn.Module):
         # Attach LoRA to all 36 linears
         for _, lin in self.iter_lora_linears():
             lin.enable_lora(rank=rank, alpha=alpha)
-        # Unfreeze all norms, convs, and candidate_selector in full BF16
+        # Unfreeze all norms, convs, and candidate_selector as FP32 master weights
+        # (frozen base linears remain BF16 buffers).
         for p in self.hidden_norm.parameters():
+            p.data = p.data.float()
             p.requires_grad_(True)
         for p in self.norm.parameters():
+            p.data = p.data.float()
             p.requires_grad_(True)
         for p in self.candidate_selector.parameters():
+            p.data = p.data.float()
             p.requires_grad_(True)
         for layer in self.layers:
             for mod in (
@@ -356,6 +361,7 @@ class DFlash2DraftModel(nn.Module):
                 layer.mlp_conv,
             ):
                 for p in mod.parameters():
+                    p.data = p.data.float()
                     p.requires_grad_(True)
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
