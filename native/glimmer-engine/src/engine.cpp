@@ -1313,12 +1313,14 @@ struct GlimmerEngine {
                      (prefetched_down_mask == 0) && (prefetched_gu_mask == 0) &&
                      !slot0_prefetched && (d_tgt_step != nullptr) && (h_tgt_step != nullptr);
 
-    auto splits_for = [](int span) -> int {
-      return (span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 16 : 32)));
+    auto splits_for = [M](int span) -> int {
+      if (M > 16) return (span <= 64) ? 2 : ((span <= 256) ? 4 : ((span <= 2048) ? 6 : 8));
+      return (span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 12 : 16)));
     };
     int swa_splits = splits_for(std::min(start_pos + M, mc.sliding_window));
-    int global_splits = use_tidal_step ? (tree_mask_opt ? 16 : ((start_pos + M <= 8192) ? 16 : 32))
-                                       : splits_for(start_pos + M);
+    int global_splits = use_tidal_step
+        ? (tree_mask_opt ? ((M > 16) ? 8 : 16) : ((start_pos + M <= 8192) ? 16 : 32))
+        : splits_for(start_pos + M);
     uint64_t gkey = uint64_t(M)
                   | (uint64_t(tree_mask_opt != nullptr) << 8)
                   | (uint64_t(use_tidal_step) << 9)
