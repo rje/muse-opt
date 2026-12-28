@@ -84,6 +84,8 @@ type FnGenerateSampled = unsafe extern "C" fn(
     *mut std::os::raw::c_char,
     usize,
 ) -> i32;
+type FnSamIngest = unsafe extern "C" fn(*mut GlimmerEngineOpaque, *const i32, i32, i32) -> i64;
+type FnSamClear = unsafe extern "C" fn(*mut GlimmerEngineOpaque);
 type FnDestroy = unsafe extern "C" fn(*mut GlimmerEngineOpaque);
 type FnLoadVision = unsafe extern "C" fn(
     *mut GlimmerEngineOpaque,
@@ -148,17 +150,18 @@ struct Handle {
 // underlying C API holds no thread-local CUDA state required to remain pinned to the creator thread.
 unsafe impl Send for Handle {}
 
-/// Incremental O(N) decoder that preserves special control tokens verbatim for `StreamParser`.
+/// Incremental O(1) decoder that preserves special control tokens verbatim for `StreamParser`.
 ///
 /// The Rust `tokenizers` crate omits `special=true` tokens during `decode(..., false)` on
 /// Glimmer 1.5's added vocabulary (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, etc.).
-/// Buffering normal tokens between special token boundaries keeps UTF-8/byte-fallback spacing
-/// intact while emitting exact control strings for reasoning/tool channel splitting.
+/// Keeps only a bounded sliding window (normally 1–2 tokens, growing only while waiting for
+/// an incomplete multi-token UTF-8 sequence) so per-token decode cost stays strictly O(1) even
+/// on 4K-token reasoning or code-edit blocks.
 struct SpecialAwareDecoder {
     tokenizer: Arc<Tokenizer>,
     special_map: Arc<HashMap<u32, String>>,
-    normal_ids: Vec<u32>,
-    emitted_len: usize,
+    window_ids: Vec<u32>,
+    anchor_bytes: usize,
 }
 
 impl SpecialAwareDecoder {
@@ -166,8 +169,8 @@ impl SpecialAwareDecoder {
         Self {
             tokenizer,
             special_map,
-            normal_ids: Vec::new(),
-            emitted_len: 0,
+            window_ids: Vec::with_capacity(8),
+            anchor_bytes: 0,
         }
     }
 
@@ -192,50 +195,64 @@ impl SpecialAwareDecoder {
         map
     }
 
+    fn slide_window_keep_last(&mut self, token_id: u32) {
+        self.window_ids.clear();
+        self.window_ids.push(token_id);
+        self.anchor_bytes = self
+            .tokenizer
+            .decode(&self.window_ids, true)
+            .map(|s| s.len())
+            .unwrap_or(0);
+    }
+
     fn push(&mut self, token_id: u32) -> Option<String> {
         if let Some(special) = self.special_map.get(&token_id) {
             let mut out = String::new();
-            if !self.normal_ids.is_empty() {
-                if let Ok(full) = self.tokenizer.decode(&self.normal_ids, true) {
-                    if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
-                        out.push_str(&full[self.emitted_len..]);
+            if !self.window_ids.is_empty() {
+                if let Ok(full) = self.tokenizer.decode(&self.window_ids, true) {
+                    if full.len() > self.anchor_bytes && full.is_char_boundary(self.anchor_bytes) {
+                        out.push_str(&full[self.anchor_bytes..]);
                     }
                 }
-                self.normal_ids.clear();
-                self.emitted_len = 0;
+                self.window_ids.clear();
+                self.anchor_bytes = 0;
             }
             out.push_str(special);
             return Some(out);
         }
 
-        self.normal_ids.push(token_id);
-        if let Ok(full) = self.tokenizer.decode(&self.normal_ids, true) {
-            if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
-                let delta = full[self.emitted_len..].to_string();
+        self.window_ids.push(token_id);
+        if let Ok(full) = self.tokenizer.decode(&self.window_ids, true) {
+            if full.len() > self.anchor_bytes && full.is_char_boundary(self.anchor_bytes) {
+                let delta = full[self.anchor_bytes..].to_string();
                 // Avoid flushing a trailing U+FFFD replacement char produced by an incomplete
                 // multi-token UTF-8 byte sequence (e.g. emoji split across BPE tokens).
                 if !delta.ends_with('\u{FFFD}') {
-                    self.emitted_len = full.len();
+                    self.slide_window_keep_last(token_id);
                     return Some(delta);
                 }
             }
+        }
+        // Safety cap if an invalid lone byte token never completes.
+        if self.window_ids.len() > 16 {
+            self.slide_window_keep_last(token_id);
         }
         None
     }
 
     fn flush(&mut self) -> Option<String> {
-        if self.normal_ids.is_empty() {
+        if self.window_ids.is_empty() {
             return None;
         }
-        let res = self.tokenizer.decode(&self.normal_ids, true).ok().and_then(|full| {
-            if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
-                Some(full[self.emitted_len..].to_string())
+        let res = self.tokenizer.decode(&self.window_ids, true).ok().and_then(|full| {
+            if full.len() > self.anchor_bytes && full.is_char_boundary(self.anchor_bytes) {
+                Some(full[self.anchor_bytes..].to_string())
             } else {
                 None
             }
         });
-        self.normal_ids.clear();
-        self.emitted_len = 0;
+        self.window_ids.clear();
+        self.anchor_bytes = 0;
         res
     }
 }
@@ -261,13 +278,20 @@ fn emit_delta(st: &mut CallbackState, delta: String) -> i32 {
     if !st.stop.is_empty() {
         let prev_len = st.accum_text.len();
         st.accum_text.push_str(&delta);
-        if let Some(pos) = st
+        let max_stop = st.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut scan_start = prev_len.saturating_sub(max_stop);
+        while scan_start > 0 && !st.accum_text.is_char_boundary(scan_start) {
+            scan_start -= 1;
+        }
+        let hay = &st.accum_text[scan_start..];
+        if let Some(rel_pos) = st
             .stop
             .iter()
             .filter(|s| !s.is_empty())
-            .filter_map(|s| st.accum_text.find(s.as_str()))
+            .filter_map(|s| hay.find(s.as_str()))
             .min()
         {
+            let pos = scan_start + rel_pos;
             st.hit_stop = true;
             if pos > prev_len && st.accum_text.is_char_boundary(pos) {
                 let prefix = st.accum_text[prev_len..pos].to_string();
@@ -783,6 +807,51 @@ impl NativeEngine {
         }
     }
 
+    pub fn sam_ingest(&self, texts: &[String], reset: bool) -> Result<i64, String> {
+        let guard = self.handle.lock().map_err(|_| "engine lock poisoned".to_string())?;
+        let Some(h) = guard.as_ref() else {
+            return Err("engine is shut down".into());
+        };
+        let ingest: Symbol<FnSamIngest> = unsafe {
+            h.lib
+                .get(b"glimmer_engine_sam_ingest\0")
+                .map_err(|e| format!("engine missing glimmer_engine_sam_ingest: {e}"))?
+        };
+        let mut total = 0i64;
+        for (idx, txt) in texts.iter().enumerate() {
+            let enc = self
+                .tokenizer
+                .encode(txt.as_str(), false)
+                .map_err(|e| format!("tokenize failed: {e}"))?;
+            let ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
+            let do_reset = if reset && idx == 0 { 1 } else { 0 };
+            let rc = unsafe { ingest(h.ptr, ids.as_ptr(), ids.len() as i32, do_reset) };
+            if rc < 0 {
+                return Err(format!("glimmer_engine_sam_ingest failed (rc={rc})"));
+            }
+            total = rc;
+        }
+        if reset && texts.is_empty() {
+            let rc = unsafe { ingest(h.ptr, std::ptr::null(), 0, 1) };
+            if rc < 0 {
+                return Err(format!("glimmer_engine_sam_ingest reset failed (rc={rc})"));
+            }
+            total = rc;
+        }
+        Ok(total)
+    }
+
+    pub fn sam_clear(&self) -> Result<(), String> {
+        let guard = self.handle.lock().map_err(|_| "engine lock poisoned".to_string())?;
+        let Some(h) = guard.as_ref() else {
+            return Err("engine is shut down".into());
+        };
+        if let Ok(clear) = unsafe { h.lib.get::<FnSamClear>(b"glimmer_engine_sam_clear\0") } {
+            unsafe { clear(h.ptr) };
+        }
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         self.healthy.store(false, Ordering::SeqCst);
         if let Ok(mut ac) = self.active_cancel.lock() {
@@ -909,5 +978,34 @@ mod tests {
         // Removing request 2 must not affect request 1.
         map.lock().unwrap().remove(&2);
         assert!(map.lock().unwrap().contains_key(&1));
+    }
+
+    #[test]
+    fn sliding_decoder_is_exact_and_fast_on_long_stream() {
+        let tok_path = Path::new("/mnt/data/muse-opt/cache/target/tokenizer.json");
+        if !tok_path.is_file() {
+            return;
+        }
+        let tok = Arc::new(Tokenizer::from_file(tok_path).unwrap());
+        let smap = Arc::new(SpecialAwareDecoder::build_special_map(&tok));
+        let mut dec = SpecialAwareDecoder::new(tok.clone(), smap);
+        let sample = "fn example() -> &'static str {\n    // Test em-dash — spacing, tabs\t, UTF-8 🚀✨\n    \"hello world\"\n}\n".repeat(120);
+        let ids: Vec<u32> = tok.encode(sample.as_str(), false).unwrap().get_ids().to_vec();
+        assert!(ids.len() >= 2000, "got {} tokens", ids.len());
+        let expected = tok.decode(&ids, true).unwrap();
+
+        let t0 = Instant::now();
+        let mut out = String::new();
+        for &id in &ids {
+            if let Some(d) = dec.push(id) {
+                out.push_str(&d);
+            }
+        }
+        if let Some(tail) = dec.flush() {
+            out.push_str(&tail);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(out, expected, "sliding decoder diverged from full decode");
+        assert!(elapsed_ms < 250.0, "sliding decoder too slow: {elapsed_ms:.1} ms for {} tokens", ids.len());
     }
 }

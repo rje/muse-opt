@@ -152,6 +152,51 @@ struct ServeArgs {
     /// KV cache dtype for `--backend native`: `auto` (k8v4 on >=22 GB, nvfp4 on <22 GB), `nvfp4`, `k8v4`, or `bf16`
     #[arg(long, default_value = "auto")]
     kv_dtype: String,
+    /// Optional repo/directory to pre-index into persistent Repo-SAM (0 VRAM, lossless coding acceleration)
+    #[arg(long)]
+    sam_repo: Option<PathBuf>,
+}
+
+fn collect_sam_repo_texts(root: &std::path::Path, max_bytes: usize) -> Vec<String> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if matches!(name.as_str(), ".git" | "target" | "node_modules" | "__pycache__" | "build" | ".venv" | "dist") {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let sz = meta.len() as usize;
+            if sz == 0 || sz > 512 * 1024 || total + sz > max_bytes {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let ok_ext = matches!(
+                ext.as_str(),
+                "rs" | "py" | "c" | "cc" | "cpp" | "h" | "hpp" | "cu" | "cuh"
+                    | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "kt" | "swift"
+                    | "md" | "txt" | "toml" | "yaml" | "yml" | "json" | "sh" | "cmake"
+            ) || name == "CMakeLists.txt" || name == "Makefile";
+            if !ok_ext {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if !content.is_empty() && !content.contains('\0') {
+                    total += content.len();
+                    out.push(content);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn resolve_use_native(spec: &str, engine_lib_exists: bool) -> Result<bool, String> {
@@ -507,6 +552,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 worker.capabilities().supports_image,
                 worker.capabilities().supports_video
             );
+
+            if let Some(repo_dir) = args.sam_repo.as_deref() {
+                let texts = collect_sam_repo_texts(repo_dir, 4 * 1024 * 1024);
+                match worker.sam_ingest(&texts, true).await {
+                    Ok(n) => info!("Repo-SAM indexed {} files ({} tokens) from {}", texts.len(), n, repo_dir.display()),
+                    Err(e) => tracing::warn!("Repo-SAM ingest failed for {}: {e}", repo_dir.display()),
+                }
+            }
 
             let state = AppState {
                 worker: worker.clone(),

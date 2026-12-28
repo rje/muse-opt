@@ -177,6 +177,18 @@ GLIMMER_API int32_t glimmer_engine_extract_taps_topk(
     char* err_buf,
     size_t err_cap);
 
+/* Appends pre-tokenized repo/workspace tokens into the persistent Corpus-SAM (0 VRAM).
+ * Automatically inserts an internal document-boundary sentinel between ingestions.
+ * Returns total indexed corpus tokens, or <0 on invalid arguments. */
+GLIMMER_API int64_t glimmer_engine_sam_ingest(
+    GlimmerEngine* engine,
+    const int32_t* token_ids,
+    int32_t n_tokens,
+    int32_t reset_existing);
+
+/* Clears all tokens from the persistent Corpus-SAM. */
+GLIMMER_API void glimmer_engine_sam_clear(GlimmerEngine* engine);
+
 /* Queries current device VRAM usage in bytes. */
 GLIMMER_API int32_t glimmer_engine_vram_info(
     const GlimmerEngine* engine,

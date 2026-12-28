@@ -222,6 +222,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/sessions/:id", delete(delete_session))
+        .route("/v1/sam/ingest", post(sam_ingest))
+        .route("/v1/sam", delete(sam_clear))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -256,6 +258,38 @@ async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
             "context_length": state.plan.context,
         }]
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SamIngestRequest {
+    pub texts: Vec<String>,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+async fn sam_ingest(
+    State(state): State<AppState>,
+    Json(req): Json<SamIngestRequest>,
+) -> Response {
+    let _permit = match state.slots.acquire().await {
+        Ok(p) => p,
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "closing", "server shutting down"),
+    };
+    match state.worker.sam_ingest(&req.texts, req.reset).await {
+        Ok(total_tokens) => (StatusCode::OK, Json(json!({"ok": true, "indexed_tokens": total_tokens}))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "invalid_request_error", "sam_ingest_failed", e),
+    }
+}
+
+async fn sam_clear(State(state): State<AppState>) -> Response {
+    let _permit = match state.slots.acquire().await {
+        Ok(p) => p,
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "closing", "server shutting down"),
+    };
+    match state.worker.sam_clear().await {
+        Ok(()) => (StatusCode::OK, Json(json!({"ok": true, "indexed_tokens": 0}))).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "invalid_request_error", "sam_clear_failed", e),
+    }
 }
 
 async fn delete_session(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
