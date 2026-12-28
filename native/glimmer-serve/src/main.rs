@@ -143,6 +143,9 @@ struct ServeArgs {
     /// Force dense global attention above 16K context for `--backend native`
     #[arg(long)]
     no_tidal: bool,
+    /// KV cache dtype for `--backend native`: `nvfp4` (default), `k8v4`, or `bf16`
+    #[arg(long, default_value = "nvfp4")]
+    kv_dtype: String,
 }
 
 fn resolve_arch(spec: &str, gpu: &GpuInfo) -> Result<Arch, Box<dyn std::error::Error>> {
@@ -370,8 +373,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     None
                 };
+                let (kv_dtype, kv_label) = match args.kv_dtype.to_ascii_lowercase().as_str() {
+                    "bf16" => (0, "bf16"),
+                    "nvfp4" => (1, "nvfp4"),
+                    "k8v4" => (2, "k8v4"),
+                    other => {
+                        return Err(format!(
+                            "invalid --kv-dtype `{other}` (expected nvfp4, k8v4, or bf16)"
+                        )
+                        .into());
+                    }
+                };
                 info!(
-                    "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv=nvfp4, tidal={}, tree={}, sam={}, pdl=true)",
+                    "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv={}, tidal={}, tree={}, sam={}, pdl=true)",
                     lib_path.display(),
                     data_path.display(),
                     resolved_vision_path
@@ -381,6 +395,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or_else(|| "off".to_string()),
                     max_ctx,
                     offload,
+                    kv_label,
                     use_tidal,
                     tree_size,
                     sam_in_tree
@@ -394,7 +409,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     vision_keep_on_host: gpu.vram_total_mib < 22_000,
                     max_ctx,
                     offload_mlps: offload,
-                    kv_dtype: 1,
+                    kv_dtype,
                     use_tidal,
                     tidal_topk: 128,
                     tree_size,

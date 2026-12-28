@@ -1217,7 +1217,7 @@ struct GlimmerEngine {
     } else {
       post_norm_res_add_rmsnorm_bf16_fp32w(x, nullptr, nullptr, layers[0].qkv_norm, nullptr, o_out, nullptr, 0, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream, w4a16_f16_prefill);
     }
-    bool nvfp4_kv = (cfg.kv_dtype == 1);
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
     bool sdpa_out_f16 = (nvfp4_kv && get_marlin_prefill_f16acc_enabled() && o_mode == MarlinMode::W4A16 &&
                          M >= 128 && !tree_mask_opt && M > 16);
     int kv_slot_base = tree_mask_opt ? start_pos : -1;
@@ -1940,7 +1940,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   }
   int ring_cap = std::min(mc.sliding_window + ring_slack, cfg->max_ctx + 64);
   E->tgt_ring_cap = ring_cap;
-  bool nvfp4_kv = (cfg->kv_dtype == 1);
+  bool nvfp4_kv = (cfg->kv_dtype == 1 || cfg->kv_dtype == 2);
+  bool k8_kv = (cfg->kv_dtype == 2);
   E->layers.resize(mc.num_layers);
   for (int i = 0; i < mc.num_layers; ++i) {
     auto& L = E->layers[i];
@@ -1974,9 +1975,17 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     auto& L = E->layers[i];
     if (nvfp4_kv) {
       size_t r = size_t(kTargetKvHeads) * L.cache_cap;
-      if (cudaMalloc(&L.k_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.k_s_cache, r * 8) != cudaSuccess ||
-          cudaMalloc(&L.v_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.v_s_cache, r * 8) != cudaSuccess) {
-        set_err(err_buf, err_cap, "OOM allocating NVFP4 KV cache"); return fail();
+      if (k8_kv) {
+        if (cudaMalloc(&L.k_q_cache, r * 128) != cudaSuccess ||
+            cudaMalloc(&L.v_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.v_s_cache, r * 8) != cudaSuccess) {
+          set_err(err_buf, err_cap, "OOM allocating K8V4 KV cache"); return fail();
+        }
+        L.k_s_cache = nullptr;
+      } else {
+        if (cudaMalloc(&L.k_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.k_s_cache, r * 8) != cudaSuccess ||
+            cudaMalloc(&L.v_q_cache, r * 64) != cudaSuccess || cudaMalloc(&L.v_s_cache, r * 8) != cudaSuccess) {
+          set_err(err_buf, err_cap, "OOM allocating NVFP4 KV cache"); return fail();
+        }
       }
     } else {
       size_t e = size_t(kTargetKvHeads) * L.cache_cap * kTargetHeadDim * 2;
@@ -2520,7 +2529,7 @@ static int32_t generate_core(
   int32_t sam_toks[16];
   int total_steps = 0, total_acc = 0;
   double draft_ms = 0.0, target_ms = 0.0;
-  int req_tree = (E->cfg.kv_dtype == 1 && E->d_kv_tmp_acc != nullptr) ? E->cfg.tree_size : 16;
+  int req_tree = ((E->cfg.kv_dtype == 1 || E->cfg.kv_dtype == 2) && E->d_kv_tmp_acc != nullptr) ? E->cfg.tree_size : 16;
   bool use_tree = (req_tree == 32 || req_tree == 64);
   auto t_d0 = std::chrono::steady_clock::now();
   while (gen_count < max_new_tokens && !stop_loop) {

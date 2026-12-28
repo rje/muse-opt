@@ -32,7 +32,7 @@ typedef struct GlimmerEngineConfig {
   const char* ptd_path;      /* Path to OS-independent `.safetensors` or legacy `.ptd` weight archive. */
   int32_t max_ctx;           /* Max context length (e.g. 8192, 32768, 131072). */
   int32_t offload_mlps;      /* 0=VRAM; 1..52 offload down_proj; 53..104 also offload gate_up_proj (down to 5.9 GB VRAM). */
-  int32_t kv_dtype;          /* 0 = bf16, 1 = nvfp4 (72 B/tok-head, recommended for >= 8K on 16 GB GPUs). */
+  int32_t kv_dtype;          /* 0 = bf16, 1 = nvfp4 (144 B/tok-head), 2 = k8v4 (FP8 K + NVFP4 V, 200 B/tok-head). */
   int32_t use_tidal;         /* 1 = enable TidalDecode-3L sparse global attention above 16K context. */
   int32_t tidal_topk;        /* Top-K 64-token global blocks for TidalDecode-3L (default 128). */
   int32_t use_draft_graph;   /* 1 = capture persistent CUDA graphs for DFlash2 drafter. */
