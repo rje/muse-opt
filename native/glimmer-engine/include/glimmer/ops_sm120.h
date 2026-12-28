@@ -108,7 +108,8 @@ cudaError_t qk_norm_rope_kv_write_nvfp4(
     uint8_t* v_s_cache,               // [Hkv, cache_cap, 8]
     int M,
     cudaStream_t stream,
-    int kv_slot_base = -1);
+    int kv_slot_base = -1,
+    const int32_t* d_kv_slot_base = nullptr);
 
 // Split-KV FlashDecoding GQA SDPA over NVFP4 KV cache fused with sigmoid(OG).
 // Automatically uses single-pass kernel for span <= 1024 and Split-KV (M_TILE=8 reuse)
@@ -204,7 +205,8 @@ cudaError_t tidal_select_blocks(
     int32_t* sel_blocks,          // [Hkv=2, max_sel]
     int32_t* sel_counts,          // [Hkv=2]
     int max_sel,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_n_blocks = nullptr);
 
 cudaError_t sdpa_og_nvfp4_tidal(
     const __nv_bfloat16* q,
@@ -292,7 +294,8 @@ cudaError_t sdpa_og_nvfp4_tree(
     int max_sel,
     __nv_bfloat16* out,
     int M,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_tree_base_pos = nullptr);
 
 struct KvCompactLayerDesc {
   uint8_t* kq;   // [Hkv, cache_cap, 64] (NVFP4) or [Hkv, cache_cap, 128] (K8V4)

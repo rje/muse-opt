@@ -19,6 +19,8 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace glimmer::cuda;
@@ -957,7 +959,18 @@ struct GlimmerEngine {
   float tree_temp = 1.0f;
   bool enable_sam32 = true;
   bool enable_draft_2b = true;
+  int target_graph_mode = 1;  // 0=off, 1=auto (offload_mlps==0), 2=force (including offload_mlps>0)
   cudaGraphExec_t draft_graphs[16] = {};
+  std::unordered_map<uint64_t, cudaGraphExec_t> target_graphs;
+  std::unordered_set<uint64_t> target_graph_seen;
+  int32_t* d_tgt_step = nullptr;
+  int32_t* h_tgt_step = nullptr;
+  cudaEvent_t tgt_graph_fork_ev = nullptr;
+  cudaEvent_t tgt_graph_join_ev = nullptr;
+  cudaEvent_t g_dn_ready_ev[2] = {};
+  cudaEvent_t g_dn_done_ev[2] = {};
+  cudaEvent_t g_gu_ready_ev[2] = {};
+  cudaEvent_t g_gu_done_ev[2] = {};
 
   // Multi-turn exact KV prefix reuse tracking
   std::vector<int32_t> cached_tokens;
@@ -1058,6 +1071,8 @@ struct GlimmerEngine {
 
   ~GlimmerEngine() {
     for (auto& g : draft_graphs) if (g) cudaGraphExecDestroy(g);
+    for (auto& kv : target_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+    target_graphs.clear();
     for (auto& L : layers) L.free_all();
     for (auto& D : dlayers) D.free_all();
     for (auto& s : slots) s.free_all();
@@ -1083,32 +1098,44 @@ struct GlimmerEngine {
     ff(d_tgt_top_vals); ff(d_tgt_top_ids); ff(d_lo_top_vals); ff(d_lo_top_ids);
     ff(d_draft_ctx); ff(a_fp4_sc); ff(mid_fp4_sc);
     ff(d_kv_tmp_ml); ff(d_tidal_scores); ff(d_tidal_sel); ff(d_tidal_cnt);
-    ff(d_tree_mask); ff(d_win_nodes); ff(d_kv_desc); ff(d_prefill_ags);
+    ff(d_tree_mask); ff(d_win_nodes); ff(d_kv_desc); ff(d_prefill_ags); ff(d_tgt_step);
     auto fh = [](void* p) { if (p) cudaFreeHost(p); };
     fh(h_embed); fh(h_proj); fh(h_topk_vals); fh(h_topk_ids); fh(h_tgt_ids); fh(h_pos); fh(h_draft_ctx);
     fh(h_tgt_top_vals); fh(h_tgt_top_ids); fh(h_lo_top_vals); fh(h_lo_top_ids);
-    fh(h_tree_mask); fh(h_win_nodes);
+    fh(h_tree_mask); fh(h_win_nodes); fh(h_tgt_step);
+    if (tgt_graph_fork_ev) cudaEventDestroy(tgt_graph_fork_ev);
+    if (tgt_graph_join_ev) cudaEventDestroy(tgt_graph_join_ev);
+    for (int s = 0; s < 2; ++s) {
+      if (g_dn_ready_ev[s]) cudaEventDestroy(g_dn_ready_ev[s]);
+      if (g_dn_done_ev[s]) cudaEventDestroy(g_dn_done_ev[s]);
+      if (g_gu_ready_ev[s]) cudaEventDestroy(g_gu_ready_ev[s]);
+      if (g_gu_done_ev[s]) cudaEventDestroy(g_gu_done_ev[s]);
+    }
     if (h_in_ev) cudaEventDestroy(h_in_ev);
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (stream) cudaStreamDestroy(stream);
   }
 
-  void prefetch_down(int off_idx, int slot) {
+  void prefetch_down(int off_idx, int slot, bool graph_mode = false, bool skip_done_wait = false) {
     const auto& L = layers[offloaded_ids[off_idx]];
     auto& S = slots[slot];
-    cudaStreamWaitEvent(dma_stream, S.done_ev, 0);
+    cudaEvent_t done_ev = graph_mode ? g_dn_done_ev[slot] : S.done_ev;
+    cudaEvent_t ready_ev = graph_mode ? g_dn_ready_ev[slot] : S.ready_ev;
+    if (!skip_done_wait) cudaStreamWaitEvent(dma_stream, done_ev, 0);
     cudaMemcpyAsync(S.dn_b, L.down.h_b, L.down.b_bytes, cudaMemcpyHostToDevice, dma_stream);
     cudaMemcpyAsync(S.dn_s, L.down.h_s, L.down.s_bytes, cudaMemcpyHostToDevice, dma_stream);
-    cudaEventRecord(S.ready_ev, dma_stream);
+    cudaEventRecord(ready_ev, dma_stream);
   }
 
-  void prefetch_gu(int off_idx, int slot) {
+  void prefetch_gu(int off_idx, int slot, bool graph_mode = false, bool skip_done_wait = false) {
     const auto& L = layers[offloaded_gu_ids[off_idx]];
     auto& S = gu_slots[slot];
-    cudaStreamWaitEvent(dma_stream, S.done_ev, 0);
+    cudaEvent_t done_ev = graph_mode ? g_gu_done_ev[slot] : S.done_ev;
+    cudaEvent_t ready_ev = graph_mode ? g_gu_ready_ev[slot] : S.ready_ev;
+    if (!skip_done_wait) cudaStreamWaitEvent(dma_stream, done_ev, 0);
     cudaMemcpyAsync(S.dn_b, L.gate_up.h_b, L.gate_up.b_bytes, cudaMemcpyHostToDevice, dma_stream);
     cudaMemcpyAsync(S.dn_s, L.gate_up.h_s, L.gate_up.s_bytes, cudaMemcpyHostToDevice, dma_stream);
-    cudaEventRecord(S.ready_ev, dma_stream);
+    cudaEventRecord(ready_ev, dma_stream);
   }
 
   void emit_draft_body(int n_new, cudaStream_t st) {
@@ -1194,8 +1221,39 @@ struct GlimmerEngine {
     } else {
       for (int m = 0; m < M; ++m) h_pos[m] = start_pos + m;
     }
+    if (tree_mask_opt) {
+      std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint64_t));
+    }
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
+    int kv_slot_base = tree_mask_opt ? start_pos : -1;
+    bool use_tidal_step = cfg.use_tidal && (d_tidal_scores != nullptr) && ((start_pos + M) > 16384);
+    h_tgt_step[0] = kv_slot_base;
+    h_tgt_step[1] = start_pos;
+    h_tgt_step[2] = (start_pos + M + 63) / 64;
+
+    bool can_graph = (target_graph_mode >= 2 || (target_graph_mode == 1 && offloaded_ids.empty() && offloaded_gu_ids.empty())) &&
+                     need_all_logits && !skip_lm_head &&
+                     !overlays_opt && nvfp4_kv && (M <= kMaxM) &&
+                     (prefetched_down_mask == 0) && (prefetched_gu_mask == 0) &&
+                     !slot0_prefetched && (d_tgt_step != nullptr) && (h_tgt_step != nullptr);
+
+    auto splits_for = [](int span) -> int {
+      return (span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 16 : 32)));
+    };
+    int swa_splits = splits_for(std::min(start_pos + M, mc.sliding_window));
+    int global_splits = use_tidal_step ? (tree_mask_opt ? 16 : ((start_pos + M <= 8192) ? 16 : 32))
+                                       : splits_for(start_pos + M);
+    uint64_t gkey = uint64_t(M)
+                  | (uint64_t(tree_mask_opt != nullptr) << 8)
+                  | (uint64_t(use_tidal_step) << 9)
+                  | (uint64_t(want_topk64) << 10)
+                  | (uint64_t(tap_all) << 11)
+                  | (uint64_t(swa_splits) << 12)
+                  | (uint64_t(global_splits) << 20);
+
+    auto emit_target_body = [&](bool graph_mode) -> cudaError_t {
     cudaMemcpyAsync(x, h_embed, size_t(M) * kTargetDim * 2, cudaMemcpyHostToDevice, stream);
-    if (overlays_opt && !tree_pos_opt) {
+    if (!graph_mode && overlays_opt && !tree_pos_opt) {
       for (const auto& ov : *overlays_opt) {
         int lo = std::max(start_pos, ov.start);
         int hi = std::min(start_pos + M, ov.start + ov.len);
@@ -1210,38 +1268,47 @@ struct GlimmerEngine {
     }
     cudaMemcpyAsync(d_pos, h_pos, M * 4, cudaMemcpyHostToDevice, stream);
     if (tree_mask_opt) {
-      std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint64_t));
       cudaMemcpyAsync(d_tree_mask, h_tree_mask, M * sizeof(uint64_t), cudaMemcpyHostToDevice, stream);
     }
-    if (skip_lm_head && h_in_ev) {
+    if (graph_mode) {
+      cudaMemcpyAsync(d_tgt_step, h_tgt_step, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    }
+    bool has_offload = (!offloaded_ids.empty() || !offloaded_gu_ids.empty());
+    if (graph_mode && has_offload) {
+      cudaEventRecord(tgt_graph_fork_ev, stream);
+      cudaStreamWaitEvent(dma_stream, tgt_graph_fork_ev, 0);
+    }
+    if (!graph_mode && skip_lm_head && h_in_ev) {
       cudaEventRecord(h_in_ev, stream);
       h_in_pending = true;
     }
     int next_off = 0, next_gu = 0;
-    int pf_gu_mask = prefetched_gu_mask | ((slot0_prefetched && !offloaded_gu_ids.empty()) ? 1 : 0);
-    int pf_dn_mask = prefetched_down_mask | ((slot0_prefetched && !offloaded_ids.empty()) ? 1 : 0);
-    prefetched_gu_mask = 0;
-    prefetched_down_mask = 0;
+    int pf_gu_mask = graph_mode ? 0 : (prefetched_gu_mask | ((slot0_prefetched && !offloaded_gu_ids.empty()) ? 1 : 0));
+    int pf_dn_mask = graph_mode ? 0 : (prefetched_down_mask | ((slot0_prefetched && !offloaded_ids.empty()) ? 1 : 0));
+    if (!graph_mode) {
+      prefetched_gu_mask = 0;
+      prefetched_down_mask = 0;
+    }
     // Queue layer-0 gate_up before down so the DMA ring delivers weights in strict execution order.
     if (!offloaded_gu_ids.empty()) {
-      if (!(pf_gu_mask & 1)) prefetch_gu(0, 0);
+      if (!(pf_gu_mask & 1)) prefetch_gu(0, 0, graph_mode, graph_mode);
       next_gu = 1;
     }
     if (!offloaded_ids.empty()) {
-      if (!(pf_dn_mask & 1)) prefetch_down(0, 0);
+      if (!(pf_dn_mask & 1)) prefetch_down(0, 0, graph_mode, graph_mode);
       next_off = 1;
       if (offloaded_ids.size() > 1 && offloaded_gu_ids.empty()) {
-        if (!(pf_dn_mask & 2)) prefetch_down(1, 1);
+        if (!(pf_dn_mask & 2)) prefetch_down(1, 1, graph_mode, graph_mode);
         next_off = 2;
       }
     }
     if (!offloaded_gu_ids.empty()) {
       if (offloaded_gu_ids.size() > 1) {
-        if (!(pf_gu_mask & 2)) prefetch_gu(1, 1);
+        if (!(pf_gu_mask & 2)) prefetch_gu(1, 1, graph_mode, graph_mode);
         next_gu = 2;
       }
       if (offloaded_ids.size() > 1) {
-        if (!(pf_dn_mask & 2)) prefetch_down(1, 1);
+        if (!(pf_dn_mask & 2)) prefetch_down(1, 1, graph_mode, graph_mode);
         next_off = 2;
       }
     }
@@ -1255,10 +1322,11 @@ struct GlimmerEngine {
     } else {
       post_norm_res_add_rmsnorm_bf16_fp32w(x, nullptr, nullptr, layers[0].qkv_norm, nullptr, o_out, nullptr, 0, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream, w4a16_f16_prefill);
     }
-    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
     bool sdpa_out_f16 = (nvfp4_kv && get_marlin_prefill_f16acc_enabled() && o_mode == MarlinMode::W4A16 &&
                          M >= 128 && !tree_mask_opt && M > 16);
-    int kv_slot_base = tree_mask_opt ? start_pos : -1;
+    const int32_t* d_kv_slot_opt = graph_mode ? (d_tgt_step + 0) : nullptr;
+    const int32_t* d_tree_base_opt = graph_mode ? (d_tgt_step + 1) : nullptr;
+    const int32_t* d_n_blks_opt = graph_mode ? (d_tgt_step + 2) : nullptr;
     bool qkv_prev_a4 = use_qkv_a4_here;
     for (int i = 0; i < mc.num_layers; ++i) {
       const auto& L = layers[i];
@@ -1273,20 +1341,20 @@ struct GlimmerEngine {
       }
       if (nvfp4_kv) {
         int win = L.is_global ? 0 : mc.sliding_window;
-        cudaError_t ae = qk_norm_rope_kv_write_nvfp4(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream, kv_slot_base);
+        cudaError_t ae = qk_norm_rope_kv_write_nvfp4(qkv_out, d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, stream, kv_slot_base, d_kv_slot_opt);
         if (ae != cudaSuccess) return ae;
-        bool use_tidal_here = cfg.use_tidal && L.is_global && d_tidal_scores && ((start_pos + M) > 16384);
+        bool use_tidal_here = L.is_global && use_tidal_step;
         if (tree_mask_opt) {
           int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
           if (use_tidal_here && is_tidal_anchor_layer(i)) {
             int n_blks = (start_pos + M + 63) / 64;
             ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
-            if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
-            if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+            if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream, d_tree_base_opt);
+            if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream, d_n_blks_opt);
           } else if (use_tidal_here) {
-            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
+            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream, d_tree_base_opt);
           } else {
-            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, attn_out, M, stream);
+            ae = sdpa_og_nvfp4_tree(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, attn_out, M, stream, d_tree_base_opt);
           }
         } else if (M > 16) {
           if (use_tidal_here && tidal_prefill && is_tidal_anchor_layer(i)) {
@@ -1312,7 +1380,7 @@ struct GlimmerEngine {
           int n_blks = (start_pos + M + 63) / 64;
           ae = tidal_clear_scores(d_tidal_scores, kTargetKvHeads * tidal_max_blocks, stream);
           if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, attn_out, M, stream);
-          if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream);
+          if (ae == cudaSuccess) ae = tidal_select_blocks(d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, d_tidal_sel, d_tidal_cnt, tidal_max_sel, stream, d_n_blks_opt);
         } else if (use_tidal_here) {
           ae = sdpa_og_nvfp4_tidal(q_rot, qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, d_pos, L.cache_cap, 0, start_pos + M - 1, d_kv_tmp_acc, d_kv_tmp_ml, nullptr, 0, d_tidal_sel, d_tidal_cnt, tidal_max_sel, attn_out, M, stream);
         } else {
@@ -1342,15 +1410,15 @@ struct GlimmerEngine {
         post_norm_res_add_rmsnorm_to_nvfp4_fp32w(o_out, x, L.post_attn_norm, L.mlp_norm, x, L.gate_up.a_gs, a_fp4, a_fp4_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream);
         if (L.gu_offloaded) {
           gu_slot = cur_gu & 1;
-          cudaStreamWaitEvent(stream, gu_slots[gu_slot].ready_ev, 0);
+          cudaStreamWaitEvent(stream, graph_mode ? g_gu_ready_ev[gu_slot] : gu_slots[gu_slot].ready_ev, 0);
           gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
         }
         marlin_w4a4_gate_up_swiglu_nvfp4(a_fp4, a_fp4_sc, L.gate_up.a_gs, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, L.down.a_gs, mid_fp4, mid_fp4_sc, M, kTargetFfnDim, kTargetDim, stream, L.gate_up.s_base);
         if (L.gu_offloaded) {
-          cudaEventRecord(gu_slots[gu_slot].done_ev, stream);
+          cudaEventRecord(graph_mode ? g_gu_done_ev[gu_slot] : gu_slots[gu_slot].done_ev, stream);
           if (next_gu < static_cast<int>(offloaded_gu_ids.size())) {
-            prefetch_gu(next_gu, next_gu & 1); ++next_gu;
-          } else if (prefetch_next && early_dma) {
+            prefetch_gu(next_gu, next_gu & 1, graph_mode, false); ++next_gu;
+          } else if (!graph_mode && prefetch_next && early_dma) {
             if (gu_slot == 0 && !offloaded_gu_ids.empty() && !(prefetched_gu_mask & 1)) {
               prefetch_gu(0, 0); prefetched_gu_mask |= 1;
             } else if (gu_slot == 1 && offloaded_gu_ids.size() > 1 && !(prefetched_gu_mask & 2)) {
@@ -1361,7 +1429,7 @@ struct GlimmerEngine {
         }
         if (L.offloaded) {
           slot = cur_off & 1;
-          cudaStreamWaitEvent(stream, slots[slot].ready_ev, 0);
+          cudaStreamWaitEvent(stream, graph_mode ? g_dn_ready_ev[slot] : slots[slot].ready_ev, 0);
           dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
         }
         marlin_w4a4_linear(mid_fp4, mid_fp4_sc, L.down.a_gs, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream, L.down.s_base);
@@ -1369,19 +1437,19 @@ struct GlimmerEngine {
         post_norm_res_add_rmsnorm_to_fp8_fp32w(o_out, x, L.post_attn_norm, L.mlp_norm, x, nullptr, 0, a_fp8, a_fp8_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream);
         if (L.gu_offloaded) {
           gu_slot = cur_gu & 1;
-          cudaStreamWaitEvent(stream, gu_slots[gu_slot].ready_ev, 0);
+          cudaStreamWaitEvent(stream, graph_mode ? g_gu_ready_ev[gu_slot] : gu_slots[gu_slot].ready_ev, 0);
           gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
         }
         marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, dgu, M, 2 * kTargetFfnDim, kTargetDim, stream, L.gate_up.s_base);
         if (L.gu_offloaded) {
-          cudaEventRecord(gu_slots[gu_slot].done_ev, stream);
-          if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1); ++next_gu; }
+          cudaEventRecord(graph_mode ? g_gu_done_ev[gu_slot] : gu_slots[gu_slot].done_ev, stream);
+          if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1, graph_mode, false); ++next_gu; }
           ++cur_gu;
         }
         swiglu_interleaved16_quant_fp8(dgu, a_fp8, a_fp8_sc, M, kTargetFfnDim, stream);
         if (L.offloaded) {
           slot = cur_off & 1;
-          cudaStreamWaitEvent(stream, slots[slot].ready_ev, 0);
+          cudaStreamWaitEvent(stream, graph_mode ? g_dn_ready_ev[slot] : slots[slot].ready_ev, 0);
           dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
         }
         marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, mlp_out, M, kTargetDim, kTargetFfnDim, stream, L.down.s_base);
@@ -1389,7 +1457,7 @@ struct GlimmerEngine {
         post_norm_res_add_rmsnorm_bf16_fp32w(o_out, x, L.post_attn_norm, L.mlp_norm, x, o_out, nullptr, 0, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream, w4a16_f16_prefill);
         if (L.gu_offloaded) {
           gu_slot = cur_gu & 1;
-          cudaStreamWaitEvent(stream, gu_slots[gu_slot].ready_ev, 0);
+          cudaStreamWaitEvent(stream, graph_mode ? g_gu_ready_ev[gu_slot] : gu_slots[gu_slot].ready_ev, 0);
           gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
         }
         if (w4a16_f16_prefill) {
@@ -1398,14 +1466,14 @@ struct GlimmerEngine {
           marlin_w4a16_linear(o_out, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, dgu, M, 2 * kTargetFfnDim, kTargetDim, stream, L.gate_up.s_base);
         }
         if (L.gu_offloaded) {
-          cudaEventRecord(gu_slots[gu_slot].done_ev, stream);
-          if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1); ++next_gu; }
+          cudaEventRecord(graph_mode ? g_gu_done_ev[gu_slot] : gu_slots[gu_slot].done_ev, stream);
+          if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1, graph_mode, false); ++next_gu; }
           ++cur_gu;
         }
         swiglu_interleaved16_bf16(dgu, dmid, M, kTargetFfnDim, stream, w4a16_f16_prefill);
         if (L.offloaded) {
           slot = cur_off & 1;
-          cudaStreamWaitEvent(stream, slots[slot].ready_ev, 0);
+          cudaStreamWaitEvent(stream, graph_mode ? g_dn_ready_ev[slot] : slots[slot].ready_ev, 0);
           dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
         }
         if (w4a16_f16_prefill) {
@@ -1415,10 +1483,10 @@ struct GlimmerEngine {
         }
       }
       if (L.offloaded) {
-        cudaEventRecord(slots[slot].done_ev, stream);
+        cudaEventRecord(graph_mode ? g_dn_done_ev[slot] : slots[slot].done_ev, stream);
         if (next_off < static_cast<int>(offloaded_ids.size())) {
-          prefetch_down(next_off, next_off & 1); ++next_off;
-        } else if (prefetch_next && early_dma) {
+          prefetch_down(next_off, next_off & 1, graph_mode, false); ++next_off;
+        } else if (!graph_mode && prefetch_next && early_dma) {
           if (slot == 0 && !offloaded_ids.empty() && !(prefetched_down_mask & 1)) {
             prefetch_down(0, 0); prefetched_down_mask |= 1;
           } else if (slot == 1 && offloaded_ids.size() > 1 && !(prefetched_down_mask & 2)) {
@@ -1463,6 +1531,10 @@ struct GlimmerEngine {
         }
       }
     }
+    if (graph_mode && has_offload) {
+      cudaEventRecord(tgt_graph_join_ev, dma_stream);
+      cudaStreamWaitEvent(stream, tgt_graph_join_ev, 0);
+    }
     if (skip_lm_head) return cudaGetLastError();
     int rows_out = need_all_logits ? M : 1;
     if (use_split_head) {
@@ -1480,30 +1552,7 @@ struct GlimmerEngine {
         argmax_bf16_pair_mapped(logits, lm_head_hi_n, lm_head_hi_n, logits_lo, lm_head_lo_valid, lm_head_lo_n, d_perm, rows_out, d_tgt_ids, stream);
         cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream);
       }
-      cudaError_t _se = cudaStreamSynchronize(stream);
-      if (_se == cudaSuccess && want_topk64) {
-        float mv[64];
-        int32_t mi[64];
-        for (int r = 0; r < rows_out; ++r) {
-          const float* hv = h_tgt_top_vals + size_t(r) * 64;
-          const int32_t* hi = h_tgt_top_ids + size_t(r) * 64;
-          const float* lv = h_lo_top_vals + size_t(r) * 64;
-          const int32_t* li = h_lo_top_ids + size_t(r) * 64;
-          int a = 0, b = 0;
-          for (int k = 0; k < 64; ++k) {
-            int32_t oi_a = h_perm[hi[a]];
-            int32_t oi_b = h_perm[lm_head_hi_n + li[b]];
-            if (hv[a] > lv[b] || (hv[a] == lv[b] && oi_a < oi_b)) {
-              mv[k] = hv[a]; mi[k] = oi_a; ++a;
-            } else {
-              mv[k] = lv[b]; mi[k] = oi_b; ++b;
-            }
-          }
-          std::memcpy(h_tgt_top_vals + size_t(r) * 64, mv, 64 * sizeof(float));
-          std::memcpy(h_tgt_top_ids + size_t(r) * 64, mi, 64 * sizeof(int32_t));
-        }
-      }
-      return _se;
+      return cudaGetLastError();
     }
     if (has_w4a8) {
       marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, mc.vocab_padded, kTargetDim, stream, lm_head.s_base);
@@ -1518,7 +1567,74 @@ struct GlimmerEngine {
       argmax_bf16(logits, rows_out, mc.vocab_size, mc.vocab_padded, d_tgt_ids, stream);
       cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream);
     }
-    return cudaStreamSynchronize(stream);
+    return cudaGetLastError();
+    };
+
+    if (can_graph) {
+      auto git = target_graphs.find(gkey);
+      if (git != target_graphs.end()) {
+        cudaError_t le = cudaGraphLaunch(git->second, stream);
+        if (le != cudaSuccess) return le;
+      } else if (target_graph_seen.count(gkey) && target_graphs.size() < 16) {
+        cudaGraph_t gr = nullptr;
+        cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+          ce = emit_target_body(true);
+          cudaError_t ee = cudaStreamEndCapture(stream, &gr);
+          if (ce == cudaSuccess) ce = ee;
+        }
+        cudaGraphExec_t exec = nullptr;
+        if (ce == cudaSuccess && gr) {
+          ce = cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+        }
+        if (gr) cudaGraphDestroy(gr);
+        if (ce == cudaSuccess && exec) {
+          target_graphs.emplace(gkey, exec);
+          cudaError_t le = cudaGraphLaunch(exec, stream);
+          if (le != cudaSuccess) return le;
+        } else {
+          std::fprintf(stderr, "glimmer_engine: target CUDA graph capture failed (gkey=0x%llx): %s; falling back to eager\n",
+                       static_cast<unsigned long long>(gkey), cudaGetErrorString(ce));
+          target_graph_mode = 0;
+          cudaError_t ee = emit_target_body(false);
+          if (ee != cudaSuccess) return ee;
+        }
+      } else {
+        target_graph_seen.insert(gkey);
+        cudaError_t ee = emit_target_body(false);
+        if (ee != cudaSuccess) return ee;
+      }
+    } else {
+      cudaError_t ee = emit_target_body(false);
+      if (ee != cudaSuccess) return ee;
+    }
+
+    if (skip_lm_head) return cudaGetLastError();
+    cudaError_t _se = cudaStreamSynchronize(stream);
+    if (_se == cudaSuccess && use_split_head && want_topk64) {
+      int rows_out = need_all_logits ? M : 1;
+      float mv[64];
+      int32_t mi[64];
+      for (int r = 0; r < rows_out; ++r) {
+        const float* hv = h_tgt_top_vals + size_t(r) * 64;
+        const int32_t* hi = h_tgt_top_ids + size_t(r) * 64;
+        const float* lv = h_lo_top_vals + size_t(r) * 64;
+        const int32_t* li = h_lo_top_ids + size_t(r) * 64;
+        int a = 0, b = 0;
+        for (int k = 0; k < 64; ++k) {
+          int32_t oi_a = h_perm[hi[a]];
+          int32_t oi_b = h_perm[lm_head_hi_n + li[b]];
+          if (hv[a] > lv[b] || (hv[a] == lv[b] && oi_a < oi_b)) {
+            mv[k] = hv[a]; mi[k] = oi_a; ++a;
+          } else {
+            mv[k] = lv[b]; mi[k] = oi_b; ++b;
+          }
+        }
+        std::memcpy(h_tgt_top_vals + size_t(r) * 64, mv, 64 * sizeof(float));
+        std::memcpy(h_tgt_top_ids + size_t(r) * 64, mi, 64 * sizeof(int32_t));
+      }
+    }
+    return _se;
   }
 
   cudaError_t run_draft_raw(int32_t anchor_tok, int n_new, int ctx_start) {
@@ -1679,6 +1795,9 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (const char* d2 = std::getenv("GLIMMER_DRAFT_2B")) {
     E->enable_draft_2b = (std::atoi(d2) != 0);
   }
+  if (const char* tg = std::getenv("GLIMMER_TARGET_GRAPH")) {
+    E->target_graph_mode = std::atoi(tg);
+  }
   if (const char* ed = std::getenv("GLIMMER_EARLY_DMA")) {
     E->early_dma = (std::atoi(ed) != 0);
   }
@@ -1747,14 +1866,16 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   int down_off_n = std::min(off_n, mc.num_layers);
   int gu_off_n = std::max(0, off_n - mc.num_layers);
   std::vector<bool> offload_mask(mc.num_layers, false);
+  int dn_start = (down_off_n <= 17) ? 3 : 1;
   for (int k = 0; k < down_off_n; ++k) {
-    int lid = ((k * mc.num_layers) / down_off_n + 1) % mc.num_layers;
+    int lid = ((k * mc.num_layers) / down_off_n + dn_start) % mc.num_layers;
     while (offload_mask[lid]) lid = (lid + 1) % mc.num_layers;
     offload_mask[lid] = true;
   }
   std::vector<bool> offload_gu_mask(mc.num_layers, false);
+  int gu_start = (gu_off_n <= 17) ? 3 : 1;
   for (int k = 0; k < gu_off_n; ++k) {
-    int lid = ((k * mc.num_layers) / gu_off_n + 1) % mc.num_layers;
+    int lid = ((k * mc.num_layers) / gu_off_n + gu_start) % mc.num_layers;
     while (offload_gu_mask[lid]) lid = (lid + 1) % mc.num_layers;
     offload_gu_mask[lid] = true;
   }
@@ -2091,11 +2212,20 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
 
   cudaEventCreateWithFlags(&E->h_in_ev, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&E->tgt_graph_fork_ev, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&E->tgt_graph_join_ev, cudaEventDisableTiming);
+  for (int s = 0; s < 2; ++s) {
+    cudaEventCreateWithFlags(&E->g_dn_ready_ev[s], cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&E->g_dn_done_ev[s], cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&E->g_gu_ready_ev[s], cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&E->g_gu_done_ev[s], cudaEventDisableTiming);
+  }
   const int MM = (E->cfg.tree_size == 64) ? 64 : 32;
   const size_t kMaxPM = GlimmerEngine::kMaxPrefillM;
 
   // Allocate small non-aliased scratch buffers first so free_b reflects exact space left for pool+tapped.
   if (!ma(&E->d_pos, kMaxPM * 4) || !ma(&E->d_tgt_ids, MM * 4) || !ma(&E->d_draft_ctx, 8) ||
+      !ma(&E->d_tgt_step, 3 * sizeof(int32_t)) ||
       !ma(&E->a_fp8_sc, kMaxPM * 4) ||
       !ma(&E->a_fp4_sc, kMaxPM * (kTargetDim / 16)) ||
       !ma(&E->mid_fp4_sc, kMaxPM * (kTargetFfnDim / 16)) ||
@@ -2334,7 +2464,8 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       cudaHostAlloc(&E->h_pos, PM * 4, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_draft_ctx, 8, cudaHostAllocDefault) != cudaSuccess ||
       cudaHostAlloc(&E->h_tree_mask, MM * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess ||
-      cudaHostAlloc(&E->h_win_nodes, MM * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+      cudaHostAlloc(&E->h_win_nodes, MM * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+      cudaHostAlloc(&E->h_tgt_step, 3 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
     set_err(err_buf, err_cap, "cudaHostAlloc failed");
     return fail();
   }
@@ -2588,11 +2719,15 @@ static int32_t generate_core(
   int req_tree = ((E->cfg.kv_dtype == 1 || E->cfg.kv_dtype == 2) && E->d_kv_tmp_acc != nullptr) ? E->cfg.tree_size : 16;
   bool use_tree = (req_tree == 32 || req_tree == 64);
   auto t_d0 = std::chrono::steady_clock::now();
+  bool use_tgraph_here = (E->target_graph_mode >= 2) ||
+                         (E->target_graph_mode == 1 && E->offloaded_ids.empty() && E->offloaded_gu_ids.empty());
   while (gen_count < max_new_tokens && !stop_loop) {
     auto s0 = std::chrono::steady_clock::now();
     bool pf0 = (E->prefetched_down_mask != 0 || E->prefetched_gu_mask != 0);
-    if (!E->offloaded_gu_ids.empty() && !(E->prefetched_gu_mask & 1)) { E->prefetch_gu(0, 0); E->prefetched_gu_mask |= 1; pf0 = true; }
-    if (!E->offloaded_ids.empty() && !(E->prefetched_down_mask & 1)) { E->prefetch_down(0, 0); E->prefetched_down_mask |= 1; pf0 = true; }
+    if (!use_tgraph_here) {
+      if (!E->offloaded_gu_ids.empty() && !(E->prefetched_gu_mask & 1)) { E->prefetch_gu(0, 0); E->prefetched_gu_mask |= 1; pf0 = true; }
+      if (!E->offloaded_ids.empty() && !(E->prefetched_down_mask & 1)) { E->prefetch_down(0, 0); E->prefetched_down_mask |= 1; pf0 = true; }
+    }
 
     int prop_m = 16;
     bool is_tree_step = false;
@@ -2670,7 +2805,7 @@ static int32_t generate_core(
         draft_blk, prop_m, pos, true, pf0,
         is_tree_step ? tree_pos : nullptr,
         is_tree_step ? tree_mask : nullptr,
-        do_sample, false, false, nullptr, /*prefetch_next=*/true);
+        do_sample, false, false, nullptr, /*prefetch_next=*/!use_tgraph_here);
     if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_target: ") + cudaGetErrorString(_ce)); return -1; }
     E->cached_tgt_dirty = std::max(E->cached_tgt_dirty, pos + prop_m);
     auto s2 = std::chrono::steady_clock::now();
