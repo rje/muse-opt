@@ -664,6 +664,8 @@ bool ModelConfig::from_archive(const WeightArchive& ar, ModelConfig* out, std::s
   c.norm_eps = ar.meta_float("norm_eps", c.norm_eps);
   c.post_norm_eps = ar.meta_float("post_norm_eps", c.post_norm_eps);
   c.rope_theta = ar.meta_float("rope_theta", c.rope_theta);
+  c.output_multiplier = ar.meta_float("output_multiplier", c.output_multiplier);
+  c.logit_softcap = ar.meta_float("logit_softcap", c.logit_softcap);
   c.eos_token_id = static_cast<int>(ar.meta_int("eos_token_id", c.eos_token_id));
   c.eot_token_id = static_cast<int>(ar.meta_int("eot_token_id", c.eot_token_id));
   c.image_start_token_id = static_cast<int>(ar.meta_int("image_start_token_id", c.image_start_token_id));

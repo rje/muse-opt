@@ -457,6 +457,84 @@ class DFlash2DraftModel(nn.Module):
 
     @classmethod
     @torch.no_grad()
+    def load_from_hf_nvfp4_assistant(
+        cls, safetensors_path: str | Path, device: str | torch.device = "cpu"
+    ) -> Tuple["DFlash2DraftModel", Dict[str, float]]:
+        """Load & dequantize meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant into DFlash2DraftModel.
+
+        Also returns `base_wpts` keyed by glimmer-safetensors-v1 prefixes (`draft.*`) so packing
+        reuses the exact original NVFP4 scale grid.
+        """
+        m = cls()
+        base_wpts: Dict[str, float] = {}
+        with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+            assert "fc.weight_scale_2" in keys, (
+                f"{safetensors_path} is missing fc.weight_scale_2 — refusing non-NVFP4 assistant checkpoint!"
+            )
+
+            def dq(hf_prefix: str, gl_prefix: str) -> torch.Tensor:
+                q = f.get_tensor(f"{hf_prefix}.weight")
+                s = f.get_tensor(f"{hf_prefix}.weight_scale")
+                s2 = float(f.get_tensor(f"{hf_prefix}.weight_scale_2").reshape(-1)[0].item())
+                base_wpts[f"{gl_prefix}.w_pts"] = s2
+                return dequant_nvfp4(q, s, s2, out_dtype=torch.bfloat16)
+
+            m.fc.weight.copy_(dq("fc", "draft.fc"))
+            m.hidden_norm.weight.copy_(f.get_tensor("hidden_norm.weight").to(torch.bfloat16))
+            m.norm.weight.copy_(f.get_tensor("norm.weight").to(torch.bfloat16))
+            m.candidate_selector.hidden_projection.copy_(
+                f.get_tensor("candidate_selector.hidden_projection.weight").to(torch.bfloat16)
+            )
+            m.candidate_selector.predecessor_codebook.copy_(
+                f.get_tensor("candidate_selector.predecessor_codebook").to(torch.bfloat16)
+            )
+            m.candidate_selector.successor_codebook.copy_(
+                f.get_tensor("candidate_selector.successor_codebook").to(torch.bfloat16)
+            )
+            for i in range(NUM_LAYERS):
+                hp = f"layers.{i}"
+                gp = f"draft.layers.{i}"
+                L = m.layers[i]
+                L.input_layernorm.weight.copy_(f.get_tensor(f"{hp}.input_layernorm.weight").to(torch.bfloat16))
+                L.post_attention_layernorm.weight.copy_(f.get_tensor(f"{hp}.post_attention_layernorm.weight").to(torch.bfloat16))
+                L.q_norm.weight.copy_(f.get_tensor(f"{hp}.self_attn.q_norm.weight").to(torch.bfloat16))
+                L.k_norm.weight.copy_(f.get_tensor(f"{hp}.self_attn.k_norm.weight").to(torch.bfloat16))
+                L.attention_conv.base_kernel.copy_(f.get_tensor(f"{hp}.attention_conv.base_kernel").to(torch.bfloat16))
+                L.attention_conv.kernel_projection.copy_(
+                    f.get_tensor(f"{hp}.attention_conv.kernel_projection.weight").to(torch.bfloat16)
+                )
+                L.mlp_conv.base_kernel.copy_(f.get_tensor(f"{hp}.mlp_conv.base_kernel").to(torch.bfloat16))
+                L.mlp_conv.kernel_projection.copy_(
+                    f.get_tensor(f"{hp}.mlp_conv.kernel_projection.weight").to(torch.bfloat16)
+                )
+                L.q_proj.weight.copy_(dq(f"{hp}.self_attn.q_proj", f"{gp}.self_attn.q_proj"))
+                L.k_proj.weight.copy_(dq(f"{hp}.self_attn.k_proj", f"{gp}.self_attn.k_proj"))
+                L.v_proj.weight.copy_(dq(f"{hp}.self_attn.v_proj", f"{gp}.self_attn.v_proj"))
+                L.o_proj.weight.copy_(dq(f"{hp}.self_attn.o_proj", f"{gp}.self_attn.o_proj"))
+                gw = dq(f"{hp}.mlp.gate_proj", f"{gp}.mlp.gate_up")
+                uw = dq(f"{hp}.mlp.up_proj", f"{gp}.mlp.gate_up")
+                # Gate and up share w_pts in ModelOpt NVFP4; store max to avoid clipping.
+                sg = float(f.get_tensor(f"{hp}.mlp.gate_proj.weight_scale_2").reshape(-1)[0].item())
+                su = float(f.get_tensor(f"{hp}.mlp.up_proj.weight_scale_2").reshape(-1)[0].item())
+                base_wpts[f"{gp}.mlp.gate_up.w_pts"] = max(sg, su)
+                L.gate_proj.weight.copy_(gw)
+                L.up_proj.weight.copy_(uw)
+                L.down_proj.weight.copy_(dq(f"{hp}.mlp.down_proj", f"{gp}.mlp.down_proj"))
+        return m.to(device), base_wpts
+
+    @classmethod
+    @torch.no_grad()
+    def extract_base_wpts_from_glimmer(cls, safetensors_path: str | Path) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.startswith("draft.") and k.endswith(".w_pts"):
+                    out[k] = float(f.get_tensor(k).reshape(-1)[0].item())
+        return out
+
+    @classmethod
+    @torch.no_grad()
     def load_from_glimmer_safetensors(
         cls, safetensors_path: str | Path, device: str | torch.device = "cpu"
     ) -> "DFlash2DraftModel":
