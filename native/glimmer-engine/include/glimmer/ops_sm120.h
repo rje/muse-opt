@@ -230,7 +230,8 @@ cudaError_t sdpa_og_nvfp4_tidal(
     int max_sel,
     __nv_bfloat16* out,
     int M,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool out_f16 = false);
 
 // Fast K-only stride-4 BF16 Tensor-Core pre-scorer for M >= 128 global prefill anchors (pos > 32K).
 // Reads K only once per 4 blocks (zero V loads, zero exp2f, zero atomics) into `block_scores_out`.
@@ -295,7 +296,8 @@ cudaError_t sdpa_og_nvfp4_tree(
     __nv_bfloat16* out,
     int M,
     cudaStream_t stream,
-    const int32_t* d_tree_base_pos = nullptr);
+    const int32_t* d_tree_base_pos = nullptr,
+    bool out_f16 = false);
 
 struct KvCompactLayerDesc {
   uint8_t* kq;   // [Hkv, cache_cap, 64] (NVFP4) or [Hkv, cache_cap, 128] (K8V4)
