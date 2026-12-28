@@ -2289,7 +2289,7 @@ cudaError_t sdpa_og_nvfp4(
     return cudaGetLastError();
   }
   // Tuned on RTX 5080 (saves -0.56 ms/step @ span=216, -0.39 ms @ 1024, -0.29 ms @ 2048 vs prior dispatch).
-  int n_splits = (span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 16 : 32)));
+  int n_splits = (span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 12 : 16)));
   dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>(n_splits));
   if (k_fp8) {
     sdpa_splitkv_nvfp4_kernel<true><<<grid, 128, 0, stream>>>(
@@ -2695,7 +2695,9 @@ cudaError_t sdpa_og_nvfp4_tree(
     return cudaErrorInvalidValue;
   }
   int span = max_pos_hint - min_pos_hint + 1;
-  int n_splits = sel_blocks ? 16 : ((span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 16 : 32))));
+  int n_splits = (M > 16)
+      ? (sel_blocks ? 8 : ((span <= 64) ? 2 : ((span <= 256) ? 4 : ((span <= 2048) ? 6 : 8))))
+      : (sel_blocks ? 16 : ((span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 12 : 16)))));
   // 128-thread grid.z=(M+15)/16 beats 256-thread 52KB-smem kernel by 0.4-0.9ms on sm_120
   // because higher CTA occupancy hides KV latency while L2 serves the shared KV tiles.
   dim3 grid(kTargetKvHeads * 4, static_cast<unsigned>(n_splits), static_cast<unsigned>((M + 15) / 16));
