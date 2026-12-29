@@ -34,7 +34,7 @@ Honest head-to-head against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and 
 - **12–16 GB lossless 4-bit, RTX 4090/3090/3060, or 128K–480K throughput?** **This repo** wins decisively (**`427–485 tok/s` at `128K–480K`**, **`18/18` needles**, **`23.8 GB` peak VRAM** on RTX 5090; runs in `≤10 GB` on RTX 5070 12 GB).
 - **Universal zero-Python cross-platform native engine (`native/glimmer-engine/`, Linux + Windows, `sm_86;89;120a`):** Single `16 MB` `libglimmer_engine.so`/`.dll` (`libcudart_static`, `GLIBC <= 2.34`, zero PyTorch/ExecuTorch/cuBLAS deps) directly mmaps **self-describing `.safetensors` + composable `vision.safetensors`** (`v32`–`v37`, zero `.pte` or hardcoded model config; legacy `.ptd` still supported) across RTX 30/40/50 series in **`1.6–3.8s`** — with **lossless 6-bit `s_pack` (`v35`), zero-precision-loss VRAM scratch compaction + workspace aliasing (`v36`), mixed-precision `K8V4` KV cache (`v37`, auto-enabled on 24–32 GB GPUs)**, and **built-in native CUDA Vision** (`62.6 ms` resident / `114.8 ms` in `240 MiB` host-stream mode):
   - **RTX 5090 (32 GB, `sm_120`, `v37`, `500W`):** `K8V4` (`--kv-dtype auto`, `tree32`, `off=0`) hits **`974 tok/s` edit**, **`481` code**, **`285` prose**, **`551` reason** (`506` long reason), **`9,642 / 9,467 / 9,147 tok/s` prefill** at `128K/240K/480K` (`12.9s / 25.3s / 52.5s`, within `0.4%` of `NVFP4`), **`18/18` (`100%`)** exact needles (`9/9` `K8V4` + `9/9` `NVFP4` through `480K`), and **`12.2 GiB` (`12.5 GB`) free** at `480K` (`19.1 GiB` used; prior `v27` `600W` peak: `1,104` edit, `12,564 / 12,264 / 11,720 tok/s` prefill = **`4.2×` Basalt `2,786`**, **`2.6×` ExecuTorch `4,518`**).
-  - **RTX 5080 (16 GB, `sm_120`, `v36`/`v37`):** `v36` scratch compaction lowers `auto_offload` to **`8 / 11 / 15 / 21`** (`16K / 64K / 128K / 256K`, `NVFP4`, `tree32`): **`224.8 tok/s`** 20-prompt real coding at `64K` (`off=11`, `+5.0%`), **`181.7 tok/s`** at `256K` (`off=21`, `+4.2%`, `6×` faster 4K prefill `686.5 ms` vs `4,146 ms`), **`12/12` (`100%`)** needles at `58K+117K` with `K8V4` (vs `9/12` `NVFP4`), and **`52/60 (86.7%)` SWE-bench Verified @ `256K`** (`60/60` submitted, `0` errors; `v33` `107.8 tok/s` wall-clock = **`+41.2%`** vs `v32`). Sub-`10 GB` `L.gate_up` offloading (`off=53..104`) also runs `128K` in `9.91 GB` and `4K` in `5.94 GB`.
+  - **RTX 5080 (16 GB, `sm_120`, `v40b`):** 2-bit Lloyd-Max draft MLPs (`v38b`), 52L target CUDA graphs (`v38c`–`v40b`, auto `off<=8`), flat two-tier Repo-SAM (`--sam-repo`, `POST /v1/sam/ingest`), $O(1)$ streaming decoder, `DScale`, tuned SDPA `n_splits`, `cp.async` prefill SDPA, and AVX2 `embed_rows_cpu` cut `auto_offload` to **`0 / 4 / 8 / 15`** (`16K / 64K / 128K / 256K`, `NVFP4`, `tree32`): **`7,602 t/s` prefill @ 16K** (**`7,031–7,069 t/s`** @ 64K–256K), **`19.33–19.98 ms` target verify** (sub-20 ms @ 256K!), and **`52/60 (86.7%)` SWE-bench Verified @ `256K`** in **`87.2s/task`** (`5,233.3s` inf total — **`2.06×` faster** than `v32+v33`'s `179.3s/task`; `first30` `2.50×` faster at `70.8s/task`, `next30` `1.75×` faster at `103.6s/task`). Sub-`10 GB` `L.gate_up` offloading (`off=53..104`) also runs `128K` in `9.91 GB` and `4K` in `5.94 GB`.
   - **RTX 4090 (24 GB, `sm_89`, `v31`, `350W`):** **`654 tok/s` edit**, **`272` code**, **`216` reason** (`v25 450W`), **`3,767 tok/s` `128K` prefill** (`34.51s` vs `v29` `3,515` / `36.98s` on the same GPU, **`+7.2%`**, **`PASS`**, `18.58 GB`; `v25` @ `450W` pre-`v31`: `4,562`, `v23` @ `400W`: `4,706`).
   - **RTX 4080 (`sm_89`, `v37`, `225W`, `26.2 GB/s` H2D):** `tree32` beats `tree16` (`+6.5%` code, `+18.7%` reason) → **`364 tok/s` edit**, **`171` code**, **`96` prose**, **`172` reason** at `64K` (`off=11`), and **`227` edit / `123` code** at `256K` (`off=21`). Calibrated 16 GB `sm_89`/`sm_86` `auto_offload` adds `+2` layers (**`10 / 13 / 17 / 23`**) to account for non-aliased `!has_w4a4` workspace.
   - **RTX 3090 (24 GB, `sm_86`, `v37`, `350W`, `26.2 GB/s` H2D):** `tree16` is optimal on Ampere (`tree32` raises target step latency `+47%`) → **`330 tok/s` edit**, **`133` code**, **`76` prose**, **`130` reason** (`off=0`, `NVFP4`); **`8/8` (`100%`)** exact needles across `128K` (`d15/d50/d85`) and `240K` (`d50`) for both `NVFP4` and `K8V4` (`1,448–1,542 tok/s` prefill, **`5.8 GiB` (`5.9 GB`) free** at `240K` with `K8V4`; prior `v30` `128K` prefill: `1,661 tok/s` @ `320W`, `PASS`).
@@ -79,24 +79,24 @@ We benchmarked `reasoning_effort`, zero-shot latent looping, and test-time scali
 | **Competition Math** | MATH-500 L5 (`n=48`, `8K`) | **`medium`, `L=0`, `temp=0.0`** | **`46/48` (`95.8%`)** | Beats `high` (`45/48`) in **51% fewer tokens (`2.23×` faster)** |
 | **Competitive Coding** | LCB-Hard20 fresh (`n=20`, `32K`, Docker) | **`high`, `L=0`, `temp=0.0`** *(or `medium`)* | **`18/20` (`90.0%`)** | Crushes `xhigh` (`13/20`); `medium` hits **`17/20` (`85.0%`) in `2.69×` fewer tokens** |
 | **Coding (max accuracy)** | LCB-Hard20 fresh (`n=20`, `32K`, Docker) | **`medium`, `CodeT Best-of-3` (`temp=0.6`)** | **`20/20` (`100.0%`)** | Cross-candidate consensus on public + synthetic inputs (`0` private leakage) |
-| **Agentic Coding** | SWE-bench Verified (`n=60`, `256K` ctx, native `v32`/`v33`) | **`xhigh`, `L=0`** | **`52/60` (`86.7%`)** | `60/60` submitted (`0` errors); `11/14` >64K & `15/18` >50-step resolved; **`107.8 tok/s`** wall-clock on `v33` (16 GB RTX 5080) |
+| **Agentic Coding** | SWE-bench Verified (`n=60`, `256K` ctx, native `v40b`) | **`xhigh`, `L=0`** | **`52/60` (`86.7%`)** | `59/60` submitted (`0` errors); **`87.2s/task`** (`5,233.3s` inf — **`2.06×` faster** than `v32+v33`'s `179.3s/task` on 16 GB RTX 5080) |
 
 ---
 
 ## Quickstart (One Download — Zero Python, Zero CUDA Toolkit, Linux + Windows)
 
-Download the attested **`v1.5-frontier`** universal native bundle (`sm_86;89;120a`, RTX 30/40/50) from **[GitHub Releases `v1.5-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.5-frontier)**:
+Download the attested **`v1.6-frontier`** universal native bundle (`sm_86;89;120a`, RTX 30/40/50) from **[GitHub Releases `v1.6-frontier`](https://github.com/rje/muse-opt/releases/tag/v1.6-frontier)**:
 
 **Linux (`12 MB`, Ubuntu 22.04+ / `GLIBC_2.35`):**
 ```bash
-curl -LO https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
+curl -LO https://github.com/rje/muse-opt/releases/download/v1.6-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
 tar -xzf glimmer-native-linux-x86_64-glibc235.tar.gz
 ./glimmer-native-linux-x86_64/glimmer-serve serve
 ```
 
 **Windows x64 (`11 MB`, PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
+Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.6-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
 Expand-Archive glimmer-native-windows-x86_64.zip -DestinationPath .
 .\glimmer-native-windows-x86_64\glimmer-serve.exe serve
 ```
