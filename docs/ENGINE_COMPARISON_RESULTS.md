@@ -155,7 +155,54 @@ Based on `nsys` profiling of `v1.2-frontier` (`exp-5090-v12-nsys`) and exact-sha
 
 ---
 
-## 7. Artifacts & Vast.ai Spend
+## 8. `v2.0.1` Same-Host RTX 5090 HTTP Shootout: `smiddy v2.0.1` vs Basalt `v0.12.0`
+
+**Date:** 2026-12-29  
+**Host:** Same-host RTX 5090 (`32 GB`, `400W` power-capped host, driver `610.57.04`, Ubuntu 24.04) — both engines ran back-to-back on the exact same GPU using the identical HTTP benchmark suite (`bench_muse.py`, `bench_coding_agent.py`, `bench_256k_agent.py`, `temperature=0.0`, default `K8V4` for `smiddy v2.0.1` vs `Basalt v0.12.0 (09a63c2896)` with `--kv int8` @ 256K and `--kv nvfp4` @ 480K). Artifacts: `/mnt/data/smiddy/runs/shootout_v201_5090_full`.
+
+### `32K` 6-Turn Coding Agent
+
+| Metric | **`smiddy v2.0.1`** (`K8V4`) | **Basalt `v0.12.0`** (`int8`) | Lead |
+|---|---:|---:|---:|
+| **Total wall time (6 turns)** | **`8.62s`** (`3,968 tok`) | `14.96s` (`3,862 tok`) | **`1.74×` faster** |
+| **Overall decode** | **`950.4 tok/s`** | `342.1 tok/s` | **`2.78×` faster** |
+| **Code-edit turns** | **`1,985.5 tok/s`** | `291.8 tok/s` | **`6.80×` faster** |
+| Cached-turn TTFT (p50) | `247.9 ms` | **`240.8 ms`** | Tied |
+| **Verify step (p50)** | **`14.88 ms`** | `16.28 ms` | **`smiddy` faster** |
+| **Peak VRAM** | **`18.35 GB`** (`17,496 MiB`) | `19.61 GB` (`18,702 MiB`) | **`-1.26 GB`** |
+
+*(The `v2.0.1` `cached_prompt_len` fix eliminates spurious synchronous host-RAM KV snapshots on same-thread reasoning-strip turns, dropping cached-turn TTFT from `543 ms` to `247.9 ms`. Separate 2-thread `4.2K` switch check `ram_kv_switch.json` verified `4,212/4,221` cached tokens restored from host RAM in `107.5 ms` vs `886.1 ms` cold — **`8.2×`**.)*
+
+### Long-Context Prefill, Sustained Decode & 18 Code-Haystack Needles (`128K` → `240K` → `480K`)
+
+| Tier / Metric | **`smiddy v2.0.1`** (`K8V4`) | **Basalt `v0.12.0`** (`int8` / `nvfp4`) | Lead |
+|---|---:|---:|---:|
+| **`128K` cold prefill** | **`8,110 tok/s`** (`15.80s`) | `6,830 tok/s` (`18.76s`) | **`1.19×`** |
+| `128K` decode (`t1 / t2 / t3`) | **`565 / 363 / 335 tok/s`** (`18.4 ms`) | `467 / 307 / 382 tok/s` (`20.1 ms`) | **`1.09×` step** |
+| `128K` peak VRAM · needles | **`18.35 GB`** · **`6/6`** | `20.27 GB` · **`6/6`** | **`-1.92 GB`** |
+| **`240K` cold prefill** | **`7,852 tok/s`** (`30.59s`) | `4,817 tok/s` (`49.85s`) | **`1.63×`** |
+| `240K` decode (`t1 / t2 / t3`) | **`560 / 349 / 462 tok/s`** (`21.2 ms`) | `427 / 224 / 245 tok/s` (`24.7 ms`) | **`1.31–1.89×`** |
+| `240K` peak VRAM · needles | **`18.35 GB`** · **`6/6`** | `21.07 GB` · **`6/6`** | **`-2.72 GB`** |
+| **`480K` cold prefill** | **`7,511 tok/s`** (`63.94s`) | `3,105 tok/s` (`154.67s`) | **`2.42×`** |
+| **`480K` decode (`t1 / t2 / t3`)** | **`369 / 271 / 310 tok/s`** (`19.9 ms`) | `200 / 163 / 145 tok/s` (`33.1 ms`) | **`1.66–2.14×`** |
+| **`480K` peak VRAM · needles** | **`19.51 GB`** (`18,610 MiB`) · **`6/6`** | `21.26 GB` (`20,278 MiB`) · **`6/6`** | **`-1.75 GB`** |
+| **Total needles (`128K+240K+480K`)** | **`18/18` (`100%`)** | **`18/18` (`100%`)** | Tied (`100%`) |
+
+*(Power-cap note: on an uncapped `600W` RTX 5090 — `/mnt/data/smiddy/runs/shootout_v201_5090_longctx` — `smiddy v2.0.1` achieved **`11,492 / 10,919 / 10,690 tok/s`** cold prefill at `128K / 240K / 480K` with **`18/18`** needles in `18.36 / 19.53 GB` VRAM.)*
+
+### Short Prompts (`bench_muse.py`, Matched `--reasoning-effort low` vs Default)
+
+| Workload | **`smiddy v2.0.1`** (`low`) | **Basalt `v0.12.0`** (`low`) | **`smiddy v2.0.1`** (default `xhigh`) | **Basalt `v0.12.0`** (default) |
+|---|---:|---:|---:|---:|
+| `short_cold` (`tok/s` / TTFT) | **`572.6`** / **`27.7 ms`** | `433.8` / `51.1 ms` | `449.9` / **`27.4 ms`** | `517.0` / `51.3 ms` |
+| `reasoning_cold` (`tok/s` / TTFT) | `517.8` / **`33.3 ms`** | **`584.0`** / `52.6 ms` | **`570.9`** / **`29.5 ms`** | `566.1` / `52.6 ms` |
+| `med_code` (`tok/s` / vstep) | `313.5` / **`14.91 ms`** | **`322.5`** / `14.93 ms` | `281.4` / **`14.88 ms`** | `404.4` / `14.92 ms` |
+
+*(When `reasoning_effort` is omitted, `smiddy` follows Meta's embedded `chat_template.jinja` default of `'xhigh'` and stays inside `<thought>` for all 512 tokens; with matched `--reasoning-effort low`, `smiddy` beats Basalt on `short_cold`, ties `med_code` step time & acceptance (`4.81` vs `4.80`), and achieves consistently lower TTFT via system-prompt prefix caching.)*
+
+---
+
+## 9. Artifacts & Vast.ai Spend
 
 - Local pulled artifacts: `/mnt/data/muse-opt/runs/frontier_release/vast_5090_engine_comparison{,_v2}/`, `vast_5090_basalt_vs_opt/`, `vast_5090_opt_v2/` (`c18`), `vast_5090_c19/` (`c19`), `exp-5090-f4-roofline/`, `exp-5090-f4-frontier-val/`, and `exp-5090-f4v2-val/`.
 - Campaign spend: `v1.0`/`v1.1` comparisons (`~$1.47`) + F4 roofline/exports/validations (`exp-5090-f4-roofline $0.16`, `f4` exports & `exp-5090-f4-frontier-val`, `export-sm120-f4-frontier-v3 $0.89`, `exp-5090-f4v2-val $0.46`; total `~$3.18` this wave); ending live credit **`$12.41`** (`0` active instances, hard floor `$6.00`).

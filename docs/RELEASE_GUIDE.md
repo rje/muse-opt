@@ -2,7 +2,7 @@
 
 Checklist for publishing an attested Linux & Windows release of **`smiddy`** (`https://github.com/rje/smiddy`).
 
-## 1. Release Artifacts (`v2.0.0`)
+## 1. Release Artifacts (`v2.0.1`)
 
 Built strictly via manual `workflow_dispatch` in [release-native.yml](../.github/workflows/release-native.yml) (`sm_86;89;120a`, static `cudart`, `GLIBC <= 2.35`, zero Python):
 
@@ -35,7 +35,7 @@ Built strictly via manual `workflow_dispatch` in [release-native.yml](../.github
 Trigger the manual workflow on `main`:
 ```bash
 gh workflow run release-native.yml --ref main \
-  -f release_tag=v2.0.0 \
+  -f release_tag=v2.0.1 \
   -f publish_release=true \
   -f cuda_archs="86;89;120a"
 ```
