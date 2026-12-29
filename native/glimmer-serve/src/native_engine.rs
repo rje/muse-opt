@@ -86,6 +86,7 @@ type FnGenerateSampled = unsafe extern "C" fn(
 ) -> i32;
 type FnSamIngest = unsafe extern "C" fn(*mut GlimmerEngineOpaque, *const i32, i32, i32) -> i64;
 type FnSamClear = unsafe extern "C" fn(*mut GlimmerEngineOpaque);
+type FnSetKvRamMb = unsafe extern "C" fn(*mut GlimmerEngineOpaque, usize);
 type FnDestroy = unsafe extern "C" fn(*mut GlimmerEngineOpaque);
 type FnLoadVision = unsafe extern "C" fn(
     *mut GlimmerEngineOpaque,
@@ -139,6 +140,7 @@ pub struct NativeEngineOptions {
     pub tree_size: i32,
     pub sam_in_tree: bool,
     pub use_pdl: bool,
+    pub kv_cache_ram_mb: usize,
 }
 
 struct Handle {
@@ -461,6 +463,9 @@ impl NativeEngine {
             if ptr.is_null() {
                 let msg = CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned();
                 return Err(WorkerError::StartupFailed(msg));
+            }
+            if let Ok(set_kv_ram) = lib.get::<FnSetKvRamMb>(b"glimmer_engine_set_kv_ram_mb\0") {
+                set_kv_ram(ptr, opts.kv_cache_ram_mb);
             }
             (lib, ptr)
         };

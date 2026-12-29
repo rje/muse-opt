@@ -78,6 +78,65 @@ class SuffixAutomaton {
     return bml[0];
   }
 
+  // Single-branch verbatim continuation up to 64 tokens (used by sam64 on tree64 builds).
+  int match_continuation_long(
+      const int32_t* query, int qlen,
+      int max_out, int32_t* out_toks, int* out_n, int* out_hits = nullptr) const {
+    *out_n = 0;
+    if (out_hits) *out_hits = 0;
+    if (qlen <= 0 || tokens_.empty() || max_out <= 0) return 0;
+    int32_t cur = 0;
+    int match_len = 0, best_len = 0, best_end = -1;
+    int32_t best_state = -1;
+    int total = static_cast<int>(tokens_.size());
+    int cap_out = std::min(max_out, 64);
+    auto earlier_end = [&](int32_t st) -> int {
+      int limit = total - 1;
+      const State& S = states_[st];
+      if (S.last_end >= 0 && S.last_end < limit) return S.last_end;
+      if (S.prev_end >= 0 && S.prev_end < limit) return S.prev_end;
+      return -1;
+    };
+    int start = std::max(0, qlen - 64);
+    for (int i = start; i < qlen; ++i) {
+      int32_t t = query[i];
+      if (t == kDocSep) { cur = 0; match_len = 0; continue; }
+      while (cur != 0 && find_edge(cur, t) < 0) {
+        cur = states_[cur].link;
+        match_len = states_[cur].len;
+      }
+      int32_t nxt = find_edge(cur, t);
+      if (nxt >= 0) { cur = nxt; ++match_len; }
+      else { cur = 0; match_len = 0; }
+      if (i == qlen - 1 && match_len > 0) {
+        int32_t s = cur;
+        int slen = match_len;
+        while (s > 0) {
+          int ep = earlier_end(s);
+          if (ep >= 0 && tokens_[ep + 1] != kDocSep) {
+            best_len = std::min(slen, states_[s].len);
+            best_end = ep;
+            best_state = s;
+            break;
+          }
+          s = states_[s].link;
+          if (s > 0) slen = std::min(slen, states_[s].len);
+        }
+      }
+    }
+    if (best_end < 0 || best_len < 2 || best_state <= 0) return 0;
+    int n0 = 0;
+    for (int p = best_end + 1; p < total && n0 < cap_out; ++p) {
+      int32_t tok = tokens_[p];
+      if (tok == kDocSep) break;
+      out_toks[n0++] = tok;
+    }
+    if (n0 == 0) return 0;
+    *out_n = n0;
+    if (out_hits) *out_hits = static_cast<int>(states_[best_state].hits);
+    return best_len;
+  }
+
   // Matches the longest suffix of `query[0..qlen-1]` and returns up to `max_branches`
   // continuation branches (branch 0 = longest/most-recent earlier match; branches 1+ =
   // highest-frequency alternate continuations out of the matched suffix state).
