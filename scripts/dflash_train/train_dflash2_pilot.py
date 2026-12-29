@@ -1,6 +1,6 @@
 """On-policy DFlash-2 mixed-domain drafter LoRA+Conv+Selector distillation (1x H100 80 GB).
 
-Uses `libglimmer_engine_sm90.so:glimmer_engine_extract_taps_topk` as the online quantized
+Uses `libsmiddy_engine_sm90.so:smiddy_engine_extract_taps_topk` as the online quantized
 target teacher (zero 665 GB hidden-state disk cache!). Trains:
 - LoRA r=64, alpha=64 on all 36 draft linear projections + full FP32-master Conv + RMSNorms
   (Group 0: lr=1.5e-4, weight_decay=0.01)
@@ -66,13 +66,13 @@ class EngineConfig(ctypes.Structure):
 class GlimmerTeacher:
     def __init__(self, lib_path: str, model_path: str, max_ctx: int = 4096, offload_mlps: int = 0):
         self.lib = ctypes.CDLL(lib_path)
-        self.lib.glimmer_default_config.argtypes = [ctypes.c_char_p]
-        self.lib.glimmer_default_config.restype = EngineConfig
-        self.lib.glimmer_engine_create.argtypes = [
+        self.lib.smiddy_default_config.argtypes = [ctypes.c_char_p]
+        self.lib.smiddy_default_config.restype = EngineConfig
+        self.lib.smiddy_engine_create.argtypes = [
             ctypes.POINTER(EngineConfig), ctypes.c_char_p, ctypes.c_size_t
         ]
-        self.lib.glimmer_engine_create.restype = ctypes.c_void_p
-        self.lib.glimmer_engine_extract_taps_topk.argtypes = [
+        self.lib.smiddy_engine_create.restype = ctypes.c_void_p
+        self.lib.smiddy_engine_extract_taps_topk.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_int32),
             ctypes.c_int32,
@@ -82,11 +82,11 @@ class GlimmerTeacher:
             ctypes.c_char_p,
             ctypes.c_size_t,
         ]
-        self.lib.glimmer_engine_extract_taps_topk.restype = ctypes.c_int32
-        self.lib.glimmer_engine_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.smiddy_engine_extract_taps_topk.restype = ctypes.c_int32
+        self.lib.smiddy_engine_destroy.argtypes = [ctypes.c_void_p]
 
         self._m_bytes = model_path.encode()
-        cfg = self.lib.glimmer_default_config(self._m_bytes)
+        cfg = self.lib.smiddy_default_config(self._m_bytes)
         cfg.ptd_path = self._m_bytes
         cfg.max_ctx = max_ctx
         cfg.offload_mlps = offload_mlps
@@ -97,7 +97,7 @@ class GlimmerTeacher:
         cfg.use_pdl = 0
 
         err = ctypes.create_string_buffer(512)
-        self.eng = self.lib.glimmer_engine_create(ctypes.byref(cfg), err, len(err))
+        self.eng = self.lib.smiddy_engine_create(ctypes.byref(cfg), err, len(err))
         if not self.eng:
             raise RuntimeError(f"GlimmerTeacher create failed: {err.value.decode(errors='replace')}")
         self.max_ctx = max_ctx
@@ -110,7 +110,7 @@ class GlimmerTeacher:
         n = int(ids_i32.numel())
         assert 1 <= n <= self.max_ctx, f"bad seq len {n}"
         err = ctypes.create_string_buffer(512)
-        rc = self.lib.glimmer_engine_extract_taps_topk(
+        rc = self.lib.smiddy_engine_extract_taps_topk(
             self.eng,
             ctypes.cast(ids_i32.data_ptr(), ctypes.POINTER(ctypes.c_int32)),
             n,
@@ -126,7 +126,7 @@ class GlimmerTeacher:
 
     def close(self) -> None:
         if getattr(self, "eng", None):
-            self.lib.glimmer_engine_destroy(self.eng)
+            self.lib.smiddy_engine_destroy(self.eng)
             self.eng = None
 
 

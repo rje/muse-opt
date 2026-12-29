@@ -1,6 +1,6 @@
 """Exact NVFP4 (E2M1 + UE4M3 block-16 + F32 w_pts) and row-wise INT8 utilities.
 
-Matches native/glimmer-engine/src/engine.cpp:embed_rows_cpu and marlin_sm120.cu:
+Matches native/smiddy-engine/src/engine.cpp:embed_rows_cpu and marlin_sm120.cu:
 - E2M1 levels: [0, 0.5, 1, 1.5, 2, 3, 4, 6] with sign in bit 3 (code 0..15).
 - Byte packing: even column in low nibble (bits 0..3), odd column in high nibble (bits 4..7).
 - Block scale: unsigned FP8 E4M3 (codes 0..126, max finite 448.0), group size 16.

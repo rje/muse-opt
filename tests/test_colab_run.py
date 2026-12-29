@@ -143,7 +143,7 @@ def test_build_remote_python_uses_shared_bootstrap_and_has_no_secrets():
         bucket="test-bucket",
         b2_env="/nonexistent/b2.env",
         vast_env="/nonexistent/vast.env",
-        repo="rje/muse-opt",
+        repo="rje/smiddy",
         state_dir="/tmp/state",
         root="muse-opt",
     )
@@ -178,7 +178,7 @@ def test_colab_run_dry_run_waterfall_leaves_no_temp_file(tmp_path, monkeypatch, 
         bucket="test-bucket",
         b2_env="/nonexistent/b2.env",
         vast_env="/nonexistent/vast.env",
-        repo="rje/muse-opt",
+        repo="rje/smiddy",
         state_dir=str(tmp_path),
         root="muse-opt",
     )

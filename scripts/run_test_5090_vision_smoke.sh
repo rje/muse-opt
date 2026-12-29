@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python glimmer-serve live vision + text smoke test on RTX 5090
+# Zero-Python smiddy live vision + text smoke test on RTX 5090
 # against artifacts/glimmer15-f6-vision-sm120-v1.
 set -euo pipefail
 
@@ -15,15 +15,15 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates tar jq >/dev/null
 
 echo '[vis] {"step": 5, "stage": "download_attested_v13_release"}'
-mkdir -p /opt/glimmer-serve
-curl -fsSL "https://github.com/rje/muse-opt/releases/download/v1.3-frontier/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz" -o /tmp/glimmer-serve.tar.gz
-tar -xzf /tmp/glimmer-serve.tar.gz -C /opt/glimmer-serve --strip-components=1
-rm -f /tmp/glimmer-serve.tar.gz
-ls -lh /opt/glimmer-serve /opt/glimmer-serve/workers
+mkdir -p /opt/smiddy
+curl -fsSL "https://github.com/rje/smiddy/releases/download/v1.3-frontier/smiddy-c20-linux-x86_64-glibc234.tar.gz" -o /tmp/smiddy.tar.gz
+tar -xzf /tmp/smiddy.tar.gz -C /opt/smiddy --strip-components=1
+rm -f /tmp/smiddy.tar.gz
+ls -lh /opt/smiddy /opt/smiddy/workers
 
 echo '[vis] {"step": 10, "stage": "pull_tokenizer"}'
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN
-/opt/glimmer-serve/glimmer-serve pull --skip-model --skip-worker --home /opt/glimmer-home
+/opt/smiddy/smiddy pull --skip-model --skip-worker --home /opt/glimmer-home
 
 echo '[vis] {"step": 15, "stage": "download_vision_model"}'
 python3 -c "import boto3" >/dev/null 2>&1 || python3 -m pip install -q --break-system-packages boto3 || python3 -m pip install -q boto3
@@ -57,7 +57,7 @@ PY
 ls -lh "$MODEL_DIR" | tee "$RUN_DIR/model_files.txt"
 
 echo '[vis] {"step": 40, "stage": "start_glimmer_serve"}'
-/opt/glimmer-serve/glimmer-serve serve \
+/opt/smiddy/smiddy serve \
   --home /opt/glimmer-home \
   --arch "$ARCH" \
   --vision \
@@ -70,7 +70,7 @@ trap 'kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EX
 
 for i in $(seq 1 240); do
   if ! kill -0 "$PID" 2>/dev/null; then
-    echo "[vis] ERROR: glimmer-serve exited early!" >&2
+    echo "[vis] ERROR: smiddy exited early!" >&2
     cat "$RUN_DIR/serve.log" >&2
     exit 1
   fi

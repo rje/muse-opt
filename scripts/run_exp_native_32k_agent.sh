@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python native engine (`glimmer-serve --backend native`) 32K 6-turn coding-agent shootout
+# Zero-Python native engine (`smiddy --backend native`) 32K 6-turn coding-agent shootout
 # on RTX 5090, matching scripts/run_exp_basalt_vs_opt_5090.sh args identically.
 set -euo pipefail
 
@@ -14,16 +14,16 @@ nvidia-smi --query-gpu=name,compute_cap,memory.total,clocks.max.graphics,clocks.
 echo '[bench] {"step": 10, "stage": "locate_artifacts"}'
 ENGINE_DIR=""
 for cand in "${DATA_DIR:-/workspace/data}/engine" "$REPO_ROOT/data/engine" "/root/data/engine" "/workspace/engine"; do
-  if [ -f "$cand/libglimmer_engine.so" ] && [ -f "$cand/glimmer-serve" ]; then
+  if [ -f "$cand/libsmiddy_engine.so" ] && [ -f "$cand/smiddy" ]; then
     ENGINE_DIR="$cand"
     break
   fi
 done
 if [ -z "$ENGINE_DIR" ]; then
-  echo "ERROR: could not find libglimmer_engine.so + glimmer-serve" >&2
+  echo "ERROR: could not find libsmiddy_engine.so + smiddy" >&2
   exit 1
 fi
-chmod +x "$ENGINE_DIR/glimmer-serve"
+chmod +x "$ENGINE_DIR/smiddy"
 ls -lh "$ENGINE_DIR"
 
 echo '[bench] {"step": 20, "stage": "download_hf_sm120_f7"}'
@@ -51,9 +51,9 @@ stop_server() {
 trap stop_server EXIT INT TERM
 
 echo '[bench] {"step": 45, "stage": "start_glimmer_serve_native"}'
-"$ENGINE_DIR/glimmer-serve" serve \
+"$ENGINE_DIR/smiddy" serve \
   --backend native \
-  --engine-lib "$ENGINE_DIR/libglimmer_engine.so" \
+  --engine-lib "$ENGINE_DIR/libsmiddy_engine.so" \
   --data-path "$PTD_PATH" \
   --tokenizer "$TOK_PATH" \
   --no-auto-pull \
@@ -65,7 +65,7 @@ SERVER_PID=$!
 
 for i in $(seq 1 120); do
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "ERROR: glimmer-serve exited early" >&2
+    echo "ERROR: smiddy exited early" >&2
     cat "$RUN_DIR/serve_native.log" >&2
     exit 1
   fi
@@ -92,9 +92,9 @@ python3 "$REPO_ROOT/scripts/bench_muse.py" \
 
 echo '[bench] {"step": 88, "stage": "start_glimmer_serve_native_lin16"}'
 stop_server
-"$ENGINE_DIR/glimmer-serve" serve \
+"$ENGINE_DIR/smiddy" serve \
   --backend native \
-  --engine-lib "$ENGINE_DIR/libglimmer_engine.so" \
+  --engine-lib "$ENGINE_DIR/libsmiddy_engine.so" \
   --data-path "$PTD_PATH" \
   --tokenizer "$TOK_PATH" \
   --no-auto-pull \

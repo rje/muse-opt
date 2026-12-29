@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from muse_opt.loop_bridge import (
+from smiddy.loop_bridge import (
     LoopBridge,
     LoopBridgeConfig,
     build_exclusion_keys,

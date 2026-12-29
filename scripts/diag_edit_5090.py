@@ -41,30 +41,30 @@ class Stats(ctypes.Structure):
 CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p)
 
 cases = [
-    ("v19_off0_ctx262k", "/workspace/data/engine/libglimmer_engine.so", 0, 262144),
-    ("v19_off0_ctx4k", "/workspace/data/engine/libglimmer_engine.so", 0, 4096),
-    ("v19_off24_ctx262k", "/workspace/data/engine/libglimmer_engine.so", 24, 262144),
-    ("v13_off0_ctx262k", "/workspace/data/engine_v13/libglimmer_engine.so", 0, 262144),
+    ("v19_off0_ctx262k", "/workspace/data/engine/libsmiddy_engine.so", 0, 262144),
+    ("v19_off0_ctx4k", "/workspace/data/engine/libsmiddy_engine.so", 0, 4096),
+    ("v19_off24_ctx262k", "/workspace/data/engine/libsmiddy_engine.so", 24, 262144),
+    ("v13_off0_ctx262k", "/workspace/data/engine_v13/libsmiddy_engine.so", 0, 262144),
 ]
 
 for label, so, off, mctx in cases:
     if not pathlib.Path(so).exists():
         continue
     lib = ctypes.CDLL(so)
-    lib.glimmer_default_config.argtypes = [ctypes.c_char_p]
-    lib.glimmer_default_config.restype = Cfg
-    lib.glimmer_engine_create_with_shortlist.argtypes = [
+    lib.smiddy_default_config.argtypes = [ctypes.c_char_p]
+    lib.smiddy_default_config.restype = Cfg
+    lib.smiddy_engine_create_with_shortlist.argtypes = [
         ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t
     ]
-    lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
-    lib.glimmer_engine_generate.argtypes = [
+    lib.smiddy_engine_create_with_shortlist.restype = ctypes.c_void_p
+    lib.smiddy_engine_generate.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32,
         ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t
     ]
-    lib.glimmer_engine_generate.restype = ctypes.c_int32
-    lib.glimmer_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.smiddy_engine_generate.restype = ctypes.c_int32
+    lib.smiddy_engine_destroy.argtypes = [ctypes.c_void_p]
 
-    cfg = lib.glimmer_default_config(ptd)
+    cfg = lib.smiddy_default_config(ptd)
     cfg.max_ctx = mctx
     cfg.offload_mlps = off
     cfg.kv_dtype = 1
@@ -73,7 +73,7 @@ for label, so, off, mctx in cases:
     cfg.sam_in_tree = 0
     cfg.use_pdl = 1
     err = ctypes.create_string_buffer(512)
-    eng = lib.glimmer_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
+    eng = lib.smiddy_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
     if not eng:
         print(f"=== {label} CREATE FAILED: {err.value.decode(errors='replace')} ===", flush=True)
         continue
@@ -82,7 +82,7 @@ for label, so, off, mctx in cases:
         ids = prompts[name]
         gen = []
         st = Stats()
-        rc = lib.glimmer_engine_generate(
+        rc = lib.smiddy_engine_generate(
             eng, (ctypes.c_int32 * len(ids))(*ids), len(ids), max_new, 1,
             CB(lambda t, _: (gen.append(int(t)), 0)[1]), None, ctypes.byref(st), err, 512
         )
@@ -96,4 +96,4 @@ for label, so, off, mctx in cases:
     print(f"=== {label} WARM EDIT acc={s_warm.avg_accept:.2f} reused={s_warm.reused_prompt_tokens} pf={s_warm.prefill_s*1000:.1f}ms d={s_warm.avg_draft_ms:.2f} t={s_warm.avg_target_ms:.2f} ===", flush=True)
     print(dec(g_warm)[:600], flush=True)
     print("---", flush=True)
-    lib.glimmer_engine_destroy(eng)
+    lib.smiddy_engine_destroy(eng)

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>muse-opt — Run Muse Glimmer 1.5 (30B) Fast on Any RTX 30/40/50 GPU</title>
-  <meta name="description" content="A single 12 MB zero-Python engine to run Meta's 30B Muse Glimmer 1.5 faster, up to 480K context, and on 12–16 GB gaming GPUs — zero quality loss." />
+  <title>smiddy — Hand-Tuned Zero-Python CUDA Inference for Everyday RTX GPUs</title>
+  <meta name="description" content="A compact zero-Python C++/CUDA + Rust inference engine for Meta's Muse Glimmer 1.5 (30B) across single and multi-GPU NVIDIA RTX 30/40/50 rigs." />
   <style>
     :root {
       --bg: #0b0f17;
@@ -15,10 +15,9 @@
       --muted: #9aa7bd;
       --accent: #60a5fa;
       --accent-2: #34d399;
-      --accent-3: #a78bfa;
-      --bar-bg: #1e293b;
+      --warn: #fbbf24;
       --radius: 14px;
-      --maxw: 1060px;
+      --maxw: 1120px;
     }
     @media (prefers-color-scheme: light) {
       :root {
@@ -30,8 +29,7 @@
         --muted: #475569;
         --accent: #2563eb;
         --accent-2: #059669;
-        --accent-3: #7c3aed;
-        --bar-bg: #e2e8f0;
+        --warn: #b45309;
       }
     }
     * { box-sizing: border-box; }
@@ -41,14 +39,14 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.6;
+      line-height: 1.58;
       -webkit-font-smoothing: antialiased;
     }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
     code, pre {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.88rem;
+      font-size: 0.85rem;
     }
     .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 20px; }
 
@@ -69,7 +67,7 @@
     .nav-links a:hover { color: var(--text); text-decoration: none; }
 
     /* Hero */
-    .hero { padding: 64px 0 44px; }
+    .hero { padding: 56px 0 40px; }
     .badge {
       display: inline-block; padding: 4px 12px; border-radius: 999px;
       background: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -78,18 +76,18 @@
       margin-bottom: 14px;
     }
     h1 {
-      font-size: clamp(2rem, 4.4vw, 3.1rem);
+      font-size: clamp(2rem, 4.3vw, 3rem);
       line-height: 1.12; letter-spacing: -0.03em; margin: 0 0 14px;
-      max-width: 780px;
+      max-width: 820px;
     }
     .lead {
-      font-size: clamp(1.03rem, 1.7vw, 1.18rem);
-      color: var(--muted); max-width: 700px; margin: 0 0 26px;
+      font-size: clamp(1.02rem, 1.65vw, 1.16rem);
+      color: var(--muted); max-width: 740px; margin: 0 0 24px;
     }
-    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 34px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 30px; }
     .btn {
       display: inline-flex; align-items: center; gap: 8px;
-      padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 0.94rem;
+      padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 0.93rem;
       border: 1px solid var(--border); background: var(--surface); color: var(--text);
       transition: transform 0.12s ease, border-color 0.12s ease;
     }
@@ -98,90 +96,77 @@
     .btn-primary:hover { filter: brightness(1.08); }
 
     .hero-stats {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       gap: 12px;
     }
     .stat {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 16px 18px;
+      border-radius: var(--radius); padding: 15px 17px;
     }
-    .stat-num { font-size: 1.55rem; font-weight: 800; letter-spacing: -0.02em; color: var(--accent-2); }
-    .stat-label { font-size: 0.85rem; color: var(--muted); margin-top: 2px; }
+    .stat-num { font-size: 1.45rem; font-weight: 800; letter-spacing: -0.02em; color: var(--accent-2); }
+    .stat-label { font-size: 0.84rem; color: var(--muted); margin-top: 3px; }
 
     /* Sections */
-    section { padding: 48px 0; border-top: 1px solid var(--border); }
-    h2 { font-size: clamp(1.45rem, 2.6vw, 1.9rem); letter-spacing: -0.02em; margin: 0 0 10px; }
-    h3 { margin: 0 0 8px; font-size: 1.06rem; }
-    .sec-sub { color: var(--muted); max-width: 740px; margin: 0 0 22px; font-size: 1rem; }
+    section { padding: 44px 0; border-top: 1px solid var(--border); }
+    h2 { font-size: clamp(1.4rem, 2.5vw, 1.85rem); letter-spacing: -0.02em; margin: 0 0 10px; }
+    h3 { margin: 22px 0 8px; font-size: 1.06rem; }
+    .sec-sub { color: var(--muted); max-width: 820px; margin: 0 0 18px; font-size: 0.96rem; }
+    .note { color: var(--muted); font-size: 0.84rem; margin: 10px 0 0; line-height: 1.5; }
+    .warn-text { color: var(--warn); font-weight: 600; }
 
     /* Grids & Cards */
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
     .card {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 20px;
+      border-radius: var(--radius); padding: 18px 20px;
     }
-    .card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
-    .card-num {
-      display: inline-flex; align-items: center; justify-content: center;
-      width: 24px; height: 24px; border-radius: 50%; margin-right: 6px;
-      background: color-mix(in srgb, var(--accent) 18%, transparent);
-      color: var(--accent); font-size: 0.8rem; font-weight: 700; vertical-align: middle;
-    }
+    .card h3 { margin-top: 0; }
+    .card p, .card ul { margin: 0; color: var(--muted); font-size: 0.92rem; }
+    .card ul { padding-left: 18px; }
+    .card li { margin-bottom: 5px; }
+    .card strong { color: var(--text); }
 
-    /* Glossary */
-    .glossary {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;
-      margin-top: 16px;
-    }
-    .gloss-item {
-      background: var(--surface-2); border-radius: 10px; padding: 12px 14px; font-size: 0.86rem;
-    }
-    .gloss-item strong { color: var(--text); display: block; margin-bottom: 2px; }
-    .gloss-item span { color: var(--muted); }
-
-    /* Tables */
+    /* Tables — clean wrapping so nothing forces horizontal scroll on desktop */
     .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { padding: 11px 13px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
-    th { background: var(--surface-2); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { padding: 10px 11px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th {
+      background: var(--surface-2); font-size: 0.74rem; text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--muted); white-space: nowrap;
+    }
+    td.num { font-variant-numeric: tabular-nums; }
     tr:last-child td { border-bottom: none; }
     .hl { font-weight: 700; color: var(--accent-2); }
-    .tag {
-      display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 0.75rem; font-weight: 600;
-      background: color-mix(in srgb, var(--accent-3) 16%, transparent); color: var(--accent-3);
-      margin-left: 4px;
-    }
+    .sub { display: block; font-size: 0.78rem; color: var(--muted); margin-top: 2px; font-weight: 400; }
 
     /* Code & Callouts */
     pre {
-      background: #0d1320; color: #e2e8f0; padding: 16px 18px;
+      background: #0d1320; color: #e2e8f0; padding: 15px 17px;
       border-radius: var(--radius); overflow-x: auto; border: 1px solid #253047;
-      line-height: 1.55; margin: 12px 0;
+      line-height: 1.5; margin: 10px 0 14px;
     }
     .callout {
-      background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+      background: color-mix(in srgb, var(--accent) 8%, var(--surface));
       border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
-      border-radius: var(--radius); padding: 16px 18px; font-size: 0.92rem; color: var(--text);
+      border-radius: var(--radius); padding: 14px 17px; font-size: 0.9rem; color: var(--text);
+    }
+    .callout-warn {
+      background: color-mix(in srgb, var(--warn) 9%, var(--surface));
+      border-color: color-mix(in srgb, var(--warn) 35%, transparent);
     }
     details {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 14px 18px; margin-top: 14px;
+      border-radius: var(--radius); padding: 13px 17px; margin-top: 14px;
     }
-    summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 0.94rem; }
-
-    /* Change log below the fold */
-    .fold-divider {
-      text-align: center; padding: 16px 0 0; font-size: 0.8rem;
-      letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
-    }
-    .change-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.92rem; }
-    .change-list li { margin-bottom: 6px; }
+    summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 0.93rem; }
+    .change-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.9rem; }
+    .change-list li { margin-bottom: 5px; }
     .change-list strong { color: var(--text); }
 
     footer {
-      border-top: 1px solid var(--border); padding: 32px 0 44px;
-      color: var(--muted); font-size: 0.86rem;
+      border-top: 1px solid var(--border); padding: 28px 0 40px;
+      color: var(--muted); font-size: 0.85rem;
     }
     .footer-links { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 8px; }
   </style>
@@ -190,474 +175,498 @@
 
 <nav>
   <div class="wrap nav-inner">
-    <a class="brand" href="#">muse-opt · v1.8</a>
+    <a class="brand" href="#">smiddy · v2.0</a>
     <div class="nav-links">
-      <a href="#what">What is it</a>
-      <a href="#special">What’s special</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#quickstart">Quickstart</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#multigpu">Multi-GPU</a>
       <a href="#compare">Comparisons</a>
-      <a href="#use">How to use it</a>
-      <a href="#changes">All changes</a>
+      <a href="#changelog">Changelog</a>
     </div>
   </div>
 </nav>
 
 <header class="hero">
   <div class="wrap">
-    <span class="badge">v1.8-frontier · Apache-2.0 · Zero Quality Loss · Linux &amp; Windows</span>
-    <h1>Run Muse Glimmer 1.5 (30B) fast on everyday RTX GPUs.</h1>
+    <span class="badge">v2.0.0 · Apache-2.0 · Exact Meta INT4 Target Weights · Linux &amp; Windows</span>
+    <h1>Hand-tuned, zero-Python CUDA inference for everyday RTX GPUs.</h1>
     <p class="lead">
-      <strong>muse-opt</strong> is a tiny, zero-Python inference engine built specifically for Meta’s 30B coding and reasoning model. Download one file, run it on an RTX 3060 through RTX 5090, and get full 4-bit quality with up to 480K memory.
+      <strong>smiddy</strong> is a standalone C++/CUDA engine and Rust OpenAI-compatible server built for running Meta’s <strong>Muse Glimmer 1.5 (30B)</strong> fast across single and multi-GPU NVIDIA RTX 30/40/50 rigs — up to 480K context, no Python, PyTorch, or CUDA toolkit install required.
     </p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="#use">How to use it</a>
-      <a class="btn" href="https://github.com/rje/muse-opt/releases/tag/v1.8-frontier">Release v1.8-frontier</a>
-      <a class="btn" href="https://github.com/rje/muse-opt">GitHub Repo</a>
-      <a class="btn" href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">Weights</a>
+      <a class="btn btn-primary" href="#quickstart">Quickstart</a>
+      <a class="btn" href="https://github.com/rje/smiddy/releases/tag/v2.0.0">Release v2.0.0</a>
+      <a class="btn" href="https://github.com/rje/smiddy">GitHub Repo</a>
+      <a class="btn" href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">Weights Mirror</a>
     </div>
     <div class="hero-stats">
       <div class="stat">
-        <div class="stat-num">12 MB</div>
-        <div class="stat-label">Single Linux/Windows binary — no Python, PyTorch, or CUDA toolkit needed</div>
+        <div class="stat-num">~13 MB engine</div>
+        <div class="stat-label">Compressed tarball (~37 MB unpacked: <code>smiddy</code> + <code>libsmiddy_engine</code>); auto-downloads 17.4 GB weights on first run</div>
       </div>
       <div class="stat">
-        <div class="stat-num">2.06× faster</div>
-        <div class="stat-label">52/60 (86.7%) SWE-bench Verified @ 256K in 87.2s/task on a 16 GB RTX 5080</div>
+        <div class="stat-num">52/60 (86.7%)</div>
+        <div class="stat-label">SWE-bench Verified (60-task subset @ 256K) on a 16 GB RTX 5080 in 87.2s/task inf (2.06× faster than our earlier v32+v33 build)</div>
       </div>
       <div class="stat">
-        <div class="stat-num">11,215 tok/s</div>
-        <div class="stat-label">480K context read speed on RTX 5090 (100% needle recall, 13.9 GiB free)</div>
+        <div class="stat-num">9,034–9,908 tok/s</div>
+        <div class="stat-label">RTX 5090 (500W, default K8V4) prefill through 480K with 13.2 GiB free (11,215 tok/s @ 600W NVFP4)</div>
       </div>
       <div class="stat">
-        <div class="stat-num">5.9 GB min</div>
-        <div class="stat-label">Full 4-bit 30B fits 12–16 GB gaming GPUs without shrinking model weights</div>
+        <div class="stat-num">10–32 GB + Multi-GPU</div>
+        <div class="stat-label">Zero-NCCL <code>--gpu-split</code> across 2+ GPUs (no NVLink needed); down to 5.9 GiB @ 4K with full MLP offload</div>
       </div>
     </div>
   </div>
 </header>
 
-<section id="what">
+<section id="how-it-works">
   <div class="wrap">
-    <h2>1. What is this project?</h2>
+    <h2>How a 30B 4-bit model runs at 150–530 tok/s</h2>
     <p class="sec-sub">
-      Meta’s <strong>Muse Glimmer 1.5 (30B)</strong> is a strong open-weight model for coding, reasoning, and agent workflows. Out of the box, its stock runtime is heavy to install, needs a 24–32 GB GPU, and slows down dramatically on long conversations. <strong>muse-opt</strong> replaces the slow parts with a standalone C++/CUDA engine and Rust OpenAI-compatible server so the exact same 4-bit model runs faster, remembers far more, and fits on mainstream 12 GB and 16 GB gaming cards.
+      A dense 30B 4-bit model is bandwidth-bound around ~110–120 tok/s on a single RTX 5090 with naive token-by-token decoding. <strong>smiddy</strong> keeps Meta’s exact INT4 target weights untouched and breaks the memory-bandwidth ceiling with three systems optimizations:
     </p>
     <div class="grid-3">
       <div class="card">
-        <h3>Problem 1: VRAM size</h3>
-        <p>A 30B 4-bit model plus draft weights normally needs ~17–19 GB just to load. We cut memory overhead and stream overflow layers over PCIe in the background so 12 GB and 16 GB cards run it cleanly.</p>
+        <h3>1. Speculative Trees + Suffix Matching</h3>
+        <p>Pairs Meta’s DFlash-2 draft model (candidate trees of 16 or 32 tokens) with a CPU Suffix Automaton (SAM) so one target forward pass verifies 4–18+ tokens at once — exact greedy equivalence on target weights.</p>
       </div>
       <div class="card">
-        <h3>Problem 2: Long-context slowdown</h3>
-        <p>Reading and answering over 128K–480K tokens grows painfully slow on standard attention. Our anchor-guided sparse attention keeps speeds high with 100% recall through 480K.</p>
+        <h3>2. Custom Marlin &amp; Sparse Attention</h3>
+        <p>Hand-tuned <code>sm_86/89/120a</code> W4A4/W4A8/W4A16 GEMMs, lossless 6-bit scale packing, and <strong>TidalDecode-3L</strong> anchor-guided sparse global attention above 16K context keep both prefill and decode fast up to 480K.</p>
       </div>
       <div class="card">
-        <h3>Problem 3: One token at a time</h3>
-        <p>Normal decoding reloads the entire model just to write one word. We pair DFlash-2 speculative trees with suffix matching so the GPU verifies 16–32 candidate tokens in a single pass.</p>
+        <h3>3. Smart VRAM, Host-RAM &amp; Multi-GPU</h3>
+        <p>Streams overflow MLP layers over PCIe on 10–16 GB cards, snapshots idle conversation KV caches into host RAM (<code>--kv-cache-ram-mb 4096</code>, 0 VRAM), or splits all 52 layers across 2+ GPUs with <code>--gpu-split</code>.</p>
       </div>
     </div>
-    <div class="glossary">
-      <div class="gloss-item"><strong>tok/s</strong><span>Tokens written per second. Humans read ~4 tok/s; 100+ feels instant.</span></div>
-      <div class="gloss-item"><strong>Prefill</strong><span>How fast the engine reads your prompt before answering.</span></div>
-      <div class="gloss-item"><strong>480K context</strong><span>~360,000 words (~5 novels) held in memory at once.</span></div>
-      <div class="gloss-item"><strong>Needle recall</strong><span>Hiding a secret fact in a giant prompt to test memory accuracy.</span></div>
-    </div>
+    <p class="note">
+      <strong>Quick metric key:</strong> <strong>Edit</strong> = refactoring an existing snippet in the prompt (highest SAM + draft acceptance) · <strong>Code</strong> = writing new code from scratch · <strong>Prose</strong> = open-ended writing (hardest for speculation) · <strong>Reason</strong> = step-by-step math/logic · <strong><code>K8V4</code></strong> = FP8 K + NVFP4 V cache · <strong><code>NVFP4</code></strong> = 4-bit K &amp; V cache · <strong><code>off=N</code></strong> = <code>N</code> of 104 target MLP tensors (52 <code>down_proj</code> + 52 <code>gate_up_proj</code>) offloaded to pinned host RAM · <strong>Exact target weights:</strong> we do not shrink Meta’s INT4 target weights; quantized KV cache (<code>NVFP4</code>/<code>K8V4</code>), sparse global attention above 16K, and 2-bit draft MLPs are clearly noted where they affect long-context edge cases.
+    </p>
   </div>
 </section>
 
-<section id="special">
+<section id="quickstart">
   <div class="wrap">
-    <h2>2. What’s special?</h2>
-    <p class="sec-sub">Every optimization preserves full 4-bit target model quality — zero lossy weight shrinking.</p>
-    <div class="grid-3">
+    <h2>Quickstart</h2>
+    <p class="sec-sub">
+      Download the attested <strong><code>v2.0.0</code></strong> bundle for your OS (all RTX 30/40/50 GPUs). On first run, <code>smiddy serve</code> verifies your GPU and NVIDIA driver, downloads the weights and tokenizer from HuggingFace with SHA-256 verification, and serves an OpenAI-compatible API at <code>http://127.0.0.1:8000/v1</code>.
+    </p>
+    <pre><code># Linux (x86_64, glibc &gt;= 2.35, AVX2 CPU — ~13.2 MiB download)
+curl -LO https://github.com/rje/smiddy/releases/download/v2.0.0/smiddy-linux-x86_64-glibc235.tar.gz
+tar -xzf smiddy-linux-x86_64-glibc235.tar.gz
+./smiddy-linux-x86_64/smiddy serve
+
+# Windows x64 (PowerShell, VC++ Redist 2015–2022 — ~12.3 MiB download)
+Invoke-WebRequest -Uri https://github.com/rje/smiddy/releases/download/v2.0.0/smiddy-windows-x86_64.zip -OutFile smiddy-windows-x86_64.zip
+Expand-Archive smiddy-windows-x86_64.zip -DestinationPath .
+.\smiddy-windows-x86_64\smiddy.exe serve
+
+# Test it (default model ID: glimmer_1_5; reasoning_effort: low | medium | high | xhigh)
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "glimmer_1_5",
+    "max_tokens": 4096,
+    "reasoning_effort": "medium",
+    "messages": [{"role": "user", "content": "Write a thread-safe LRU cache in Rust."}]
+  }'</code></pre>
+
+    <div class="grid-2">
       <div class="card">
-        <h3><span class="card-num">1</span> One tiny binary, zero Python</h3>
-        <p>A 12 MB Linux tarball or 11 MB Windows zip built with static CUDA runtime, SLSA GitHub provenance, and direct <code>.safetensors</code> mmap — boots in ~2 seconds with no Python or Conda.</p>
+        <h3>First-Run Requirements</h3>
+        <ul>
+          <li><strong>GPU:</strong> NVIDIA RTX 30/40/50 (<code>sm_86+</code>; A6000 &amp; L40S also supported). <em>RTX 20-series (<code>sm_75</code>), A100 (<code>sm_80</code>), and AMD GPUs are not supported by the prebuilt binary.</em></li>
+          <li><strong>Driver:</strong> <strong>NVIDIA driver &gt;= 580</strong> (595+ recommended; CUDA 13.2 static runtime). Checked automatically before download (<code>--skip-driver-check</code> to override).</li>
+          <li><strong>Disk &amp; Cache:</strong> Auto-downloads <strong>17.4 GB</strong> (<code>sm120/aoti_cuda_blob.ptd</code> + 28 MB <code>tokenizer.json</code>) to <code>~/.cache/smiddy</code> (Linux) or <code>%LOCALAPPDATA%\smiddy</code> (Windows). Override with <code>--home &lt;DIR&gt;</code> or <code>SMIDDY_HOME</code>. No HF token required.</li>
+          <li><strong>System RAM:</strong> <strong>16 GB minimum</strong> (24–32 GB GPUs &amp; dual-GPU), <strong>32 GB recommended</strong> (10–12 GB cards, <code>--vision</code>, or <code>--kv-cache-ram-mb 8192</code>).</li>
+          <li><strong>OS Extras:</strong> Linux needs <code>glibc &gt;= 2.35</code> and AVX2 CPU; Windows needs Visual C++ Redistributable 2015–2022 x64 and <code>nvidia-smi</code>.</li>
+        </ul>
       </div>
       <div class="card">
-        <h3><span class="card-num">2</span> 2× faster real coding agents</h3>
-        <p>On a 60-task SWE-bench Verified 256K run on one 16 GB RTX 5080, <code>v40b</code> matched <strong>52/60 (86.7%)</strong> while cutting inference time from <strong>179.3s to 87.2s per task</strong> (<code>2.06×</code> faster, 0 errors).</p>
-      </div>
-      <div class="card">
-        <h3><span class="card-num">3</span> Fits 12 GB up to 480K context</h3>
-        <p>Runs on RTX 3060 12 GB (and down to 5.9 GB VRAM with gate/up offload), fits 256K context on 16 GB cards, and reaches 480K on RTX 5090 with <strong>13.2–13.9 GiB VRAM still free</strong>.</p>
-      </div>
-      <div class="card">
-        <h3><span class="card-num">4</span> Host-RAM KV cache + Repo-SAM</h3>
-        <p>Switches between coding threads in milliseconds (<strong>10.5–12.2× faster TTFT @ 8K</strong>, <code>99.2%</code> hit rate, 0 VRAM, default <code>4 GiB</code> RAM), while <code>--sam-repo</code> indexes your codebase for instant multi-line bursts.</p>
-      </div>
-      <div class="card">
-        <h3><span class="card-num">5</span> Built-in native CUDA Vision</h3>
-        <p>Optional <code>--vision</code> runs the 50-layer ViT directly in CUDA (<strong>62.6 ms</strong> resident or <strong>114.8 ms</strong> in just 240 MiB streaming mode on 16 GB GPUs) with higher FP32 cosine than PyTorch BF16.</p>
-      </div>
-      <div class="card">
-        <h3><span class="card-num">6</span> Tested quality recipes</h3>
-        <p>Verified effort sweeps show <code>medium</code> beats <code>high</code> on AIME 24+25 (<strong>95.0%</strong>, 1.77× faster) and MATH-500 L5 (<strong>95.8%</strong>, 2.23× faster); consensus coding hits <strong>20/20</strong> on LCB-Hard20.</p>
+        <h3>Common Flags &amp; OpenAI Clients</h3>
+        <ul>
+          <li><strong>Clients (OpenCode, Cline, Continue, SDKs):</strong> Base URL <code>http://127.0.0.1:8000/v1</code>, model <code>glimmer_1_5</code>, API key <code>dummy</code> (no auth enforced). Reasoning is emitted in <code>reasoning_content</code>; <code>temperature</code> defaults to <code>0.0</code> and omitted <code>max_tokens</code> defaults to <code>8192</code> (clamped to remaining context).</li>
+          <li><strong><code>--context &lt;N&gt;</code> / <code>--port &lt;P&gt;</code> / <code>--host &lt;H&gt;</code>:</strong> Tune context length or bind address.</li>
+          <li><strong><code>--gpu-split auto | 0:34,1:18 | single</code>:</strong> Multi-GPU layer split (counts must sum to <code>52</code>). Auto-enables when 2+ GPUs are visible and GPU 0 has &lt;22 GB VRAM.</li>
+          <li><strong><code>--kv-cache-ram-mb 4096</code>:</strong> Lazy host-RAM LRU prefix cache budget (0 disables).</li>
+          <li><strong><code>--sam-repo /path/to/repo</code>:</strong> Startup suffix index (capped at 4 MiB total / 512 KiB per file); update live via <code>POST /v1/sam/ingest</code> and <code>DELETE /v1/sam</code>.</li>
+          <li><strong><code>--vision</code>:</strong> Accepts <code>data:&lt;mime&gt;;base64,...</code> PNG/JPEG/WebP URIs (no HTTP image URLs). <em>Note: downloads a separate 19.1 GB vision-enabled <code>.ptd</code> + 6 MB <code>pos_embed.bin</code>.</em></li>
+        </ul>
       </div>
     </div>
+
+    <div class="callout callout-warn" style="margin-top: 14px;">
+      <strong>Desktop GPU VRAM tip:</strong> Default 256K settings on 16 GB cards leave only <strong>~70–400 MiB free</strong> (68 MiB alloc free on RTX 5080). If a desktop compositor, browser, or IDE shares the GPU, start with <code>smiddy serve --context 65536</code> (or add <code>--offload-mlps 18</code>).
+    </div>
+
+    <details>
+      <summary>Verify SLSA provenance &amp; build from source</summary>
+      <pre><code># Verify GitHub SLSA build provenance (gh &gt;= 2.49)
+gh attestation verify smiddy-linux-x86_64-glibc235.tar.gz --repo rje/smiddy
+gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy
+
+# Build from source (requires CMake &gt;= 3.22, Ninja, CUDA 13.2, Rust stable, C++20 compiler)
+git clone https://github.com/rje/smiddy.git &amp;&amp; cd smiddy
+cmake -S native/smiddy-engine -B build-engine -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="86;89;120a" \
+  -DSMIDDY_ENABLE_PDL=ON
+cmake --build build-engine --target smiddy_engine -j
+cargo build --release --manifest-path native/smiddy-serve/Cargo.toml
+# Copy build-engine/libsmiddy_engine.so (or smiddy_engine.dll) beside target/release/smiddy</code></pre>
+      <p class="note">
+        Note: <code>CMakeLists.txt</code> defaults <code>CMAKE_CUDA_ARCHITECTURES</code> to <code>120a</code> (Blackwell-only) if omitted — always pass <code>"86;89;120a"</code> or your card’s arch for RTX 30/40. Also supports locally converted <code>.safetensors</code> + <code>vision.safetensors</code> via <code>--data-path</code> / <code>--vision-path</code> (add <code>--no-auto-pull</code> if mixing custom files).
+      </p>
+    </details>
   </div>
 </section>
 
-<section id="compare">
+<section id="benchmarks">
   <div class="wrap">
-    <h2>3. How does it compare to alternatives?</h2>
+    <h2>Expected Performance &amp; VRAM (Single-GPU)</h2>
     <p class="sec-sub">
-      Honest head-to-head on the same <strong>RTX 5090 (32 GB)</strong> class hardware using each engine’s recommended settings. See <a href="https://github.com/rje/muse-opt/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">ENGINE_COMPARISON_RESULTS.md</a> for full methodology.
+      <code>smiddy serve</code> auto-selects defaults by GPU architecture and VRAM tier. Greedy decode (<code>temp=0</code>) measured directly on real RTX 30/40/50 hardware. Needle recall is scored <strong>strictly before the first <code>&lt;|eot|&gt;</code> token</strong> (what real server clients receive).
     </p>
 
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Engine (RTX 5090, 32 GB)</th>
-            <th>Code / Reason</th>
-            <th>Edit Burst</th>
-            <th>480K Read Speed</th>
-            <th>480K Decode</th>
-            <th>Peak VRAM (480K)</th>
-            <th>Needles</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>muse-opt v1.8</strong> (<code>v41</code> + multi-GPU PP, zero Python)</td>
-            <td class="hl">498 / 600 tok/s <span class="tag">400W</span></td>
-            <td class="hl">1,209 tok/s</td>
-            <td class="hl">8,285–11,215 tok/s <span class="tag">42.8s</span></td>
-            <td class="hl">95–1,302 tok/s*</td>
-            <td class="hl">17.5–18.2 GiB</td>
-            <td class="hl">13/13 (100%)</td>
-          </tr>
-          <tr>
-            <td><strong>Basalt v0.11.0</strong> (<code>--kv int8</code>, NVFP4)</td>
-            <td>512 / 586 tok/s</td>
-            <td>—</td>
-            <td>2,786 tok/s</td>
-            <td>63–133 tok/s</td>
-            <td>20.6 GB</td>
-            <td>18/18 (100%)</td>
-          </tr>
-          <tr>
-            <td><strong>llama.cpp b13714</strong> (<code>Q4_K</code>, <code>q4_1</code> KV)</td>
-            <td>317 / 290 tok/s</td>
-            <td>—</td>
-            <td>2,208 tok/s (240K)</td>
-            <td>—</td>
-            <td>19.0 GB (256K)</td>
-            <td>12/12 (240K)</td>
-          </tr>
-          <tr>
-            <td><strong>Meta stock 0.1.0rc7</strong> (<code>muse-inference</code>)</td>
-            <td>221 / 314 tok/s</td>
-            <td>—</td>
-            <td>2,423 tok/s</td>
-            <td>105–126 tok/s</td>
-            <td>25.6 GB</td>
-            <td>18/18 (100%)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="sec-sub" style="margin-top: 8px; font-size: 0.84rem;">
-      *On the <code>v40b</code> needle suite, repeated-filler decoding ranges from 95–97 tok/s (no SAM hit) to 298–1,302 tok/s (SAM burst). Prior <code>v1.4-frontier</code> ExecuTorch sustained 427–485 tok/s @ 480K.
-    </p>
-
-    <div class="grid-2" style="margin: 18px 0 34px;">
-      <div class="card">
-        <h3>When to pick Basalt or llama.cpp</h3>
-        <p>
-          <strong>Basalt</strong> is great if you want a built-in web UI, multi-user batching, video input, or ultra-small STQ quants.<br/><br/>
-          <strong>llama.cpp</strong> is the best universal choice for Apple Silicon Macs, CPUs, AMD/Intel GPUs, and general GGUF models.
-        </p>
-      </div>
-      <div class="card">
-        <h3>When to pick muse-opt</h3>
-        <p>
-          You have an <strong>NVIDIA RTX 30/40/50 GPU (12–32 GB)</strong> and want the fastest possible <strong>full 4-bit Muse Glimmer 1.5</strong> for local coding agents, ultra-long 128K–480K context, lowest VRAM, or zero-Python Linux/Windows deployment.
-        </p>
-      </div>
-    </div>
-
-    <div class="callout" style="margin: 0 0 22px;">
-      <strong>What default settings (<code>glimmer-serve serve</code>) select automatically:</strong><br/>
-      Run <code>glimmer-serve serve</code> with zero flags (<code>sm_86</code> RTX 30-series+ minimum). It auto-detects your GPU(s), turns on <strong><code>--gpu-split auto</code></strong> when 2+ GPUs are visible and GPU 0 has <code>&lt;22 GB</code> VRAM, picks <strong><code>256K</code> context</strong> on 16–32 GB GPUs (<code>480K</code> via <code>--context 491520</code> on 32 GB or 2× 16 GB) or <strong><code>128K</code></strong> on 10–12 GB GPUs, selects <strong><code>K8V4</code></strong> KV on <code>≥22 GB</code> effective VRAM (<code>NVFP4</code> on 10–21 GB), sets <strong><code>tree32</code></strong> on <code>sm_120/89</code> and <code>≥22 GB sm_86</code> (<code>tree16</code> on <code>&lt;22 GB sm_86</code>), enables <code>TidalDecode-3L</code> above 16K, and reserves <strong><code>4 GiB</code> host RAM</strong> (<code>--kv-cache-ram-mb 4096</code>) for instant thread switching (0 VRAM). Pinned offload RAM (<code>~1.1–7.5 GiB</code>) is only used on single 10–16 GB cards (<code>0 GiB</code> on 24–32 GB or dual-GPU rigs). All benchmarks below use greedy decode (<code>temp=0</code>) on <strong>Edit / Code / Prose / Reason</strong>.
-    </div>
-
-    <h3>Unified 9-Card Single-GPU Expected Performance &amp; VRAM (<code>v1.8-frontier</code>)</h3>
-    <p class="sec-sub">
-      Measured directly on real consumer GPUs with exact default settings, VRAM usage, offload RAM, and long-context recall. See <a href="https://github.com/rje/muse-opt/blob/main/docs/HARDWARE_MATRIX_V13.md">HARDWARE_MATRIX_V13.md</a> for the full 14-card PCIe reference.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>GPU (Power / PCIe H2D)</th>
-            <th>Default Settings (Ctx / KV / Tree / Off)</th>
-            <th>VRAM Used (+ Free) &amp; Offload RAM</th>
-            <th>Decode @ Default (Edit / Code / Prose / Reason)</th>
-            <th>Prefill &amp; <code>kv_ram_4k</code></th>
-            <th>Long-Context Recall</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>RTX 5090</strong> (32 GB, 500W, 49.7 GB/s)</td>
-            <td><code>256K / K8V4 / tree32 / off=0</code></td>
-            <td><strong>17.1 GiB / 32 GB</strong> (14.3 GiB free; 480K: 18.2 GiB, 13.2 free; 0 RAM)</td>
-            <td class="hl">1,091 / 515 / 318 / 530 <span class="tag">NVFP4: 943 / 372 / 300 / 608</span></td>
-            <td><strong>9,030–9,908</strong> (3.5–4.1×)</td>
-            <td><strong>9/9 PASS</strong> through 480K (NVFP4+K8V4)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 5080</strong> (16 GB, 360W, 57.4 GB/s)</td>
-            <td><code>256K / NVFP4 / tree32 / off=15</code></td>
-            <td><strong>15.3 GiB / 16 GB</strong> (198 MiB free; ~1.1 GiB RAM)</td>
-            <td class="hl">743 / 274 / 188 / 382 <span class="tag">16K off=0: 789 / 309 / 210 / 406</span></td>
-            <td><strong>6,109–6,421</strong> (6.6×)</td>
-            <td><strong>2/2 PASS</strong> (128K/240K) · 52/60 SWE-bench</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 4090</strong> (24 GB, 350W, 26.3 GB/s)</td>
-            <td><code>256K / K8V4 / tree32 / off=0</code></td>
-            <td><strong>17.2 GiB / 24 GB</strong> (6.3 GiB free; 0 RAM)</td>
-            <td class="hl">640 / 247 / 175 / 278 <span class="tag">NVFP4: 639 / 293 / 210 / 277</span></td>
-            <td><strong>3,891–4,031</strong> (5.5–5.6×)</td>
-            <td><strong>7/7 PASS</strong> (128K/240K, NVFP4+K8V4)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 4080</strong> (16 GB profile, 225W, 25.9 GB/s)*</td>
-            <td><code>256K / NVFP4 / tree32 / off=16</code></td>
-            <td><strong>~15.6 GiB / 16 GB</strong> (~1.2 GiB RAM; 15,994 MiB on 32 GB)</td>
-            <td class="hl">361 / 144 <span class="tag">64K off=5: 467 / 180 / 104 / 177</span></td>
-            <td><strong>2,072–2,127</strong> (12.7×)</td>
-            <td>128K <strong>PASS</strong> (240K NVFP4: 7392 vs 7394)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 5060 Ti 16 GB</strong> (180W, 14.3 GB/s x8)</td>
-            <td><code>256K / NVFP4 / tree32 / off=15</code></td>
-            <td><strong>15.3 GiB / 16 GB</strong> (229 MiB free; ~1.1 GiB RAM)</td>
-            <td class="hl">198 / 81 <span class="tag">64K: 351 / 132 · 16K: 382 / 140</span></td>
-            <td><strong>2,908–3,055</strong> (8.4×)</td>
-            <td><strong>2/2 PASS</strong> (128K/240K)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 4060 Ti 16 GB</strong> (165W, 12.7 GB/s)</td>
-            <td><code>256K / NVFP4 / tree32 / off=16</code>†</td>
-            <td><strong>15.2 GiB / 16 GB</strong> (386–434 MiB free; ~0.7–1.2 GiB RAM)</td>
-            <td class="hl">248 / 92 / 53 / 94 <span class="tag">64K off=5 · 16K: 252 / 98</span></td>
-            <td><strong>1,440</strong> (20.6×)</td>
-            <td>128K (off=9) <strong>PASS</strong></td>
-          </tr>
-          <tr>
-            <td><strong>RTX 3090</strong> (24 GB, 336W, 13.4 GB/s)</td>
-            <td><code>256K / K8V4 / tree32 / off=0</code></td>
-            <td><strong>17.1 GiB / 24 GB</strong> (6.4 GiB free; 0 RAM)</td>
-            <td class="hl">106 / 138 / 85 / 131 <span class="tag">NVFP4 tree32: 317 / 157 / 85 / 141</span></td>
-            <td><strong>1,635–1,685</strong> (9.1×)</td>
-            <td><strong>7/7 PASS</strong> (128K/240K, NVFP4+K8V4)</td>
-          </tr>
-          <tr>
-            <td><strong>RTX 3060 12 GB</strong> (170W, 12.3 GB/s)</td>
-            <td><code>128K / NVFP4 / tree16 / off=62</code></td>
-            <td><strong>11.2 GiB / 12 GB</strong> (476 MiB free; ~5.4 GiB RAM)</td>
-            <td class="hl">31.5 / 14.6 / 8.1 / 9.8 <span class="tag">64K off=60: 33.3 / 15.5</span></td>
-            <td><strong>633</strong> (12.8×)</td>
-            <td>128K <strong>PASS</strong></td>
-          </tr>
-          <tr>
-            <td><strong>RTX 3080 10 GB</strong> (300W, 20.1 GB/s)</td>
-            <td><code>128K / NVFP4 / tree16 / off=76</code></td>
-            <td><strong>9.4 GiB / 10 GB</strong> (514 MiB free; ~7.5 GiB RAM)</td>
-            <td class="hl">42.2 / 19.2 <span class="tag">64K off=74: 41.4 / 18.6 / 10.6 / 12.9</span></td>
-            <td><strong>1,375–1,395</strong> (6.9×)</td>
-            <td><strong>2/2 PASS</strong> (64K/128K)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="sec-sub" style="margin-top: 8px; font-size: 0.84rem;">
-      *RTX 4080 numbers were measured using the 16 GB offload profile (<code>off=2/5/9/16</code>) on a 225W power-limited modded 32 GB Vast host; at 240K <code>NVFP4</code>, needle output drifted by one digit (<code>7392-OMEGA</code> vs <code>7394-OMEGA</code>). †RTX 4060 Ti 16 GB was benchmarked up to 128K (<code>off=2/5/9</code>); default 256K selects <code>off=16</code>.
-    </p>
-    <div class="callout" style="margin: 14px 0 34px;">
-      <strong>PCIe rule of thumb:</strong> On 24–32 GB cards (and dual-GPU rigs), 100% of the model sits in VRAM so PCIe speed doesn’t matter. On single 10–16 GB cards, overflow layers stream over PCIe every step, so decode speed scales with H2D bandwidth: <strong>Gen5 x16 (~58 GB/s)</strong> ≈ 2× <strong>Gen4 x16 (~23–28 GB/s)</strong> ≈ 2× <strong>Gen3 x16 / Gen4 x8 (~11–14 GB/s)</strong>.
-    </div>
-
-    <h3>Multi-GPU Layer-Split Pipeline Parallelism (<code>--gpu-split auto</code>, <code>v1.8-frontier</code>)</h3>
-    <p class="sec-sub">
-      Combine two or more RTX 30/40/50 GPUs with <strong>zero NCCL and zero NVLink</strong> (works over PCIe P2P or pinned host-RAM bounce, supports asymmetric VRAM splits and mixed architectures). Eliminating PCIe layer offloading delivers <strong>4.3×–9.6× speedups</strong> on budget dual-GPU rigs with <strong>0 GiB offload RAM</strong>.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Dual-GPU Rig (Total VRAM / Topo)</th>
-            <th>Default Settings (Split / Ctx / KV / Tree / Off)</th>
-            <th>Expected VRAM per GPU (+ Free)</th>
-            <th>Decode @ Default (Edit / Code / Prose / Reason)</th>
-            <th>Prefill &amp; <code>kv_ram_4k</code></th>
-            <th>Recall</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>2× RTX 5060 Ti 16 GB</strong> (32 GB, PHB bounce)</td>
-            <td><code>auto L0..24/L25..51 / 256K / K8V4 / tree32 / off=0</code></td>
-            <td><strong>9.1 + 7.9 GiB</strong> (6.5 / 7.7 free; 480K: 9.6 + 8.5, 6.0 / 7.1 free)</td>
-            <td class="hl">378 / 150 <span class="tag">128K: 378 / 139 / 97 / 176 · 1.9× vs 1×</span></td>
-            <td><strong>2,810–3,023</strong> (10.2×)</td>
-            <td><strong>4/4 PASS</strong> (128K/240K/480K K8V4 + <code>0:34,1:18</code>)</td>
-          </tr>
-          <tr>
-            <td><strong>2× RTX 3080 10 GB</strong> (20 GB, PIX bounce)</td>
-            <td><code>auto L0..23/L24..51 / 128K / NVFP4 / tree16 / off=0</code></td>
-            <td><strong>8.9 + 8.1 GiB</strong> (0.8 / 1.6 GiB free)</td>
-            <td class="hl">318 / 138 / 75 / 103 <span class="tag">tree32: 306 / 134 / 92 / 124 · 7.2–9.6×</span></td>
-            <td><strong>1,426</strong> (9.9×)</td>
-            <td>128K “7394” exact (early EOT)</td>
-          </tr>
-          <tr>
-            <td><strong>2× RTX 3060 12 GB</strong> (24 GB, PHB bounce)</td>
-            <td><code>auto L0..23/L24..51 / 128K / K8V4 / tree32 / off=0</code></td>
-            <td><strong>8.8 + 8.0 GiB</strong> (2.8 / 3.6 GiB free)</td>
-            <td class="hl">150 / 66 / 45 / 60 <span class="tag">tree16: 155 / 67 · 4.3–5.8× vs 1×</span></td>
-            <td><strong>653</strong> (19.1×)</td>
-            <td>128K K8V4 <strong>PASS</strong> (NVFP4: early EOT)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="sec-sub" style="margin-top: 8px; font-size: 0.84rem;">
-      Asymmetric split check on <code>2× RTX 5060 Ti</code> (<code>--gpu-split 0:34,1:18</code>): <strong>11.1 + 5.1 GiB</strong> used, <strong>379 / 139 tok/s</strong> (EDIT/CODE), 128K needle <strong>PASS</strong> (2,965 tok/s) — zero slowdown vs balanced auto-split.
-    </p>
-
-    <h3 style="margin-top: 28px;">Other RTX 30/40/50 Cards (Expected Tier Mapping)</h3>
-    <div class="table-wrap" style="margin-top: 10px;">
+    <h3>Automatic Default Tier Rules</h3>
+    <div class="table-wrap" style="margin-bottom: 22px;">
       <table>
         <thead>
           <tr>
             <th>VRAM Tier</th>
+            <th>Default Context</th>
+            <th>KV Cache</th>
+            <th>Tree Width</th>
+            <th>Offload (of 104 MLPs)</th>
+            <th>Pinned Offload RAM</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>24–32 GB</strong> (or multi-GPU &gt;= 19.5 GB)</td>
+            <td><code>256K</code> (<code>480K</code> via flag)</td>
+            <td><code>K8V4</code></td>
+            <td><code>tree32</code></td>
+            <td><code>0</code> (100% resident)</td>
+            <td><code>0 GiB</code></td>
+          </tr>
+          <tr>
+            <td><strong>16 GB</strong> (single GPU)</td>
+            <td><code>256K</code></td>
+            <td><code>NVFP4</code></td>
+            <td><code>tree32</code></td>
+            <td><code>15</code> (<code>sm_120</code>) / <code>16</code> (<code>sm_89/86</code>)</td>
+            <td><code>~1.0–1.1 GiB</code></td>
+          </tr>
+          <tr>
+            <td><strong>10–12 GB</strong> (single GPU)</td>
+            <td><code>128K</code></td>
+            <td><code>NVFP4</code></td>
+            <td><code>tree16</code> (<code>sm_86</code>) / <code>tree32</code> (<code>sm_89/120</code>)</td>
+            <td><code>62</code> (12 GB) / <code>76</code> (10 GB)</td>
+            <td><code>~4.9–6.8 GiB</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>Measured 9-Card Single-GPU Matrix</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>GPU (Power / H2D)</th>
+            <th>Default Config</th>
+            <th>VRAM Used &amp; Free</th>
+            <th>Offload RAM</th>
+            <th>Edit / Code / Prose / Reason (tok/s)</th>
+            <th>Prefill &amp; 4K Switch</th>
+            <th>Pre-EOT Needles</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RTX 5090</strong><span class="sub">32 GB · 500W · 49.7 GB/s</span></td>
+            <td><code>256K / K8V4 / tree32 / off=0</code></td>
+            <td class="num"><strong>17.1 GiB</strong><span class="sub">14.3 GiB free (480K: 18.2 / 13.2 free)</span></td>
+            <td class="num">0 GiB</td>
+            <td class="num"><span class="hl">1,091 / 515 / 318 / 530</span><span class="sub">32K; NVFP4: 943 / 372 / 300 / 608</span></td>
+            <td class="num">9,034–9,725<span class="sub">3.5–4.1× switch</span></td>
+            <td><strong>9/9 PASS</strong><span class="sub">128K–480K, both KVs</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 5080</strong><span class="sub">16 GB · 360W · 57.4 GB/s</span></td>
+            <td><code>256K / NVFP4 / tree32 / off=15</code></td>
+            <td class="num"><strong>15.3 GiB</strong><span class="sub">198 MiB free (68 alloc free)</span></td>
+            <td class="num">~1.0 GiB</td>
+            <td class="num"><span class="hl">743 / 274 / 188 / 382</span><span class="sub">256K; 16K off=0: 789 / 309 / 210 / 406</span></td>
+            <td class="num">6,109–6,421<span class="sub">6.6× switch</span></td>
+            <td><strong>2/2 PASS</strong><span class="sub">128K &amp; 240K</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4090</strong><span class="sub">24 GB · 350W · 26.3 GB/s</span></td>
+            <td><code>256K / K8V4 / tree32 / off=0</code></td>
+            <td class="num"><strong>17.2 GiB</strong><span class="sub">6.3 GiB free @ 240K</span></td>
+            <td class="num">0 GiB</td>
+            <td class="num"><span class="hl">640 / 247 / 175 / 278</span><span class="sub">32K; NVFP4: 639 / 293 / 210 / 277</span></td>
+            <td class="num">3,891–4,031<span class="sub">5.5–5.6× switch</span></td>
+            <td><strong>7/7 PASS</strong><span class="sub">128K–240K, both KVs</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4080</strong><span class="sub">225W modded 32G host · 25.9 GB/s</span></td>
+            <td><code>256K / NVFP4 / tree32 / off=16</code></td>
+            <td class="num"><strong>~15.3 GiB</strong><span class="sub">16G profile (32G host)</span></td>
+            <td class="num">~1.1 GiB</td>
+            <td class="num"><span class="hl">361 / 144 / — / —</span><span class="sub">256K; 64K off=5: 467 / 180 / 104 / 177</span></td>
+            <td class="num">2,072–2,127<span class="sub">12.7× switch</span></td>
+            <td><span class="warn-text">0/2 exact</span><span class="sub">128K early EOT; 240K 7392</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 5060 Ti 16 GB</strong><span class="sub">180W · 14.3 GB/s (x8)</span></td>
+            <td><code>256K / NVFP4 / tree32 / off=15</code></td>
+            <td class="num"><strong>15.3 GiB</strong><span class="sub">229 MiB free</span></td>
+            <td class="num">~1.0 GiB</td>
+            <td class="num"><span class="hl">198 / 81 / — / —</span><span class="sub">256K; 64K: 351/132/90/167; 16K: 382/140</span></td>
+            <td class="num">2,908–3,055<span class="sub">8.4× switch</span></td>
+            <td><strong>2/2 PASS</strong><span class="sub">128K &amp; 240K</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 4060 Ti 16 GB</strong><span class="sub">165W · 12.7 GB/s</span></td>
+            <td><code>256K / NVFP4 / tree32 / off=16</code></td>
+            <td class="num"><strong>~15.2 GiB</strong><span class="sub">386–434 MiB (16K–128K)</span></td>
+            <td class="num">~1.1 GiB</td>
+            <td class="num">248 / 92 / 53 / 94<span class="sub">64K off=5 (256K off=16 unmeasured)</span></td>
+            <td class="num">1,440<span class="sub">20.6× switch</span></td>
+            <td><strong>1/1 PASS</strong><span class="sub">128K off=9</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3090</strong><span class="sub">24 GB · 336W · 13.4 GB/s</span></td>
+            <td><code>256K / K8V4 / tree32 / off=0</code></td>
+            <td class="num"><strong>17.1 GiB</strong><span class="sub">6.4 GiB free @ 240K</span></td>
+            <td class="num">0 GiB</td>
+            <td class="num">106 / 138 / 85 / 131<span class="sub">32K; NVFP4: <strong>317 / 157 / 85 / 141</strong></span></td>
+            <td class="num">1,635–1,685<span class="sub">9.1× switch</span></td>
+            <td><strong>7/7 PASS</strong><span class="sub">128K–240K, both KVs</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3060 12 GB</strong><span class="sub">170W · 12.3 GB/s</span></td>
+            <td><code>128K / NVFP4 / tree16 / off=62</code></td>
+            <td class="num"><strong>11.2 GiB</strong><span class="sub">476 MiB free</span></td>
+            <td class="num">~4.9 GiB</td>
+            <td class="num"><span class="hl">31.5 / 14.6 / 8.1 / 9.8</span><span class="sub">128K; 64K off=60: 33.3 / 15.5 / 8.6 / 10.4</span></td>
+            <td class="num">633<span class="sub">12.8× switch</span></td>
+            <td><strong>1/1 PASS</strong><span class="sub">128K off=62</span></td>
+          </tr>
+          <tr>
+            <td><strong>RTX 3080 10 GB</strong><span class="sub">300W · 20.1 GB/s</span></td>
+            <td><code>128K / NVFP4 / tree16 / off=76</code></td>
+            <td class="num"><strong>9.4 GiB</strong><span class="sub">514 MiB free</span></td>
+            <td class="num">~6.8 GiB</td>
+            <td class="num"><span class="hl">42.2 / 19.2 / — / —</span><span class="sub">128K; 64K off=74: 41.4 / 18.6 / 10.6 / 12.9</span></td>
+            <td class="num">1,375–1,395<span class="sub">6.9× switch</span></td>
+            <td><strong>2/2 PASS</strong><span class="sub">64K off=74 &amp; 128K off=76</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Notes:</strong> On <strong>RTX 3090</strong>, default <code>K8V4</code> currently drops <code>EDIT</code> acceptance by 3× (<code>106</code> vs <code>317</code> on <code>NVFP4</code>); pass <code>--kv-dtype nvfp4</code> on 3090 for edit-heavy workloads while we investigate. <strong>4K Switch</strong> measures alternating-thread <code>A→B→A</code> TTFT speedup via host-RAM KV cache (separate synthetic <code>8K+64</code> test achieved 99.2% token reuse). <strong>PCIe scaling:</strong> On single 10–16 GB cards, decode scales with H2D bandwidth (Gen5 x16 ≈ 2× Gen4 x16 ≈ 2× Gen3 x16 / Gen4 x8). On 24–32 GB or dual-GPU rigs, 100% of weights live in VRAM so PCIe speed does not affect decode.
+    </p>
+  </div>
+</section>
+
+<section id="multigpu">
+  <div class="wrap">
+    <h2>Multi-GPU Layer-Split (<code>--gpu-split</code>)</h2>
+    <p class="sec-sub">
+      Combine two or more RTX 30/40/50 GPUs with <strong>zero NCCL and zero NVLink</strong> — works over PCIe P2P or pinned host-RAM bounce (<code>PHB</code>/<code>PIX</code>), supports asymmetric VRAM splits and mixed architectures, and eliminates PCIe layer offloading (<strong>0 GiB offload RAM</strong>).
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Dual-GPU Rig</th>
+            <th>Default Config</th>
+            <th>VRAM Used / GPU</th>
+            <th>Edit / Code / Prose / Reason (tok/s)</th>
+            <th>Prefill &amp; 4K Switch</th>
+            <th>Pre-EOT Needles</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>2× RTX 5060 Ti 16 GB</strong><span class="sub">32 GB · 180W ea · PHB bounce</span></td>
+            <td><code>auto L0..24/L25..51<br/>256K / K8V4 / tree32 / off=0</code></td>
+            <td class="num"><strong>9.1 + 7.9 GiB</strong><span class="sub">6.5 / 7.7 free (480K: 9.6+8.5)</span></td>
+            <td class="num"><span class="hl">378 / 150 / — / —</span><span class="sub">240K K8V4 (1.9× vs 1× @ 256K); 128K NVFP4: 378 / 139 / 97 / 176</span></td>
+            <td class="num">2,810–3,023<span class="sub">10.2× switch</span></td>
+            <td><span class="warn-text">1/4 exact</span><span class="sub">240K K8V4 PASS; 3/4 early EOT “7394”</span></td>
+          </tr>
+          <tr>
+            <td><strong>2× RTX 3080 10 GB</strong><span class="sub">20 GB · 280W ea · PIX bounce</span></td>
+            <td><code>auto L0..23/L24..51<br/>128K / NVFP4 / tree16 / off=0</code></td>
+            <td class="num"><strong>8.9 + 8.1 GiB</strong><span class="sub">0.8 / 1.6 free (128K tree32)</span></td>
+            <td class="num">318 / 138 / 75 / 103<span class="sub">64K tree16 (7.1–8.0× vs 1×); 128K tree32: 298 / 134</span></td>
+            <td class="num">1,426<span class="sub">9.9× switch</span></td>
+            <td><span class="warn-text">early EOT</span><span class="sub">128K emitted “7394”</span></td>
+          </tr>
+          <tr>
+            <td><strong>2× RTX 3060 12 GB</strong><span class="sub">24 GB · 170W ea · PHB bounce</span></td>
+            <td><code>auto L0..23/L24..51<br/>128K / K8V4 / tree32 / off=0</code></td>
+            <td class="num"><strong>8.8 + 8.0 GiB</strong><span class="sub">2.8 / 3.6 free</span></td>
+            <td class="num">150 / 66 / 45 / 60<span class="sub">64K NVFP4 (4.3–5.8× vs 1×); 128K K8V4 unmeasured</span></td>
+            <td class="num">653<span class="sub">19.1× switch</span></td>
+            <td><span class="warn-text">early EOT</span><span class="sub">128K NVFP4 &amp; K8V4 “7394”</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      Asymmetric VRAM test on <code>2× RTX 5060 Ti</code> (<code>--gpu-split 0:34,1:18</code>): <strong>11.1 + 5.1 GiB</strong> used, <strong>379 / 139 tok/s</strong> (EDIT/CODE), 2,965 tok/s prefill — zero slowdown vs balanced auto-split. Note: early-EOT on multi-GPU + 4080 needle prompts emits the exact digits <code>7394</code> followed immediately by <code>&lt;|eot|&gt;</code> before <code>-OMEGA</code>; we report those conservatively as early-EOT rather than PASS.
+    </p>
+
+    <h3>Other RTX 30/40/50 Cards (Projected Tier Mapping)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Tier</th>
             <th>Cards</th>
-            <th>Expected Default Settings &amp; Memory</th>
+            <th>Expected Default Config &amp; Memory</th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td><strong>24–48 GB</strong></td>
             <td>RTX 3090 Ti, 4090 D, 5090 D, A6000, L40S</td>
-            <td><code>256K / K8V4 / tree32 / off=0</code> · <strong>17.1–18.2 GiB</strong> VRAM (0 offload RAM)</td>
+            <td><code>256K / K8V4 / tree32 / off=0</code> · <strong>~17.1–18.2 GiB</strong> VRAM (0 offload RAM)</td>
           </tr>
           <tr>
             <td><strong>16 GB</strong></td>
             <td>RTX 5070 Ti 16 GB, RTX 4070 Ti Super 16 GB</td>
-            <td><code>256K / NVFP4 / tree32 / off=15–16</code> · <strong>15.3–15.6 GiB</strong> VRAM (~1.1–1.2 GiB offload RAM)</td>
+            <td><code>256K / NVFP4 / tree32 / off=15–16</code> · <strong>~15.3 GiB</strong> VRAM (~1.0–1.1 GiB offload RAM)</td>
           </tr>
           <tr>
             <td><strong>12 GB</strong></td>
             <td>RTX 5070 12 GB, RTX 4070 / 4070 Super 12 GB, RTX 3080 Ti 12 GB</td>
-            <td><code>128K / NVFP4 / tree16–32 / off=60–62</code> · <strong>~11.2 GiB</strong> VRAM (~5.4 GiB offload RAM)</td>
+            <td><code>128K / NVFP4 / tree16–32 / off=62</code> · <strong>~11.2 GiB</strong> VRAM (~4.9 GiB offload RAM; <code>sm_120/89</code> <code>tree32</code> unmeasured)</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p class="sec-sub" style="margin-top: 8px; font-size: 0.84rem;">
-      Full bandwidth-scaled projections: <a href="https://github.com/rje/muse-opt/blob/main/docs/HARDWARE_MATRIX_V13.md">docs/HARDWARE_MATRIX_V13.md</a>.
-    </p>
   </div>
 </section>
 
-<section id="use">
+<section id="compare">
   <div class="wrap">
-    <h2>4. How can I use it?</h2>
+    <h2>How smiddy compares (RTX 5090, 32 GB)</h2>
     <p class="sec-sub">
-      Download the attested <strong><code>v1.8-frontier</code></strong> bundle for your OS (all RTX 30/40/50 GPUs). <code>glimmer-serve</code> auto-detects your GPU(s), picks optimal KV precision, tree width, layer split, and offload, enables the 4 GiB host-RAM multi-slot KV cache, downloads the universal <code>.safetensors</code> weights from HuggingFace, verifies checksums, and exposes an OpenAI-compatible API at <code>http://127.0.0.1:8000/v1</code>.
+      Reference comparison using decimal <strong>GB</strong> throughout. <strong>Important methodology disclosure:</strong> Basalt, <code>llama.cpp</code>, and Meta stock numbers come from our earlier HTTP <code>bench_muse.py</code> shootout (<a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">ENGINE_COMPARISON_RESULTS.md</a>, <code>max_tokens=512</code>, 18-needle realistic-code haystack). The <strong>smiddy</strong> row shows a single consistent 500W <code>v41</code> default-<code>K8V4</code> run via the direct C++ ctypes harness (different prompts, <code>max_new=256</code>, repeated-filler single-needle suite).
     </p>
-    <pre><code># Linux (Ubuntu 22.04+ / GLIBC_2.35, 12 MB)
-curl -LO https://github.com/rje/muse-opt/releases/download/v1.8-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
-tar -xzf glimmer-native-linux-x86_64-glibc235.tar.gz
-./glimmer-native-linux-x86_64/glimmer-serve serve
-
-# Windows x64 (PowerShell, 11 MB)
-Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.8-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
-Expand-Archive glimmer-native-windows-x86_64.zip -DestinationPath .
-.\glimmer-native-windows-x86_64\glimmer-serve.exe serve
-
-# Optional flags: Repo-SAM code index, host-RAM KV cache budget, native CUDA Vision
-./glimmer-native-linux-x86_64/glimmer-serve serve --sam-repo /path/to/your/repo --kv-cache-ram-mb 8192 --vision --context 262144
-
-# Multi-GPU Layer-Split Pipeline Parallelism (enabled automatically when &gt;=2 GPUs and GPU 0 &lt; 22 GB)
-./glimmer-native-linux-x86_64/glimmer-serve serve --gpu-split auto
-./glimmer-native-linux-x86_64/glimmer-serve serve --gpu-split 0:34,1:18         # Asymmetric split for mixed-VRAM rigs
-./glimmer-native-linux-x86_64/glimmer-serve serve --gpu-split single            # Force single-GPU mode
-
-# Optional: verify GitHub SLSA build provenance (gh >= 2.49)
-gh attestation verify glimmer-native-linux-x86_64-glibc235.tar.gz --repo rje/muse-opt
-gh attestation verify glimmer-native-windows-x86_64.zip --repo rje/muse-opt</code></pre>
-    <p class="sec-sub" style="margin-top: 10px; font-size: 0.9rem;">
-      Works out of the box with OpenCode, Cline, Continue, curl, and the OpenAI Python/JS SDKs.
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Engine (RTX 5090, 32 GB)</th>
+            <th>Code / Reason (tok/s)</th>
+            <th>480K Prefill</th>
+            <th>480K Decode</th>
+            <th>Peak VRAM</th>
+            <th>Needles</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>smiddy v2.0.0</strong> (<code>K8V4</code>, 500W, C++ harness)</td>
+            <td class="num"><span class="hl">515 / 530</span><span class="sub">32K; NVFP4: 372 / 608</span></td>
+            <td class="num"><span class="hl">9,034–9,050 tok/s</span><span class="sub">53.1s (500W)</span></td>
+            <td class="num">—*</td>
+            <td class="num"><strong>19.5 GB</strong><span class="sub">18.2 GiB @ 480K</span></td>
+            <td><strong>9/9</strong><span class="sub">single-needle pre-EOT</span></td>
+          </tr>
+          <tr>
+            <td><strong>Basalt v0.11.0</strong> (<code>--kv int8</code>, NVFP4, HTTP)</td>
+            <td class="num">512 / 586</td>
+            <td class="num">2,786 tok/s</td>
+            <td class="num">63–133 tok/s</td>
+            <td class="num">20.6 GB</td>
+            <td>18/18<span class="sub">code haystack</span></td>
+          </tr>
+          <tr>
+            <td><strong>llama.cpp b13714</strong> (<code>Q4_K</code>, <code>q4_1</code> KV, HTTP)</td>
+            <td class="num">317 / 290</td>
+            <td class="num">2,208 tok/s<span class="sub">at 240K</span></td>
+            <td class="num">—</td>
+            <td class="num">19.0 GB<span class="sub">at 256K</span></td>
+            <td>12/12<span class="sub">at 240K</span></td>
+          </tr>
+          <tr>
+            <td><strong>Meta stock 0.1.0rc7</strong> (<code>muse-inference</code>, HTTP)</td>
+            <td class="num">221 / 314</td>
+            <td class="num">2,423 tok/s</td>
+            <td class="num">105–126 tok/s</td>
+            <td class="num">25.6 GB</td>
+            <td>18/18<span class="sub">code haystack</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      *The 480K needle test emits only 5 tokens before <code>&lt;|eot|&gt;</code>, so it does not measure sustained 480K text decode. A matched HTTP <code>bench_muse.py</code> re-run against Basalt/<code>llama.cpp</code> is planned. Earlier reasoning quality sweeps (AIME 24+25 <code>95.0%</code> @ <code>medium</code>, MATH-500 L5 <code>46/48 = 95.8%</code> subset, LCB-Hard20 <code>Best-of-3 = 20/20</code>) were measured on our legacy ExecuTorch stack (<a href="https://github.com/rje/smiddy/blob/main/docs/LOOPING_EFFORT_RESULTS.md">LOOPING_EFFORT_RESULTS.md</a>).
     </p>
 
-    <details>
-      <summary>Prefer the legacy Python / ExecuTorch shell scripts?</summary>
-      <pre><code>git clone https://github.com/rje/muse-opt.git &amp;&amp; cd muse-opt
-bash scripts/install.sh
-
-bash scripts/serve_local_24gb.sh                              # 24–32 GB (5090 / 4090 / 3090)
-bash scripts/serve_local_16gb.sh --profile balanced-256k      # 16 GB (5080 / 5070 Ti / 5060 Ti / 4080 / 4070 Ti S / 4060 Ti 16G)
-bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 4070 / 4070 S / 3080 Ti / 3060)</code></pre>
-    </details>
-  </div>
-</section>
-
-<div class="fold-divider wrap">Below the fold · Technical changelog</div>
-
-<section id="changes" style="border-top: none; padding-top: 20px;">
-  <div class="wrap">
-    <h2>All changes built over Meta’s <code>muse-inference</code></h2>
-    <p class="sec-sub">
-      A complete summary of what we built to support Muse Glimmer 1.5 across Linux, Windows, and 12–32 GB RTX GPUs — from the standalone native engine back to the earlier upstream ExecuTorch patches.
-    </p>
-
-    <div class="grid-2">
+    <div class="grid-2" style="margin-top: 18px;">
       <div class="card">
-        <h3>A. Standalone Native Engine (<code>v1</code>–<code>v1.8-frontier</code>, zero Python)</h3>
-        <ul class="change-list">
-          <li><strong>Multi-GPU Layer-Split Pipeline Parallelism (<code>v1.8-frontier</code>):</strong> Zero-NCCL, zero-NVLink <code>--gpu-split</code> (<code>auto</code>, <code>all</code>, <code>single</code>, <code>26,26</code>, <code>0:34,1:18</code>) supporting asymmetric VRAM and mixed <code>sm_86/89/120a</code> rigs, fused bit-exact FP8 boundary handoff with per-stage norm copy (<code>boundary_next_qkv_norm</code>), cross-stage <code>TidalDecode-3L</code> anchor flow, PCIe P2P + pinned host-RAM bounce fallback, per-stage CUDA graphs, and calibrated 10 GB tier (<code>RTX 3080 10 GB</code>).</li>
-          <li><strong>Host-RAM Multi-Slot KV Cache (<code>v41a</code>):</strong> Zero-VRAM LRU prefix snapshots via ring-safe <code>cudaMemcpy2DAsync</code> (<code>--kv-cache-ram-mb 4096</code>, bit-exact across <code>NVFP4</code>/<code>K8V4</code>/<code>BF16</code>, shared-system-prompt thread switching).</li>
-          <li><strong>Long-context <code>WARPS=16</code> prefill &amp; <code>sam64</code> (<code>v41b</code>–<code>v41c</code>):</strong> Parallel K/V dequant in <code>NVFP4</code> Tidal prefill (<code>+100–119 tok/s</code> @ 64K–240K; verified zero regression on <code>4090</code>/<code>3090</code>), 64-token verbatim SAM bursts on <code>tree64</code>, shared-memory WAR-race fixes in <code>marlin_sm120.cu</code>/<code>ops_sm120.cu</code>, and <code>v40b</code>-calibrated auto-offloads.</li>
-          <li><strong>Self-describing weights (<code>v32</code>):</strong> Replaced OS-specific <code>.pte</code> exports and hardcoded configs with direct mmap of cross-platform <code>.safetensors</code> + composable <code>vision.safetensors</code> (legacy <code>.ptd</code> still supported).</li>
-          <li><strong>Marlin <code>sm_86/89/120a</code> kernels &amp; <code>v40b</code> suite:</strong> Custom W4A4/W4A8/W4A16 GEMMs with XOR swizzled shared memory, <code>ldmatrix.x4</code>, branchless <code>e4m3x2</code>/<code>e2m1x8</code> dequant, bounded FP16-accum prefill, hoisted 6-bit scale unpack, tuned decode SDPA <code>n_splits</code>, 1-stage <code>cp.async</code> NVFP4 prefill prefetch (with <code>bffea7b</code> block-order fix), and AVX2+FMA CPU embedding lookup.</li>
-          <li><strong>Memory compaction (<code>v33</code>–<code>v38b</code>):</strong> Universal lossless 6-bit <code>s_pack</code>, GPU-packed 2-bit Lloyd-Max draft MLPs, draft-first loading, deferred KV allocation (<code>-224 MB</code> peak), workspace aliasing, and zero-extra-VRAM split <code>lm_head</code> shortlist.</li>
-          <li><strong>Speculative decoding &amp; agents (<code>v34</code>–<code>v40a</code>):</strong> DFlash-2 <code>tree16/32/64</code> with cum-logP trees and <code>DScale</code>, full 52-layer target CUDA graphs (auto <code>off&lt;=8</code>), two-tier flat <strong>Repo-SAM</strong> (<code>--sam-repo</code>, <code>POST/DELETE /v1/sam</code>), O(1) streaming decoder, official chat template, and pinned prompt date for KV prefix reuse.</li>
-          <li><strong>Long context &amp; offloading (<code>v28</code>–<code>v37</code>):</strong> Mixed-precision <code>K8V4</code> KV cache (auto on 24–32 GB), <code>NVFP4</code> KV cache (12–16 GB), <code>TidalDecode-3L</code> sparse global attention + <code>TidalPrefill-3L</code>, dynamic SWA ring slack, and async double-buffered DMA offloading for both <code>down_proj</code> and <code>gate_up_proj</code> (down to 5.9 GB VRAM).</li>
-          <li><strong>Native CUDA Vision (<code>v29</code>):</strong> Zero-Python, zero-cuBLAS 50-layer ViT using <code>Q4_1/Q8_0</code> + <code>m16n8k16</code> BF16 FlashAttention-2 with resident (<code>62.6 ms</code>) and host-streaming (<code>240 MiB</code>) modes.</li>
-          <li><strong>Windows &amp; SLSA release build:</strong> MSVC/<code>std::popcount</code> portability, static <code>cudart</code>, <code>ubuntu-22.04</code> (<code>GLIBC_2.35</code>) + <code>windows-2022</code> manual workflow with GitHub SLSA attestation (no automatic CI).</li>
-        </ul>
+        <h3>When to pick Basalt or llama.cpp</h3>
+        <p><strong>Basalt</strong> shines for a built-in web UI, multi-user batching, video input, or ultra-small STQ quants. <strong>llama.cpp</strong> is the best universal choice for Apple Silicon, CPUs, AMD/Intel GPUs, and arbitrary GGUF models.</p>
       </div>
-
       <div class="card">
-        <h3>B. Earlier ExecuTorch / <code>muse-inference</code> Patches</h3>
-        <ul class="change-list">
-          <li><strong>Correctness &amp; throttling (<code>b2</code>):</strong> Fixed <code>static_output_sizes</code> resize HTTP 500 crash and removed global <code>15→7→3</code> request throttling.</li>
-          <li><strong>12–16 GB VRAM enablement (<code>b2-kv</code>, <code>c2</code>–<code>c12</code>):</strong> Chunked KV growth (eliminated 148+ realloc stalls), pinned zero-copy &amp; managed weight fallback, <code>MAX_PREFILL_CHUNK</code>/<code>MAX_DRAFT_CHUNK</code>, single-column KV (<code>-50%</code> KV VRAM), in-place rewind, and <code>libmuse_dma_stage.so</code> async DMA interposer.</li>
-          <li><strong>Cross-arch drafter fix (<code>export_b2</code>):</strong> Lossless BF16 W4A16 drafter wrapping for native <code>sm_86</code>/<code>sm_89</code> exports (restored acceptance from <code>1.13</code> back to <code>7.22+</code>).</li>
-          <li><strong>Frontier attention &amp; tree stack (<code>f2</code>–<code>f7</code>, <code>c15</code>–<code>c22</code>):</strong> <code>TidalDecode-3L</code> sparse decode, pure-Triton <code>XAttention</code> prefill, widened <code>forward_tree_32/64</code>, <code>SAM-in-Tree</code>, <code>draft_prefetch=1</code>, and Anchor-Pinned Host KV Tiering (<code>12/12</code> needles @ 240K on 12 GB RTX 5070).</li>
-          <li><strong>Full patch registry &amp; PR split:</strong> See <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">docs/UPSTREAM_PATCHES.md</a> for every patcher script, env var, and measured delta.</li>
-        </ul>
+        <h3>When to pick smiddy</h3>
+        <p>You have one or more <strong>NVIDIA RTX 30/40/50 GPUs (10–32 GB)</strong> and want exact Meta INT4 Muse Glimmer 1.5 with top long-context prefill, zero-Python Linux/Windows deployment, and zero-NCCL multi-GPU layer splitting.</p>
       </div>
     </div>
+  </div>
+</section>
+
+<section id="changelog">
+  <div class="wrap">
+    <h2>Technical Changelog</h2>
+    <details>
+      <summary>Show full engineering changelog (smiddy v2.0.0 &amp; earlier ExecuTorch work)</summary>
+      <div class="grid-2" style="margin-top: 14px;">
+        <div class="card">
+          <h3>Native Engine &amp; Server (<code>smiddy-engine</code> / <code>smiddy</code>)</h3>
+          <ul class="change-list">
+            <li><strong><code>v2.0.0</code> Rebrand &amp; Safety Fixes:</strong> Renamed to model-agnostic <code>smiddy</code> (<code>libsmiddy_engine</code>, <code>SMIDDY_*</code> env vars with <code>GLIMMER_*</code> fallback); added pre-download GPU <code>sm_86+</code> &amp; NVIDIA driver <code>&gt;= 580</code> validation; raised omitted <code>max_tokens</code> default from <code>512</code> to <code>8192</code>; added Windows <code>nvidia-smi</code> fallback path; audited all docs &amp; pre-EOT needle scoring.</li>
+            <li><strong>Multi-GPU Layer-Split PP (<code>v1.8</code>):</strong> Zero-NCCL, zero-NVLink <code>--gpu-split</code> (<code>auto</code>, <code>all</code>, <code>single</code>, <code>26,26</code>, <code>0:34,1:18</code>), fused bit-exact FP8 boundary handoff with per-stage norm copy, cross-stage <code>TidalDecode-3L</code>, PCIe P2P + host-RAM bounce, per-stage CUDA graphs, calibrated 10 GB tier (<code>RTX 3080 10 GB</code>), shared-memory WAR-race fixes.</li>
+            <li><strong>Core Stack (<code>v1</code>–<code>v41</code>):</strong> Custom Marlin <code>sm_86/89/120a</code> W4A4/W4A8/W4A16 GEMMs, lossless 6-bit <code>s_pack</code>, 2-bit Lloyd-Max draft MLPs, split <code>lm_head</code> shortlist, DFlash-2 <code>tree16/32/64</code> + <code>DScale</code> + <code>sam64</code>, 52L target CUDA graphs, host-RAM multi-slot LRU KV prefix cache, two-tier Repo-SAM, <code>K8V4</code>/<code>NVFP4</code> KV caches, <code>TidalDecode-3L</code>, async double-buffered MLP offload, and native CUDA ViT vision (<code>62.6 ms</code> resident / <code>114.8 ms</code> streaming on <code>32×32</code> smoke test).</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Legacy ExecuTorch / <code>muse-inference</code> Patches</h3>
+          <ul class="change-list">
+            <li><strong>Patch series (<code>b2</code>, <code>c2</code>–<code>c22</code>, <code>f2</code>–<code>f7</code>):</strong> Complete patcher registry, env vars, and upstream PR split documented in <a href="https://github.com/rje/smiddy/blob/main/docs/UPSTREAM_PATCHES.md">docs/UPSTREAM_PATCHES.md</a>.</li>
+            <li><strong>Legacy shell launchers:</strong> Still available under <code>scripts/serve_local_{24,16,12}gb.sh</code> for users who prefer the earlier ExecuTorch stack.</li>
+          </ul>
+        </div>
+      </div>
+    </details>
   </div>
 </section>
 
 <footer>
   <div class="wrap">
     <div class="footer-links">
-      <a href="https://github.com/rje/muse-opt">GitHub</a>
-      <a href="https://github.com/rje/muse-opt/releases/tag/v1.8-frontier">Release v1.8-frontier</a>
-      <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
-      <a href="https://github.com/rje/muse-opt/blob/main/docs/HARDWARE_MATRIX_V13.md">14-Card Matrix</a>
-      <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">Upstream Patch Log</a>
+      <a href="https://github.com/rje/smiddy">GitHub</a>
+      <a href="https://github.com/rje/smiddy/releases/tag/v2.0.0">Release v2.0.0</a>
+      <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">Weights Mirror</a>
+      <a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">Engine Shootout</a>
+      <a href="https://github.com/rje/smiddy/blob/main/docs/UPSTREAM_PATCHES.md">Upstream Patches</a>
       <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4">Meta Upstream Model</a>
     </div>
-    <p>Apache-2.0 licensed derivatives of Meta’s Muse Glimmer 1.5 (30B). No affiliation with Meta.</p>
+    <p><strong>smiddy</strong> is Apache-2.0 licensed software. Meta, Muse, and Glimmer are trademarks of Meta Platforms, Inc.; no affiliation with Meta.</p>
   </div>
 </footer>
 

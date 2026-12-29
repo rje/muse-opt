@@ -24,7 +24,7 @@ hf_hub_download(repo_id="meta-models/Muse-Glimmer-1.5-30B-INT4", filename="token
 PY
 fi
 
-ENGINE_SO="${ENGINE_SO:-${DATA_DIR:-/workspace/data}/engine/libglimmer_engine.so}"
+ENGINE_SO="${ENGINE_SO:-${DATA_DIR:-/workspace/data}/engine/libsmiddy_engine.so}"
 export ENGINE_SO PTD_PATH TOK_PATH REPO_ROOT RUN_DIR
 sha256sum "$ENGINE_SO" | tee "$RUN_DIR/engine_sha256.txt"
 
@@ -66,38 +66,38 @@ class Stats(ctypes.Structure):
                 ("avg_accept", ctypes.c_double), ("avg_draft_ms", ctypes.c_double), ("avg_target_ms", ctypes.c_double),
                 ("reused_prompt_tokens", ctypes.c_int32), ("_reserved", ctypes.c_int32)]
 CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p)
-lib.glimmer_default_config.argtypes = [ctypes.c_char_p]; lib.glimmer_default_config.restype = Cfg
-lib.glimmer_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
-lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
-lib.glimmer_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
-lib.glimmer_engine_destroy.argtypes = [ctypes.c_void_p]
-lib.glimmer_engine_vram_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+lib.smiddy_default_config.argtypes = [ctypes.c_char_p]; lib.smiddy_default_config.restype = Cfg
+lib.smiddy_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
+lib.smiddy_engine_create_with_shortlist.restype = ctypes.c_void_p
+lib.smiddy_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
+lib.smiddy_engine_destroy.argtypes = [ctypes.c_void_p]
+lib.smiddy_engine_vram_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
 
 def make_eng(max_ctx, tree, sam, eos):
-    cfg = lib.glimmer_default_config(ptd)
+    cfg = lib.smiddy_default_config(ptd)
     cfg.max_ctx = max_ctx; cfg.offload_mlps = 0; cfg.kv_dtype = 1; cfg.use_tidal = 1
     cfg.tree_size = tree; cfg.sam_in_tree = sam; cfg.use_pdl = 1; cfg.eos_token_id = eos
     err = ctypes.create_string_buffer(512)
-    eng = lib.glimmer_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
+    eng = lib.smiddy_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
     assert eng, err.value.decode(errors="replace")
     return eng, err
 
 res = {"prompts": {}, "needles": {}, "math": {}}
 eng, err = make_eng(131072 if quick else 262144, tree_sz, sam_on, 200001)
 used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
-lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
+lib.smiddy_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
 res["vram_gib"] = round(used.value / 1e9, 2)
 w = prompts["PROSE"]; st = Stats()
 for _ in range(2):
-    lib.glimmer_engine_generate(eng, (ctypes.c_int32*len(w))(*w), len(w), 128, 1, CB(lambda t,_:0), None, ctypes.byref(st), err, 512)
+    lib.smiddy_engine_generate(eng, (ctypes.c_int32*len(w))(*w), len(w), 128, 1, CB(lambda t,_:0), None, ctypes.byref(st), err, 512)
 res["load_s"] = round(st.load_s, 3)
 for k, ids in prompts.items():
     g = []; s = Stats()
-    rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32*len(ids))(*ids), len(ids), 384, 1, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
+    rc = lib.smiddy_engine_generate(eng, (ctypes.c_int32*len(ids))(*ids), len(ids), 384, 1, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
     assert rc == 0, err.value.decode()
     tps = (s.generated_tokens - 1) / max(s.decode_s, 1e-6)
     res["prompts"][k] = {"tok_s": round(tps, 1), "acc": round(s.avg_accept, 2), "draft_ms": round(s.avg_draft_ms, 2), "target_ms": round(s.avg_target_ms, 2)}
-lib.glimmer_engine_destroy(eng)
+lib.smiddy_engine_destroy(eng)
 
 # Needles
 needle_specs = [("128k", 130000, 131072)] if quick else [("128k", 130000, 140000), ("240k", 245760, 262144), ("480k", 480000, 491520)]
@@ -108,9 +108,9 @@ for nname, target_toks, mctx in needle_specs:
     n_ids = (nd["prefix"] + f_ids * half + nd["needle"] + f_ids * (reps - half) + nd["suffix"])[:target_toks]
     eng, err = make_eng(mctx, 16, 0, 200001)
     used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
-    lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
+    lib.smiddy_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
     g = []; s = Stats()
-    rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32*len(n_ids))(*n_ids), len(n_ids), 128, 0, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
+    rc = lib.smiddy_engine_generate(eng, (ctypes.c_int32*len(n_ids))(*n_ids), len(n_ids), 128, 0, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
     assert rc == 0, err.value.decode()
     txt = decode_ids(g)
     res["needles"][nname] = {
@@ -119,7 +119,7 @@ for nname, target_toks, mctx in needle_specs:
         "draft_ms": round(s.avg_draft_ms, 2), "target_ms": round(s.avg_target_ms, 2),
         "vram_gib": round(used.value/1e9, 2), "txt": txt[:80],
     }
-    lib.glimmer_engine_destroy(eng)
+    lib.smiddy_engine_destroy(eng)
 
 # MATH-500 L5 (n=32, max_new=1536) on full 5090 runs
 if not quick:
@@ -142,7 +142,7 @@ if not quick:
     ok = 0; empty = 0; rows_out = []
     for r in math_rows:
         ids = r["ids"]; g = []; s = Stats()
-        rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32*len(ids))(*ids), len(ids), 1536, 1, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
+        rc = lib.smiddy_engine_generate(eng, (ctypes.c_int32*len(ids))(*ids), len(ids), 1536, 1, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
         assert rc == 0, err.value.decode()
         txt = decode_ids(g)
         pred = norm_ans(extract_boxed(txt))
@@ -152,7 +152,7 @@ if not quick:
         if hit: ok += 1
         rows_out.append({"id": r.get("id", len(rows_out)), "hit": hit, "pred": pred[:32], "gold": gold[:32], "gen": s.generated_tokens})
     res["math"] = {"correct": ok, "total": len(math_rows), "empty": empty, "pct": round(100.0 * ok / max(len(math_rows), 1), 1), "rows": rows_out}
-    lib.glimmer_engine_destroy(eng)
+    lib.smiddy_engine_destroy(eng)
 
 print("JSON:" + json.dumps(res))
 '''

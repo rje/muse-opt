@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "muse-opt"
-version = "0.1.0"
-description = "TTFT and ITL optimization lab for Meta muse-inference / Muse Glimmer 1.5 on consumer GPUs"
+name = "smiddy"
+version = "2.0.0"
+description = "Hand-tuned zero-Python CUDA inference engine & tooling for everyday RTX GPUs"
 requires-python = ">=3.11"
 dependencies = ["boto3", "pydantic>=2"]
 

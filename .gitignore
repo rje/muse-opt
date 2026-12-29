@@ -11,4 +11,4 @@ runs/
 *.sqlite
 *.pt.gz
 .env
-native/glimmer-serve/target/
+native/smiddy-serve/target/
