@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,6 +31,24 @@
 using namespace glimmer::cuda;
 
 namespace {
+
+static std::vector<int> parse_int_csv(const char* s) {
+  std::vector<int> out;
+  if (!s || !*s) return out;
+  std::stringstream ss(s);
+  std::string tok;
+  while (std::getline(ss, tok, ',')) {
+    size_t a = tok.find_first_not_of(" \t\r\n");
+    size_t b = tok.find_last_not_of(" \t\r\n");
+    if (a == std::string::npos) continue;
+    std::string sub = tok.substr(a, b - a + 1);
+    char* endp = nullptr;
+    long v = std::strtol(sub.c_str(), &endp, 10);
+    if (endp == sub.c_str() || *endp != '\0') return {};
+    out.push_back(static_cast<int>(v));
+  }
+  return out;
+}
 
 static void set_err(char* buf, size_t cap, const std::string& msg) {
   if (!buf || cap == 0) return;
@@ -1033,9 +1052,98 @@ static int build_tree_optimal_cpu(
   return n_nodes;
 }
 
+struct GpuStage {
+  int stage_id = 0;
+  int dev_id = 0;
+  int cc = 0;
+  bool has_w4a4 = false;
+  bool has_w4a8 = false;
+  MarlinMode qkv_mode = MarlinMode::W4A8;
+  MarlinMode o_mode = MarlinMode::W4A16;
+  MarlinMode tgt_mlp_mode = MarlinMode::W4A8;
+  int layer_start = 0;
+  int layer_end = 0;  // half-open [layer_start, layer_end)
+  bool needs_tidal_in = false;
+  bool exports_tidal_out = false;
+  bool can_p2p_prev = false;
+  bool can_p2p_zero = false;
+
+  cudaStream_t stream = nullptr;
+  cudaStream_t xfer_stream = nullptr;
+  cudaEvent_t done_ev = nullptr;
+  cudaEvent_t xfer_ev = nullptr;
+
+  // Per-stage device scratch (for stage 0 these alias GlimmerEngine's primary buffers).
+  __nv_bfloat16 *x = nullptr, *qkv_out = nullptr, *q_rot = nullptr, *attn_out = nullptr;
+  __nv_bfloat16 *o_out = nullptr, *mlp_out = nullptr, *dgu = nullptr, *dmid = nullptr;
+  __nv_fp8_e4m3* a_fp8 = nullptr;
+  float* a_fp8_sc = nullptr;
+  uint8_t *a_fp4 = nullptr, *a_fp4_sc = nullptr, *mid_fp4 = nullptr, *mid_fp4_sc = nullptr;
+  float* d_prefill_ags = nullptr;
+  int32_t* d_pos = nullptr;
+  uint64_t* d_tree_mask = nullptr;
+  int32_t* d_tgt_step = nullptr;
+  int32_t* d_win_nodes = nullptr;
+  KvCompactLayerDesc* d_kv_desc = nullptr;
+  float *d_kv_tmp_acc = nullptr, *d_kv_tmp_ml = nullptr, *d_tidal_scores = nullptr;
+  int32_t *d_tidal_sel = nullptr, *d_tidal_cnt = nullptr;
+  uint8_t* scratch_pool = nullptr;
+  bool own_a_fp8 = false;
+  bool own_o_out = false;
+  bool own_dgu = false;
+  bool own_dmid = false;
+  bool own_kv_tmp_acc = false;
+
+  // For secondary stages (s > 0): contiguous [local_idx][tap_cap][kTargetDim] BF16 tap cache.
+  std::vector<std::pair<int, int>> local_taps;  // (global_tap_slot, layer_idx_plus_1)
+  std::vector<int> local_tap_idx;               // indexed by layer_idx_plus_1 (-1 if not local)
+  __nv_bfloat16* stage_tapped = nullptr;
+  // Copy of next stage's first qkv_proj_norm.weight residing on this stage's GPU for fused FP8 boundary handoff.
+  float* boundary_next_qkv_norm = nullptr;
+
+  std::unordered_map<uint64_t, cudaGraphExec_t> stage_graphs;
+  std::unordered_set<uint64_t> stage_graph_seen;
+
+  void free_secondary_resources(std::vector<TargetLayer>& layers) {
+    cudaSetDevice(dev_id);
+    for (auto& kv : stage_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+    stage_graphs.clear();
+    stage_graph_seen.clear();
+    for (int i = layer_start; i < layer_end && i < static_cast<int>(layers.size()); ++i) {
+      layers[i].free_all();
+    }
+    auto ff = [](void* p) { if (p) cudaFree(p); };
+    ff(scratch_pool);
+    if (own_kv_tmp_acc) ff(d_kv_tmp_acc);
+    if (own_a_fp8) ff(a_fp8);
+    if (own_o_out) ff(o_out);
+    if (own_dgu) ff(dgu);
+    if (own_dmid) ff(dmid);
+    ff(stage_tapped);
+    ff(boundary_next_qkv_norm);
+    ff(d_prefill_ags); ff(d_pos); ff(d_tree_mask); ff(d_tgt_step);
+    ff(d_win_nodes); ff(d_kv_desc); ff(a_fp8_sc); ff(a_fp4_sc); ff(mid_fp4_sc);
+    ff(d_kv_tmp_ml); ff(d_tidal_scores); ff(d_tidal_sel); ff(d_tidal_cnt);
+    if (done_ev) cudaEventDestroy(done_ev);
+    if (xfer_ev) cudaEventDestroy(xfer_ev);
+    if (xfer_stream) cudaStreamDestroy(xfer_stream);
+    if (stream) cudaStreamDestroy(stream);
+    stream = xfer_stream = nullptr;
+    done_ev = xfer_ev = nullptr;
+  }
+};
+
 struct GlimmerEngine {
   static constexpr int kMaxM = 64;
   static constexpr int kMaxPrefillM = 2048;
+
+  std::vector<GpuStage> stages;
+  std::vector<int> layer_to_stage;
+  bool pp_force_bounce = false;
+  __nv_bfloat16* h_pp_bounce = nullptr;
+  __nv_bfloat16* d_pp_tap_recv = nullptr;
+  int32_t* h_pp_tidal_sel = nullptr;
+  int32_t* h_pp_tidal_cnt = nullptr;
 
   glimmer::WeightArchive archive;
   glimmer::WeightArchive vision_archive;
@@ -1225,27 +1333,37 @@ struct GlimmerEngine {
     bool k8_kv = (cfg.kv_dtype == 2);
     for (int i = 0; i < mc.num_layers; ++i) {
       auto& L = layers[i];
+      int si = (stages.size() > 1 && i < static_cast<int>(layer_to_stage.size())) ? layer_to_stage[i] : 0;
+      cudaStream_t st = (stages.size() > 1) ? stages[si].stream : stream;
+      if (stages.size() > 1) cudaSetDevice(stages[si].dev_id);
       int rows = kv_tgt_rows(i, tok_len, cached_tgt_dirty);
       if (nvfp4_kv) {
         size_t kb = k8_kv ? 128 : 64;
-        copy_kv_plane(ptr, L.k_q_cache, kTargetKvHeads, L.cache_cap, rows, kb, true);
+        size_t w = static_cast<size_t>(rows) * kb;
+        if (rows > 0) cudaMemcpy2DAsync(ptr, w, L.k_q_cache, static_cast<size_t>(L.cache_cap) * kb, w, kTargetKvHeads, cudaMemcpyDeviceToHost, st);
         ptr += static_cast<size_t>(kTargetKvHeads) * rows * kb;
         if (!k8_kv) {
-          copy_kv_plane(ptr, L.k_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, true);
+          size_t ws = static_cast<size_t>(rows) * 8;
+          if (rows > 0) cudaMemcpy2DAsync(ptr, ws, L.k_s_cache, static_cast<size_t>(L.cache_cap) * 8, ws, kTargetKvHeads, cudaMemcpyDeviceToHost, st);
           ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
         }
-        copy_kv_plane(ptr, L.v_q_cache, kTargetKvHeads, L.cache_cap, rows, 64, true);
+        size_t wv = static_cast<size_t>(rows) * 64;
+        if (rows > 0) cudaMemcpy2DAsync(ptr, wv, L.v_q_cache, static_cast<size_t>(L.cache_cap) * 64, wv, kTargetKvHeads, cudaMemcpyDeviceToHost, st);
         ptr += static_cast<size_t>(kTargetKvHeads) * rows * 64;
-        copy_kv_plane(ptr, L.v_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, true);
+        size_t wvs = static_cast<size_t>(rows) * 8;
+        if (rows > 0) cudaMemcpy2DAsync(ptr, wvs, L.v_s_cache, static_cast<size_t>(L.cache_cap) * 8, wvs, kTargetKvHeads, cudaMemcpyDeviceToHost, st);
         ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
       } else {
         size_t eb = static_cast<size_t>(kTargetHeadDim) * 2;
-        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.k_cache), kTargetKvHeads, L.cache_cap, rows, eb, true);
-        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
-        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.v_cache), kTargetKvHeads, L.cache_cap, rows, eb, true);
-        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
+        size_t w = static_cast<size_t>(rows) * eb;
+        if (rows > 0) {
+          cudaMemcpy2DAsync(ptr, w, reinterpret_cast<uint8_t*>(L.k_cache), static_cast<size_t>(L.cache_cap) * eb, w, kTargetKvHeads, cudaMemcpyDeviceToHost, st);
+          cudaMemcpy2DAsync(ptr + static_cast<size_t>(kTargetKvHeads) * rows * eb, w, reinterpret_cast<uint8_t*>(L.v_cache), static_cast<size_t>(L.cache_cap) * eb, w, kTargetKvHeads, cudaMemcpyDeviceToHost, st);
+        }
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb * 2;
       }
     }
+    if (stages.size() > 1) cudaSetDevice(stages[0].dev_id);
     for (int i = 0; i < mc.draft_layers; ++i) {
       auto& D = dlayers[i];
       int rows = kv_draft_rows(i, cached_draft_len, cached_draft_dirty);
@@ -1255,7 +1373,17 @@ struct GlimmerEngine {
       copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.v_cache), kDraftKvHeads, D.cache_cap, rows, eb, true);
       ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    if (stages.size() > 1) {
+      bool ok = true;
+      for (auto& stg : stages) {
+        cudaSetDevice(stg.dev_id);
+        if (cudaStreamSynchronize(stg.stream) != cudaSuccess) ok = false;
+      }
+      cudaSetDevice(stages[0].dev_id);
+      if (!ok) return;
+    } else {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    }
     kv_ram_used_bytes += slot.blob.size();
     kv_ram_slots.push_back(std::move(slot));
   }
@@ -1269,27 +1397,37 @@ struct GlimmerEngine {
     bool k8_kv = (cfg.kv_dtype == 2);
     for (int i = 0; i < mc.num_layers; ++i) {
       auto& L = layers[i];
+      int si = (stages.size() > 1 && i < static_cast<int>(layer_to_stage.size())) ? layer_to_stage[i] : 0;
+      cudaStream_t st = (stages.size() > 1) ? stages[si].stream : stream;
+      if (stages.size() > 1) cudaSetDevice(stages[si].dev_id);
       int rows = kv_tgt_rows(i, tok_len, slot.tgt_dirty);
       if (nvfp4_kv) {
         size_t kb = k8_kv ? 128 : 64;
-        copy_kv_plane(ptr, L.k_q_cache, kTargetKvHeads, L.cache_cap, rows, kb, false);
+        size_t w = static_cast<size_t>(rows) * kb;
+        if (rows > 0) cudaMemcpy2DAsync(L.k_q_cache, static_cast<size_t>(L.cache_cap) * kb, ptr, w, w, kTargetKvHeads, cudaMemcpyHostToDevice, st);
         ptr += static_cast<size_t>(kTargetKvHeads) * rows * kb;
         if (!k8_kv) {
-          copy_kv_plane(ptr, L.k_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, false);
+          size_t ws = static_cast<size_t>(rows) * 8;
+          if (rows > 0) cudaMemcpy2DAsync(L.k_s_cache, static_cast<size_t>(L.cache_cap) * 8, ptr, ws, ws, kTargetKvHeads, cudaMemcpyHostToDevice, st);
           ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
         }
-        copy_kv_plane(ptr, L.v_q_cache, kTargetKvHeads, L.cache_cap, rows, 64, false);
+        size_t wv = static_cast<size_t>(rows) * 64;
+        if (rows > 0) cudaMemcpy2DAsync(L.v_q_cache, static_cast<size_t>(L.cache_cap) * 64, ptr, wv, wv, kTargetKvHeads, cudaMemcpyHostToDevice, st);
         ptr += static_cast<size_t>(kTargetKvHeads) * rows * 64;
-        copy_kv_plane(ptr, L.v_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, false);
+        size_t wvs = static_cast<size_t>(rows) * 8;
+        if (rows > 0) cudaMemcpy2DAsync(L.v_s_cache, static_cast<size_t>(L.cache_cap) * 8, ptr, wvs, wvs, kTargetKvHeads, cudaMemcpyHostToDevice, st);
         ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
       } else {
         size_t eb = static_cast<size_t>(kTargetHeadDim) * 2;
-        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.k_cache), kTargetKvHeads, L.cache_cap, rows, eb, false);
-        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
-        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.v_cache), kTargetKvHeads, L.cache_cap, rows, eb, false);
-        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
+        size_t w = static_cast<size_t>(rows) * eb;
+        if (rows > 0) {
+          cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(L.k_cache), static_cast<size_t>(L.cache_cap) * eb, ptr, w, w, kTargetKvHeads, cudaMemcpyHostToDevice, st);
+          cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(L.v_cache), static_cast<size_t>(L.cache_cap) * eb, ptr + static_cast<size_t>(kTargetKvHeads) * rows * eb, w, w, kTargetKvHeads, cudaMemcpyHostToDevice, st);
+        }
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb * 2;
       }
     }
+    if (stages.size() > 1) cudaSetDevice(stages[0].dev_id);
     for (int i = 0; i < mc.draft_layers; ++i) {
       auto& D = dlayers[i];
       int rows = kv_draft_rows(i, slot.draft_len, slot.draft_dirty);
@@ -1299,7 +1437,17 @@ struct GlimmerEngine {
       copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.v_cache), kDraftKvHeads, D.cache_cap, rows, eb, false);
       ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    if (stages.size() > 1) {
+      bool ok = true;
+      for (auto& stg : stages) {
+        cudaSetDevice(stg.dev_id);
+        if (cudaStreamSynchronize(stg.stream) != cudaSuccess) ok = false;
+      }
+      cudaSetDevice(stages[0].dev_id);
+      if (!ok) return false;
+    } else {
+      if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    }
     cached_tokens = slot.tokens;
     cached_tgt_dirty = slot.tgt_dirty;
     cached_draft_len = slot.draft_len;
@@ -1400,6 +1548,24 @@ struct GlimmerEngine {
   int32_t* h_win_nodes = nullptr;
 
   ~GlimmerEngine() {
+    if (stages.size() > 1) {
+      for (size_t s = 1; s < stages.size(); ++s) {
+        stages[s].free_secondary_resources(layers);
+      }
+      cudaSetDevice(stages[0].dev_id);
+      for (auto& kv : stages[0].stage_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
+      stages[0].stage_graphs.clear();
+      if (stages[0].done_ev) cudaEventDestroy(stages[0].done_ev);
+      if (stages[0].xfer_ev) cudaEventDestroy(stages[0].xfer_ev);
+      if (stages[0].xfer_stream) cudaStreamDestroy(stages[0].xfer_stream);
+      if (stages[0].boundary_next_qkv_norm) {
+        cudaFree(stages[0].boundary_next_qkv_norm);
+        stages[0].boundary_next_qkv_norm = nullptr;
+      }
+      int l0_end = std::min(stages[0].layer_end, static_cast<int>(layers.size()));
+      for (int i = 0; i < l0_end; ++i) layers[i].free_all();
+      layers.clear();
+    }
     for (auto& g : draft_graphs) if (g) cudaGraphExecDestroy(g);
     for (auto& kv : target_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
     target_graphs.clear();
@@ -1423,7 +1589,7 @@ struct GlimmerEngine {
     if (own_o_out) ff(o_out);
     if (own_dgu) ff(dgu);
     if (own_dmid) ff(dmid);
-    ff(tapped); ff(d_draft_mask_15);
+    ff(tapped); ff(d_draft_mask_15); ff(d_pp_tap_recv);
     ff(dhproj); ff(d_topk_vals); ff(a_fp8_sc); ff(d_topk_ids); ff(d_pos); ff(d_tgt_ids);
     ff(d_tgt_top_vals); ff(d_tgt_top_ids); ff(d_lo_top_vals); ff(d_lo_top_ids);
     ff(d_draft_ctx); ff(a_fp4_sc); ff(mid_fp4_sc);
@@ -1433,6 +1599,7 @@ struct GlimmerEngine {
     fh(h_embed); fh(h_proj); fh(h_topk_vals); fh(h_topk_ids); fh(h_tgt_ids); fh(h_pos); fh(h_draft_ctx);
     fh(h_tgt_top_vals); fh(h_tgt_top_ids); fh(h_lo_top_vals); fh(h_lo_top_ids);
     fh(h_tree_mask); fh(h_win_nodes); fh(h_tgt_step);
+    fh(h_pp_bounce); fh(h_pp_tidal_sel); fh(h_pp_tidal_cnt);
     if (tgt_graph_fork_ev) cudaEventDestroy(tgt_graph_fork_ev);
     if (tgt_graph_join_ev) cudaEventDestroy(tgt_graph_join_ev);
     for (int s = 0; s < 2; ++s) {
@@ -1538,12 +1705,578 @@ struct GlimmerEngine {
     }
   }
 
+  void copy_bytes_between_stages(int src_s, const void* src, int dst_s, void* dst, size_t bytes, bool use_p2p) {
+    if (bytes == 0) return;
+    auto& S = stages[src_s];
+    auto& D = stages[dst_s];
+    if (S.dev_id == D.dev_id) {
+      cudaSetDevice(D.dev_id);
+      cudaStreamWaitEvent(D.stream, S.done_ev, 0);
+      cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, D.stream);
+    } else if (use_p2p && !pp_force_bounce) {
+      cudaSetDevice(D.dev_id);
+      cudaStreamWaitEvent(D.stream, S.done_ev, 0);
+      cudaMemcpyPeerAsync(dst, D.dev_id, src, S.dev_id, bytes, D.stream);
+    } else {
+      cudaSetDevice(S.dev_id);
+      cudaMemcpyAsync(h_pp_bounce, src, bytes, cudaMemcpyDeviceToHost, S.stream);
+      cudaStreamSynchronize(S.stream);
+      cudaSetDevice(D.dev_id);
+      cudaMemcpyAsync(dst, h_pp_bounce, bytes, cudaMemcpyHostToDevice, D.stream);
+      cudaStreamSynchronize(D.stream);
+    }
+  }
+
+  void copy_x_between_stages(int src_s, const __nv_bfloat16* src, int dst_s, __nv_bfloat16* dst, int rows, bool use_p2p) {
+    copy_bytes_between_stages(src_s, src, dst_s, dst, size_t(rows) * kTargetDim * sizeof(__nv_bfloat16), use_p2p);
+  }
+
+  void copy_tap_to_stage0(int src_s, const __nv_bfloat16* src_contig, int global_slot, int M) {
+    if (M <= 0) return;
+    size_t width_b = size_t(kTargetDim) * sizeof(__nv_bfloat16);
+    size_t dst_pitch = size_t(5 * kTargetDim) * sizeof(__nv_bfloat16);
+    size_t bytes = size_t(M) * width_b;
+    __nv_bfloat16* dst = tapped + size_t(global_slot) * kTargetDim;
+    auto& S = stages[src_s];
+    auto& D0 = stages[0];
+    if (src_s == 0) {
+      cudaSetDevice(D0.dev_id);
+      cudaMemcpy2DAsync(dst, dst_pitch, src_contig, width_b, width_b, M, cudaMemcpyDeviceToDevice, D0.stream);
+    } else if (S.dev_id == D0.dev_id) {
+      cudaSetDevice(D0.dev_id);
+      cudaStreamWaitEvent(D0.stream, S.done_ev, 0);
+      cudaMemcpy2DAsync(dst, dst_pitch, src_contig, width_b, width_b, M, cudaMemcpyDeviceToDevice, D0.stream);
+    } else if (S.can_p2p_zero && !pp_force_bounce && d_pp_tap_recv) {
+      cudaSetDevice(D0.dev_id);
+      cudaStreamWaitEvent(D0.stream, S.done_ev, 0);
+      cudaMemcpyPeerAsync(d_pp_tap_recv, D0.dev_id, src_contig, S.dev_id, bytes, D0.stream);
+      cudaMemcpy2DAsync(dst, dst_pitch, d_pp_tap_recv, width_b, width_b, M, cudaMemcpyDeviceToDevice, D0.stream);
+    } else {
+      cudaSetDevice(S.dev_id);
+      cudaMemcpyAsync(h_pp_bounce, src_contig, bytes, cudaMemcpyDeviceToHost, S.stream);
+      cudaStreamSynchronize(S.stream);
+      cudaSetDevice(D0.dev_id);
+      cudaMemcpy2DAsync(dst, dst_pitch, h_pp_bounce, width_b, width_b, M, cudaMemcpyHostToDevice, D0.stream);
+      cudaStreamSynchronize(D0.stream);
+    }
+  }
+
+  void copy_tidal_between_stages(int src_s, int dst_s, bool use_p2p) {
+    auto& S = stages[src_s];
+    auto& D = stages[dst_s];
+    if (!S.d_tidal_sel || !D.d_tidal_sel) return;
+    size_t sel_b = size_t(kTargetKvHeads) * tidal_max_sel * sizeof(int32_t);
+    size_t cnt_b = size_t(kTargetKvHeads) * sizeof(int32_t);
+    if (S.dev_id == D.dev_id) {
+      cudaSetDevice(D.dev_id);
+      cudaStreamWaitEvent(D.stream, S.done_ev, 0);
+      cudaMemcpyAsync(D.d_tidal_sel, S.d_tidal_sel, sel_b, cudaMemcpyDeviceToDevice, D.stream);
+      cudaMemcpyAsync(D.d_tidal_cnt, S.d_tidal_cnt, cnt_b, cudaMemcpyDeviceToDevice, D.stream);
+    } else if (use_p2p && !pp_force_bounce) {
+      cudaSetDevice(D.dev_id);
+      cudaStreamWaitEvent(D.stream, S.done_ev, 0);
+      cudaMemcpyPeerAsync(D.d_tidal_sel, D.dev_id, S.d_tidal_sel, S.dev_id, sel_b, D.stream);
+      cudaMemcpyPeerAsync(D.d_tidal_cnt, D.dev_id, S.d_tidal_cnt, S.dev_id, cnt_b, D.stream);
+    } else {
+      cudaSetDevice(S.dev_id);
+      cudaMemcpyAsync(h_pp_tidal_sel, S.d_tidal_sel, sel_b, cudaMemcpyDeviceToHost, S.stream);
+      cudaMemcpyAsync(h_pp_tidal_cnt, S.d_tidal_cnt, cnt_b, cudaMemcpyDeviceToHost, S.stream);
+      cudaStreamSynchronize(S.stream);
+      cudaSetDevice(D.dev_id);
+      cudaMemcpyAsync(D.d_tidal_sel, h_pp_tidal_sel, sel_b, cudaMemcpyHostToDevice, D.stream);
+      cudaMemcpyAsync(D.d_tidal_cnt, h_pp_tidal_cnt, cnt_b, cudaMemcpyHostToDevice, D.stream);
+      cudaStreamSynchronize(D.stream);
+    }
+  }
+
+  cudaError_t run_target_pp(
+      const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
+      const int32_t* tree_pos_opt, const uint64_t* tree_mask_opt,
+      bool want_topk64, bool tap_all, bool skip_lm_head,
+      const std::vector<EmbedOverlay>* overlays_opt,
+      bool prefetch_next) {
+    (void)slot0_prefetched;
+    (void)prefetch_next;
+    wait_h_in();
+    embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, mc.vocab_size, mc.norm_eps, h_embed);
+    if (tree_pos_opt) {
+      std::memcpy(h_pos, tree_pos_opt, M * sizeof(int32_t));
+    } else {
+      for (int m = 0; m < M; ++m) h_pos[m] = start_pos + m;
+    }
+    if (tree_mask_opt) {
+      std::memcpy(h_tree_mask, tree_mask_opt, M * sizeof(uint64_t));
+    }
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
+    int kv_slot_base = tree_mask_opt ? start_pos : -1;
+    bool use_tidal_step = cfg.use_tidal && (stages[0].d_tidal_scores != nullptr) && ((start_pos + M) > 16384);
+    bool want_taps = (need_all_logits || M <= kMaxM || tap_all);
+    h_tgt_step[0] = kv_slot_base;
+    h_tgt_step[1] = start_pos;
+    h_tgt_step[2] = (start_pos + M + 63) / 64;
+
+    auto splits_for = [M](int span) -> int {
+      if (M > 16) return (span <= 64) ? 2 : ((span <= 256) ? 4 : ((span <= 2048) ? 6 : 8));
+      return (span <= 64) ? 2 : ((span <= 128) ? 4 : ((span <= 512) ? 8 : ((span <= 2048) ? 12 : 16)));
+    };
+    int swa_splits = splits_for(std::min(start_pos + M, mc.sliding_window));
+    int global_splits = use_tidal_step
+        ? (tree_mask_opt ? ((M > 16) ? 8 : 16) : ((start_pos + M <= 8192) ? 16 : 32))
+        : splits_for(start_pos + M);
+
+    const int n_stages = static_cast<int>(stages.size());
+    cudaSetDevice(stages[0].dev_id);
+    cudaMemcpyAsync(stages[0].x, h_embed, size_t(M) * kTargetDim * 2, cudaMemcpyHostToDevice, stages[0].stream);
+    if (overlays_opt && !tree_pos_opt) {
+      for (const auto& ov : *overlays_opt) {
+        int lo = std::max(start_pos, ov.start);
+        int hi = std::min(start_pos + M, ov.start + ov.len);
+        if (hi > lo) {
+          cudaMemcpyAsync(
+              stages[0].x + size_t(lo - start_pos) * kTargetDim,
+              ov.dev + size_t(lo - ov.start) * kTargetDim,
+              size_t(hi - lo) * kTargetDim * 2,
+              cudaMemcpyDeviceToDevice, stages[0].stream);
+        }
+      }
+    }
+    if (!skip_lm_head && h_in_ev && !tree_mask_opt && overlays_opt) {
+      // keep existing semantics
+    }
+
+    bool any_offload_s0 = (!offloaded_ids.empty() || !offloaded_gu_ids.empty());
+    bool prev_sent_fp8 = false;
+    for (int s = 0; s < n_stages; ++s) {
+      auto& st = stages[s];
+      cudaSetDevice(st.dev_id);
+      bool stage_has_offload = (s == 0 && any_offload_s0);
+      bool can_graph_stage =
+          !overlays_opt && nvfp4_kv && (M <= kMaxM) &&
+          (st.d_tgt_step != nullptr) && (h_tgt_step != nullptr) &&
+          (target_graph_mode >= 2 || (target_graph_mode == 1 && !stage_has_offload));
+      bool is_last_stage = (s + 1 == n_stages);
+      bool fuse_fp8_out = (!is_last_stage) && st.has_w4a8 && stages[s + 1].has_w4a8 &&
+                          (st.qkv_mode != MarlinMode::W4A4) && (stages[s + 1].qkv_mode != MarlinMode::W4A4) &&
+                          (st.boundary_next_qkv_norm != nullptr);
+      bool skip_init_norm = prev_sent_fp8;
+      bool write_final_res = (!is_last_stage) || (!skip_lm_head);
+      uint64_t gkey = uint64_t(M)
+                    | (uint64_t(tree_mask_opt != nullptr) << 8)
+                    | (uint64_t(use_tidal_step) << 9)
+                    | (uint64_t(want_taps) << 10)
+                    | (uint64_t(write_final_res) << 11)
+                    | (uint64_t(swa_splits) << 12)
+                    | (uint64_t(global_splits) << 20)
+                    | (uint64_t(fuse_fp8_out) << 28)
+                    | (uint64_t(skip_init_norm) << 29)
+                    | (uint64_t(s) << 32);
+
+      auto emit_stage_body = [&](bool graph_mode) -> cudaError_t {
+        cudaMemcpyAsync(st.d_pos, h_pos, M * 4, cudaMemcpyHostToDevice, st.stream);
+        if (tree_mask_opt) {
+          cudaMemcpyAsync(st.d_tree_mask, h_tree_mask, M * sizeof(uint64_t), cudaMemcpyHostToDevice, st.stream);
+        }
+        if (graph_mode) {
+          cudaMemcpyAsync(st.d_tgt_step, h_tgt_step, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st.stream);
+        }
+        if (graph_mode && stage_has_offload) {
+          cudaEventRecord(tgt_graph_fork_ev, st.stream);
+          cudaStreamWaitEvent(dma_stream, tgt_graph_fork_ev, 0);
+        }
+        int next_off = 0, next_gu = 0, cur_off = 0, cur_gu = 0;
+        if (s == 0) {
+          int pf_gu_mask = graph_mode ? 0 : prefetched_gu_mask;
+          int pf_dn_mask = graph_mode ? 0 : prefetched_down_mask;
+          if (!graph_mode) { prefetched_gu_mask = 0; prefetched_down_mask = 0; }
+          if (!offloaded_gu_ids.empty()) {
+            if (!(pf_gu_mask & 1)) prefetch_gu(0, 0, graph_mode, graph_mode);
+            next_gu = 1;
+          }
+          if (!offloaded_ids.empty()) {
+            if (!(pf_dn_mask & 1)) prefetch_down(0, 0, graph_mode, graph_mode);
+            next_off = 1;
+            if (offloaded_ids.size() > 1 && offloaded_gu_ids.empty()) {
+              if (!(pf_dn_mask & 2)) prefetch_down(1, 1, graph_mode, graph_mode);
+              next_off = 2;
+            }
+          }
+          if (!offloaded_gu_ids.empty()) {
+            if (offloaded_gu_ids.size() > 1) {
+              if (!(pf_gu_mask & 2)) prefetch_gu(1, 1, graph_mode, graph_mode);
+              next_gu = 2;
+            }
+            if (offloaded_ids.size() > 1) {
+              if (!(pf_dn_mask & 2)) prefetch_down(1, 1, graph_mode, graph_mode);
+              next_off = 2;
+            }
+          }
+        }
+        bool use_qkv_a4_here = (st.qkv_mode == MarlinMode::W4A4);
+        bool w4a16_f16_prefill = (!st.has_w4a8 && get_marlin_prefill_f16acc_enabled() && M >= 128);
+        if (skip_init_norm) {
+          // Pre-fused residual + RMSNorm + FP8 quantization already transferred from stage s-1 (bit-exact!).
+        } else if (use_qkv_a4_here) {
+          marlin_res_rmsnorm_to_nvfp4(st.x, nullptr, layers[st.layer_start].qkv_norm, true, mc.norm_eps, st.d_prefill_ags, nullptr, st.a_fp4, st.a_fp4_sc, M, kTargetDim, st.stream);
+        } else if (st.has_w4a8) {
+          marlin_res_rmsnorm_to_fp8(st.x, nullptr, layers[st.layer_start].qkv_norm, true, mc.norm_eps, nullptr, st.a_fp8, st.a_fp8_sc, M, kTargetDim, st.stream);
+        } else {
+          post_norm_res_add_rmsnorm_bf16_fp32w(st.x, nullptr, nullptr, layers[st.layer_start].qkv_norm, nullptr, st.o_out, nullptr, 0, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream, w4a16_f16_prefill);
+        }
+        bool sdpa_out_f16 = (nvfp4_kv && st.o_mode == MarlinMode::W4A16 &&
+                             ((get_marlin_prefill_f16acc_enabled() && M >= 128 && !tree_mask_opt && M > 16) ||
+                              M <= 64));
+        const int32_t* d_kv_slot_opt = graph_mode ? (st.d_tgt_step + 0) : nullptr;
+        const int32_t* d_tree_base_opt = graph_mode ? (st.d_tgt_step + 1) : nullptr;
+        const int32_t* d_n_blks_opt = graph_mode ? (st.d_tgt_step + 2) : nullptr;
+        bool qkv_prev_a4 = use_qkv_a4_here;
+
+        for (int i = st.layer_start; i < st.layer_end; ++i) {
+          const auto& L = layers[i];
+          if (qkv_prev_a4) {
+            marlin_w4a4_linear(st.a_fp4, st.a_fp4_sc, st.d_prefill_ags, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, st.qkv_out, M, kTargetQkvOut, kTargetDim, st.stream, L.qkv.s_base);
+          } else if (st.has_w4a8) {
+            marlin_w4a8_linear(st.a_fp8, st.a_fp8_sc, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, st.qkv_out, M, kTargetQkvOut, kTargetDim, st.stream, L.qkv.s_base);
+          } else if (w4a16_f16_prefill) {
+            marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(st.o_out), reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, st.qkv_out, M, kTargetQkvOut, kTargetDim, st.stream, L.qkv.s_base);
+          } else {
+            marlin_w4a16_linear(st.o_out, reinterpret_cast<const uint4*>(L.qkv.b), reinterpret_cast<const uint4*>(L.qkv.s), L.qkv.w_pts, false, st.qkv_out, M, kTargetQkvOut, kTargetDim, st.stream, L.qkv.s_base);
+          }
+          if (nvfp4_kv) {
+            int win = L.is_global ? 0 : mc.sliding_window;
+            cudaError_t ae = qk_norm_rope_kv_write_nvfp4(st.qkv_out, st.d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, st.q_rot, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, M, st.stream, kv_slot_base, d_kv_slot_opt);
+            if (ae != cudaSuccess) return ae;
+            bool use_tidal_here = L.is_global && use_tidal_step;
+            if (tree_mask_opt) {
+              int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
+              if (use_tidal_here && is_tidal_anchor_layer(i)) {
+                int n_blks = (start_pos + M + 63) / 64;
+                ae = tidal_clear_scores(st.d_tidal_scores, kTargetKvHeads * tidal_max_blocks, st.stream);
+                if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tree(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, st.d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, st.d_kv_tmp_acc, st.d_kv_tmp_ml, st.d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, st.attn_out, M, st.stream, d_tree_base_opt, sdpa_out_f16);
+                if (ae == cudaSuccess) ae = tidal_select_blocks(st.d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.stream, d_n_blks_opt);
+              } else if (use_tidal_here) {
+                ae = sdpa_og_nvfp4_tree(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, st.d_tree_mask, start_pos, false, L.cache_cap, 0, 0, start_pos + M - 1, st.d_kv_tmp_acc, st.d_kv_tmp_ml, nullptr, 0, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.attn_out, M, st.stream, d_tree_base_opt, sdpa_out_f16);
+              } else {
+                ae = sdpa_og_nvfp4_tree(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, st.d_tree_mask, start_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, st.d_kv_tmp_acc, st.d_kv_tmp_ml, nullptr, 0, nullptr, nullptr, 0, st.attn_out, M, st.stream, d_tree_base_opt, sdpa_out_f16);
+              }
+            } else if (M > 16) {
+              if (use_tidal_here && tidal_prefill && is_tidal_anchor_layer(i)) {
+                int n_blks = (start_pos + M + 63) / 64;
+                int local_blks = (M + 63) / 64 + 16;
+                if (tidal_prescore && M >= 128 && (start_pos + M) > 16384 && n_blks > 4 + local_blks + cfg.tidal_topk) {
+                  int n_score = n_blks - local_blks;
+                  ae = tidal_prescore_nvfp4_stride4(st.q_rot, L.k_q_cache, L.k_s_cache, L.cache_cap, n_score, st.d_tidal_scores, tidal_max_blocks, M, st.stream);
+                  if (ae == cudaSuccess) ae = tidal_select_blocks(st.d_tidal_scores, n_blks, tidal_max_blocks, 4, local_blks, cfg.tidal_topk, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.stream);
+                  if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, L.cache_cap, nullptr, 0, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.attn_out, M, st.stream, sdpa_out_f16);
+                } else {
+                  ae = tidal_clear_scores(st.d_tidal_scores, kTargetKvHeads * tidal_max_blocks, st.stream);
+                  if (ae == cudaSuccess) ae = sdpa_prefill_og_nvfp4_tidal(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, L.cache_cap, st.d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, st.attn_out, M, st.stream, sdpa_out_f16);
+                  if (ae == cudaSuccess) ae = tidal_select_blocks(st.d_tidal_scores, n_blks, tidal_max_blocks, 4, local_blks, cfg.tidal_topk, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.stream);
+                }
+              } else if (use_tidal_here && tidal_prefill) {
+                ae = sdpa_prefill_og_nvfp4_tidal(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, L.cache_cap, nullptr, 0, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.attn_out, M, st.stream, sdpa_out_f16);
+              } else {
+                int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
+                ae = sdpa_og_nvfp4(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, st.d_kv_tmp_acc, st.d_kv_tmp_ml, st.attn_out, M, st.stream, sdpa_out_f16);
+              }
+            } else if (use_tidal_here && is_tidal_anchor_layer(i)) {
+              int n_blks = (start_pos + M + 63) / 64;
+              ae = tidal_clear_scores(st.d_tidal_scores, kTargetKvHeads * tidal_max_blocks, st.stream);
+              if (ae == cudaSuccess) ae = sdpa_og_nvfp4_tidal(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, L.cache_cap, 0, start_pos + M - 1, st.d_kv_tmp_acc, st.d_kv_tmp_ml, st.d_tidal_scores, tidal_max_blocks, nullptr, nullptr, 0, st.attn_out, M, st.stream, sdpa_out_f16);
+              if (ae == cudaSuccess) ae = tidal_select_blocks(st.d_tidal_scores, n_blks, tidal_max_blocks, 4, 16, cfg.tidal_topk, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.stream, d_n_blks_opt);
+            } else if (use_tidal_here) {
+              ae = sdpa_og_nvfp4_tidal(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, L.cache_cap, 0, start_pos + M - 1, st.d_kv_tmp_acc, st.d_kv_tmp_ml, nullptr, 0, st.d_tidal_sel, st.d_tidal_cnt, tidal_max_sel, st.attn_out, M, st.stream, sdpa_out_f16);
+            } else {
+              int min_p = (win > 0) ? std::max(0, start_pos - win + 1) : 0;
+              ae = sdpa_og_nvfp4(st.q_rot, st.qkv_out, L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, st.d_pos, !L.is_global, L.cache_cap, win, min_p, start_pos + M - 1, st.d_kv_tmp_acc, st.d_kv_tmp_ml, st.attn_out, M, st.stream, sdpa_out_f16);
+            }
+            if (ae != cudaSuccess) return ae;
+          } else {
+            qk_norm_rope_kv_write_bf16(st.qkv_out, st.d_pos, L.inv_freq, !L.is_global, !L.is_global, L.cache_cap, st.q_rot, L.k_cache, L.v_cache, M, st.stream);
+            sdpa_dense_og_bf16(st.q_rot, st.qkv_out, L.k_cache, L.v_cache, st.d_pos, !L.is_global, L.cache_cap, L.is_global ? 0 : mc.sliding_window, st.attn_out, M, st.stream);
+          }
+          if (st.o_mode == MarlinMode::W4A4) {
+            quant_bf16_to_nvfp4(st.attn_out, st.d_prefill_ags, st.a_fp4, st.a_fp4_sc, M, kTargetQDim, st.stream);
+            marlin_w4a4_linear(st.a_fp4, st.a_fp4_sc, st.d_prefill_ags, reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, st.o_out, M, kTargetDim, kTargetQDim, st.stream, L.o.s_base);
+          } else if (st.o_mode == MarlinMode::W4A8) {
+            quant_fp8_rowwise_bf16(st.attn_out, st.a_fp8, st.a_fp8_sc, M, kTargetQDim, st.stream);
+            marlin_w4a8_linear(st.a_fp8, st.a_fp8_sc, reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, st.o_out, M, kTargetDim, kTargetQDim, st.stream, L.o.s_base);
+          } else if (sdpa_out_f16) {
+            marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(st.attn_out), reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, st.o_out, M, kTargetDim, kTargetQDim, st.stream, L.o.s_base);
+          } else {
+            marlin_w4a16_linear(st.attn_out, reinterpret_cast<const uint4*>(L.o.b), reinterpret_cast<const uint4*>(L.o.s), L.o.w_pts, false, st.o_out, M, kTargetDim, kTargetQDim, st.stream, L.o.s_base);
+          }
+          const uint8_t *gu_b = L.gate_up.b, *gu_s = L.gate_up.s;
+          const uint8_t *dn_b = L.down.b, *dn_s = L.down.s;
+          int slot = -1, gu_slot = -1;
+          if (st.has_w4a4) {
+            post_norm_res_add_rmsnorm_to_nvfp4_fp32w(st.o_out, st.x, L.post_attn_norm, L.mlp_norm, st.x, L.gate_up.a_gs, st.a_fp4, st.a_fp4_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream);
+            if (L.gu_offloaded) {
+              gu_slot = cur_gu & 1;
+              cudaStreamWaitEvent(st.stream, graph_mode ? g_gu_ready_ev[gu_slot] : gu_slots[gu_slot].ready_ev, 0);
+              gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
+            }
+            marlin_w4a4_gate_up_swiglu_nvfp4(st.a_fp4, st.a_fp4_sc, L.gate_up.a_gs, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, L.down.a_gs, st.mid_fp4, st.mid_fp4_sc, M, kTargetFfnDim, kTargetDim, st.stream, L.gate_up.s_base);
+            if (L.gu_offloaded) {
+              cudaEventRecord(graph_mode ? g_gu_done_ev[gu_slot] : gu_slots[gu_slot].done_ev, st.stream);
+              if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1, graph_mode, false); ++next_gu; }
+              ++cur_gu;
+            }
+            if (L.offloaded) {
+              slot = cur_off & 1;
+              cudaStreamWaitEvent(st.stream, graph_mode ? g_dn_ready_ev[slot] : slots[slot].ready_ev, 0);
+              dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
+            }
+            marlin_w4a4_linear(st.mid_fp4, st.mid_fp4_sc, L.down.a_gs, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, st.mlp_out, M, kTargetDim, kTargetFfnDim, st.stream, L.down.s_base);
+          } else if (st.has_w4a8) {
+            post_norm_res_add_rmsnorm_to_fp8_fp32w(st.o_out, st.x, L.post_attn_norm, L.mlp_norm, st.x, nullptr, 0, st.a_fp8, st.a_fp8_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream);
+            if (L.gu_offloaded) {
+              gu_slot = cur_gu & 1;
+              cudaStreamWaitEvent(st.stream, graph_mode ? g_gu_ready_ev[gu_slot] : gu_slots[gu_slot].ready_ev, 0);
+              gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
+            }
+            marlin_w4a8_linear(st.a_fp8, st.a_fp8_sc, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, st.dgu, M, 2 * kTargetFfnDim, kTargetDim, st.stream, L.gate_up.s_base);
+            if (L.gu_offloaded) {
+              cudaEventRecord(graph_mode ? g_gu_done_ev[gu_slot] : gu_slots[gu_slot].done_ev, st.stream);
+              if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1, graph_mode, false); ++next_gu; }
+              ++cur_gu;
+            }
+            swiglu_interleaved16_quant_fp8(st.dgu, st.a_fp8, st.a_fp8_sc, M, kTargetFfnDim, st.stream);
+            if (L.offloaded) {
+              slot = cur_off & 1;
+              cudaStreamWaitEvent(st.stream, graph_mode ? g_dn_ready_ev[slot] : slots[slot].ready_ev, 0);
+              dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
+            }
+            marlin_w4a8_linear(st.a_fp8, st.a_fp8_sc, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, st.mlp_out, M, kTargetDim, kTargetFfnDim, st.stream, L.down.s_base);
+          } else {
+            post_norm_res_add_rmsnorm_bf16_fp32w(st.o_out, st.x, L.post_attn_norm, L.mlp_norm, st.x, st.o_out, nullptr, 0, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream, w4a16_f16_prefill);
+            if (L.gu_offloaded) {
+              gu_slot = cur_gu & 1;
+              cudaStreamWaitEvent(st.stream, graph_mode ? g_gu_ready_ev[gu_slot] : gu_slots[gu_slot].ready_ev, 0);
+              gu_b = gu_slots[gu_slot].dn_b; gu_s = gu_slots[gu_slot].dn_s;
+            }
+            if (w4a16_f16_prefill) {
+              marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(st.o_out), reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, st.dgu, M, 2 * kTargetFfnDim, kTargetDim, st.stream, L.gate_up.s_base);
+            } else {
+              marlin_w4a16_linear(st.o_out, reinterpret_cast<const uint4*>(gu_b), reinterpret_cast<const uint4*>(gu_s), L.gate_up.w_pts, false, st.dgu, M, 2 * kTargetFfnDim, kTargetDim, st.stream, L.gate_up.s_base);
+            }
+            if (L.gu_offloaded) {
+              cudaEventRecord(graph_mode ? g_gu_done_ev[gu_slot] : gu_slots[gu_slot].done_ev, st.stream);
+              if (next_gu < static_cast<int>(offloaded_gu_ids.size())) { prefetch_gu(next_gu, next_gu & 1, graph_mode, false); ++next_gu; }
+              ++cur_gu;
+            }
+            swiglu_interleaved16_bf16(st.dgu, st.dmid, M, kTargetFfnDim, st.stream, w4a16_f16_prefill);
+            if (L.offloaded) {
+              slot = cur_off & 1;
+              cudaStreamWaitEvent(st.stream, graph_mode ? g_dn_ready_ev[slot] : slots[slot].ready_ev, 0);
+              dn_b = slots[slot].dn_b; dn_s = slots[slot].dn_s;
+            }
+            if (w4a16_f16_prefill) {
+              marlin_w4a16_linear_f16(reinterpret_cast<const __half*>(st.dmid), reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, st.mlp_out, M, kTargetDim, kTargetFfnDim, st.stream, L.down.s_base);
+            } else {
+              marlin_w4a16_linear(st.dmid, reinterpret_cast<const uint4*>(dn_b), reinterpret_cast<const uint4*>(dn_s), L.down.w_pts, false, st.mlp_out, M, kTargetDim, kTargetFfnDim, st.stream, L.down.s_base);
+            }
+          }
+          if (L.offloaded) {
+            cudaEventRecord(graph_mode ? g_dn_done_ev[slot] : slots[slot].done_ev, st.stream);
+            if (next_off < static_cast<int>(offloaded_ids.size())) {
+              prefetch_down(next_off, next_off & 1, graph_mode, false); ++next_off;
+            }
+            ++cur_off;
+          }
+
+          if (i + 1 < st.layer_end) {
+            __nv_bfloat16* tap_dst = nullptr;
+            int tap_stride = 5 * kTargetDim;
+            if (want_taps && is_tap[i + 1]) {
+              if (s == 0) {
+                tap_dst = tapped + size_t(tap_slot[i + 1]) * kTargetDim;
+                tap_stride = 5 * kTargetDim;
+              } else {
+                int lidx = st.local_tap_idx[i + 1];
+                if (lidx >= 0) {
+                  tap_dst = st.stage_tapped + size_t(lidx) * size_t(tap_cap) * kTargetDim;
+                  tap_stride = kTargetDim;
+                }
+              }
+            }
+            if (use_qkv_a4_here) {
+              if (tap_dst) {
+                post_norm_res_add_rmsnorm_to_fp8_fp32w(st.mlp_out, st.x, L.post_ffn_norm, layers[i + 1].qkv_norm, st.x, tap_dst, tap_stride, st.a_fp8, st.a_fp8_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream);
+                marlin_res_rmsnorm_to_nvfp4(st.x, nullptr, layers[i + 1].qkv_norm, true, mc.norm_eps, st.d_prefill_ags, nullptr, st.a_fp4, st.a_fp4_sc, M, kTargetDim, st.stream);
+              } else {
+                post_norm_res_add_rmsnorm_to_nvfp4_fp32w(st.mlp_out, st.x, L.post_ffn_norm, layers[i + 1].qkv_norm, st.x, st.d_prefill_ags, st.a_fp4, st.a_fp4_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream);
+              }
+              qkv_prev_a4 = true;
+            } else if (st.has_w4a8) {
+              post_norm_res_add_rmsnorm_to_fp8_fp32w(st.mlp_out, st.x, L.post_ffn_norm, layers[i + 1].qkv_norm, st.x, tap_dst, tap_stride, st.a_fp8, st.a_fp8_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream);
+              qkv_prev_a4 = false;
+            } else {
+              post_norm_res_add_rmsnorm_bf16_fp32w(st.mlp_out, st.x, L.post_ffn_norm, layers[i + 1].qkv_norm, st.x, st.o_out, tap_dst, tap_stride, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream, w4a16_f16_prefill);
+              qkv_prev_a4 = false;
+            }
+          } else if (fuse_fp8_out) {
+            post_norm_res_add_rmsnorm_to_fp8_fp32w(st.mlp_out, st.x, L.post_ffn_norm, st.boundary_next_qkv_norm, st.x, nullptr, 0, st.a_fp8, st.a_fp8_sc, M, kTargetDim, mc.post_norm_eps, mc.norm_eps, st.stream);
+          } else if (write_final_res) {
+            post_norm_res_add_fp32w(st.mlp_out, st.x, L.post_ffn_norm, st.x, M, kTargetDim, mc.post_norm_eps, st.stream);
+          }
+        }
+        if (graph_mode && stage_has_offload) {
+          cudaEventRecord(tgt_graph_join_ev, dma_stream);
+          cudaStreamWaitEvent(st.stream, tgt_graph_join_ev, 0);
+        }
+        return cudaGetLastError();
+      };
+
+      if (can_graph_stage) {
+        auto git = st.stage_graphs.find(gkey);
+        if (git != st.stage_graphs.end()) {
+          cudaError_t le = cudaGraphLaunch(git->second, st.stream);
+          if (le != cudaSuccess) { cudaSetDevice(stages[0].dev_id); return le; }
+        } else if (st.stage_graph_seen.count(gkey) && st.stage_graphs.size() < 64) {
+          cudaGraph_t gr = nullptr;
+          cudaError_t ce = cudaStreamBeginCapture(st.stream, cudaStreamCaptureModeThreadLocal);
+          if (ce == cudaSuccess) {
+            ce = emit_stage_body(true);
+            cudaError_t ee = cudaStreamEndCapture(st.stream, &gr);
+            if (ce == cudaSuccess) ce = ee;
+          }
+          cudaGraphExec_t exec = nullptr;
+          if (ce == cudaSuccess && gr) {
+            ce = cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+          }
+          if (gr) cudaGraphDestroy(gr);
+          if (ce == cudaSuccess && exec) {
+            st.stage_graphs.emplace(gkey, exec);
+            cudaError_t le = cudaGraphLaunch(exec, st.stream);
+            if (le != cudaSuccess) { cudaSetDevice(stages[0].dev_id); return le; }
+          } else {
+            std::fprintf(stderr, "glimmer_engine: stage %d CUDA graph capture failed (gkey=0x%llx): %s; falling back to eager\n",
+                         s, static_cast<unsigned long long>(gkey), cudaGetErrorString(ce));
+            target_graph_mode = 0;
+            cudaError_t ee = emit_stage_body(false);
+            if (ee != cudaSuccess) { cudaSetDevice(stages[0].dev_id); return ee; }
+          }
+        } else {
+          st.stage_graph_seen.insert(gkey);
+          cudaError_t ee = emit_stage_body(false);
+          if (ee != cudaSuccess) { cudaSetDevice(stages[0].dev_id); return ee; }
+        }
+      } else {
+        cudaError_t ee = emit_stage_body(false);
+        if (ee != cudaSuccess) { cudaSetDevice(stages[0].dev_id); return ee; }
+      }
+      cudaEventRecord(st.done_ev, st.stream);
+
+      if (s > 0 && want_taps) {
+        for (size_t li = 0; li < st.local_taps.size(); ++li) {
+          int gslot = st.local_taps[li].first;
+          copy_tap_to_stage0(s, st.stage_tapped + li * size_t(tap_cap) * kTargetDim, gslot, M);
+        }
+      }
+      if (!is_last_stage) {
+        if (want_taps && is_tap[st.layer_end]) {
+          copy_tap_to_stage0(s, st.x, tap_slot[st.layer_end], M);
+        }
+        if (use_tidal_step && st.exports_tidal_out) {
+          copy_tidal_between_stages(s, s + 1, stages[s + 1].can_p2p_prev);
+        }
+        copy_x_between_stages(s, st.x, s + 1, stages[s + 1].x, M, stages[s + 1].can_p2p_prev);
+        if (fuse_fp8_out) {
+          copy_bytes_between_stages(s, st.a_fp8, s + 1, stages[s + 1].a_fp8, size_t(M) * kTargetDim, stages[s + 1].can_p2p_prev);
+          copy_bytes_between_stages(s, st.a_fp8_sc, s + 1, stages[s + 1].a_fp8_sc, size_t(M) * sizeof(float), stages[s + 1].can_p2p_prev);
+        }
+        prev_sent_fp8 = fuse_fp8_out;
+      } else {
+        prev_sent_fp8 = false;
+      }
+    }
+
+    if (skip_lm_head) {
+      auto& last_s = stages[n_stages - 1];
+      cudaSetDevice(last_s.dev_id);
+      cudaError_t se = cudaStreamSynchronize(last_s.stream);
+      cudaSetDevice(stages[0].dev_id);
+      return se;
+    }
+
+    int rows_out = need_all_logits ? M : 1;
+    auto& last_st = stages[n_stages - 1];
+    const __nv_bfloat16* final_src = need_all_logits ? last_st.x : (last_st.x + size_t(M - 1) * kTargetDim);
+    copy_x_between_stages(n_stages - 1, final_src, 0, stages[0].x, rows_out, last_st.can_p2p_zero);
+
+    cudaSetDevice(stages[0].dev_id);
+    if (has_w4a8) {
+      marlin_res_rmsnorm_to_fp8(x, nullptr, output_norm, true, mc.norm_eps, nullptr, a_fp8, a_fp8_sc, rows_out, kTargetDim, stream);
+    } else {
+      post_norm_res_add_rmsnorm_bf16_fp32w(x, nullptr, nullptr, output_norm, nullptr, o_out, nullptr, 0, rows_out, kTargetDim, mc.post_norm_eps, mc.norm_eps, stream);
+    }
+    if (use_split_head) {
+      __nv_bfloat16* logits_lo = logits + size_t(rows_out) * lm_head_hi_n;
+      marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, lm_head_hi_n, kTargetDim, stream, lm_head.s_base);
+      marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head_lo.b), reinterpret_cast<const uint4*>(lm_head_lo.s), lm_head_lo.w_pts, false, logits_lo, rows_out, lm_head_lo_n, kTargetDim, stream, lm_head_lo.s_base);
+      if (want_topk64) {
+        topk64_bf16(logits, rows_out, lm_head_hi_n, lm_head_hi_n, d_tgt_top_vals, d_tgt_top_ids, stream);
+        topk64_bf16(logits_lo, rows_out, lm_head_lo_valid, lm_head_lo_n, d_lo_top_vals, d_lo_top_ids, stream);
+        cudaMemcpyAsync(h_tgt_top_vals, d_tgt_top_vals, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_tgt_top_ids, d_tgt_top_ids, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_lo_top_vals, d_lo_top_vals, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_lo_top_ids, d_lo_top_ids, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+      } else {
+        argmax_bf16_pair_mapped(logits, lm_head_hi_n, lm_head_hi_n, logits_lo, lm_head_lo_valid, lm_head_lo_n, d_perm, rows_out, d_tgt_ids, stream);
+        cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream);
+      }
+    } else {
+      if (has_w4a8) {
+        marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, mc.vocab_padded, kTargetDim, stream, lm_head.s_base);
+      } else {
+        marlin_w4a16_linear(o_out, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, rows_out, mc.vocab_padded, kTargetDim, stream, lm_head.s_base);
+      }
+      if (want_topk64) {
+        topk64_bf16(logits, rows_out, mc.vocab_size, mc.vocab_padded, d_tgt_top_vals, d_tgt_top_ids, stream);
+        cudaMemcpyAsync(h_tgt_top_vals, d_tgt_top_vals, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_tgt_top_ids, d_tgt_top_ids, size_t(rows_out) * 64 * 4, cudaMemcpyDeviceToHost, stream);
+      } else {
+        argmax_bf16(logits, rows_out, mc.vocab_size, mc.vocab_padded, d_tgt_ids, stream);
+        cudaMemcpyAsync(h_tgt_ids, d_tgt_ids, size_t(rows_out) * 4, cudaMemcpyDeviceToHost, stream);
+      }
+    }
+    cudaError_t _se = cudaStreamSynchronize(stream);
+    if (_se == cudaSuccess && use_split_head && want_topk64) {
+      float mv[64];
+      int32_t mi[64];
+      for (int r = 0; r < rows_out; ++r) {
+        const float* hv = h_tgt_top_vals + size_t(r) * 64;
+        const int32_t* hi = h_tgt_top_ids + size_t(r) * 64;
+        const float* lv = h_lo_top_vals + size_t(r) * 64;
+        const int32_t* li = h_lo_top_ids + size_t(r) * 64;
+        int a = 0, b = 0;
+        for (int k = 0; k < 64; ++k) {
+          int32_t oi_a = h_perm[hi[a]];
+          int32_t oi_b = h_perm[lm_head_hi_n + li[b]];
+          if (hv[a] > lv[b] || (hv[a] == lv[b] && oi_a < oi_b)) {
+            mv[k] = hv[a]; mi[k] = oi_a; ++a;
+          } else {
+            mv[k] = lv[b]; mi[k] = oi_b; ++b;
+          }
+        }
+        std::memcpy(h_tgt_top_vals + size_t(r) * 64, mv, 64 * sizeof(float));
+        std::memcpy(h_tgt_top_ids + size_t(r) * 64, mi, 64 * sizeof(int32_t));
+      }
+    }
+    return _se;
+  }
+
   cudaError_t run_target(
       const int32_t* toks, int M, int start_pos, bool need_all_logits, bool slot0_prefetched,
       const int32_t* tree_pos_opt = nullptr, const uint64_t* tree_mask_opt = nullptr,
       bool want_topk64 = false, bool tap_all = false, bool skip_lm_head = false,
       const std::vector<EmbedOverlay>* overlays_opt = nullptr,
       bool prefetch_next = false) {
+    if (stages.size() > 1) {
+      return run_target_pp(toks, M, start_pos, need_all_logits, slot0_prefetched,
+                           tree_pos_opt, tree_mask_opt, want_topk64, tap_all,
+                           skip_lm_head, overlays_opt, prefetch_next);
+    }
     wait_h_in();
     embed_rows_cpu(embed_q, embed_s, toks, M, true, embed_w_pts, mc.vocab_size, mc.norm_eps, h_embed);
     if (tree_pos_opt) {
@@ -2054,11 +2787,18 @@ GLIMMER_API GlimmerEngineConfig glimmer_default_config(const char* ptd_path) {
 
 GLIMMER_API GlimmerEngine* glimmer_engine_create(
     const GlimmerEngineConfig* cfg, char* err_buf, size_t err_cap) {
-  return glimmer_engine_create_with_shortlist(cfg, nullptr, 0, err_buf, err_cap);
+  return glimmer_engine_create_ex(cfg, nullptr, 0, nullptr, nullptr, 0, err_buf, err_cap);
 }
 
 GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     const GlimmerEngineConfig* cfg, const int32_t* hi_ids, int32_t n_hi,
+    char* err_buf, size_t err_cap) {
+  return glimmer_engine_create_ex(cfg, hi_ids, n_hi, nullptr, nullptr, 0, err_buf, err_cap);
+}
+
+GLIMMER_API GlimmerEngine* glimmer_engine_create_ex(
+    const GlimmerEngineConfig* cfg, const int32_t* hi_ids, int32_t n_hi,
+    const int32_t* gpu_devices, const int32_t* gpu_layer_counts, int32_t n_gpus,
     char* err_buf, size_t err_cap) {
   if (!cfg || !cfg->ptd_path) {
     set_err(err_buf, err_cap, "cfg or cfg->ptd_path is null");
@@ -2078,6 +2818,19 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     set_marlin_prefill_f16acc_enabled(true);
   }
   int eng_dev = 0;
+  float ags_val = 16.0f;
+  std::vector<int> early_devs;
+  if (gpu_devices && n_gpus > 0) {
+    early_devs.assign(gpu_devices, gpu_devices + n_gpus);
+  } else if (const char* gd = std::getenv("GLIMMER_GPU_DEVICES")) {
+    early_devs = parse_int_csv(gd);
+  }
+  if (!early_devs.empty()) {
+    int n_cuda = 0;
+    if (cudaGetDeviceCount(&n_cuda) == cudaSuccess && early_devs[0] >= 0 && early_devs[0] < n_cuda) {
+      cudaSetDevice(early_devs[0]);
+    }
+  }
   {
     int cc_maj = 0, cc_min = 0, dev = 0;
     cudaGetDevice(&dev);
@@ -2108,10 +2861,12 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       int v = std::atoi(pm);
       if (v > 0) E->prefill_min_m = v;
     }
-    float ags_val = 16.0f;
     if (const char* ag = std::getenv("GLIMMER_AGS")) {
       float v = std::strtof(ag, nullptr);
       if (v > 0.0f) ags_val = v;
+    }
+    if (const char* fb = std::getenv("GLIMMER_PP_FORCE_BOUNCE")) {
+      E->pp_force_bounce = (std::atoi(fb) != 0);
     }
     cudaMalloc(&E->d_prefill_ags, sizeof(float));
     cudaMemcpy(E->d_prefill_ags, &ags_val, sizeof(float), cudaMemcpyHostToDevice);
@@ -2204,23 +2959,173 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     return fail();
   }
 
+  // Resolve multi-GPU layer-split Pipeline Parallelism stages.
+  std::vector<int> dev_list;
+  if (gpu_devices && n_gpus > 0) {
+    dev_list.assign(gpu_devices, gpu_devices + n_gpus);
+  } else if (const char* gd = std::getenv("GLIMMER_GPU_DEVICES")) {
+    dev_list = parse_int_csv(gd);
+  }
+  if (dev_list.empty()) dev_list.push_back(eng_dev);
+
+  int total_cuda_devs = 0;
+  if (cudaGetDeviceCount(&total_cuda_devs) != cudaSuccess || total_cuda_devs <= 0) {
+    set_err(err_buf, err_cap, "no CUDA devices found");
+    return fail();
+  }
+  for (int d : dev_list) {
+    if (d < 0 || d >= total_cuda_devs) {
+      set_err(err_buf, err_cap, "invalid CUDA device id in gpu_devices/GLIMMER_GPU_DEVICES");
+      return fail();
+    }
+  }
+  if (static_cast<int>(dev_list.size()) > mc.num_layers) {
+    dev_list.resize(mc.num_layers);
+  }
+
+  std::vector<int> layer_counts;
+  if (dev_list.size() > 1) {
+    if (gpu_layer_counts && n_gpus == static_cast<int>(dev_list.size())) {
+      layer_counts.assign(gpu_layer_counts, gpu_layer_counts + n_gpus);
+    } else if (const char* gs = std::getenv("GLIMMER_GPU_SPLIT")) {
+      layer_counts = parse_int_csv(gs);
+    }
+    if (!layer_counts.empty()) {
+      int sum = 0;
+      bool valid = (layer_counts.size() == dev_list.size());
+      for (int c : layer_counts) {
+        if (c <= 0) valid = false;
+        sum += c;
+      }
+      if (!valid || sum != mc.num_layers) {
+        set_err(err_buf, err_cap, "gpu_layer_counts/GLIMMER_GPU_SPLIT must have n_gpus positive ints summing to num_layers");
+        return fail();
+      }
+    } else {
+      // Auto VRAM-balanced split with largest-remainder rounding (reserves ~1.5 GiB on stage 0 for draft+lm_head).
+      std::vector<double> eff(dev_list.size(), 0.5);
+      double total_eff = 0.0;
+      for (size_t s = 0; s < dev_list.size(); ++s) {
+        cudaSetDevice(dev_list[s]);
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        double gb = static_cast<double>(fb) / (1024.0 * 1024.0 * 1024.0);
+        double res = (s == 0) ? 1.5 : 0.1;
+        eff[s] = std::max(0.5, gb - res);
+        total_eff += eff[s];
+      }
+      cudaSetDevice(dev_list[0]);
+      layer_counts.assign(dev_list.size(), 1);
+      int rem_layers = mc.num_layers - static_cast<int>(dev_list.size());
+      std::vector<std::pair<double, size_t>> fracs;
+      int assigned = static_cast<int>(dev_list.size());
+      for (size_t s = 0; s < dev_list.size(); ++s) {
+        double exact = (eff[s] / total_eff) * rem_layers;
+        int whole = static_cast<int>(std::floor(exact));
+        layer_counts[s] += whole;
+        assigned += whole;
+        fracs.push_back({exact - whole, s});
+      }
+      std::sort(fracs.begin(), fracs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+      for (int k = 0; k < mc.num_layers - assigned; ++k) {
+        layer_counts[fracs[k % fracs.size()].second] += 1;
+      }
+    }
+  } else {
+    layer_counts.push_back(mc.num_layers);
+  }
+
+  E->stages.resize(dev_list.size());
+  E->layer_to_stage.assign(mc.num_layers, 0);
+  {
+    int cur_l = 0;
+    for (size_t s = 0; s < dev_list.size(); ++s) {
+      auto& st = E->stages[s];
+      st.stage_id = static_cast<int>(s);
+      st.dev_id = dev_list[s];
+      st.layer_start = cur_l;
+      st.layer_end = cur_l + layer_counts[s];
+      for (int i = st.layer_start; i < st.layer_end; ++i) E->layer_to_stage[i] = static_cast<int>(s);
+      cur_l = st.layer_end;
+
+      cudaSetDevice(st.dev_id);
+      int maj = 0, minr = 0;
+      cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, st.dev_id);
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, st.dev_id);
+      st.cc = maj * 10 + minr;
+      if (const char* fcc = std::getenv("GLIMMER_FORCE_CC")) {
+        int v = std::atoi(fcc);
+        if (v >= 80 && v <= 130) st.cc = v;
+      }
+      st.has_w4a4 = (st.cc >= 120);
+      st.has_w4a8 = (st.cc >= 89);
+      st.qkv_mode = (E->prefill_qkv_a4 && st.has_w4a4) ? MarlinMode::W4A4 : (st.has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16);
+      st.o_mode = (E->prefill_o_mode == 2 && st.has_w4a4) ? MarlinMode::W4A4 : ((E->prefill_o_mode >= 1 && st.has_w4a8) ? MarlinMode::W4A8 : MarlinMode::W4A16);
+      st.tgt_mlp_mode = st.has_w4a4 ? MarlinMode::W4A4 : (st.has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16);
+      if (s == 0) {
+        st.stream = E->stream;
+        eng_dev = st.dev_id;
+        E->has_w4a4 = st.has_w4a4;
+        E->has_w4a8 = st.has_w4a8;
+        E->qkv_mode_active = st.qkv_mode;
+        E->o_mode = st.o_mode;
+      } else {
+        if (cudaStreamCreate(&st.stream) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&st.xfer_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            init_marlin_scratch(st.dev_id, st.stream) != cudaSuccess) {
+          set_err(err_buf, err_cap, "CUDA stream / Marlin scratch init failed on secondary GPU");
+          return fail();
+        }
+      }
+      if (E->stages.size() > 1) {
+        cudaEventCreateWithFlags(&st.done_ev, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&st.xfer_ev, cudaEventDisableTiming);
+      }
+    }
+    if (E->stages.size() > 1) {
+      auto enable_peer = [](int a, int b) -> bool {
+        if (a == b) return true;
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, a, b) != cudaSuccess || !can) return false;
+        cudaSetDevice(a);
+        cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
+        if (e == cudaErrorPeerAccessAlreadyEnabled) {
+          cudaGetLastError();
+          return true;
+        }
+        return (e == cudaSuccess);
+      };
+      for (size_t s = 1; s < E->stages.size(); ++s) {
+        int prev_d = E->stages[s - 1].dev_id;
+        int cur_d = E->stages[s].dev_id;
+        int z_d = E->stages[0].dev_id;
+        E->stages[s].can_p2p_prev = enable_peer(cur_d, prev_d);
+        if (enable_peer(prev_d, cur_d)) E->stages[s].can_p2p_prev = true;
+        E->stages[s].can_p2p_zero = enable_peer(z_d, cur_d);
+        if (enable_peer(cur_d, z_d)) E->stages[s].can_p2p_zero = true;
+      }
+    }
+    cudaSetDevice(E->stages[0].dev_id);
+  }
+
   // 1..N offload L.down (74.8 MB each); N+1..2N additionally offload L.gate_up (149.5 MB each)
   // to minimize PCIe bytes per step on 12 GB GPUs (RTX 5070 / 4070 / 3060).
-  int off_n = std::clamp(cfg->offload_mlps, 0, 2 * mc.num_layers);
-  int down_off_n = std::min(off_n, mc.num_layers);
-  int gu_off_n = std::max(0, off_n - mc.num_layers);
+  int off_pool = (E->stages.size() > 1) ? E->stages[0].layer_end : mc.num_layers;
+  int off_n = std::clamp(cfg->offload_mlps, 0, 2 * off_pool);
+  int down_off_n = std::min(off_n, off_pool);
+  int gu_off_n = std::max(0, off_n - off_pool);
   std::vector<bool> offload_mask(mc.num_layers, false);
   int dn_start = (down_off_n <= 17) ? 3 : 1;
   for (int k = 0; k < down_off_n; ++k) {
-    int lid = ((k * mc.num_layers) / down_off_n + dn_start) % mc.num_layers;
-    while (offload_mask[lid]) lid = (lid + 1) % mc.num_layers;
+    int lid = ((k * off_pool) / down_off_n + dn_start) % off_pool;
+    while (offload_mask[lid]) lid = (lid + 1) % off_pool;
     offload_mask[lid] = true;
   }
   std::vector<bool> offload_gu_mask(mc.num_layers, false);
   int gu_start = (gu_off_n <= 17) ? 3 : 1;
   for (int k = 0; k < gu_off_n; ++k) {
-    int lid = ((k * mc.num_layers) / gu_off_n + gu_start) % mc.num_layers;
-    while (offload_gu_mask[lid]) lid = (lid + 1) % mc.num_layers;
+    int lid = ((k * off_pool) / gu_off_n + gu_start) % off_pool;
+    while (offload_gu_mask[lid]) lid = (lid + 1) % off_pool;
     offload_gu_mask[lid] = true;
   }
   for (int i = 0; i < mc.num_layers; ++i) {
@@ -2419,31 +3324,15 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   }
   cudaStreamSynchronize(E->stream);
 
-  // Free staging before target layers when prepacked weights already match the active GPU mode.
+  // Free draft staging buffers before loading target layers per stage.
+  cudaStreamSynchronize(E->stream);
+  if (sq) cudaFree(sq); if (ss) cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts);
+  sq = ss = tb = ts = nullptr;
+
   bool has_prepacked_tgt = (E->archive.find("layers.0.mlp.gate_up_proj.b_pack") != nullptr) &&
                            (E->archive.find("layers.0.mlp.down_proj.b_pack") != nullptr) &&
                            (E->archive.find("layers.0.self_attn.qkv_proj.b_pack") != nullptr) &&
                            (E->archive.find("layers.0.self_attn.o_proj.b_pack") != nullptr);
-  bool tgt_mode_match = has_prepacked_tgt &&
-                        (tgt_mlp_mode == marlin_mode_from_int(mc.mlp_marlin_mode)) &&
-                        (qkv_mode == marlin_mode_from_int(mc.qkv_marlin_mode)) &&
-                        (o_mode == marlin_mode_from_int(mc.o_marlin_mode));
-  if (tgt_mode_match) {
-    cudaFree(sq); cudaFree(ss);
-    sq = ss = nullptr;
-  } else {
-    bool need_tb_gu = (!E->offloaded_gu_ids.empty());
-    bool need_tb_dn = (!E->offloaded_ids.empty());
-    bool need_tb = need_tb_gu || need_tb_dn;
-    uint64_t tb_bytes = need_tb_gu ? uint64_t(2 * kTargetFfnDim) * (kTargetDim / 2) : uint64_t(kTargetDim) * (kTargetFfnDim / 2);
-    uint64_t ts_bytes = need_tb_gu ? uint64_t(2 * kTargetFfnDim) * (kTargetDim / 16) : uint64_t(kTargetDim) * (kTargetFfnDim / 16);
-    if (need_tb && (cudaMalloc(&tb, tb_bytes) != cudaSuccess ||
-                    cudaMalloc(&ts, ts_bytes) != cudaSuccess)) {
-      cudaFree(sq); cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts);
-      set_err(err_buf, err_cap, "OOM allocating MLP staging");
-      return fail();
-    }
-  }
 
   E->is_tap.assign(mc.num_layers, false);
   E->tap_slot.assign(mc.num_layers, 0);
@@ -2456,36 +3345,103 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   bool nvfp4_kv = (cfg->kv_dtype == 1 || cfg->kv_dtype == 2);
   bool k8_kv = (cfg->kv_dtype == 2);
   E->layers.resize(mc.num_layers);
-  for (int i = 0; i < mc.num_layers; ++i) {
-    auto& L = E->layers[i];
-    std::string p = "layers." + std::to_string(i);
-    L.is_global = mc.is_global_layer(i);
-    L.offloaded = offload_mask[i];
-    L.gu_offloaded = offload_gu_mask[i];
-    L.cache_cap = L.is_global ? (cfg->max_ctx + 32) : ring_cap;
-    L.qkv_norm = static_cast<float*>(load_raw(E->archive, p + ".self_attn.qkv_proj_norm.weight", kTargetDim * 4, E->stream, err_buf, err_cap));
-    L.mlp_norm = static_cast<float*>(load_raw(E->archive, p + ".mlp.norm.weight", kTargetDim * 4, E->stream, err_buf, err_cap));
-    L.post_attn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_attn_norm.weight", kTargetDim * 4, E->stream, err_buf, err_cap));
-    L.post_ffn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_ffn_norm.weight", kTargetDim * 4, E->stream, err_buf, err_cap));
-    if (!L.qkv_norm || !L.mlp_norm || !L.post_attn_norm || !L.post_ffn_norm) { if (sq) cudaFree(sq); if (ss) cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts); return fail(); }
-    if (!L.is_global) {
-      L.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (kTargetHeadDim / 2) * 4, E->stream, err_buf, err_cap));
-      if (!L.inv_freq) { if (sq) cudaFree(sq); if (ss) cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts); return fail(); }
+
+  for (size_t s = 0; s < E->stages.size(); ++s) {
+    auto& st = E->stages[s];
+    cudaSetDevice(st.dev_id);
+    if (s > 0) {
+      st.local_tap_idx.assign(mc.num_layers, -1);
+      for (int i = st.layer_start; i < st.layer_end - 1; ++i) {
+        if (E->is_tap[i + 1]) {
+          st.local_tap_idx[i + 1] = static_cast<int>(st.local_taps.size());
+          st.local_taps.push_back({E->tap_slot[i + 1], i + 1});
+        }
+      }
     }
-    if (!load_std(E->archive, p + ".self_attn.qkv_proj", kTargetQkvOut, kTargetQkvOut, kTargetDim, qkv_mode, false, false, false, sq, ss, tb, ts, E->stream, L.qkv, err_buf, err_cap, marlin_mode_from_int(mc.qkv_marlin_mode), true, E->enable_s6b) ||
-        !load_std(E->archive, p + ".self_attn.o_proj", kTargetDim, kTargetDim, kTargetQDim, o_mode, false, false, false, sq, ss, tb, ts, E->stream, L.o, err_buf, err_cap, marlin_mode_from_int(mc.o_marlin_mode), true, E->enable_s6b) ||
-        !load_std(E->archive, p + ".mlp.gate_up_proj", 2 * kTargetFfnDim, 2 * kTargetFfnDim, kTargetDim, tgt_mlp_mode, true, true, L.gu_offloaded, sq, ss, tb, ts, E->stream, L.gate_up, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b) ||
-        !load_std(E->archive, p + ".mlp.down_proj", kTargetDim, kTargetDim, kTargetFfnDim, tgt_mlp_mode, false, true, L.offloaded, sq, ss, tb, ts, E->stream, L.down, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b)) {
-      if (sq) cudaFree(sq); if (ss) cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts); return fail();
+    bool tgt_mode_match_s = has_prepacked_tgt &&
+                            (st.tgt_mlp_mode == marlin_mode_from_int(mc.mlp_marlin_mode)) &&
+                            (st.qkv_mode == marlin_mode_from_int(mc.qkv_marlin_mode)) &&
+                            (st.o_mode == marlin_mode_from_int(mc.o_marlin_mode));
+    uint8_t *ssq = nullptr, *sss = nullptr, *stb = nullptr, *sts = nullptr;
+    if (!tgt_mode_match_s) {
+      if (cudaMalloc(&ssq, uint64_t(2 * kTargetFfnDim) * (kTargetDim / 2)) != cudaSuccess ||
+          cudaMalloc(&sss, uint64_t(2 * kTargetFfnDim) * (kTargetDim / 16)) != cudaSuccess) {
+        if (ssq) cudaFree(ssq); if (sss) cudaFree(sss);
+        set_err(err_buf, err_cap, "OOM allocating MLP staging");
+        return fail();
+      }
+      bool need_tb_gu = (s == 0 && !E->offloaded_gu_ids.empty());
+      bool need_tb_dn = (s == 0 && !E->offloaded_ids.empty());
+      bool need_tb = need_tb_gu || need_tb_dn;
+      uint64_t tb_bytes = need_tb_gu ? uint64_t(2 * kTargetFfnDim) * (kTargetDim / 2) : uint64_t(kTargetDim) * (kTargetFfnDim / 2);
+      uint64_t ts_bytes = need_tb_gu ? uint64_t(2 * kTargetFfnDim) * (kTargetDim / 16) : uint64_t(kTargetDim) * (kTargetFfnDim / 16);
+      if (need_tb && (cudaMalloc(&stb, tb_bytes) != cudaSuccess ||
+                      cudaMalloc(&sts, ts_bytes) != cudaSuccess)) {
+        cudaFree(ssq); cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts);
+        set_err(err_buf, err_cap, "OOM allocating MLP staging");
+        return fail();
+      }
+    }
+    for (int i = st.layer_start; i < st.layer_end; ++i) {
+      auto& L = E->layers[i];
+      std::string p = "layers." + std::to_string(i);
+      L.is_global = mc.is_global_layer(i);
+      L.offloaded = offload_mask[i];
+      L.gu_offloaded = offload_gu_mask[i];
+      L.cache_cap = L.is_global ? (cfg->max_ctx + 32) : ring_cap;
+      L.qkv_norm = static_cast<float*>(load_raw(E->archive, p + ".self_attn.qkv_proj_norm.weight", kTargetDim * 4, st.stream, err_buf, err_cap));
+      L.mlp_norm = static_cast<float*>(load_raw(E->archive, p + ".mlp.norm.weight", kTargetDim * 4, st.stream, err_buf, err_cap));
+      L.post_attn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_attn_norm.weight", kTargetDim * 4, st.stream, err_buf, err_cap));
+      L.post_ffn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_ffn_norm.weight", kTargetDim * 4, st.stream, err_buf, err_cap));
+      if (!L.qkv_norm || !L.mlp_norm || !L.post_attn_norm || !L.post_ffn_norm) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
+      if (!L.is_global) {
+        L.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (kTargetHeadDim / 2) * 4, st.stream, err_buf, err_cap));
+        if (!L.inv_freq) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
+      }
+      if (!load_std(E->archive, p + ".self_attn.qkv_proj", kTargetQkvOut, kTargetQkvOut, kTargetDim, st.qkv_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.qkv, err_buf, err_cap, marlin_mode_from_int(mc.qkv_marlin_mode), true, E->enable_s6b) ||
+          !load_std(E->archive, p + ".self_attn.o_proj", kTargetDim, kTargetDim, kTargetQDim, st.o_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.o, err_buf, err_cap, marlin_mode_from_int(mc.o_marlin_mode), true, E->enable_s6b) ||
+          !load_std(E->archive, p + ".mlp.gate_up_proj", 2 * kTargetFfnDim, 2 * kTargetFfnDim, kTargetDim, st.tgt_mlp_mode, true, true, L.gu_offloaded, ssq, sss, stb, sts, st.stream, L.gate_up, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b) ||
+          !load_std(E->archive, p + ".mlp.down_proj", kTargetDim, kTargetDim, kTargetFfnDim, st.tgt_mlp_mode, false, true, L.offloaded, ssq, sss, stb, sts, st.stream, L.down, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b)) {
+        if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail();
+      }
+    }
+    if (s + 1 < E->stages.size()) {
+      std::string next_p = "layers." + std::to_string(st.layer_end);
+      st.boundary_next_qkv_norm = static_cast<float*>(load_raw(E->archive, next_p + ".self_attn.qkv_proj_norm.weight", kTargetDim * 4, st.stream, err_buf, err_cap));
+      if (!st.boundary_next_qkv_norm) {
+        if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts);
+        return fail();
+      }
+    }
+    cudaStreamSynchronize(st.stream);
+    if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts);
+  }
+  cudaSetDevice(E->stages[0].dev_id);
+
+  // Compute cross-stage Tidal anchor flow backwards across stages.
+  if (E->stages.size() > 1) {
+    for (int s = static_cast<int>(E->stages.size()) - 1; s >= 1; --s) {
+      auto& st = E->stages[s];
+      bool seen_anchor = false;
+      bool need_in = false;
+      for (int i = st.layer_start; i < st.layer_end; ++i) {
+        if (E->layers[i].is_global && is_tidal_anchor_layer(i)) { seen_anchor = true; break; }
+        if (E->layers[i].is_global) { need_in = true; break; }
+      }
+      if (!seen_anchor && s + 1 < static_cast<int>(E->stages.size()) && E->stages[s + 1].needs_tidal_in) {
+        need_in = true;
+      }
+      st.needs_tidal_in = need_in;
+    }
+    for (size_t s = 0; s + 1 < E->stages.size(); ++s) {
+      E->stages[s].exports_tidal_out = E->stages[s + 1].needs_tidal_in;
     }
   }
-  cudaStreamSynchronize(E->stream);
-  if (sq) cudaFree(sq); if (ss) cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts);
-  sq = ss = tb = ts = nullptr;
 
-  // Allocate KV caches only after freeing all staging buffers (-224 MB peak VRAM!).
+  // Allocate KV caches on each layer's owning GPU only after freeing all staging buffers (-224 MB peak VRAM!).
   for (int i = 0; i < mc.num_layers; ++i) {
     auto& L = E->layers[i];
+    if (E->stages.size() > 1) cudaSetDevice(E->stages[E->layer_to_stage[i]].dev_id);
     if (nvfp4_kv) {
       size_t r = size_t(kTargetKvHeads) * L.cache_cap;
       if (k8_kv) {
@@ -2507,6 +3463,7 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
       }
     }
   }
+  if (E->stages.size() > 1) cudaSetDevice(E->stages[0].dev_id);
   for (int i = 0; i < mc.draft_layers; ++i) {
     auto& D = E->dlayers[i];
     size_t dkv = size_t(kDraftKvHeads) * D.cache_cap * kDraftHeadDim * 2;
@@ -2584,12 +3541,13 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     return fail();
   }
   if (nvfp4_kv) {
-    std::vector<KvCompactLayerDesc> descs(mc.num_layers);
-    for (int i = 0; i < mc.num_layers; ++i) {
+    int s0_n = (E->stages.size() > 1) ? E->stages[0].layer_end : mc.num_layers;
+    std::vector<KvCompactLayerDesc> descs(s0_n);
+    for (int i = 0; i < s0_n; ++i) {
       descs[i] = {E->layers[i].k_q_cache, E->layers[i].k_s_cache, E->layers[i].v_q_cache,
                   E->layers[i].v_s_cache, E->layers[i].cache_cap, E->layers[i].is_global ? 0 : 1};
     }
-    cudaMemcpyAsync(E->d_kv_desc, descs.data(), mc.num_layers * sizeof(KvCompactLayerDesc), cudaMemcpyHostToDevice, E->stream);
+    cudaMemcpyAsync(E->d_kv_desc, descs.data(), s0_n * sizeof(KvCompactLayerDesc), cudaMemcpyHostToDevice, E->stream);
   }
 
   // Alias d_kv_tmp_acc and logits into persistent marlin_workspace (strictly serialized on E->stream).
@@ -2623,8 +3581,10 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   // Reserve tidal buffers (upper-bounded for PM_max so PM sizing below sees exact free_b).
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
+  bool any_no_w4a4 = false;
+  for (const auto& st : E->stages) if (!st.has_w4a4) any_no_w4a4 = true;
   int PM_max = GlimmerEngine::kMaxPrefillM;
-  if (!E->has_w4a4 && free_b < 768ULL * 1024 * 1024) PM_max = 512;
+  if (any_no_w4a4 && free_b < 768ULL * 1024 * 1024) PM_max = 512;
   if (const char* pc = std::getenv("GLIMMER_PREFILL_CHUNK")) {
     int v = std::atoi(pc);
     if (v >= 128) PM_max = std::min(PM_max, (v / 64) * 64);
@@ -2641,8 +3601,22 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     }
   }
 
-  // Re-query exact free VRAM right before sizing scratch_pool + tapped.
+  // Re-query exact free VRAM right before sizing scratch_pool + tapped (across all stages if multi-GPU).
   cudaMemGetInfo(&free_b, &total_b);
+  if (E->stages.size() > 1) {
+    std::unordered_map<int, int> stages_per_dev;
+    for (const auto& st : E->stages) stages_per_dev[st.dev_id]++;
+    size_t min_per_stage = free_b / std::max(1, stages_per_dev[E->stages[0].dev_id]);
+    for (size_t s = 1; s < E->stages.size(); ++s) {
+      cudaSetDevice(E->stages[s].dev_id);
+      size_t fb_s = 0, tb_s = 0;
+      cudaMemGetInfo(&fb_s, &tb_s);
+      size_t share = fb_s / std::max(1, stages_per_dev[E->stages[s].dev_id]);
+      min_per_stage = std::min(min_per_stage, share);
+    }
+    cudaSetDevice(E->stages[0].dev_id);
+    free_b = min_per_stage;
+  }
   auto compute_pool_bytes = [&](int pm, int tap_c, size_t* out_sep_bytes) -> size_t {
     int mfr = std::max(MM, std::min(tap_c, 256));
     size_t draft_small = align256(size_t(mfr) * kDraftDim * 2) +
@@ -2821,6 +3795,147 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     set_err(err_buf, err_cap, "init_dflash_scratch failed");
     return fail();
   }
+  if (E->stages.size() > 1) {
+    // Wire stage 0 aliases to primary buffers.
+    auto& st0 = E->stages[0];
+    st0.x = E->x; st0.qkv_out = E->qkv_out; st0.q_rot = E->q_rot; st0.attn_out = E->attn_out;
+    st0.o_out = E->o_out; st0.mlp_out = E->mlp_out; st0.dgu = E->dgu; st0.dmid = E->dmid;
+    st0.a_fp8 = E->a_fp8; st0.a_fp8_sc = E->a_fp8_sc;
+    st0.a_fp4 = E->a_fp4; st0.a_fp4_sc = E->a_fp4_sc;
+    st0.mid_fp4 = E->mid_fp4; st0.mid_fp4_sc = E->mid_fp4_sc;
+    st0.d_prefill_ags = E->d_prefill_ags;
+    st0.d_pos = E->d_pos; st0.d_tree_mask = E->d_tree_mask; st0.d_tgt_step = E->d_tgt_step;
+    st0.d_win_nodes = E->d_win_nodes; st0.d_kv_desc = E->d_kv_desc;
+    st0.d_kv_tmp_acc = E->d_kv_tmp_acc; st0.d_kv_tmp_ml = E->d_kv_tmp_ml;
+    st0.d_tidal_scores = E->d_tidal_scores; st0.d_tidal_sel = E->d_tidal_sel; st0.d_tidal_cnt = E->d_tidal_cnt;
+
+    // Allocate tiny cross-stage tap receive buffer on Stage 0 + pinned host bounce buffers.
+    if (cudaMalloc(&E->d_pp_tap_recv, size_t(PM) * kTargetDim * 2) != cudaSuccess ||
+        cudaHostAlloc(&E->h_pp_bounce, size_t(PM) * kTargetDim * 2, cudaHostAllocDefault) != cudaSuccess) {
+      set_err(err_buf, err_cap, "failed allocating multi-GPU PP staging buffers");
+      return fail();
+    }
+    if (cfg->use_tidal && E->tidal_max_sel > 0) {
+      if (cudaHostAlloc(&E->h_pp_tidal_sel, size_t(kTargetKvHeads) * E->tidal_max_sel * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+          cudaHostAlloc(&E->h_pp_tidal_cnt, size_t(kTargetKvHeads) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        set_err(err_buf, err_cap, "failed allocating multi-GPU PP Tidal bounce buffers");
+        return fail();
+      }
+    }
+
+    // Allocate lightweight target-only scratch buffers on secondary stages.
+    for (size_t s = 1; s < E->stages.size(); ++s) {
+      auto& st = E->stages[s];
+      cudaSetDevice(st.dev_id);
+      auto sma = [&](auto** ptr, size_t bytes) -> bool {
+        if (cudaMalloc(ptr, bytes) != cudaSuccess) {
+          set_err(err_buf, err_cap, "OOM allocating secondary GPU stage scratch");
+          return false;
+        }
+        return true;
+      };
+      int sn = st.layer_end - st.layer_start;
+      if (!sma(&st.d_prefill_ags, sizeof(float)) ||
+          !sma(&st.d_pos, kMaxPM * 4) ||
+          !sma(&st.d_tgt_step, 3 * sizeof(int32_t)) ||
+          !sma(&st.a_fp8_sc, kMaxPM * 4) ||
+          !sma(&st.a_fp4_sc, kMaxPM * (kTargetDim / 16)) ||
+          !sma(&st.mid_fp4_sc, kMaxPM * (kTargetFfnDim / 16)) ||
+          !sma(&st.d_tree_mask, MM * sizeof(uint64_t)) ||
+          !sma(&st.d_win_nodes, MM * sizeof(int32_t)) ||
+          !sma(&st.d_kv_desc, sn * sizeof(KvCompactLayerDesc))) {
+        return fail();
+      }
+      cudaMemcpy(st.d_prefill_ags, &ags_val, sizeof(float), cudaMemcpyHostToDevice);
+      if (nvfp4_kv) {
+        std::vector<KvCompactLayerDesc> sdescs(sn);
+        for (int i = 0; i < sn; ++i) {
+          const auto& L = E->layers[st.layer_start + i];
+          sdescs[i] = {L.k_q_cache, L.k_s_cache, L.v_q_cache, L.v_s_cache, L.cache_cap, L.is_global ? 0 : 1};
+        }
+        cudaMemcpyAsync(st.d_kv_desc, sdescs.data(), sn * sizeof(KvCompactLayerDesc), cudaMemcpyHostToDevice, st.stream);
+        if (cfg->max_ctx > 1024) {
+          size_t sws_bytes = 0;
+          float* sws_ptr = get_marlin_workspace(st.dev_id, &sws_bytes);
+          if (sws_ptr && kv_acc_bytes <= sws_bytes) {
+            st.d_kv_tmp_acc = sws_ptr;
+            st.own_kv_tmp_acc = false;
+          } else {
+            if (!sma(&st.d_kv_tmp_acc, kv_acc_bytes)) return fail();
+            st.own_kv_tmp_acc = true;
+          }
+          if (!sma(&st.d_kv_tmp_ml, size_t(MM) * kTargetHeads * 32 * 2 * 4)) return fail();
+          if (cfg->use_tidal && E->tidal_max_blocks <= 8192) {
+            if (!sma(&st.d_tidal_scores, size_t(kTargetKvHeads) * E->tidal_max_blocks * 4) ||
+                !sma(&st.d_tidal_sel, size_t(kTargetKvHeads) * E->tidal_max_sel * 4) ||
+                !sma(&st.d_tidal_cnt, size_t(kTargetKvHeads) * 4)) {
+              return fail();
+            }
+          }
+        }
+      }
+      if (!st.local_taps.empty()) {
+        if (!sma(&st.stage_tapped, st.local_taps.size() * size_t(E->tap_cap) * kTargetDim * 2)) return fail();
+      }
+      if (st.has_w4a4) {
+        size_t s_pool_b = align256(2 * size_t(PM) * kTargetQDim * 2) +
+                          align256(size_t(PM) * kTargetDim * 2) +
+                          align256(size_t(PM) * kTargetQkvOut * 2);
+        if (!sma(&st.scratch_pool, s_pool_b)) return fail();
+        uint8_t* sp = st.scratch_pool;
+        size_t sc = 0;
+        size_t off_a2 = sc;
+        sc += align256(2 * size_t(PM) * kTargetQDim * 2);
+        st.q_rot = reinterpret_cast<__nv_bfloat16*>(sp + off_a2);
+        st.a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(sp + off_a2);
+        st.a_fp4 = sp + off_a2;
+        st.attn_out = reinterpret_cast<__nv_bfloat16*>(sp + off_a2 + align256(size_t(PM) * kTargetQDim * 2));
+        st.mid_fp4 = sp + off_a2 + align256(size_t(PM) * (kTargetDim / 2));
+        st.x = reinterpret_cast<__nv_bfloat16*>(sp + sc); sc += align256(size_t(PM) * kTargetDim * 2);
+        size_t off_a1 = sc;
+        st.qkv_out = reinterpret_cast<__nv_bfloat16*>(sp + off_a1);
+        st.o_out = reinterpret_cast<__nv_bfloat16*>(sp + off_a1);
+        st.mlp_out = reinterpret_cast<__nv_bfloat16*>(sp + off_a1);
+      } else {
+        if (!sma(&st.a_fp8, size_t(PM) * kTargetFfnDim)) return fail();
+        st.own_a_fp8 = true;
+        if (!sma(&st.o_out, size_t(PM) * kTargetDim * 2)) return fail();
+        st.own_o_out = true;
+        if (!sma(&st.dgu, size_t(PM) * 2 * kTargetFfnDim * 2)) return fail();
+        st.own_dgu = true;
+        if (!st.has_w4a8) {
+          if (!sma(&st.dmid, size_t(PM) * kTargetFfnDim * 2)) return fail();
+          st.own_dmid = true;
+        }
+        size_t s_pool_b = align256(size_t(PM) * kTargetDim * 2) +
+                          align256(size_t(PM) * kTargetQkvOut * 2) +
+                          align256(size_t(PM) * kTargetQDim * 2) +
+                          align256(size_t(PM) * kTargetQDim * 2);
+        if (!sma(&st.scratch_pool, s_pool_b)) return fail();
+        uint8_t* sp = st.scratch_pool;
+        size_t sc = 0;
+        st.x = reinterpret_cast<__nv_bfloat16*>(sp + sc); sc += align256(size_t(PM) * kTargetDim * 2);
+        st.qkv_out = reinterpret_cast<__nv_bfloat16*>(sp + sc); sc += align256(size_t(PM) * kTargetQkvOut * 2);
+        st.mlp_out = st.qkv_out;
+        st.q_rot = reinterpret_cast<__nv_bfloat16*>(sp + sc); sc += align256(size_t(PM) * kTargetQDim * 2);
+        st.attn_out = reinterpret_cast<__nv_bfloat16*>(sp + sc);
+      }
+      cudaStreamSynchronize(st.stream);
+    }
+    cudaSetDevice(E->stages[0].dev_id);
+
+    std::string desc = "glimmer_engine: PP enabled (" + std::to_string(E->stages.size()) + " stages, PM=" + std::to_string(PM) + "):";
+    for (const auto& st : E->stages) {
+      desc += " [s" + std::to_string(st.stage_id) + " dev=" + std::to_string(st.dev_id)
+           + " sm_" + std::to_string(st.cc)
+           + " L" + std::to_string(st.layer_start) + ".." + std::to_string(st.layer_end - 1)
+           + (st.stage_id > 0 ? (st.can_p2p_prev && !E->pp_force_bounce ? " p2p" : " bounce") : "")
+           + (st.exports_tidal_out ? " tidal_out" : "")
+           + "]";
+    }
+    std::fprintf(stderr, "%s\n", desc.c_str());
+  }
+
   topk16_bf16(E->logits, 15, mc.vocab_size, mc.vocab_padded, E->d_topk_vals, E->d_topk_ids, E->stream);
   cudaStreamSynchronize(E->stream);
   E->load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -3379,9 +4494,19 @@ static int32_t generate_core(
       if (need_compact) {
         // Async on E->stream (no extra sync); its short tail completes before step t+1's draft sync.
         std::memcpy(E->h_win_nodes, win_nodes, n_win * sizeof(int32_t));
-        cudaMemcpyAsync(E->d_win_nodes, E->h_win_nodes, n_win * sizeof(int32_t), cudaMemcpyHostToDevice, E->stream);
-        compact_kv_nvfp4_all_layers(E->d_kv_desc, E->mc.num_layers, pos, E->d_win_nodes, n_win, E->stream);
-        compact_rows_bf16_inplace(E->tapped, 5 * kTargetDim, E->d_win_nodes, n_win, E->stream);
+        if (E->stages.size() > 1) {
+          for (auto& stg : E->stages) {
+            cudaSetDevice(stg.dev_id);
+            cudaMemcpyAsync(stg.d_win_nodes, E->h_win_nodes, n_win * sizeof(int32_t), cudaMemcpyHostToDevice, stg.stream);
+            compact_kv_nvfp4_all_layers(stg.d_kv_desc, stg.layer_end - stg.layer_start, pos, stg.d_win_nodes, n_win, stg.stream);
+          }
+          cudaSetDevice(E->stages[0].dev_id);
+          compact_rows_bf16_inplace(E->tapped, 5 * kTargetDim, E->d_win_nodes, n_win, E->stream);
+        } else {
+          cudaMemcpyAsync(E->d_win_nodes, E->h_win_nodes, n_win * sizeof(int32_t), cudaMemcpyHostToDevice, E->stream);
+          compact_kv_nvfp4_all_layers(E->d_kv_desc, E->mc.num_layers, pos, E->d_win_nodes, n_win, E->stream);
+          compact_rows_bf16_inplace(E->tapped, 5 * kTargetDim, E->d_win_nodes, n_win, E->stream);
+        }
       }
       for (int k = 0; k < n_win; ++k) E->cached_tokens.push_back(draft_blk[win_nodes[k]]);
       if (E->sam_synced) {
@@ -3795,7 +4920,25 @@ GLIMMER_API void glimmer_engine_set_kv_ram_mb(GlimmerEngine* engine, size_t max_
 
 GLIMMER_API int32_t glimmer_engine_vram_info(
     const GlimmerEngine* engine, uint64_t* used_bytes, uint64_t* total_bytes) {
-  (void)engine;
+  if (engine && engine->stages.size() > 1) {
+    std::unordered_set<int> seen;
+    uint64_t sum_used = 0, sum_total = 0;
+    for (const auto& st : engine->stages) {
+      if (!seen.insert(st.dev_id).second) continue;
+      if (cudaSetDevice(st.dev_id) != cudaSuccess) return -1;
+      size_t free_b = 0, total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        cudaSetDevice(engine->stages[0].dev_id);
+        return -1;
+      }
+      sum_used += static_cast<uint64_t>(total_b - free_b);
+      sum_total += static_cast<uint64_t>(total_b);
+    }
+    cudaSetDevice(engine->stages[0].dev_id);
+    if (used_bytes) *used_bytes = sum_used;
+    if (total_bytes) *total_bytes = sum_total;
+    return 0;
+  }
   size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return -1;
   if (used_bytes) *used_bytes = static_cast<uint64_t>(total_b - free_b);

@@ -40,19 +40,38 @@ Honest comparison against **Basalt `v0.11.0`**, **`llama.cpp` `b13714`**, and **
 - **`llama.cpp`** is the best universal choice for Apple Silicon, CPUs, AMD/Intel GPUs, and general GGUF models.
 - **`muse-opt`** wins on **NVIDIA RTX 30/40/50 (12–32 GB)** when you want full 4-bit Muse Glimmer 1.5 with top coding-agent speed, ultra-long `128K–480K` context, minimal VRAM, or zero-Python deployment.
 
-### Fresh 5-Card Hardware Sweep (`v1.6-frontier` / `v40b`)
+### Unified 9-Card Single-GPU Hardware Sweep (`v1.7-frontier` / `v41` + Budget Calibration)
 
-Measured on real consumer GPUs (commit `bffea7b` verified on `5090 480K NVFP4` and `3090`). Full 14-card PCIe reference: **[docs/HARDWARE_MATRIX_V13.md](docs/HARDWARE_MATRIX_V13.md)**.
+Measured on real consumer GPUs (`sm_86` RTX 30-series+ minimum). `K8V4` is recommended on `>= 22 GB` GPUs for best long-context recall. Full 14-card PCIe reference: **[docs/HARDWARE_MATRIX_V13.md](docs/HARDWARE_MATRIX_V13.md)**.
 
-| GPU (Power / PCIe H2D) | Defaults (`KV` / `Tree` / `Offload`) | Short Speed (`Edit / Code / Prose / Reason`) | Long Context & Recall | Free VRAM |
-|---|---|---|---|---|
-| **RTX 5090** (32 GB, `400W` / `600W`) | `K8V4` / `tree32` / `0` | **`1,081 / 498 / 305 / 502`** *(NVFP4: `1,209 / 600`)* | `480K`: **`8,269`** *(400W)* / **`11,215 tok/s`** *(600W)* · **`13/13 PASS`** | **`13.2–13.9 GiB`** @ `480K` |
-| **RTX 5080** (16 GB, `360W`, `57.6 GB/s`) | `NVFP4` / `tree32` / `0–15` | **`790 / 308 / 210 / 407`** *(256K: `743 / 275`)* | `128K–240K`: **`6,073–6,364 tok/s`** · **`2/2 PASS`** · `52/60` SWE-bench | `158–198 MiB` |
-| **RTX 4080** (16 GB, `300W`, `23.3 GB/s`) | `NVFP4` / `tree32` / `2–15` | **`516 / 202 / 112 / 196`** *(64K `off=5`)* | `128K`: **`3,065 tok/s`** · **`PASS`** · `256K` (`off=15`): `339 edit / 132 code` | `190–246 MiB` |
-| **RTX 3090** (24 GB, `350W`, `13.2 GB/s`) | `K8V4` / `tree16` / `0` | **`348 / 148 / 82 / 100`** *(tree32: `159 / 157`)* | `128K–240K`: **`1,684–1,725 tok/s`** · **`8/8 PASS`** *(NVFP4+K8V4)* | **`6.4 GiB`** @ `240K` |
-| **RTX 3060** (12 GB, `170W`, `11.3 GB/s`) | `NVFP4` / `tree16` / `59–61` | **`31.2 / 14.5 / 8.0 / 9.7`** *(64K `off=59`)* | `128K` (`off=61`): `29.5 edit / 13.7 code` · **`621 tok/s · PASS`** | `321–339 MiB` |
+| GPU (Power / PCIe H2D) | Defaults (`KV` / `Tree` / `Offload`) | Decode (`Edit / Code / Prose / Reason`) | `kv_ram_4k` Switch | Long Context & Recall | Free VRAM |
+|---|---|---|---|---|---|
+| **RTX 5090** (32 GB, `500W`, `49.7 GB/s`) | `K8V4` / `tree32` / `0` | **`1,091 / 515 / 318 / 530`** *(NVFP4: `943 / 372 / 300 / 608`)* | `3.5–4.1×` | `128K–480K`: **`9,030–9,908 tok/s`** · **`9/9 PASS`** *(NVFP4+K8V4)* | **`13.2–13.9 GiB`** @ `480K` |
+| **RTX 5080** (16 GB, `360W`, `57.4 GB/s`) | `NVFP4` / `tree32` / `0–15` | **`789 / 309 / 210 / 406`** *(64K: `777 / 279`; 256K: `743 / 274`)* | `6.6×` | `128K–240K`: **`6,109–6,421 tok/s`** · **`2/2 PASS`** · `52/60` SWE-bench | `158–198 MiB` |
+| **RTX 4090** (24 GB, `350W`, `26.3 GB/s`) | `K8V4` / `tree32` / `0` | **`640 / 247 / 175 / 278`** *(NVFP4: `639 / 293 / 210 / 277`)* | `5.5–5.6×` | `128K–240K`: **`3,891–4,031 tok/s`** · **`7/7 PASS`** *(NVFP4+K8V4)* | **`6.3–6.7 GiB`** @ `240K` |
+| **RTX 4080** (`16 GB` profile, `225W`, `25.9 GB/s`)\* | `NVFP4` / `tree32` / `2–16` | **`467 / 180 / 104 / 177`** *(64K `off=5`; 256K `off=16`: `361 / 144`)* | `12.7×` | `128K`: **`2,127 tok/s · PASS`** *(240K NVFP4: `2,072`, 1-digit drift)* | *(modded 32 GB host)* |
+| **RTX 5060 Ti 16 GB** (`180W`, `14.3 GB/s` x8) | `NVFP4` / `tree32` / `0–15` | **`382 / 140 / 96 / 178`** *(64K `off=4`: `351 / 132`; 256K: `198 / 81`)* | `8.4×` | `128K–240K`: **`2,908–3,055 tok/s`** · **`2/2 PASS`** | `185–247 MiB` |
+| **RTX 4060 Ti 16 GB** (`165W`, `12.7 GB/s`) | `NVFP4` / `tree32` / `2–9` | **`252 / 98 / 54 / 95`** *(64K `off=5`: `248 / 92`)* | `20.6×` | `128K` (`off=9`): **`1,440 tok/s · PASS`** | `386–434 MiB` |
+| **RTX 3090** (24 GB, `336W`, `13.4 GB/s`) | `K8V4` / `tree32` / `0` | **`106 / 138 / 85 / 131`** *(NVFP4 `tree32`: `317 / 157 / 85 / 141`)* | `9.1×` | `128K–240K`: **`1,635–1,685 tok/s`** · **`7/7 PASS`** *(NVFP4+K8V4)* | **`6.4–6.8 GiB`** @ `240K` |
+| **RTX 3060 12 GB** (`170W`, `12.3 GB/s`) | `NVFP4` / `tree16` / `60–62` | **`33.3 / 15.5 / 8.6 / 10.4`** *(128K `off=62`: `31.5 / 14.6`)* | `12.8×` | `128K` (`off=62`): **`633 tok/s · PASS`** | `460–476 MiB` |
+| **RTX 3080 10 GB** (`300W`, `20.1 GB/s`, `v1.8` tier) | `NVFP4` / `tree16` / `74–76` | **`41.4 / 18.6 / 10.6 / 12.9`** *(128K `off=76`: `42.2 / 19.2`)* | `6.9×` | `64K–128K`: **`1,375–1,395 tok/s`** · **`2/2 PASS`** | `496–514 MiB` |
 
-> **PCIe rule of thumb:** On 24–32 GB cards, the model fits 100% in VRAM so PCIe speed doesn't matter. On 12–16 GB cards, overflow layers stream over PCIe every step: **Gen5 x16 (`~58 GB/s`)** ≈ `2×` **Gen4 x16 (`~23–28 GB/s`)** ≈ `2×` **Gen3 x16 / Gen4 x8 (`~11–13 GB/s`)**.
+*\*RTX 4080 numbers were measured with the 16 GB offload profile (`off=2/5/9/16`) on a 225W power-limited modded 32 GB Vast host; at `240K NVFP4`, needle output drifted by one digit (`7392-OMEGA` vs `7394-OMEGA`).*
+
+> **PCIe rule of thumb:** On 24–32 GB cards, the model fits 100% in VRAM so PCIe speed doesn't matter. On 10–16 GB cards, overflow layers stream over PCIe every step: **Gen5 x16 (`~58 GB/s`)** ≈ `2×` **Gen4 x16 (`~23–28 GB/s`)** ≈ `2×` **Gen3 x16 / Gen4 x8 (`~11–14 GB/s`)**.
+
+### Multi-GPU Layer-Split Pipeline Parallelism (`--gpu-split`, `v1.8` on `main`)
+
+Combine two or more RTX 30/40/50 GPUs with **zero NCCL and zero NVLink** (works over PCIe P2P or pinned host-RAM bounce, supports asymmetric VRAM splits and mixed architectures). Eliminating PCIe layer offloading delivers **`4.3×–9.6×` speedups** on budget dual-GPU rigs:
+
+| Dual-GPU Rig (Total VRAM / Topo) | Split (`KV` / `Tree` / `Offload`) | Decode (`Edit / Code / Prose / Reason`) | `kv_ram_4k` Switch | Long Context & Recall | Free VRAM / GPU |
+|---|---|---|---|---|---|
+| **2× RTX 5060 Ti 16 GB** (`32 GB`, `PHB` bounce) | `auto` `L0..24`/`L25..51` (`K8V4`/`NVFP4`, `tree32`, `0`) | **`378 / 139 / 97 / 176`** *(240K `K8V4`: `378 / 150`)* | `10.2×` | `128K`: **`3,023 · PASS`** · `240K`: **`2,944 · PASS`** · **`480K K8V4`: `2,810 · PASS`** | **`6.0–8.1 GiB`** |
+| **2× RTX 5060 Ti 16 GB** *(asymmetric test)* | `0:34,1:18` (`NVFP4`, `tree32`, `0`) | **`379 / 139`** *(zero slowdown vs `auto`)* | — | `128K`: **`2,965 tok/s · PASS`** | `4.5 / 10.5 GiB` |
+| **2× RTX 3080 10 GB** (`20 GB`, `PIX` bounce) | `auto` `L0..23`/`L24..51` (`NVFP4`, `tree32`, `0`) | **`306 / 134 / 92 / 124`** *(tree16: `318 / 138`)* · **`7.2–9.6×` vs `1×`** | `9.9×` | `128K`: `1,426 tok/s` *(`"7394"` exact, early EOT)* | `0.8–1.7 GiB` |
+| **2× RTX 3060 12 GB** (`24 GB`, `PHB` bounce) | `auto` `L0..23`/`L24..51` (`NVFP4`, `tree32`, `0`) | **`150 / 66 / 45 / 60`** *(tree16: `155 / 67`)* · **`4.3–5.8×` vs `1×`** | `19.1×` | `128K K8V4`: **`653 tok/s · PASS`** *(NVFP4: `"7394"` early EOT)* | `2.8–3.8 GiB` |
+
+*(On `2× RTX 5060 Ti`, keeping all 52 layers resident is **`1.9×` faster** than a single 5060 Ti @ `256K` offload and unlocks `480K K8V4` with `6.0–7.1 GiB` free per card.)*
 
 ---
 
@@ -74,9 +93,14 @@ Expand-Archive glimmer-native-windows-x86_64.zip -DestinationPath .
 .\glimmer-native-windows-x86_64\glimmer-serve.exe serve
 ```
 
-Optional flags (`--sam-repo`, `--kv-cache-ram-mb`, `--vision`, `--context`):
+Optional flags (`--sam-repo`, `--kv-cache-ram-mb`, `--vision`, `--context`, and `v1.8` `--gpu-split` on `main`):
 ```bash
 ./glimmer-native-linux-x86_64/glimmer-serve serve --sam-repo /path/to/your/repo --kv-cache-ram-mb 8192 --vision --context 262144
+
+# Multi-GPU Layer-Split Pipeline Parallelism (v1.8 on main / upcoming v1.8-frontier release)
+./glimmer-serve serve --gpu-split auto              # Auto-balance layers across visible RTX 30/40/50 GPUs
+./glimmer-serve serve --gpu-split 0:34,1:18         # Asymmetric split for mixed-VRAM rigs
+./glimmer-serve serve --gpu-split single            # Force single-GPU mode
 ```
 
 Verify GitHub SLSA build provenance (`gh >= 2.49`):
@@ -104,7 +128,7 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 40
 
 ## Changes Over Meta's `muse-inference`
 
-- **Standalone Native Engine (`native/glimmer-engine/`, `v1`–`v41`):** Cross-platform `.safetensors` + composable `vision.safetensors` mmap (`v32`), custom Marlin `sm_86/89/120a` kernels (XOR swizzle, `ldmatrix.x4`, branchless `e4m3x2`/`e2m1x8`, bounded FP16-accum prefill, hoisted 6-bit scale unpack, tuned decode SDPA `n_splits`, 1-stage `cp.async` NVFP4 prefill prefetch + `bffea7b` block-order fix, `WARPS=16` parallel K/V dequant in `NVFP4` Tidal prefill, AVX2+FMA `embed_rows_cpu`), lossless 6-bit `s_pack`, 2-bit Lloyd-Max draft MLPs, split `lm_head` shortlist, DFlash-2 `tree16/32/64` + `DScale` + `sam64`, 52L target CUDA graphs (auto `off<=8`), host-RAM multi-slot LRU KV prefix cache (`--kv-cache-ram-mb 4096`), two-tier flat Repo-SAM, O(1) streaming decoder, `K8V4`/`NVFP4` KV caches, `TidalDecode-3L`, async `down_proj`/`gate_up_proj` offload (down to `5.9 GB`), and native CUDA FA2 Vision.
+- **Standalone Native Engine (`native/glimmer-engine/`, `v1`–`v41` + `v1.8` PP on `main`):** Cross-platform `.safetensors` + composable `vision.safetensors` mmap (`v32`), custom Marlin `sm_86/89/120a` kernels (XOR swizzle, `ldmatrix.x4`, branchless `e4m3x2`/`e2m1x8`, bounded FP16-accum prefill, hoisted 6-bit scale unpack, tuned decode SDPA `n_splits`, 1-stage `cp.async` NVFP4 prefill prefetch + `bffea7b` block-order fix, `WARPS=16` parallel K/V dequant in `NVFP4` Tidal prefill, shared-memory WAR-race fixes in `marlin_sm120.cu`/`ops_sm120.cu`, AVX2+FMA `embed_rows_cpu`), lossless 6-bit `s_pack`, 2-bit Lloyd-Max draft MLPs, split `lm_head` shortlist, DFlash-2 `tree16/32/64` + `DScale` + `sam64`, 52L target CUDA graphs (auto `off<=8`), host-RAM multi-slot LRU KV prefix cache (`--kv-cache-ram-mb 4096`), two-tier flat Repo-SAM, O(1) streaming decoder, `K8V4`/`NVFP4` KV caches, `TidalDecode-3L`, async `down_proj`/`gate_up_proj` offload (calibrated 10 GB tier for `RTX 3080 10 GB`, down to `5.9 GB`), **zero-NCCL / zero-NVLink multi-GPU layer-split pipeline parallelism (`--gpu-split`, fused bit-exact FP8 boundary handoff with per-stage norm copy, cross-stage TidalDecode-3L, P2P + pinned host-RAM bounce, per-stage CUDA graphs)**, and native CUDA FA2 Vision.
 - **Earlier ExecuTorch / `muse-inference` Patches (`b2`, `c2`–`c22`, `f2`–`f7`):** Complete patcher registry, env vars, and upstream PR split in **[docs/UPSTREAM_PATCHES.md](docs/UPSTREAM_PATCHES.md)**.
 
 ## Documentation Index

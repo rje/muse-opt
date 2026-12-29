@@ -104,6 +104,11 @@ pub struct GpuInfo {
 
 impl GpuInfo {
     pub fn detect() -> Result<Self, HwError> {
+        let mut all = Self::detect_all()?;
+        Ok(all.remove(0))
+    }
+
+    pub fn detect_all() -> Result<Vec<Self>, HwError> {
         let out = Command::new("nvidia-smi")
             .args([
                 "--query-gpu=name,compute_cap,memory.total,pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,pcie.link.width.max,driver_version",
@@ -116,7 +121,48 @@ impl GpuInfo {
             ));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        Self::parse_csv_line(&stdout)
+        let vis = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        Self::parse_csv_all_filtered(&stdout, vis.as_deref())
+    }
+
+    pub fn parse_csv_all_filtered(
+        stdout: &str,
+        cuda_visible_devices: Option<&str>,
+    ) -> Result<Vec<Self>, HwError> {
+        let mut all = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                all.push(Self::parse_csv_line(trimmed)?);
+            }
+        }
+        if all.is_empty() {
+            return Err(HwError::NvidiaSmiParse("empty output".into()));
+        }
+        if let Some(vis) = cuda_visible_devices {
+            let v = vis.trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("all") {
+                if v == "-1" || v.eq_ignore_ascii_case("none") {
+                    return Err(HwError::NvidiaSmiParse(
+                        "CUDA_VISIBLE_DEVICES hides all GPUs".into(),
+                    ));
+                }
+                let idxs: Result<Vec<usize>, _> = v
+                    .split(',')
+                    .map(|s| s.trim().parse::<usize>())
+                    .collect();
+                if let Ok(idxs) = idxs {
+                    let filtered: Vec<GpuInfo> = idxs
+                        .into_iter()
+                        .filter_map(|i| all.get(i).cloned())
+                        .collect();
+                    if !filtered.is_empty() {
+                        return Ok(filtered);
+                    }
+                }
+            }
+        }
+        Ok(all)
     }
 
     pub fn parse_csv_line(stdout: &str) -> Result<Self, HwError> {
@@ -496,5 +542,21 @@ mod tests {
         assert_eq!(plan.vram_cap_mb, Some(9600));
         assert!(plan.env.contains_key("MUSE_OPT_KV_HOST_LAYERS"));
         assert!(plan.env.contains_key("MUSE_OPT_KV_ANCHOR_LAYERS"));
+    }
+
+    #[test]
+    fn parses_multi_gpu_and_visible_devices() {
+        let raw = "NVIDIA GeForce RTX 4080, 8.9, 16376, 4, 16, 4, 16, 595.91.07\n\
+                   NVIDIA GeForce RTX 3060, 8.6, 12288, 3, 16, 4, 16, 595.91.07\n\
+                   NVIDIA GeForce RTX 3090, 8.6, 24576, 4, 16, 4, 16, 595.91.07\n";
+        let all = GpuInfo::parse_csv_all_filtered(raw, None).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].name, "NVIDIA GeForce RTX 4080");
+        assert_eq!(all[1].vram_total_mib, 12288);
+        let sub = GpuInfo::parse_csv_all_filtered(raw, Some("2,1")).unwrap();
+        assert_eq!(sub.len(), 2);
+        assert_eq!(sub[0].name, "NVIDIA GeForce RTX 3090");
+        assert_eq!(sub[1].name, "NVIDIA GeForce RTX 3060");
+        assert!(GpuInfo::parse_csv_all_filtered(raw, Some("-1")).is_err());
     }
 }
