@@ -177,6 +177,37 @@ int main() {
     check(q38.is_linear_layer(0) && !q38.is_global_layer(0) && q38.is_global_layer(3), "Qwen3.8 hybrid layer_types");
     check(q38.has_og && !q38.has_post_norm && approx(q38.partial_rotary_factor, 0.25f) && approx(q38.rope_theta, 10000000.0f), "Qwen3.8 flags");
     check(q38.vocab_padded == 248320, "Qwen3.8 vocab_padded");
+
+    smiddy::ModelConfig g4;
+    std::string j4 = R"({
+      "text_config": {
+        "model_type": "gemma4_text",
+        "num_hidden_layers": 60,
+        "hidden_size": 5376,
+        "intermediate_size": 21504,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 16,
+        "num_global_key_value_heads": 4,
+        "head_dim": 256,
+        "global_head_dim": 512,
+        "vocab_size": 262144,
+        "sliding_window": 1024,
+        "attention_k_eq_v": true,
+        "tie_word_embeddings": true,
+        "final_logit_softcapping": 30.0,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "layer_types": ["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],
+        "rope_parameters": {
+          "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+          "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}
+        }
+      }
+    })";
+    check(smiddy::ModelConfig::from_hf_config_json(j4, &g4, &err), "parse Gemma 4 31B config");
+    check(g4.layer_head_dim(0) == 256 && g4.layer_head_dim(5) == 512, "Gemma 4 dual head_dim");
+    check(g4.layer_kv_heads(0) == 16 && g4.layer_kv_heads(5) == 4, "Gemma 4 dual kv_heads");
+    check(g4.k_eq_v && g4.tie_word_embeddings && g4.use_v_norm && g4.use_layer_scalar && g4.proportional_rope, "Gemma 4 flags");
+    check(approx(g4.attn_scale, 1.0f) && approx(g4.logit_softcap, 30.0f) && approx(g4.embed_scale, std::sqrt(5376.0f)), "Gemma 4 scales");
   }
 
   fs::remove_all(tmp, ec);

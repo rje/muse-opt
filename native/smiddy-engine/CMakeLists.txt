@@ -41,6 +41,7 @@ if(SMIDDY_ENABLE_CUDA)
         src/ops_sm120.cu
         src/dflash_sm120.cu
         src/vision_encoder.cu
+        src/generic_ops.cu
     )
     target_include_directories(smiddy_cuda PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -104,5 +105,8 @@ if(SMIDDY_BUILD_TOOLS)
 
         add_executable(vision_verify_cli tools/vision_verify_cli.cpp)
         target_link_libraries(vision_verify_cli PRIVATE smiddy_cuda)
+
+        add_executable(generic_ops_test tools/generic_ops_test.cu)
+        target_link_libraries(generic_ops_test PRIVATE smiddy_cuda)
     endif()
 endif()

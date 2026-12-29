@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -810,6 +811,9 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
     if (mt == "gemma4_text" || mt == "gemma4") {
       c.has_og = false;
       c.has_post_norm = true;
+      c.use_v_norm = true;
+      c.use_layer_scalar = true;
+      c.attn_scale = 1.0f;
       c.output_multiplier = 1.0f;
       c.qk_scale_factor = 0.0f;
       c.global_rope_theta = 1000000.0f;
@@ -981,6 +985,9 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
                 } else if (sk == "partial_rotary_factor") {
                   double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
                   if (rk == "full_attention") c.partial_rotary_factor = static_cast<float>(v);
+                } else if (sk == "rope_type") {
+                  std::string rt; if (!jc.parse_string(&rt)) { if (err) *err = jc.err; return false; }
+                  if (rk == "full_attention" && rt == "proportional") c.proportional_rope = true;
                 } else {
                   if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
                 }
@@ -1015,6 +1022,9 @@ bool ModelConfig::from_hf_config_json(const std::string& json_text, ModelConfig*
   ModelConfig c{};
   JsonCursor jc{json_text.data(), json_text.data() + json_text.size(), ""};
   if (!parse_hf_config_object(jc, c, false, err)) return false;
+  if (c.model_type == "gemma4_text" || c.model_type == "gemma4") {
+    c.embed_scale = std::sqrt(static_cast<float>(c.hidden_size));
+  }
   c.vocab_padded = ((c.vocab_size + 127) / 128) * 128;
   *out = std::move(c);
   return true;

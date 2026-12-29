@@ -684,6 +684,198 @@ static void* load_raw(
   return d;
 }
 
+static float* load_norm_f32_any(
+    const smiddy::WeightArchive& ar,
+    const std::string& primary,
+    const std::string& fallback,
+    int count,
+    cudaStream_t st,
+    char* err_buf,
+    size_t err_cap) {
+  const smiddy::TensorInfo* ti = ar.find(primary);
+  if (!ti && !fallback.empty()) ti = ar.find(fallback);
+  if (!ti) {
+    set_err(err_buf, err_cap, "missing norm tensor: " + primary + (fallback.empty() ? "" : " / " + fallback));
+    return nullptr;
+  }
+  const uint8_t* raw = ar.data_ptr(*ti);
+  if (!raw) {
+    set_err(err_buf, err_cap, "null data_ptr for norm tensor: " + ti->name);
+    return nullptr;
+  }
+  size_t out_bytes = static_cast<size_t>(count) * sizeof(float);
+  float* d = nullptr;
+  if (cudaMalloc(&d, out_bytes) != cudaSuccess) {
+    set_err(err_buf, err_cap, "OOM allocating norm tensor: " + ti->name);
+    return nullptr;
+  }
+  if (ti->dtype == "BF16") {
+    if (ti->nbytes != static_cast<size_t>(count) * 2) {
+      cudaFree(d);
+      set_err(err_buf, err_cap, "unexpected BF16 norm size for " + ti->name);
+      return nullptr;
+    }
+    std::vector<float> tmp(static_cast<size_t>(count));
+    const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(raw);
+    for (int i = 0; i < count; ++i) tmp[i] = __bfloat162float(bp[i]);
+    if (cudaMemcpyAsync(d, tmp.data(), out_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      cudaFree(d);
+      set_err(err_buf, err_cap, "CUDA copy failed for BF16 norm " + ti->name);
+      return nullptr;
+    }
+    return d;
+  }
+  if (ti->nbytes != out_bytes) {
+    cudaFree(d);
+    set_err(err_buf, err_cap, "unexpected F32 norm size for " + ti->name);
+    return nullptr;
+  }
+  if (cudaMemcpyAsync(d, raw, out_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+    cudaFree(d);
+    set_err(err_buf, err_cap, "CUDA copy failed for F32 norm " + ti->name);
+    return nullptr;
+  }
+  return d;
+}
+
+static bool load_modelopt_nvfp4_concat(
+    const smiddy::WeightArchive& ar,
+    const std::vector<std::string>& prefixes,
+    const std::vector<int>& n_rows_each,
+    int N_dst,
+    int K,
+    MarlinMode mode,
+    bool interleave_gu,
+    bool has_act_gs,
+    bool offload_to_host,
+    uint8_t* stage_q,
+    uint8_t* stage_s,
+    uint8_t* tmp_b,
+    uint8_t* tmp_s,
+    cudaStream_t stream,
+    MarlinLinear& ml,
+    char* err_buf,
+    size_t err_cap,
+    bool try_s6b = false) {
+  if (prefixes.empty() || prefixes.size() != n_rows_each.size()) {
+    set_err(err_buf, err_cap, "invalid prefixes/rows in load_modelopt_nvfp4_concat");
+    return false;
+  }
+  std::string err;
+  uint64_t q_dst = static_cast<uint64_t>(N_dst) * (K / 2);
+  uint64_t s_dst = static_cast<uint64_t>(N_dst) * (K / 16);
+  uint64_t q_off = 0, s_off = 0;
+  float shared_s2 = 0.0f;
+  float shared_is = 0.0f;
+
+  auto ck = [&](cudaError_t e, const char* what) -> bool {
+    if (e != cudaSuccess) {
+      set_err(err_buf, err_cap, std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
+      return false;
+    }
+    return true;
+  };
+
+  for (size_t idx = 0; idx < prefixes.size(); ++idx) {
+    const std::string& p = prefixes[idx];
+    int ni = n_rows_each[idx];
+    uint64_t qi = static_cast<uint64_t>(ni) * (K / 2);
+    uint64_t si = static_cast<uint64_t>(ni) * (K / 16);
+    const uint8_t* qh = ar.require_tensor(p + ".weight", qi, &err);
+    if (!qh) { set_err(err_buf, err_cap, err); return false; }
+    const uint8_t* sh = ar.require_tensor(p + ".weight_scale", si, &err);
+    if (!sh) { set_err(err_buf, err_cap, err); return false; }
+    const uint8_t* s2h = ar.require_tensor(p + ".weight_scale_2", 4, &err);
+    if (!s2h) { set_err(err_buf, err_cap, err); return false; }
+    float s2 = 0.0f;
+    std::memcpy(&s2, s2h, 4);
+    if (idx == 0) {
+      shared_s2 = s2;
+    } else if (std::fabs(s2 - shared_s2) > 1e-6f * std::fmax(1.0f, std::fabs(shared_s2))) {
+      set_err(err_buf, err_cap, "mismatched weight_scale_2 in fused ModelOpt group at " + p);
+      return false;
+    }
+    if (has_act_gs) {
+      const uint8_t* ish = ar.require_tensor(p + ".input_scale", 4, &err);
+      if (!ish) { set_err(err_buf, err_cap, err); return false; }
+      float is_v = 0.0f;
+      std::memcpy(&is_v, ish, 4);
+      if (idx == 0) shared_is = is_v;
+    }
+    if (!ck(cudaMemcpyAsync(stage_q + q_off, qh, qi, cudaMemcpyHostToDevice, stream), "mo memcpy sq")) return false;
+    if (!ck(cudaMemcpyAsync(stage_s + s_off, sh, si, cudaMemcpyHostToDevice, stream), "mo memcpy ss")) return false;
+    q_off += qi;
+    s_off += si;
+  }
+  if (q_off < q_dst) {
+    if (!ck(cudaMemsetAsync(stage_q + q_off, 0, q_dst - q_off, stream), "mo memset sq")) return false;
+    if (!ck(cudaMemsetAsync(stage_s + s_off, 0, s_dst - s_off, stream), "mo memset ss")) return false;
+  }
+
+  int s_base = -1;
+  uint64_t s_use = s_dst;
+  bool use_s6b = false;
+  if (try_s6b && prefixes.size() == 1 && (s_dst % 64) == 0) {
+    const uint8_t* sh0 = ar.require_tensor(prefixes[0] + ".weight_scale", s_off, &err);
+    if (sh0 && marlin_can_pack_s6b_raw(sh0, s_off, &s_base, /*ignore_zeros=*/(q_dst > q_off))) {
+      use_s6b = true;
+      s_use = (s_dst / 4) * 3;
+    }
+  }
+
+  ml.b_bytes = q_dst;
+  ml.s_bytes = s_use;
+  ml.s_base = use_s6b ? s_base : -1;
+  ml.offloaded = offload_to_host;
+  if (!ck(cudaMalloc(&ml.w_pts, 4), "mo cudaMalloc w_pts")) return false;
+  if (!ck(cudaMemcpyAsync(ml.w_pts, &shared_s2, 4, cudaMemcpyHostToDevice, stream), "mo memcpy w_pts")) return false;
+  if (has_act_gs) {
+    float inv_gs = 1.0f / shared_is;
+    if (!ck(cudaMalloc(&ml.a_gs, 4), "mo cudaMalloc a_gs")) return false;
+    if (!ck(cudaMemcpyAsync(ml.a_gs, &inv_gs, 4, cudaMemcpyHostToDevice, stream), "mo memcpy a_gs")) return false;
+  }
+  if (offload_to_host) {
+    if (!ck(marlin_repack_nvfp4(stage_q, stage_s, tmp_b, tmp_s, N_dst, K, mode, interleave_gu, stream), "mo repack off")) return false;
+    if (!ck(cudaHostAlloc(&ml.h_b, q_dst, cudaHostAllocDefault), "mo cudaHostAlloc h_b")) return false;
+    if (!ck(cudaHostAlloc(&ml.h_s, s_use, cudaHostAllocDefault), "mo cudaHostAlloc h_s")) return false;
+    if (!ck(cudaMemcpyAsync(ml.h_b, tmp_b, q_dst, cudaMemcpyDeviceToHost, stream), "mo d2h h_b")) return false;
+    if (use_s6b) {
+      if (!ck(marlin_pack_s6b_device(tmp_s, s_dst, stage_s, s_base, q_dst > q_off, stream), "mo pack s6b off")) return false;
+      if (!ck(cudaMemcpyAsync(ml.h_s, stage_s, s_use, cudaMemcpyDeviceToHost, stream), "mo d2h h_s6b")) return false;
+    } else {
+      if (!ck(cudaMemcpyAsync(ml.h_s, tmp_s, s_dst, cudaMemcpyDeviceToHost, stream), "mo d2h h_s")) return false;
+    }
+    if (!ck(cudaStreamSynchronize(stream), "mo sync off")) return false;
+  } else {
+    if (!ck(cudaMalloc(&ml.b, q_dst), "mo cudaMalloc ml.b")) return false;
+    if (!ck(cudaMalloc(&ml.s, s_use), "mo cudaMalloc ml.s")) return false;
+    if (use_s6b) {
+      uint8_t* d_s8 = tmp_s;
+      bool own_s8 = false;
+      if (!d_s8) {
+        if (!ck(cudaMalloc(&d_s8, s_dst), "mo cudaMalloc d_s8")) return false;
+        own_s8 = true;
+      }
+      if (!ck(marlin_repack_nvfp4(stage_q, stage_s, ml.b, d_s8, N_dst, K, mode, interleave_gu, stream), "mo repack s8")) {
+        if (own_s8) cudaFree(d_s8);
+        return false;
+      }
+      if (!ck(marlin_pack_s6b_device(d_s8, s_dst, ml.s, s_base, q_dst > q_off, stream), "mo pack s6b")) {
+        if (own_s8) cudaFree(d_s8);
+        return false;
+      }
+      if (own_s8) {
+        cudaStreamSynchronize(stream);
+        cudaFree(d_s8);
+      }
+    } else {
+      if (!ck(marlin_repack_nvfp4(stage_q, stage_s, ml.b, ml.s, N_dst, K, mode, interleave_gu, stream), "mo repack")) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 static int build_tree32_cpu(
@@ -2985,18 +3177,24 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
   }
   if (E->cfg.eos_token_id <= 0) E->cfg.eos_token_id = mc.eos_token_id;
   E->embed_q = E->archive.require_tensor_any(
-      {"embed_tokens.qdata", "embed_tokens.parametrizations.weight.original0"},
+      {"embed_tokens.qdata", "embed_tokens.parametrizations.weight.original0",
+       "model.language_model.embed_tokens.weight"},
       uint64_t(mc.vocab_size) * (mc.hidden_size / 2), &err);
   E->embed_s = E->archive.require_tensor_any(
-      {"embed_tokens.scale", "embed_tokens.parametrizations.weight.original1"},
+      {"embed_tokens.scale", "embed_tokens.parametrizations.weight.original1",
+       "model.language_model.embed_tokens.weight_scale"},
       uint64_t(mc.vocab_size) * (mc.hidden_size / 16), &err);
-  const uint8_t* embed_o3 = E->archive.require_tensor_any(
-      {"embed_tokens.inv_scale", "embed_tokens.parametrizations.weight.original3"},
-      4, &err);
-  if (embed_o3) {
+  if (const uint8_t* embed_o3 = E->archive.require_tensor_any(
+          {"embed_tokens.inv_scale", "embed_tokens.parametrizations.weight.original3"},
+          4, nullptr)) {
     float raw = 1.0f;
     std::memcpy(&raw, embed_o3, 4);
     E->embed_w_pts = 1.0f / raw;
+  } else if (const uint8_t* embed_s2 = E->archive.require_tensor(
+                 "model.language_model.embed_tokens.weight_scale_2", 4, &err)) {
+    float s2 = 1.0f;
+    std::memcpy(&s2, embed_s2, 4);
+    E->embed_w_pts = s2;
   }
   bool env_no_draft = (std::getenv("SMIDDY_NO_DRAFT") && std::string(std::getenv("SMIDDY_NO_DRAFT")) == "1");
   bool archive_has_draft = (E->archive.find("draft.fc.b_pack") != nullptr) ||
@@ -3209,7 +3407,14 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     return fail();
   }
   bool will_split_head = (E->has_w4a8 && hi_ids && n_hi >= 128 && n_hi < mc.vocab_size - 128);
-  if (!load_std(E->archive, "lm_head", mc.vocab_size, mc.vocab_padded, mc.hidden_size, head_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->lm_head, err_buf, err_cap, marlin_mode_from_int(mc.lm_head_marlin_mode), true, E->enable_s6b && !will_split_head)) {
+  bool lm_head_mo = (E->archive.find("lm_head.b_pack") == nullptr &&
+                     E->archive.find("lm_head.qdata") == nullptr &&
+                     E->archive.find("lm_head.parametrizations.weight.original0") == nullptr &&
+                     E->archive.find("lm_head.weight_scale_2") != nullptr);
+  bool lm_ok = lm_head_mo
+      ? load_modelopt_nvfp4_concat(E->archive, {"lm_head"}, {mc.vocab_size}, mc.vocab_padded, mc.hidden_size, head_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->lm_head, err_buf, err_cap, E->enable_s6b && !will_split_head)
+      : load_std(E->archive, "lm_head", mc.vocab_size, mc.vocab_padded, mc.hidden_size, head_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->lm_head, err_buf, err_cap, marlin_mode_from_int(mc.lm_head_marlin_mode), true, E->enable_s6b && !will_split_head);
+  if (!lm_ok) {
     cudaFree(sq); cudaFree(ss); return fail();
   }
   if (will_split_head) {
@@ -3353,7 +3558,7 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     set_err(err_buf, err_cap, "OOM allocating MLP/draft staging");
     return fail();
   }
-  E->output_norm = static_cast<float*>(load_raw(E->archive, "output_norm.weight", mc.hidden_size * 4, E->stream, err_buf, err_cap));
+  E->output_norm = load_norm_f32_any(E->archive, "output_norm.weight", "model.language_model.norm.weight", mc.hidden_size, E->stream, err_buf, err_cap);
   if (!E->output_norm) {
     cudaFree(sq); cudaFree(ss); return fail();
   }
@@ -3475,29 +3680,66 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     for (int i = st.layer_start; i < st.layer_end; ++i) {
       auto& L = E->layers[i];
       std::string p = "layers." + std::to_string(i);
+      std::string hf_p = "model.language_model.layers." + std::to_string(i);
+      bool hf_mo_layer = (E->archive.find(p + ".self_attn.qkv_proj.b_pack") == nullptr &&
+                          E->archive.find(p + ".self_attn.qkv_proj.qdata") == nullptr &&
+                          E->archive.find(hf_p + ".self_attn.q_proj.weight_scale_2") != nullptr);
       L.is_global = mc.is_global_layer(i);
       L.offloaded = offload_mask[i];
       L.gu_offloaded = offload_gu_mask[i];
       L.cache_cap = L.is_global ? (cfg->max_ctx + 32) : ring_cap;
-      L.qkv_norm = static_cast<float*>(load_raw(E->archive, p + ".self_attn.qkv_proj_norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
-      L.mlp_norm = static_cast<float*>(load_raw(E->archive, p + ".mlp.norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
-      L.post_attn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_attn_norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
-      L.post_ffn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_ffn_norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
-      if (!L.qkv_norm || !L.mlp_norm || !L.post_attn_norm || !L.post_ffn_norm) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
-      if (!L.is_global) {
-        L.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (mc.head_dim / 2) * 4, st.stream, err_buf, err_cap));
-        if (!L.inv_freq) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
-      }
-      if (!load_std(E->archive, p + ".self_attn.qkv_proj", mc.qkv_out_dim(), mc.qkv_out_dim(), mc.hidden_size, st.qkv_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.qkv, err_buf, err_cap, marlin_mode_from_int(mc.qkv_marlin_mode), true, E->enable_s6b) ||
-          !load_std(E->archive, p + ".self_attn.o_proj", mc.hidden_size, mc.hidden_size, mc.q_dim(), st.o_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.o, err_buf, err_cap, marlin_mode_from_int(mc.o_marlin_mode), true, E->enable_s6b) ||
-          !load_std(E->archive, p + ".mlp.gate_up_proj", 2 * mc.ffn_dim, 2 * mc.ffn_dim, mc.hidden_size, st.tgt_mlp_mode, true, true, L.gu_offloaded, ssq, sss, stb, sts, st.stream, L.gate_up, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b) ||
-          !load_std(E->archive, p + ".mlp.down_proj", mc.hidden_size, mc.hidden_size, mc.ffn_dim, st.tgt_mlp_mode, false, true, L.offloaded, ssq, sss, stb, sts, st.stream, L.down, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b)) {
-        if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail();
+      if (hf_mo_layer) {
+        L.qkv_norm = load_norm_f32_any(E->archive, hf_p + ".input_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
+        L.mlp_norm = load_norm_f32_any(E->archive, hf_p + ".pre_feedforward_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
+        L.post_attn_norm = load_norm_f32_any(E->archive, hf_p + ".post_attention_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
+        L.post_ffn_norm = load_norm_f32_any(E->archive, hf_p + ".post_feedforward_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
+        if (!L.qkv_norm || !L.mlp_norm || !L.post_attn_norm || !L.post_ffn_norm) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
+        if (!L.is_global) {
+          int half_d = mc.head_dim / 2;
+          std::vector<float> hinv(half_d);
+          for (int j = 0; j < half_d; ++j) {
+            hinv[j] = 1.0f / std::pow(mc.rope_theta, (2.0f * j) / static_cast<float>(mc.head_dim));
+          }
+          if (cudaMalloc(&L.inv_freq, size_t(half_d) * 4) != cudaSuccess ||
+              cudaMemcpyAsync(L.inv_freq, hinv.data(), size_t(half_d) * 4, cudaMemcpyHostToDevice, st.stream) != cudaSuccess) {
+            if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts);
+            set_err(err_buf, err_cap, "CUDA alloc/copy failed for computed inv_freq");
+            return fail();
+          }
+          cudaStreamSynchronize(st.stream);
+        }
+        std::vector<std::string> qkv_ps = {
+            hf_p + ".self_attn.q_proj", hf_p + ".self_attn.k_proj",
+            hf_p + ".self_attn.v_proj", hf_p + ".self_attn.gate_proj"};
+        std::vector<int> qkv_ns = {mc.q_dim(), mc.kv_dim(), mc.kv_dim(), mc.q_dim()};
+        if (!load_modelopt_nvfp4_concat(E->archive, qkv_ps, qkv_ns, mc.qkv_out_dim(), mc.hidden_size, st.qkv_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.qkv, err_buf, err_cap, E->enable_s6b) ||
+            !load_modelopt_nvfp4_concat(E->archive, {hf_p + ".self_attn.o_proj"}, {mc.hidden_size}, mc.hidden_size, mc.q_dim(), st.o_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.o, err_buf, err_cap, E->enable_s6b) ||
+            !load_modelopt_nvfp4_concat(E->archive, {hf_p + ".mlp.gate_proj", hf_p + ".mlp.up_proj"}, {mc.ffn_dim, mc.ffn_dim}, 2 * mc.ffn_dim, mc.hidden_size, st.tgt_mlp_mode, true, true, L.gu_offloaded, ssq, sss, stb, sts, st.stream, L.gate_up, err_buf, err_cap, E->enable_s6b) ||
+            !load_modelopt_nvfp4_concat(E->archive, {hf_p + ".mlp.down_proj"}, {mc.hidden_size}, mc.hidden_size, mc.ffn_dim, st.tgt_mlp_mode, false, true, L.offloaded, ssq, sss, stb, sts, st.stream, L.down, err_buf, err_cap, E->enable_s6b)) {
+          if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail();
+        }
+      } else {
+        L.qkv_norm = static_cast<float*>(load_raw(E->archive, p + ".self_attn.qkv_proj_norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
+        L.mlp_norm = static_cast<float*>(load_raw(E->archive, p + ".mlp.norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
+        L.post_attn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_attn_norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
+        L.post_ffn_norm = static_cast<float*>(load_raw(E->archive, p + ".post_ffn_norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
+        if (!L.qkv_norm || !L.mlp_norm || !L.post_attn_norm || !L.post_ffn_norm) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
+        if (!L.is_global) {
+          L.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (mc.head_dim / 2) * 4, st.stream, err_buf, err_cap));
+          if (!L.inv_freq) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
+        }
+        if (!load_std(E->archive, p + ".self_attn.qkv_proj", mc.qkv_out_dim(), mc.qkv_out_dim(), mc.hidden_size, st.qkv_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.qkv, err_buf, err_cap, marlin_mode_from_int(mc.qkv_marlin_mode), true, E->enable_s6b) ||
+            !load_std(E->archive, p + ".self_attn.o_proj", mc.hidden_size, mc.hidden_size, mc.q_dim(), st.o_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.o, err_buf, err_cap, marlin_mode_from_int(mc.o_marlin_mode), true, E->enable_s6b) ||
+            !load_std(E->archive, p + ".mlp.gate_up_proj", 2 * mc.ffn_dim, 2 * mc.ffn_dim, mc.hidden_size, st.tgt_mlp_mode, true, true, L.gu_offloaded, ssq, sss, stb, sts, st.stream, L.gate_up, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b) ||
+            !load_std(E->archive, p + ".mlp.down_proj", mc.hidden_size, mc.hidden_size, mc.ffn_dim, st.tgt_mlp_mode, false, true, L.offloaded, ssq, sss, stb, sts, st.stream, L.down, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b)) {
+          if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail();
+        }
       }
     }
     if (s + 1 < E->stages.size()) {
       std::string next_p = "layers." + std::to_string(st.layer_end);
-      st.boundary_next_qkv_norm = static_cast<float*>(load_raw(E->archive, next_p + ".self_attn.qkv_proj_norm.weight", mc.hidden_size * 4, st.stream, err_buf, err_cap));
+      std::string next_hf = "model.language_model.layers." + std::to_string(st.layer_end);
+      st.boundary_next_qkv_norm = load_norm_f32_any(E->archive, next_p + ".self_attn.qkv_proj_norm.weight", next_hf + ".input_layernorm.weight", mc.hidden_size, st.stream, err_buf, err_cap);
       if (!st.boundary_next_qkv_norm) {
         if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts);
         return fail();

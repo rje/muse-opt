@@ -107,12 +107,17 @@ struct ModelConfig {
   float global_rope_theta = 0.0f;   // 0 => NoPE on global layers (Gemma 4 = 1e6, Qwen3.8 = 1e7)
   float partial_rotary_factor = 1.0f;
   float qk_scale_factor = 3.87f;
+  float attn_scale = 0.0f;          // 0 => 1/sqrt(head_dim), Gemma 4 = 1.0f
+  float embed_scale = 1.0f;         // Gemma 4 = sqrt(hidden_size)
   float output_multiplier = 0.19611613513f;
   float logit_softcap = 20.0f;
   std::string hidden_act = "silu";
   bool has_og = true;
   bool has_post_norm = true;
   bool k_eq_v = false;
+  bool use_v_norm = false;
+  bool use_layer_scalar = false;
+  bool proportional_rope = false;
   bool tie_word_embeddings = false;
   std::vector<std::string> layer_types;
   int eos_token_id = 200001;
