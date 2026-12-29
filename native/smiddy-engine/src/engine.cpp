@@ -1226,6 +1226,7 @@ struct SmiddyEngine {
 
   // Multi-turn exact KV prefix reuse tracking
   std::vector<int32_t> cached_tokens;
+  int cached_prompt_len = 0;
   int cached_tgt_dirty = 0;
   int cached_draft_len = 0;
   int cached_draft_dirty = 0;
@@ -1235,6 +1236,7 @@ struct SmiddyEngine {
   // Host-RAM multi-slot LRU KV prefix cache (0 VRAM, bit-exact NVFP4/K8V4/BF16 snapshots).
   struct KvHostSlot {
     std::vector<int32_t> tokens;
+    int prompt_len = 0;
     int tgt_dirty = 0;
     int draft_len = 0;
     int draft_dirty = 0;
@@ -1318,6 +1320,7 @@ struct SmiddyEngine {
 
     KvHostSlot slot;
     slot.tokens = cached_tokens;
+    slot.prompt_len = cached_prompt_len;
     slot.tgt_dirty = cached_tgt_dirty;
     slot.draft_len = cached_draft_len;
     slot.draft_dirty = cached_draft_dirty;
@@ -1449,6 +1452,7 @@ struct SmiddyEngine {
       if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
     }
     cached_tokens = slot.tokens;
+    cached_prompt_len = slot.prompt_len;
     cached_tgt_dirty = slot.tgt_dirty;
     cached_draft_len = slot.draft_len;
     cached_draft_dirty = slot.draft_dirty;
@@ -1465,6 +1469,7 @@ struct SmiddyEngine {
 
   void reset_kv_prefix() {
     cached_tokens.clear();
+    cached_prompt_len = 0;
     cached_tgt_dirty = 0;
     cached_draft_len = 0;
     cached_draft_dirty = 0;
@@ -4113,19 +4118,22 @@ static int32_t generate_core(
     if (E->restore_ram_kv_to_gpu(incoming)) {
       reused = best_slot_reused;
       E->cached_tokens.resize(reused);
+      E->cached_prompt_len = reused;
     } else {
       E->reset_kv_prefix();
       reused = 0;
     }
   } else {
-    // Save outgoing thread whenever switching away discards >256 tokens (even if threads share a system prompt!).
-    if (static_cast<int>(E->cached_tokens.size()) > gpu_reused + 256) {
+    // Save outgoing thread whenever switching away discards >256 prompt tokens
+    // (do NOT snapshot on same-thread next turns that only strip the prior turn's <thought> completion).
+    if (E->cached_prompt_len > gpu_reused + 256) {
       E->save_gpu_kv_to_ram();
     }
     if (gpu_reused == 0) {
       E->reset_kv_prefix();
     } else {
       E->cached_tokens.resize(reused);
+      E->cached_prompt_len = reused;
     }
   }
 
@@ -4190,6 +4198,7 @@ static int32_t generate_core(
     }
   }
   E->cached_tokens.assign(prompt_ids, prompt_ids + n_prompt);
+  E->cached_prompt_len = n_prompt;
   E->cached_draft_len = ctx_start;
   double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
 
@@ -4619,6 +4628,7 @@ static int32_t generate_core(
     } else {
       // Keep text KV strictly before the first <|patch|> overlay so subsequent turns reuse the system/text prefix.
       E->cached_tokens.resize(std::min(static_cast<int>(E->cached_tokens.size()), min_ov_start));
+      E->cached_prompt_len = std::min(E->cached_prompt_len, min_ov_start);
       E->cached_draft_len = std::min(E->cached_draft_len, min_ov_start);
       E->cached_tgt_dirty = std::min(E->cached_tgt_dirty, pos);
       E->cached_draft_dirty = std::min(E->cached_draft_dirty, std::max(ctx_start, min_ov_start));

@@ -214,12 +214,39 @@ def _simulated_test_log() -> str:
 def _try_load_tokenizer(tok_path: str | None):
     if not tok_path:
         return None
+    from pathlib import Path
+
+    p = Path(tok_path)
+    tok_file = p / "tokenizer.json" if p.is_dir() else p
     try:
         from transformers import AutoTokenizer  # type: ignore
 
         return AutoTokenizer.from_pretrained(tok_path, local_files_only=True)
     except Exception:
-        return None
+        pass
+    try:
+        from transformers import PreTrainedTokenizerFast  # type: ignore
+
+        if tok_file.is_file():
+            tok = PreTrainedTokenizerFast(tokenizer_file=str(tok_file))
+            if tok.encode("hello", add_special_tokens=False):
+                return tok
+    except Exception:
+        pass
+    try:
+        from tokenizers import Tokenizer  # type: ignore
+
+        if tok_file.is_file():
+            raw = Tokenizer.from_file(str(tok_file))
+            if raw.encode("hello", add_special_tokens=False).ids:
+                class _TokAdapter:
+                    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                        return raw.encode(text, add_special_tokens=add_special_tokens).ids
+
+                return _TokAdapter()
+    except Exception:
+        pass
+    return None
 
 
 def estimate_tokens(text: str, tokenizer: Any = None) -> int:
