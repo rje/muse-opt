@@ -141,6 +141,9 @@ struct ServeArgs {
     vision_path: Option<PathBuf>,
     #[arg(long)]
     tokenizer: Option<PathBuf>,
+    /// Optional Jinja chat template override file (defaults to tokenizer sidecar or embedded template by model ID)
+    #[arg(long)]
+    chat_template: Option<PathBuf>,
     #[arg(long)]
     worker_dir: Option<PathBuf>,
     /// Inference backend: `auto` (native if libsmiddy_engine is present or on Windows), `native`, or `executorch`
@@ -754,13 +757,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            let renderer = ChatRenderer::from_model_or_path(
+                &args.model_id,
+                args.chat_template.as_deref(),
+                Some(&tokenizer_path),
+            )?;
             let state = AppState {
                 worker: worker.clone(),
-                renderer: Arc::new(ChatRenderer::new()),
+                renderer: Arc::new(renderer),
                 model_id: args.model_id,
                 plan: plan.clone(),
                 slots: Arc::new(Semaphore::new(args.concurrency.max(1) as usize)),
                 sessions: Arc::new(Mutex::new(SessionTable::new(args.concurrency.max(1) as usize))),
+                responses: Arc::new(Mutex::new(smiddy::responses::ResponseStore::new(256))),
             };
 
             let app = build_router(state);

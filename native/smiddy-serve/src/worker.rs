@@ -76,6 +76,7 @@ pub struct GenerateParams {
 pub struct WorkerCapabilities {
     pub supports_image: bool,
     pub supports_video: bool,
+    pub supports_audio: bool,
 }
 
 enum Pending {
@@ -142,6 +143,7 @@ impl WorkerClient {
             if val.get("ready").and_then(Value::as_bool) == Some(true) {
                 caps.supports_image = val.get("supports_image").and_then(Value::as_bool).unwrap_or(false);
                 caps.supports_video = val.get("supports_video").and_then(Value::as_bool).unwrap_or(false);
+                caps.supports_audio = val.get("supports_audio").and_then(Value::as_bool).unwrap_or(false);
                 break;
             }
         }
@@ -272,10 +274,12 @@ impl WorkerClient {
         static TEXT_ONLY: WorkerCapabilities = WorkerCapabilities {
             supports_image: false,
             supports_video: false,
+            supports_audio: false,
         };
         static WITH_IMAGE: WorkerCapabilities = WorkerCapabilities {
             supports_image: true,
             supports_video: false,
+            supports_audio: false,
         };
         if let Some(i) = &self.inner {
             &i.capabilities

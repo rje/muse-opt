@@ -1195,6 +1195,9 @@ struct SmiddyEngine {
   __nv_bfloat16* draft_out_norm = nullptr;
   __nv_bfloat16* draft_hproj_w = nullptr;
   std::vector<DraftLayer> dlayers;
+  bool has_draft = true;
+  bool has_draft_conv = true;
+  bool has_draft_selector = true;
 
   DownStageSlot slots[2];
   DownStageSlot gu_slots[2];
@@ -1271,7 +1274,7 @@ struct SmiddyEngine {
         total += r * (2 * kTargetHeadDim * 2);
       }
     }
-    for (int i = 0; i < mc.draft_layers; ++i) {
+    for (int i = 0; i < static_cast<int>(dlayers.size()); ++i) {
       size_t r = static_cast<size_t>(kDraftKvHeads) * static_cast<size_t>(kv_draft_rows(i, draft_len, draft_dirty));
       total += r * (2 * kDraftHeadDim * 2);
     }
@@ -1303,7 +1306,7 @@ struct SmiddyEngine {
   void save_gpu_kv_to_ram() {
     if (kv_ram_budget_bytes == 0) return;
     int tok_len = static_cast<int>(cached_tokens.size());
-    if (tok_len < 256 || cached_draft_len < tok_len) return;
+    if (tok_len < 256 || (has_draft && cached_draft_len < tok_len)) return;
     size_t need = kv_snapshot_bytes(tok_len, cached_tgt_dirty, cached_draft_len, cached_draft_dirty);
     if (need == 0 || need > kv_ram_budget_bytes) return;
 
@@ -1367,7 +1370,7 @@ struct SmiddyEngine {
       }
     }
     if (stages.size() > 1) cudaSetDevice(stages[0].dev_id);
-    for (int i = 0; i < mc.draft_layers; ++i) {
+    for (int i = 0; i < static_cast<int>(dlayers.size()); ++i) {
       auto& D = dlayers[i];
       int rows = kv_draft_rows(i, cached_draft_len, cached_draft_dirty);
       size_t eb = static_cast<size_t>(kDraftHeadDim) * 2;
@@ -1431,7 +1434,7 @@ struct SmiddyEngine {
       }
     }
     if (stages.size() > 1) cudaSetDevice(stages[0].dev_id);
-    for (int i = 0; i < mc.draft_layers; ++i) {
+    for (int i = 0; i < static_cast<int>(dlayers.size()); ++i) {
       auto& D = dlayers[i];
       int rows = kv_draft_rows(i, slot.draft_len, slot.draft_dirty);
       size_t eb = static_cast<size_t>(kDraftHeadDim) * 2;
@@ -1478,7 +1481,7 @@ struct SmiddyEngine {
 
   // Write `n_new` tapped target hidden states (starting at `tap_row_off`) into draft K/V cache without running draft decode.
   cudaError_t flush_draft_ctx(int n_new, int ctx_start, bool sync_after = true, int tap_row_off = 0) {
-    if (n_new <= 0) return cudaSuccess;
+    if (!has_draft || n_new <= 0) return cudaSuccess;
     const int chunk_max = std::max(1, max_flush_rows);
     for (int off = 0; off < n_new; off += chunk_max) {
       int k = std::min(chunk_max, n_new - off);
@@ -1650,8 +1653,12 @@ struct SmiddyEngine {
     for (int i = 0; i < mc.draft_layers; ++i) {
       const auto& D = dlayers[i];
       __nv_bfloat16* dprep_kv = dctx + size_t(n_new) * kDraftDim;
-      int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
-      dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep_kv, 16, st);
+      if (has_draft_conv) {
+        int8_w8a16_conv_mm(dh, D.attn_conv_q, D.attn_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
+        dflash_grouped_conv_apply(dh, D.attn_conv_base, dc, 0, dprep_kv, 16, st);
+      } else {
+        cudaMemcpyAsync(dprep_kv, dh, 16 * kDraftDim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+      }
       // Batch [dctx (n_new); dprep (16)] through D.kv once per layer (-38 MB weight reads, -5 launches).
       marlin_w4a16_linear(dctx, reinterpret_cast<const uint4*>(D.kv.b), reinterpret_cast<const uint4*>(D.kv.s), D.kv.w_pts, true, dgu, n_new + 16, 2 * kDraftKvDim, kDraftDim, st, D.kv.s_base);
       dflash_k_norm_rope_write_bf16_dptr(dgu, dgu + kDraftKvDim, D.k_norm, D.inv_freq, d_cs, D.cache_cap, D.k_cache, D.v_cache, n_new, st, 2 * kDraftKvDim);
@@ -1660,24 +1667,48 @@ struct SmiddyEngine {
       dflash_blk_qk_norm_rope_bf16_dptr(dq, kv_blk, D.q_norm, D.k_norm, D.inv_freq, d_tc, dqr, dkr, 16, st, 2 * kDraftKvDim);
       dflash_sdpa_noncausal_bf16_dptr(dqr, D.k_cache, D.v_cache, dkr, kv_blk + kDraftKvDim, d_tc, D.cache_cap, mc.draft_window, dattn, 16, st, 2 * kDraftKvDim);
       marlin_w4a16_linear(dattn, reinterpret_cast<const uint4*>(D.o.b), reinterpret_cast<const uint4*>(D.o.s), D.o.w_pts, false, do_out, 16, kDraftDim, kDraftQDim, st, D.o.s_base);
-      dflash_conv_apply_add_rmsnorm_bf16w(do_out, D.attn_conv_base, dc, 1, dx, D.post_attn_ln, dh, 16, mc.draft_norm_eps, st);
+      if (has_draft_conv) {
+        dflash_conv_apply_add_rmsnorm_bf16w(do_out, D.attn_conv_base, dc, 1, dx, D.post_attn_ln, dh, 16, mc.draft_norm_eps, st);
+      } else {
+        add_inplace_bf16(dx, do_out, 16 * kDraftDim, st);
+        rmsnorm_bf16w(dx, D.post_attn_ln, dh, 16, kDraftDim, mc.draft_norm_eps, st);
+      }
 
-      int8_w8a16_conv_mm(dh, D.mlp_conv_q, D.mlp_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
+      if (has_draft_conv) {
+        int8_w8a16_conv_mm(dh, D.mlp_conv_q, D.mlp_conv_sc, dc, 16, kDraftConvProjOut, kDraftDim, st);
+      }
       if (has_w4a8) {
-        dflash_conv_apply_quant_fp8_k6656(dh, D.mlp_conv_base, dc, 0, a_fp8, a_fp8_sc, 16, st);
+        if (has_draft_conv) {
+          dflash_conv_apply_quant_fp8_k6656(dh, D.mlp_conv_base, dc, 0, a_fp8, a_fp8_sc, 16, st);
+        } else {
+          quant_fp8_rowwise_bf16(dh, a_fp8, a_fp8_sc, 16, kDraftDim, st);
+        }
         marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st, D.gate_up.s_base, D.gate_up.is_b2);
         swiglu_split_2d_quant_fp8(dgu, a_fp8, a_fp8_sc, 16, kDraftFfnDim, st);
         marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st, D.down.s_base, D.down.is_b2);
       } else {
-        dflash_grouped_conv_apply(dh, D.mlp_conv_base, dc, 0, dprep, 16, st);
-        marlin_w4a16_linear(dprep, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st, D.gate_up.s_base, D.gate_up.is_b2);
+        const __nv_bfloat16* mlp_in = dh;
+        if (has_draft_conv) {
+          dflash_grouped_conv_apply(dh, D.mlp_conv_base, dc, 0, dprep, 16, st);
+          mlp_in = dprep;
+        }
+        marlin_w4a16_linear(mlp_in, reinterpret_cast<const uint4*>(D.gate_up.b), reinterpret_cast<const uint4*>(D.gate_up.s), D.gate_up.w_pts, false, dgu, 16, 2 * kDraftFfnDim, kDraftDim, st, D.gate_up.s_base, D.gate_up.is_b2);
         swiglu_split_2d_bf16(dgu, dmid, 16, kDraftFfnDim, st);
         marlin_w4a16_linear(dmid, reinterpret_cast<const uint4*>(D.down.b), reinterpret_cast<const uint4*>(D.down.s), D.down.w_pts, false, dmlp, 16, kDraftDim, kDraftFfnDim, st, D.down.s_base, D.down.is_b2);
       }
-      if (i + 1 < mc.draft_layers) {
-        dflash_conv_apply_add_rmsnorm_bf16w(dmlp, D.mlp_conv_base, dc, 1, dx, dlayers[i + 1].input_ln, dh, 16, mc.draft_norm_eps, st);
+      if (has_draft_conv) {
+        if (i + 1 < mc.draft_layers) {
+          dflash_conv_apply_add_rmsnorm_bf16w(dmlp, D.mlp_conv_base, dc, 1, dx, dlayers[i + 1].input_ln, dh, 16, mc.draft_norm_eps, st);
+        } else {
+          dflash_conv_apply_add_rmsnorm_bf16w(dmlp, D.mlp_conv_base, dc, 1, dx, draft_out_norm, dx, 16, mc.draft_norm_eps, st);
+        }
       } else {
-        dflash_conv_apply_add_rmsnorm_bf16w(dmlp, D.mlp_conv_base, dc, 1, dx, draft_out_norm, dx, 16, mc.draft_norm_eps, st);
+        add_inplace_bf16(dx, dmlp, 16 * kDraftDim, st);
+        if (i + 1 < mc.draft_layers) {
+          rmsnorm_bf16w(dx, dlayers[i + 1].input_ln, dh, 16, kDraftDim, mc.draft_norm_eps, st);
+        } else {
+          rmsnorm_bf16w(dx, draft_out_norm, dx, 16, kDraftDim, mc.draft_norm_eps, st);
+        }
       }
     }
     const __nv_bfloat16* h15 = dx + kDraftDim;
@@ -1689,11 +1720,13 @@ struct SmiddyEngine {
     } else {
       marlin_w4a16_linear(h15, reinterpret_cast<const uint4*>(lm_head.b), reinterpret_cast<const uint4*>(lm_head.s), lm_head.w_pts, false, logits, 15, head_n, kTargetDim, st, lm_head.s_base);
     }
-    bf16_linear_nt_small(h15, draft_hproj_w, dhproj, 15, kDraftSelectorRank, kDraftDim, st);
+    if (has_draft_selector) {
+      bf16_linear_nt_small(h15, draft_hproj_w, dhproj, 15, kDraftSelectorRank, kDraftDim, st);
+      cudaMemcpyAsync(h_proj, dhproj, 15 * kDraftSelectorRank * sizeof(float), cudaMemcpyDeviceToHost, st);
+    }
     topk16_bf16(logits, 15, head_v, head_n, d_topk_vals, d_topk_ids, st);
     cudaMemcpyAsync(h_topk_vals, d_topk_vals, 15 * 16 * sizeof(float), cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_topk_ids, d_topk_ids, 15 * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(h_proj, dhproj, 15 * kDraftSelectorRank * sizeof(float), cudaMemcpyDeviceToHost, st);
     if (use_split_head && draft_full_head_turn) {
       __nv_bfloat16* logits_lo = logits + size_t(15) * lm_head_hi_n;
       marlin_w4a8_linear(a_fp8, a_fp8_sc, reinterpret_cast<const uint4*>(lm_head_lo.b), reinterpret_cast<const uint4*>(lm_head_lo.s), lm_head_lo.w_pts, false, logits_lo, 15, lm_head_lo_n, kTargetDim, st, lm_head_lo.s_base);
@@ -2767,6 +2800,11 @@ struct SmiddyEngine {
   cudaError_t run_draft(int32_t anchor_tok, int n_new, int ctx_start, int32_t out_draft[16]) {
     cudaError_t e = run_draft_raw(anchor_tok, n_new, ctx_start);
     if (e != cudaSuccess) return e;
+    if (!has_draft_selector) {
+      out_draft[0] = anchor_tok;
+      for (int k = 0; k < 15; ++k) out_draft[k + 1] = h_topk_ids[k * 16];
+      return cudaSuccess;
+    }
     draft_select_chain_topk_cpu(h_topk_vals, h_topk_ids, h_proj, pred_cb, succ_cb, anchor_tok, out_draft);
     return cudaSuccess;
   }
@@ -2945,13 +2983,23 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     std::memcpy(&raw, embed_o3, 4);
     E->embed_w_pts = 1.0f / raw;
   }
-  E->pred_cb = reinterpret_cast<const __nv_bfloat16*>(
-      E->archive.require_tensor("draft.candidate_selector.predecessor_codebook.weight",
-                                uint64_t(mc.vocab_size) * kDraftSelectorRank * 2, &err));
-  E->succ_cb = reinterpret_cast<const __nv_bfloat16*>(
-      E->archive.require_tensor("draft.candidate_selector.successor_codebook.weight",
-                                uint64_t(mc.vocab_size) * kDraftSelectorRank * 2, &err));
-  if (!E->embed_q || !E->embed_s || !E->pred_cb || !E->succ_cb) {
+  bool env_no_draft = (std::getenv("SMIDDY_NO_DRAFT") && std::string(std::getenv("SMIDDY_NO_DRAFT")) == "1");
+  bool archive_has_draft = (E->archive.find("draft.fc.b_pack") != nullptr) ||
+                           (E->archive.find("draft.fc.qdata") != nullptr) ||
+                           (E->archive.find("draft.fc.weight") != nullptr);
+  E->has_draft = archive_has_draft && !env_no_draft;
+  E->has_draft_conv = E->has_draft && (E->archive.find("draft.layers.0.attention_conv.base_kernel") != nullptr);
+  E->has_draft_selector = E->has_draft && (E->archive.find("draft.candidate_selector.hidden_projection.weight") != nullptr);
+
+  if (E->has_draft_selector) {
+    E->pred_cb = reinterpret_cast<const __nv_bfloat16*>(
+        E->archive.require_tensor("draft.candidate_selector.predecessor_codebook.weight",
+                                  uint64_t(mc.vocab_size) * kDraftSelectorRank * 2, &err));
+    E->succ_cb = reinterpret_cast<const __nv_bfloat16*>(
+        E->archive.require_tensor("draft.candidate_selector.successor_codebook.weight",
+                                  uint64_t(mc.vocab_size) * kDraftSelectorRank * 2, &err));
+  }
+  if (!E->embed_q || !E->embed_s || (E->has_draft_selector && (!E->pred_cb || !E->succ_cb))) {
     set_err(err_buf, err_cap, err);
     delete E; return nullptr;
   }
@@ -3291,54 +3339,63 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     return fail();
   }
   E->output_norm = static_cast<float*>(load_raw(E->archive, "output_norm.weight", kTargetDim * 4, E->stream, err_buf, err_cap));
-  if (!E->output_norm ||
-      !load_std(E->archive, "draft.fc", kDraftDim, kDraftDim, 5 * kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->draft_fc, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b)) {
+  if (!E->output_norm) {
     cudaFree(sq); cudaFree(ss); return fail();
   }
-  E->draft_hidden_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.hidden_norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-  E->draft_out_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-  E->draft_hproj_w = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.candidate_selector.hidden_projection.weight", size_t(kDraftSelectorRank) * kDraftDim * 2, E->stream, err_buf, err_cap));
-  if (!E->draft_hidden_norm || !E->draft_out_norm || !E->draft_hproj_w) {
-    cudaFree(sq); cudaFree(ss); return fail();
-  }
-  int draft_ring_slack = (total_vram_rs >= (22ULL << 30) && cfg->max_ctx >= 16384 && cfg->offload_mlps == 0)
-                       ? 4096
-                       : std::min(ring_slack, 1024);
-  int draft_cap = std::min(mc.draft_window + draft_ring_slack, cfg->max_ctx + 64);
-  E->draft_ring_cap = draft_cap;
-  E->dlayers.resize(mc.draft_layers);
-  for (int i = 0; i < mc.draft_layers; ++i) {
-    auto& D = E->dlayers[i];
-    std::string p = "draft.layers." + std::to_string(i);
-    D.cache_cap = draft_cap;
-    D.input_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".input_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-    D.post_attn_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".post_attention_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-    D.q_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.q_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
-    D.k_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.k_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
-    D.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (kDraftHeadDim / 2) * 4, E->stream, err_buf, err_cap));
-    D.attn_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
-    D.attn_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
-    D.attn_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
-    D.mlp_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
-    D.mlp_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
-    D.mlp_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
-    bool has_new_gu = (E->archive.find(p + ".mlp.gate_up.qdata") != nullptr);
-    if (!D.input_ln || !D.post_attn_ln || !D.q_norm || !D.k_norm || !D.inv_freq ||
-        !D.attn_conv_base || !D.attn_conv_q || !D.attn_conv_sc ||
-        !D.mlp_conv_base || !D.mlp_conv_q || !D.mlp_conv_sc ||
-        !load_std(E->archive, p + ".self_attn.q_proj", kDraftQDim, kDraftQDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.q, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
-        !load_draft_kv(E->archive, p, MarlinMode::W4A16, sq, ss, E->stream, D.kv, err_buf, err_cap, E->enable_s6b) ||
-        !load_std(E->archive, p + ".self_attn.o_proj", kDraftDim, kDraftDim, kDraftQDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.o, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
-        !load_linear(E->archive,
-                     has_new_gu ? (p + ".mlp.gate_up.qdata") : (p + ".mlp.gate_up_q"),
-                     has_new_gu ? (p + ".mlp.gate_up.scale") : (p + ".mlp.gate_up_s"),
-                     has_new_gu ? (p + ".mlp.gate_up.w_pts") : (p + ".mlp.pts_g"),
-                     "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.gate_up, err_buf, err_cap, E->enable_s6b, E->enable_draft_2b) ||
-        !load_std(E->archive, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.down, err_buf, err_cap, marlin_mode_from_int(mc.draft_down_marlin_mode), true, E->enable_s6b, E->enable_draft_2b)) {
+  if (E->has_draft) {
+    if (!load_std(E->archive, "draft.fc", kDraftDim, kDraftDim, 5 * kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->draft_fc, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b)) {
       cudaFree(sq); cudaFree(ss); return fail();
     }
+    E->draft_hidden_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.hidden_norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+    E->draft_out_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+    if (E->has_draft_selector) {
+      E->draft_hproj_w = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.candidate_selector.hidden_projection.weight", size_t(kDraftSelectorRank) * kDraftDim * 2, E->stream, err_buf, err_cap));
+    }
+    if (!E->draft_hidden_norm || !E->draft_out_norm || (E->has_draft_selector && !E->draft_hproj_w)) {
+      cudaFree(sq); cudaFree(ss); return fail();
+    }
+    int draft_ring_slack = (total_vram_rs >= (22ULL << 30) && cfg->max_ctx >= 16384 && cfg->offload_mlps == 0)
+                         ? 4096
+                         : std::min(ring_slack, 1024);
+    int draft_cap = std::min(mc.draft_window + draft_ring_slack, cfg->max_ctx + 64);
+    E->draft_ring_cap = draft_cap;
+    E->dlayers.resize(mc.draft_layers);
+    for (int i = 0; i < mc.draft_layers; ++i) {
+      auto& D = E->dlayers[i];
+      std::string p = "draft.layers." + std::to_string(i);
+      D.cache_cap = draft_cap;
+      D.input_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".input_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+      D.post_attn_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".post_attention_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+      D.q_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.q_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
+      D.k_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.k_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
+      D.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (kDraftHeadDim / 2) * 4, E->stream, err_buf, err_cap));
+      if (E->has_draft_conv) {
+        D.attn_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
+        D.attn_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
+        D.attn_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
+        D.mlp_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
+        D.mlp_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
+        D.mlp_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
+      }
+      bool has_new_gu = (E->archive.find(p + ".mlp.gate_up.qdata") != nullptr);
+      bool conv_ok = !E->has_draft_conv ||
+                     (D.attn_conv_base && D.attn_conv_q && D.attn_conv_sc &&
+                      D.mlp_conv_base && D.mlp_conv_q && D.mlp_conv_sc);
+      if (!D.input_ln || !D.post_attn_ln || !D.q_norm || !D.k_norm || !D.inv_freq || !conv_ok ||
+          !load_std(E->archive, p + ".self_attn.q_proj", kDraftQDim, kDraftQDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.q, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
+          !load_draft_kv(E->archive, p, MarlinMode::W4A16, sq, ss, E->stream, D.kv, err_buf, err_cap, E->enable_s6b) ||
+          !load_std(E->archive, p + ".self_attn.o_proj", kDraftDim, kDraftDim, kDraftQDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.o, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
+          !load_linear(E->archive,
+                       has_new_gu ? (p + ".mlp.gate_up.qdata") : (p + ".mlp.gate_up_q"),
+                       has_new_gu ? (p + ".mlp.gate_up.scale") : (p + ".mlp.gate_up_s"),
+                       has_new_gu ? (p + ".mlp.gate_up.w_pts") : (p + ".mlp.pts_g"),
+                       "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.gate_up, err_buf, err_cap, E->enable_s6b, E->enable_draft_2b) ||
+          !load_std(E->archive, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.down, err_buf, err_cap, marlin_mode_from_int(mc.draft_down_marlin_mode), true, E->enable_s6b, E->enable_draft_2b)) {
+        cudaFree(sq); cudaFree(ss); return fail();
+      }
+    }
+    cudaStreamSynchronize(E->stream);
   }
-  cudaStreamSynchronize(E->stream);
 
   // Free draft staging buffers before loading target layers per stage.
   cudaStreamSynchronize(E->stream);
@@ -3352,9 +3409,11 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
 
   E->is_tap.assign(mc.num_layers, false);
   E->tap_slot.assign(mc.num_layers, 0);
-  for (int t = 0; t < static_cast<int>(mc.draft_tap_layers.size()); ++t) {
-    int lid = mc.draft_tap_layers[t];
-    if (lid >= 0 && lid < mc.num_layers) { E->is_tap[lid] = true; E->tap_slot[lid] = t; }
+  if (E->has_draft) {
+    for (int t = 0; t < static_cast<int>(mc.draft_tap_layers.size()); ++t) {
+      int lid = mc.draft_tap_layers[t];
+      if (lid >= 0 && lid < mc.num_layers) { E->is_tap[lid] = true; E->tap_slot[lid] = t; }
+    }
   }
   int ring_cap = std::min(mc.sliding_window + ring_slack, cfg->max_ctx + 64);
   E->tgt_ring_cap = ring_cap;
@@ -3480,7 +3539,7 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     }
   }
   if (E->stages.size() > 1) cudaSetDevice(E->stages[0].dev_id);
-  for (int i = 0; i < mc.draft_layers; ++i) {
+  for (int i = 0; i < static_cast<int>(E->dlayers.size()); ++i) {
     auto& D = E->dlayers[i];
     size_t dkv = size_t(kDraftKvHeads) * D.cache_cap * kDraftHeadDim * 2;
     if (cudaMalloc(&D.k_cache, dkv) != cudaSuccess || cudaMalloc(&D.v_cache, dkv) != cudaSuccess) {
@@ -3808,7 +3867,7 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     set_err(err_buf, err_cap, "cudaHostAlloc failed");
     return fail();
   }
-  {
+  if (E->has_draft) {
     int32_t mtok = mc.draft_mask_token_id;
     embed_rows_cpu(E->embed_q, E->embed_s, &mtok, 1, false, E->embed_w_pts, mc.vocab_size, mc.norm_eps, E->h_embed);
     for (int r = 0; r < 15; ++r) {
@@ -4082,9 +4141,9 @@ static int32_t generate_core(
   while (lcp < max_lcp && E->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
   bool tgt_ring_ok = (E->cached_tgt_dirty <= E->tgt_ring_cap) ||
                      (E->cached_tgt_dirty - lcp <= E->tgt_ring_cap - E->mc.sliding_window);
-  bool draft_ring_ok = (E->cached_draft_dirty <= E->draft_ring_cap) ||
+  bool draft_ring_ok = !E->has_draft || (E->cached_draft_dirty <= E->draft_ring_cap) ||
                        (E->cached_draft_dirty - lcp <= E->draft_ring_cap - E->mc.draft_window);
-  int gpu_reused = (lcp > 0 && E->cached_draft_len >= lcp && tgt_ring_ok && draft_ring_ok) ? lcp : 0;
+  int gpu_reused = (lcp > 0 && (!E->has_draft || E->cached_draft_len >= lcp) && tgt_ring_ok && draft_ring_ok) ? lcp : 0;
 
   // Check host-RAM multi-slot LRU KV prefix cache for a significantly longer match.
   int best_slot_idx = -1;
@@ -4098,9 +4157,9 @@ static int32_t generate_core(
       while (slcp < smax && sl.tokens[slcp] == prompt_ids[slcp]) ++slcp;
       bool st_ok = (sl.tgt_dirty <= E->tgt_ring_cap) ||
                    (sl.tgt_dirty - slcp <= E->tgt_ring_cap - E->mc.sliding_window);
-      bool sd_ok = (sl.draft_dirty <= E->draft_ring_cap) ||
+      bool sd_ok = !E->has_draft || (sl.draft_dirty <= E->draft_ring_cap) ||
                    (sl.draft_dirty - slcp <= E->draft_ring_cap - E->mc.draft_window);
-      int sre = (slcp > 0 && sl.draft_len >= slcp && st_ok && sd_ok) ? slcp : 0;
+      int sre = (slcp > 0 && (!E->has_draft || sl.draft_len >= slcp) && st_ok && sd_ok) ? slcp : 0;
       if (sre > best_slot_reused) {
         best_slot_reused = sre;
         best_slot_idx = static_cast<int>(si);
@@ -4139,13 +4198,13 @@ static int32_t generate_core(
 
   int pos = reused, ctx_start = reused, n_new = 0;
   int draft_start = std::max(0, n_prompt - E->mc.draft_window);
-  if (E->tap_cap >= E->prefill_chunk) {
+  if (E->tap_cap >= E->prefill_chunk || !E->has_draft) {
     while (pos < n_prompt) {
       int ch = std::min(E->prefill_chunk, n_prompt - pos);
       bool last_chunk = (pos + ch >= n_prompt);
-      int flush_lo = std::max(pos, draft_start);
-      int flush_hi = last_chunk ? (n_prompt - 1) : (pos + ch);
-      bool need_tap_all = (flush_hi > flush_lo) || last_chunk;
+      int flush_lo = E->has_draft ? std::max(pos, draft_start) : pos;
+      int flush_hi = E->has_draft ? (last_chunk ? (n_prompt - 1) : (pos + ch)) : pos;
+      bool need_tap_all = E->has_draft && ((flush_hi > flush_lo) || last_chunk);
       cudaError_t _ce = E->run_target(
           prompt_ids + pos, ch, pos, false, false,
           nullptr, nullptr, do_sample && last_chunk, need_tap_all, !last_chunk, overlays_opt);
@@ -4160,7 +4219,7 @@ static int32_t generate_core(
         ctx_start = pos + ch;
       }
       if (last_chunk) {
-        if (ch > 1) {
+        if (E->has_draft && ch > 1) {
           _ce = cudaMemcpyAsync(
               E->tapped, E->tapped + size_t(ch - 1) * (5 * kTargetDim),
               size_t(5 * kTargetDim) * sizeof(__nv_bfloat16),
@@ -4264,7 +4323,7 @@ static int32_t generate_core(
   int total_steps = 0, total_acc = 0;
   double draft_ms = 0.0, target_ms = 0.0;
   int req_tree = ((E->cfg.kv_dtype == 1 || E->cfg.kv_dtype == 2) && E->d_kv_tmp_acc != nullptr) ? E->cfg.tree_size : 16;
-  bool use_tree = (req_tree == 32 || req_tree == 64);
+  bool use_tree = E->has_draft && E->has_draft_selector && (req_tree == 32 || req_tree == 64);
   auto t_d0 = std::chrono::steady_clock::now();
   bool use_tgraph_here = (E->target_graph_mode >= 2) ||
                          (E->target_graph_mode == 1 && E->offloaded_ids.size() <= 8 && E->offloaded_gu_ids.empty());
@@ -4410,12 +4469,15 @@ static int32_t generate_core(
       }
       for (int i = 0; i < prop_m; ++i) tree_pos[i] = pos + tree_depth[i];
       is_tree_step = true;
-    } else if (E->cfg.sam_in_tree && mlen >= 6 && sam_n == 15) {
+    } else if (E->cfg.sam_in_tree && mlen >= 6 && sam_n >= 15) {
       cudaError_t _fe = E->flush_draft_ctx(n_new, ctx_start, false);
       if (_fe != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in flush_draft_ctx: ") + cudaGetErrorString(_fe)); return -1; }
       draft_blk[0] = anchor;
       for (int k = 0; k < 15; ++k) draft_blk[k + 1] = sam_toks[k];
       prop_m = 16;
+    } else if (!E->has_draft) {
+      draft_blk[0] = anchor;
+      prop_m = 1;
     } else {
       cudaError_t _ce = E->run_draft(anchor, n_new, ctx_start, draft_blk);
       if (_ce != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in run_draft: ") + cudaGetErrorString(_ce)); return -1; }
@@ -4634,8 +4696,8 @@ static int32_t generate_core(
       E->cached_draft_dirty = std::min(E->cached_draft_dirty, std::max(ctx_start, min_ov_start));
       E->sam_synced = false;
     }
-  } else if (n_new > 0 && ctx_start + n_new == pos && E->flush_draft_ctx(n_new, ctx_start) == cudaSuccess) {
-    E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
+  } else if (n_new > 0 && ctx_start + n_new == pos && (!E->has_draft || E->flush_draft_ctx(n_new, ctx_start) == cudaSuccess)) {
+    if (E->has_draft) E->cached_draft_dirty = std::max(E->cached_draft_dirty, ctx_start + n_new);
     E->cached_draft_len = ctx_start + n_new;
   } else if (ctx_start + n_new != pos) {
     E->reset_kv_prefix();

@@ -28,6 +28,7 @@ pub struct AppState {
     pub plan: WorkerLaunchPlan,
     pub slots: Arc<Semaphore>,
     pub sessions: Arc<Mutex<SessionTable>>,
+    pub responses: Arc<Mutex<crate::responses::ResponseStore>>,
 }
 
 #[derive(Debug)]
@@ -172,7 +173,7 @@ struct ApiErrorDetail {
     code: String,
 }
 
-fn api_error(status: StatusCode, err_type: &str, code: &str, message: impl Into<String>) -> Response {
+pub(crate) fn api_error(status: StatusCode, err_type: &str, code: &str, message: impl Into<String>) -> Response {
     (
         status,
         Json(ApiErrorBody {
@@ -186,7 +187,7 @@ fn api_error(status: StatusCode, err_type: &str, code: &str, message: impl Into<
         .into_response()
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -221,6 +222,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(crate::responses::create_response))
+        .route(
+            "/v1/responses/:id",
+            get(crate::responses::get_response).delete(crate::responses::delete_response),
+        )
         .route("/v1/sessions/:id", delete(delete_session))
         .route("/v1/sam/ingest", post(sam_ingest))
         .route("/v1/sam", delete(sam_clear))
@@ -232,6 +238,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let sessions = state.sessions.lock().await.active_count();
     let healthy = state.worker.is_healthy();
     let status = if healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let caps = state.worker.capabilities();
     (
         status,
         Json(json!({
@@ -240,7 +247,9 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
             "arch": state.plan.arch.as_str(),
             "tier": state.plan.tier.as_str(),
             "context": state.plan.context,
-            "supports_image": state.worker.capabilities().supports_image,
+            "supports_image": caps.supports_image,
+            "supports_video": caps.supports_video,
+            "supports_audio": caps.supports_audio,
             "sessions": sessions,
             "max_sessions": state.plan.max_sessions,
         })),
@@ -248,6 +257,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
+    let caps = state.worker.capabilities();
     Json(json!({
         "object": "list",
         "data": [{
@@ -256,6 +266,11 @@ async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
             "created": unix_now(),
             "owned_by": "smiddy",
             "context_length": state.plan.context,
+            "capabilities": {
+                "image": caps.supports_image,
+                "video": caps.supports_video,
+                "audio": caps.supports_audio,
+            },
         }]
     }))
 }
@@ -300,9 +315,9 @@ async fn delete_session(State(state): State<AppState>, AxumPath(id): AxumPath<St
     }
 }
 
-struct SessionGuard {
-    sessions: Arc<Mutex<SessionTable>>,
-    sid: Option<String>,
+pub(crate) struct SessionGuard {
+    pub(crate) sessions: Arc<Mutex<SessionTable>>,
+    pub(crate) sid: Option<String>,
 }
 
 impl Drop for SessionGuard {
@@ -320,10 +335,10 @@ impl Drop for SessionGuard {
     }
 }
 
-struct CancelOnDrop {
-    worker: WorkerClient,
-    request_id: u64,
-    armed: bool,
+pub(crate) struct CancelOnDrop {
+    pub(crate) worker: WorkerClient,
+    pub(crate) request_id: u64,
+    pub(crate) armed: bool,
 }
 
 impl Drop for CancelOnDrop {
@@ -347,6 +362,12 @@ async fn chat_completions(
         return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", "empty_messages", "messages must be non-empty");
     }
 
+    if let Err((code, msg)) =
+        crate::template::validate_media_capabilities(&req.messages, state.worker.capabilities())
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg);
+    }
+
     let rendered = match state.renderer.render(
         &req.messages,
         req.tools.as_deref(),
@@ -361,8 +382,8 @@ async fn chat_completions(
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "vision_unsupported",
-            "loaded model does not include a vision encoder",
+            "image_unsupported",
+            "loaded model does not accept image inputs (restart with --vision if this model supports vision)",
         );
     }
 

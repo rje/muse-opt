@@ -4,6 +4,7 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 const CHAT_TEMPLATE: &str = include_str!("../assets/chat_template.jinja");
+const CHAT_TEMPLATE_GLIMMER_1_0: &str = include_str!("../assets/chat_template_glimmer_1_0.jinja");
 
 #[derive(Debug, Error)]
 pub enum TemplateError {
@@ -11,6 +12,8 @@ pub enum TemplateError {
     Render(#[from] MjError),
     #[error("invalid message: {0}")]
     InvalidMessage(String),
+    #[error("failed to read chat template file: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +59,57 @@ pub struct RenderedPrompt {
     pub has_images: bool,
 }
 
+/// Validate that all media content parts in `messages` are supported by the loaded model.
+/// Runs before template rendering so unsupported modalities always return a clear error
+/// code even when a client sends remote URLs or non-data URIs.
+pub fn validate_media_capabilities(
+    messages: &[ChatMessage],
+    caps: &crate::worker::WorkerCapabilities,
+) -> Result<(), (&'static str, String)> {
+    for msg in messages {
+        let Some(Value::Array(parts)) = &msg.content else {
+            continue;
+        };
+        for part in parts {
+            let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+            match ptype {
+                "image_url" | "input_image" | "image" => {
+                    if !caps.supports_image {
+                        return Err((
+                            "image_unsupported",
+                            "loaded model does not accept image inputs (restart with --vision if this model supports vision)".into(),
+                        ));
+                    }
+                }
+                "video_url" | "input_video" | "video" => {
+                    if !caps.supports_video {
+                        return Err((
+                            "video_unsupported",
+                            "loaded model does not accept video inputs".into(),
+                        ));
+                    }
+                }
+                "input_audio" | "audio_url" | "audio" => {
+                    if !caps.supports_audio {
+                        return Err((
+                            "audio_unsupported",
+                            "loaded model does not accept audio inputs".into(),
+                        ));
+                    }
+                }
+                "input_file" | "file" => {
+                    return Err((
+                        "file_unsupported",
+                        "loaded model does not accept file inputs".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct ChatRenderer {
     env: Environment<'static>,
 }
@@ -84,24 +138,61 @@ fn utc_today_ymd() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+fn default_pinned_date() -> String {
+    match std::env::var("SMIDDY_PIN_DATE").or_else(|_| std::env::var("GLIMMER_PIN_DATE")) {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("null") {
+                String::new()
+            } else {
+                t.to_string()
+            }
+        }
+        // Pin UTC YYYY-MM-DD once at startup so sessions spanning UTC midnight never bust KV cache.
+        Err(_) => utc_today_ymd(),
+    }
+}
+
 impl ChatRenderer {
     pub fn new() -> Self {
-        let pinned_date = match std::env::var("SMIDDY_PIN_DATE").or_else(|_| std::env::var("GLIMMER_PIN_DATE")) {
-            Ok(v) => {
-                let t = v.trim();
-                if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("null") {
-                    String::new()
-                } else {
-                    t.to_string()
-                }
-            }
-            // Pin UTC YYYY-MM-DD once at startup so sessions spanning UTC midnight never bust KV cache.
-            Err(_) => utc_today_ymd(),
-        };
-        Self::with_pinned_date(pinned_date)
+        Self::with_pinned_date(default_pinned_date())
     }
 
     pub fn with_pinned_date(pinned_date: String) -> Self {
+        Self::from_template_str(CHAT_TEMPLATE, pinned_date)
+            .expect("embedded chat_template.jinja must parse")
+    }
+
+    /// Load a chat template from an explicit file, a sidecar `chat_template.jinja` beside the
+    /// tokenizer, or select an embedded template based on `model_id`.
+    pub fn from_model_or_path(
+        model_id: &str,
+        explicit_path: Option<&std::path::Path>,
+        tokenizer_path: Option<&std::path::Path>,
+    ) -> Result<Self, TemplateError> {
+        let pinned = default_pinned_date();
+        if let Some(p) = explicit_path {
+            let src = std::fs::read_to_string(p)?;
+            return Self::from_template_str(&src, pinned);
+        }
+        if let Some(sidecar) = tokenizer_path
+            .and_then(|tp| tp.parent())
+            .map(|d| d.join("chat_template.jinja"))
+            .filter(|p| p.is_file())
+        {
+            let src = std::fs::read_to_string(sidecar)?;
+            return Self::from_template_str(&src, pinned);
+        }
+        let ml = model_id.to_ascii_lowercase();
+        let tpl = if ml.contains("1.0") || ml.contains("1_0") || ml == "muse-glimmer-30b" {
+            CHAT_TEMPLATE_GLIMMER_1_0
+        } else {
+            CHAT_TEMPLATE
+        };
+        Self::from_template_str(tpl, pinned)
+    }
+
+    pub fn from_template_str(template_src: &str, pinned_date: String) -> Result<Self, TemplateError> {
         let mut env = Environment::new();
         env.add_function("raise_exception", |msg: String| -> Result<MjValue, MjError> {
             Err(MjError::new(ErrorKind::InvalidOperation, msg))
@@ -231,9 +322,8 @@ impl ChatRenderer {
                 format!("{} has no method named {}", value.kind(), method),
             ))
         });
-        env.add_template("chat", CHAT_TEMPLATE)
-            .expect("embedded chat_template.jinja must parse");
-        Self { env }
+        env.add_template_owned("chat".to_string(), template_src.to_string())?;
+        Ok(Self { env })
     }
 
     pub fn render(
@@ -270,16 +360,16 @@ impl ChatRenderer {
                         for part in parts {
                             let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
                             match ptype {
-                                "text" => {
+                                "text" | "input_text" | "output_text" => {
                                     let txt = part.get("text").and_then(Value::as_str).unwrap_or("");
                                     out_parts.push(json!({"type": "text", "text": txt}));
                                 }
-                                "image_url" => {
+                                "image_url" | "input_image" => {
                                     let url = part
                                         .get("image_url")
-                                        .and_then(|v| v.get("url"))
-                                        .and_then(Value::as_str)
-                                        .ok_or_else(|| TemplateError::InvalidMessage("image_url missing url".into()))?;
+                                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                                        .or_else(|| part.get("url").and_then(Value::as_str))
+                                        .ok_or_else(|| TemplateError::InvalidMessage("image part missing image_url/url".into()))?;
                                     let (mime, b64) = parse_data_uri(url)?;
                                     images.push(json!({
                                         "encoding": "base64",
@@ -289,6 +379,18 @@ impl ChatRenderer {
                                     out_parts.push(json!({"type": "image"}));
                                 }
                                 "image" => {
+                                    if let Some(url) = part
+                                        .get("image_url")
+                                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                                        .or_else(|| part.get("url").and_then(Value::as_str))
+                                    {
+                                        let (mime, b64) = parse_data_uri(url)?;
+                                        images.push(json!({
+                                            "encoding": "base64",
+                                            "mime_type": mime,
+                                            "data": b64,
+                                        }));
+                                    }
                                     out_parts.push(json!({"type": "image"}));
                                 }
                                 _ => {
@@ -609,5 +711,59 @@ mod tests {
         let r_off = ChatRenderer::with_pinned_date(String::new());
         let p_off = r_off.render(&msgs, None, None, None).unwrap().prompt.unwrap();
         assert!(!p_off.contains("Current date:"), "{p_off}");
+    }
+
+    #[test]
+    fn renders_glimmer_1_0_template_chat_and_tools() {
+        let r = ChatRenderer::from_model_or_path("glimmer_1_0", None, None).unwrap();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Read foo.rs".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                name: None,
+                reasoning_content: Some("Let me inspect foo.rs".into()),
+                tool_calls: Some(vec![ToolCall {
+                    index: Some(0),
+                    id: Some("call_1".into()),
+                    call_type: "function".into(),
+                    function: ToolFunctionCall {
+                        name: Some("read_file".into()),
+                        arguments: Some(r#"{"path":"foo.rs"}"#.into()),
+                    },
+                }]),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(Value::String("fn main() {}".into())),
+                name: Some("read_file".into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+            },
+        ];
+        let out = r.render(&msgs, Some(&tools), Some("medium"), None).unwrap();
+        let p = out.prompt.unwrap();
+        assert!(p.contains("read_file"), "{p}");
+        assert!(p.contains("<atem:invoke name=\"read_file\">"), "{p}");
+        assert!(p.contains("<atem:parameter name=\"path\">foo.rs</atem:parameter>"), "{p}");
+        assert!(p.contains("fn main() {}"), "{p}");
+        assert!(p.contains("<|start|>assistant"), "{p}");
     }
 }

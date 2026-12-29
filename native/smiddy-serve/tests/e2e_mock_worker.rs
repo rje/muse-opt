@@ -12,13 +12,14 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
 use tower::ServiceExt;
 
-async fn spawn_mock_server(max_sessions: u32) -> (axum::Router, WorkerClient) {
+async fn spawn_mock_server_with_caps(max_sessions: u32, supports_image: bool) -> (axum::Router, WorkerClient) {
     let dir = std::env::temp_dir().join(format!("smiddy_mock_{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
     let script_path = dir.join("mock_worker.py");
-    let script = r#"#!/usr/bin/env python3
+    let img_flag = if supports_image { "True" } else { "False" };
+    let script = format!(r#"#!/usr/bin/env python3
 import json, sys, time
-print(json.dumps({"ready": True, "supports_image": False, "supports_video": False}), flush=True)
+print(json.dumps({{"ready": True, "supports_image": {img_flag}, "supports_video": False, "supports_audio": False}}), flush=True)
 sessions = set()
 for line in sys.stdin:
     req = json.loads(line)
@@ -28,16 +29,20 @@ for line in sys.stdin:
         sid = req.get("session_id")
         existed = sid in sessions
         sessions.discard(sid)
-        print(json.dumps({"request_id": rid, "closed": True, "existed": existed}), flush=True)
+        print(json.dumps({{"request_id": rid, "closed": True, "existed": existed}}), flush=True)
     elif op == "cancel":
-        print(json.dumps({"request_id": rid, "cancelled": True}), flush=True)
+        print(json.dumps({{"request_id": rid, "cancelled": True}}), flush=True)
     elif op == "generate":
         sid = req.get("session_id")
         reused = 100 if (sid and sid in sessions) else 0
         if sid:
             sessions.add(sid)
         prompt = req.get("prompt", "")
-        if "USE_TOOL" in prompt:
+        segs = req.get("prompt_segments")
+        has_img_seg = isinstance(segs, list) and any(isinstance(s, dict) and "image" in s for s in segs)
+        if has_img_seg:
+            out = "<|start|>assistant to=user<|message|>Saw image!<|eot|>"
+        elif "USE_TOOL" in prompt:
             out = (
                 "<|start|>assistant to=self<|message|>Calling tool<|eom|>"
                 "<|start|>assistant to=ping<|message|>"
@@ -48,8 +53,8 @@ for line in sys.stdin:
         else:
             out = "<|start|>assistant to=self<|message|>ok<|eom|><|start|>assistant to=user<|message|>Hello from mock!<|eot|>"
         for i in range(0, len(out), 7):
-            print(json.dumps({"request_id": rid, "token": out[i:i+7]}), flush=True)
-        print(json.dumps({
+            print(json.dumps({{"request_id": rid, "token": out[i:i+7]}}), flush=True)
+        print(json.dumps({{
             "request_id": rid,
             "done": True,
             "finish_reason": "stop",
@@ -57,8 +62,8 @@ for line in sys.stdin:
             "prompt_tokens": 120,
             "completion_tokens": 16,
             "reused_prompt_tokens": reused,
-        }), flush=True)
-"#;
+        }}), flush=True)
+"#);
     std::fs::write(&script_path, script).unwrap();
     let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
     perms.set_mode(0o755);
@@ -99,8 +104,13 @@ for line in sys.stdin:
         plan,
         slots: Arc::new(Semaphore::new(max_sessions as usize)),
         sessions: Arc::new(Mutex::new(SessionTable::new(max_sessions as usize))),
+        responses: Arc::new(Mutex::new(smiddy::responses::ResponseStore::new(64))),
     };
     (build_router(state), worker)
+}
+
+async fn spawn_mock_server(max_sessions: u32) -> (axum::Router, WorkerClient) {
+    spawn_mock_server_with_caps(max_sessions, false).await
 }
 
 #[tokio::test]
@@ -278,4 +288,254 @@ async fn e2e_health_models_nonstream_stream_tools_and_eviction() {
     assert_eq!(v["existed"], false, "s3 should have been evicted by anonymous request");
 
     worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_responses_nonstream_stream_tools_and_chaining() {
+    let (app, worker) = spawn_mock_server(1).await;
+
+    // 1. Non-streaming POST /v1/responses
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({
+                    "model": "glimmer_1_5",
+                    "instructions": "Be concise.",
+                    "reasoning": {"effort": "low"},
+                    "input": "Hello"
+                }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let rid = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["object"], "response");
+    assert_eq!(v["status"], "completed");
+    assert_eq!(v["output_text"], "Hello from mock!");
+    assert_eq!(v["output"][0]["type"], "reasoning");
+    assert_eq!(v["output"][1]["type"], "message");
+    assert_eq!(v["usage"]["input_tokens"], 120);
+
+    // 2. GET /v1/responses/:id
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/v1/responses/{rid}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3. Chain with previous_response_id
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({
+                    "previous_response_id": rid,
+                    "input": "Follow up"
+                }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v2: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(v2["previous_response_id"], rid);
+
+    // 4. Flat Responses tool schema -> function_call item
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({
+                    "input": "USE_TOOL",
+                    "tools": [{
+                        "type": "function",
+                        "name": "ping",
+                        "description": "Ping host",
+                        "parameters": {"type": "object", "properties": {"host": {"type": "string"}}}
+                    }]
+                }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vt: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(vt["output"].as_array().unwrap().iter().any(|it| it["type"] == "function_call" && it["name"] == "ping"));
+
+    // 5. Streaming SSE
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"input": "Hi stream", "stream": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse = String::from_utf8(axum::body::to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(sse.contains("event: response.created"), "{sse}");
+    assert!(sse.contains("event: response.output_text.delta"), "{sse}");
+    assert!(sse.contains("event: response.completed"), "{sse}");
+    assert!(sse.contains("Hello from mock!"), "{sse}");
+
+    // 6. DELETE /v1/responses/:id -> subsequent GET returns 404
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().method("DELETE").uri(format!("/v1/responses/{rid}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/v1/responses/{rid}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_media_capability_enforcement_and_vision_endpoints() {
+    // 1. Text-only server rejects all media modalities on both endpoints.
+    let (app_txt, worker_txt) = spawn_mock_server_with_caps(1, false).await;
+    let resp = app_txt
+        .clone()
+        .oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let models: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(models["data"][0]["capabilities"]["image"], false);
+    assert_eq!(models["data"][0]["capabilities"]["video"], false);
+    assert_eq!(models["data"][0]["capabilities"]["audio"], false);
+
+    let chat_cases = vec![
+        (json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}), "image_unsupported"),
+        (json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}), "video_unsupported"),
+        (json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}), "audio_unsupported"),
+        (json!({"type": "file", "file": {"file_data": "AAAA"}}), "file_unsupported"),
+    ];
+    for (part, expected_code) in chat_cases {
+        let resp = app_txt
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}, part]}]}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(err["error"]["code"], expected_code, "{err}");
+    }
+
+    let resp_cases = vec![
+        (json!({"type": "input_image", "image_url": "https://example.com/a.png"}), "image_unsupported"),
+        (json!({"type": "input_video", "video_url": "https://example.com/a.mp4"}), "video_unsupported"),
+        (json!({"type": "input_audio", "input_audio": {"data": "AAAA"}}), "audio_unsupported"),
+        (json!({"type": "input_file", "file_data": "AAAA"}), "file_unsupported"),
+    ];
+    for (part, expected_code) in resp_cases {
+        let resp = app_txt
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}, part]}]}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(err["error"]["code"], expected_code, "{err}");
+    }
+    worker_txt.shutdown().await;
+
+    // 2. Vision-enabled server accepts images on both endpoints and still rejects video/audio.
+    let (app_vis, worker_vis) = spawn_mock_server_with_caps(1, true).await;
+    let resp = app_vis
+        .clone()
+        .oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let models: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(models["data"][0]["capabilities"]["image"], true);
+    assert_eq!(models["data"][0]["capabilities"]["video"], false);
+    assert_eq!(models["data"][0]["capabilities"]["audio"], false);
+
+    let data_uri = "data:image/png;base64,iVBORw0KGgo=";
+    let resp = app_vis
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Describe"}, {"type": "image_url", "image_url": {"url": data_uri}}]}]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Saw image!");
+
+    let resp = app_vis
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Describe"}, {"type": "input_image", "image_url": data_uri}]}]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let vr: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(vr["output_text"], "Saw image!");
+
+    let resp = app_vis
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_video", "video_url": "https://example.com/a.mp4"}]}]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(err["error"]["code"], "video_unsupported", "{err}");
+
+    worker_vis.shutdown().await;
 }
