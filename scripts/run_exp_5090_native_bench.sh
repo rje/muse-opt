@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RTX 5090 benchmark of the universal zero-Python cross-platform native engine
-# (`libglimmer_engine.so`, sm_86;89;120a) loading `v1.4-frontier` (`f7`) from HuggingFace.
+# (`libsmiddy_engine.so`, sm_86;89;120a) loading `v1.4-frontier` (`f7`) from HuggingFace.
 # Zero `tokenizers` dependency at runtime: uses pre-tokenized `scripts/native_5090_prompts.json`
 # and stdlib JSON decoding of `tokenizer.json`.
 set -euo pipefail
@@ -22,11 +22,11 @@ echo '[bench] {"step": 20, "stage": "locate_native_engine"}'
 ENGINE_SO="${ENGINE_SO:-}"
 if [ -z "$ENGINE_SO" ]; then
   for cand in \
-    "${DATA_DIR:-/workspace/data}/engine/libglimmer_engine.so" \
-    "$REPO_ROOT/data/engine/libglimmer_engine.so" \
-    "/root/data/engine/libglimmer_engine.so" \
-    "/workspace/engine/libglimmer_engine.so" \
-    "/tmp/glimmer-build/libglimmer_engine.so"; do
+    "${DATA_DIR:-/workspace/data}/engine/libsmiddy_engine.so" \
+    "$REPO_ROOT/data/engine/libsmiddy_engine.so" \
+    "/root/data/engine/libsmiddy_engine.so" \
+    "/workspace/engine/libsmiddy_engine.so" \
+    "/tmp/glimmer-build/libsmiddy_engine.so"; do
     if [ -f "$cand" ]; then
       ENGINE_SO="$cand"
       break
@@ -34,11 +34,11 @@ if [ -z "$ENGINE_SO" ]; then
   done
 fi
 if [ -z "$ENGINE_SO" ]; then
-  echo "Prebuilt libglimmer_engine.so not found; building from source..."
+  echo "Prebuilt libsmiddy_engine.so not found; building from source..."
   apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake ninja-build build-essential || true
-  cmake -S "$REPO_ROOT/native/glimmer-engine" -B /tmp/glimmer-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86;89;120a" > "$RUN_DIR/cmake.log" 2>&1
-  cmake --build /tmp/glimmer-build --target glimmer_engine -j "$(nproc)" >> "$RUN_DIR/cmake.log" 2>&1
-  ENGINE_SO="/tmp/glimmer-build/libglimmer_engine.so"
+  cmake -S "$REPO_ROOT/native/smiddy-engine" -B /tmp/glimmer-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86;89;120a" > "$RUN_DIR/cmake.log" 2>&1
+  cmake --build /tmp/glimmer-build --target smiddy_engine -j "$(nproc)" >> "$RUN_DIR/cmake.log" 2>&1
+  ENGINE_SO="/tmp/glimmer-build/libsmiddy_engine.so"
 fi
 export ENGINE_SO
 echo "Using ENGINE_SO=$ENGINE_SO"
@@ -113,24 +113,24 @@ class Stats(ctypes.Structure):
         ("reused_prompt_tokens", ctypes.c_int32), ("_reserved", ctypes.c_int32),
     ]
 CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p)
-lib.glimmer_default_config.argtypes = [ctypes.c_char_p]
-lib.glimmer_default_config.restype = Cfg
-lib.glimmer_engine_create.argtypes = [ctypes.POINTER(Cfg), ctypes.c_char_p, ctypes.c_size_t]
-lib.glimmer_engine_create.restype = ctypes.c_void_p
-has_shortlist = hasattr(lib, "glimmer_engine_create_with_shortlist")
+lib.smiddy_default_config.argtypes = [ctypes.c_char_p]
+lib.smiddy_default_config.restype = Cfg
+lib.smiddy_engine_create.argtypes = [ctypes.POINTER(Cfg), ctypes.c_char_p, ctypes.c_size_t]
+lib.smiddy_engine_create.restype = ctypes.c_void_p
+has_shortlist = hasattr(lib, "smiddy_engine_create_with_shortlist")
 if has_shortlist:
-    lib.glimmer_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
-    lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
+    lib.smiddy_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
+    lib.smiddy_engine_create_with_shortlist.restype = ctypes.c_void_p
     print(f"Using split lm_head shortlist: {len(hi_list)} tokens", flush=True)
-lib.glimmer_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
-lib.glimmer_engine_generate.restype = ctypes.c_int32
-lib.glimmer_engine_vram_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
-lib.glimmer_engine_destroy.argtypes = [ctypes.c_void_p]
+lib.smiddy_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
+lib.smiddy_engine_generate.restype = ctypes.c_int32
+lib.smiddy_engine_vram_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+lib.smiddy_engine_destroy.argtypes = [ctypes.c_void_p]
 
 def make_engine(cfg, err):
     if has_shortlist:
-        return lib.glimmer_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
-    return lib.glimmer_engine_create(ctypes.byref(cfg), err, 512)
+        return lib.smiddy_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
+    return lib.smiddy_engine_create(ctypes.byref(cfg), err, 512)
 
 noop = CB(lambda t, _: 0)
 results = {}
@@ -152,18 +152,18 @@ elif os.environ.get("GLIMMER_QUICK_ARCH", "0") == "1":
     ]
 
 for arm_name, max_ctx, tree, sam, pdl in arms:
-    cfg = lib.glimmer_default_config(ptd)
+    cfg = lib.smiddy_default_config(ptd)
     cfg.max_ctx = max_ctx; cfg.offload_mlps = offload; cfg.kv_dtype = 1; cfg.use_tidal = 1
     cfg.tree_size = tree; cfg.sam_in_tree = sam; cfg.use_pdl = pdl
     err = ctypes.create_string_buffer(512)
     eng = make_engine(cfg, err)
     assert eng, err.value.decode(errors="replace")
     used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
-    lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
+    lib.smiddy_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
     wids = prompts["PROSE"]
     st = Stats()
     for _ in range(1 if local_smoke else 2):
-        rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(wids))(*wids), len(wids), 160, 1, noop, None, ctypes.byref(st), err, 512)
+        rc = lib.smiddy_engine_generate(eng, (ctypes.c_int32 * len(wids))(*wids), len(wids), 160, 1, noop, None, ctypes.byref(st), err, 512)
         assert rc == 0, f"warmup failed rc={rc}: {err.value.decode(errors='replace')}"
     arm_out = {"load_s": round(st.load_s, 3), "vram_gib": round(used.value / 1e9, 2), "vram_total_gib": round(total.value / 1e9, 2), "cases": {}}
     print(f"\n=== {arm_name} load={st.load_s:.2f}s vram={used.value/1e9:.2f}/{total.value/1e9:.2f} GB ===", flush=True)
@@ -171,7 +171,7 @@ for arm_name, max_ctx, tree, sam, pdl in arms:
         gen = []
         cb = CB(lambda t, _: (gen.append(t), 0)[1])
         st = Stats()
-        rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(ids))(*ids), len(ids), 160 if local_smoke else 384, 1, cb, None, ctypes.byref(st), err, 512)
+        rc = lib.smiddy_engine_generate(eng, (ctypes.c_int32 * len(ids))(*ids), len(ids), 160 if local_smoke else 384, 1, cb, None, ctypes.byref(st), err, 512)
         assert rc == 0, err.value.decode(errors="replace")
         tps = (st.generated_tokens - 1) / max(st.decode_s, 1e-6)
         arm_out["cases"][k] = {
@@ -182,16 +182,16 @@ for arm_name, max_ctx, tree, sam, pdl in arms:
         }
         print(f"  {k:11s}: {tps:6.1f} tok/s | acc={st.avg_accept:5.2f} draft={st.avg_draft_ms:4.2f}ms target={st.avg_target_ms:5.2f}ms step={st.avg_draft_ms+st.avg_target_ms:5.2f}ms", flush=True)
     results[arm_name] = arm_out
-    lib.glimmer_engine_destroy(eng)
+    lib.smiddy_engine_destroy(eng)
     if "EDIT" in prompts:
-        cfg_eot = lib.glimmer_default_config(ptd)
+        cfg_eot = lib.smiddy_default_config(ptd)
         cfg_eot.max_ctx = max_ctx; cfg_eot.offload_mlps = offload; cfg_eot.kv_dtype = 1; cfg_eot.use_tidal = 1
         cfg_eot.tree_size = tree; cfg_eot.sam_in_tree = sam; cfg_eot.use_pdl = pdl; cfg_eot.eos_token_id = 200008
         eng_eot = make_engine(cfg_eot, err)
         if eng_eot:
             g_eot = []; s_eot = Stats()
             eids = prompts["EDIT"]
-            rc_e = lib.glimmer_engine_generate(eng_eot, (ctypes.c_int32 * len(eids))(*eids), len(eids), 384, 1, CB(lambda t, _: (g_eot.append(t), 0)[1]), None, ctypes.byref(s_eot), err, 512)
+            rc_e = lib.smiddy_engine_generate(eng_eot, (ctypes.c_int32 * len(eids))(*eids), len(eids), 384, 1, CB(lambda t, _: (g_eot.append(t), 0)[1]), None, ctypes.byref(s_eot), err, 512)
             if rc_e == 0:
                 tps_e = (s_eot.generated_tokens - 1) / max(s_eot.decode_s, 1e-6)
                 arm_out["cases"]["EDIT_eot"] = {
@@ -201,7 +201,7 @@ for arm_name, max_ctx, tree, sam, pdl in arms:
                     "step_ms": round(s_eot.avg_draft_ms + s_eot.avg_target_ms, 2),
                 }
                 print(f"  {'EDIT_eot':11s}: {tps_e:6.1f} tok/s | gen={s_eot.generated_tokens} hit_eot={s_eot.hit_eos} acc={s_eot.avg_accept:5.2f} draft={s_eot.avg_draft_ms:4.2f}ms target={s_eot.avg_target_ms:5.2f}ms step={s_eot.avg_draft_ms+s_eot.avg_target_ms:5.2f}ms", flush=True)
-            lib.glimmer_engine_destroy(eng_eot)
+            lib.smiddy_engine_destroy(eng_eot)
 
 def run_needle(name, target_toks, max_ctx):
     print(f"\n=== {name} NEEDLE RECALL (offload={offload}, tree=16, tidal=1) ===", flush=True)
@@ -209,15 +209,15 @@ def run_needle(name, target_toks, max_ctx):
     reps = max(1, (target_toks - len(nd["prefix"]) - len(nd["needle"]) - len(nd["suffix"])) // len(f_ids))
     half = reps // 2
     n_ids = (nd["prefix"] + f_ids * half + nd["needle"] + f_ids * (reps - half) + nd["suffix"])[:target_toks]
-    cfg = lib.glimmer_default_config(ptd)
+    cfg = lib.smiddy_default_config(ptd)
     cfg.max_ctx = max_ctx; cfg.offload_mlps = offload; cfg.kv_dtype = 1; cfg.use_tidal = 1; cfg.tree_size = 16; cfg.use_pdl = 1
     err = ctypes.create_string_buffer(512)
     eng = make_engine(cfg, err)
     assert eng, err.value.decode(errors="replace")
     used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
-    lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
+    lib.smiddy_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
     gen = []; st = Stats()
-    rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32 * len(n_ids))(*n_ids), len(n_ids), 128, 0, CB(lambda t, _: (gen.append(t), 0)[1]), None, ctypes.byref(st), err, 512)
+    rc = lib.smiddy_engine_generate(eng, (ctypes.c_int32 * len(n_ids))(*n_ids), len(n_ids), 128, 0, CB(lambda t, _: (gen.append(t), 0)[1]), None, ctypes.byref(st), err, 512)
     assert rc == 0, err.value.decode(errors="replace")
     txt = decode_ids(gen)
     prefill_tps = len(n_ids) / max(st.prefill_s, 1e-6)
@@ -230,7 +230,7 @@ def run_needle(name, target_toks, max_ctx):
         "vram_gib": round(used.value / 1e9, 2), "output": txt[:120],
     }
     print(f"  {name} ({len(n_ids)} tok): {'PASS' if ok else 'FAIL'} | prefill={prefill_tps:.1f} tok/s ({st.prefill_s:.2f}s) | decode={decode_tps:.1f} tok/s draft={st.avg_draft_ms:.2f}ms target={st.avg_target_ms:.2f}ms | vram={used.value/1e9:.2f} GB | {txt[:80]!r}", flush=True)
-    lib.glimmer_engine_destroy(eng)
+    lib.smiddy_engine_destroy(eng)
 
 if local_smoke:
     run_needle("4k", 3500, 4096)

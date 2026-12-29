@@ -24,7 +24,7 @@ from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer
 
 DEFAULT_MODEL = "/mnt/data/muse-opt/models/glimmer15-f7-safetensors/model.safetensors"
-DEFAULT_LIB = "/mnt/data/muse-opt/build-cache/glimmer-engine-all/libglimmer_engine.so"
+DEFAULT_LIB = "/mnt/data/muse-opt/build-cache/smiddy-engine-all/libsmiddy_engine.so"
 DEFAULT_TOK = "/mnt/data/muse-opt/cache/target/tokenizer.json"
 DEFAULT_OUT_DIR = Path("/mnt/data/muse-opt/dflash_pilot")
 
@@ -256,23 +256,23 @@ def run_local_rollouts(
     if not prompts:
         return [], 0
     lib = ctypes.CDLL(lib_path)
-    lib.glimmer_default_config.argtypes = [ctypes.c_char_p]
-    lib.glimmer_default_config.restype = EngineConfig
-    lib.glimmer_engine_create_with_shortlist.argtypes = [
+    lib.smiddy_default_config.argtypes = [ctypes.c_char_p]
+    lib.smiddy_default_config.restype = EngineConfig
+    lib.smiddy_engine_create_with_shortlist.argtypes = [
         ctypes.POINTER(EngineConfig), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32,
         ctypes.c_char_p, ctypes.c_size_t,
     ]
-    lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
-    lib.glimmer_engine_generate.argtypes = [
+    lib.smiddy_engine_create_with_shortlist.restype = ctypes.c_void_p
+    lib.smiddy_engine_generate.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32,
         ctypes.c_int32, TOK_CB, ctypes.c_void_p, ctypes.POINTER(Stats),
         ctypes.c_char_p, ctypes.c_size_t,
     ]
-    lib.glimmer_engine_generate.restype = ctypes.c_int32
-    lib.glimmer_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.smiddy_engine_generate.restype = ctypes.c_int32
+    lib.smiddy_engine_destroy.argtypes = [ctypes.c_void_p]
 
     m_bytes = model_path.encode()
-    cfg = lib.glimmer_default_config(m_bytes)
+    cfg = lib.smiddy_default_config(m_bytes)
     cfg.ptd_path = m_bytes
     cfg.max_ctx = max_ctx
     cfg.offload_mlps = 0
@@ -286,7 +286,7 @@ def run_local_rollouts(
     sl = build_ascii_plus_shortlist(tok)
     sl_arr = (ctypes.c_int32 * len(sl))(*sl)
     err = ctypes.create_string_buffer(512)
-    eng = lib.glimmer_engine_create_with_shortlist(ctypes.byref(cfg), sl_arr, len(sl), err, len(err))
+    eng = lib.smiddy_engine_create_with_shortlist(ctypes.byref(cfg), sl_arr, len(sl), err, len(err))
     if not eng:
         raise RuntimeError(f"engine create failed: {err.value.decode(errors='replace')}")
 
@@ -306,7 +306,7 @@ def run_local_rollouts(
                 return 0
 
             st = Stats()
-            rc = lib.glimmer_engine_generate(eng, arr, len(pids), max_new, 1, cb, None, ctypes.byref(st), err, len(err))
+            rc = lib.smiddy_engine_generate(eng, arr, len(pids), max_new, 1, cb, None, ctypes.byref(st), err, len(err))
             if rc < 0:
                 print(f"[rollout:{label}] warn prompt {i}: {err.value.decode(errors='replace')}", flush=True)
                 continue
@@ -330,7 +330,7 @@ def run_local_rollouts(
                     flush=True,
                 )
     finally:
-        lib.glimmer_engine_destroy(eng)
+        lib.smiddy_engine_destroy(eng)
     return seqs, tot_gen
 
 

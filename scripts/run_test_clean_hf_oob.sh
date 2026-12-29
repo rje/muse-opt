@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end anonymous public user out-of-the-box test on a clean Vast.ai GPU host.
 # Runs with ZERO HF/B2 tokens and ZERO pre-staged [[data]] artifacts:
-#   1. Clones https://github.com/rje/muse-opt.git fresh into /tmp/oob-test
+#   1. Clones https://github.com/rje/smiddy.git fresh into /tmp/oob-test
 #   2. Runs `bash scripts/install.sh` (downloads c16 worker from GitHub Releases + model from HF)
 #   3. Launches the recommended turnkey launcher for the host GPU VRAM
 #   4. Verifies /v1/models + 3 real /v1/chat/completions checks + tree_verify M=64 + 0 CUDA errors/OOM
@@ -32,7 +32,7 @@ fi
 echo '[bench] {"step": 10, "stage": "clone_and_install"}'
 OOB_DIR="/tmp/oob-test"
 rm -rf "$OOB_DIR"
-git clone --depth 1 https://github.com/rje/muse-opt.git "$OOB_DIR"
+git clone --depth 1 https://github.com/rje/smiddy.git "$OOB_DIR"
 cd "$OOB_DIR"
 
 T_INSTALL_START=$(date +%s)

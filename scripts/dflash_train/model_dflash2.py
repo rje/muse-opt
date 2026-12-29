@@ -1,6 +1,6 @@
 """Exact PyTorch implementation of Meta's 5-layer DFlash-2 draft model for Muse Glimmer 1.5.
 
-Matches native/glimmer-engine/src/dflash_sm120.cu and engine.cpp line-for-line:
+Matches native/smiddy-engine/src/dflash_sm120.cu and engine.cpp line-for-line:
 - Hidden dim 6656, FFN dim 19968, 5 layers, 32 Q heads / 8 KV heads, head_dim 128.
 - Standard RMSNorm (eps=1e-5, no w+1 shift).
 - NEOX half-split RoPE (theta=500000.0).

@@ -22,7 +22,7 @@ hf_hub_download(repo_id="meta-models/Muse-Glimmer-1.5-30B-INT4", filename="token
 PY
 fi
 
-ENGINE_SO="${ENGINE_SO:-${DATA_DIR:-/workspace/data}/engine/libglimmer_engine.so}"
+ENGINE_SO="${ENGINE_SO:-${DATA_DIR:-/workspace/data}/engine/libsmiddy_engine.so}"
 export ENGINE_SO PTD_PATH TOK_PATH REPO_ROOT RUN_DIR
 sha256sum "$ENGINE_SO" | tee "$RUN_DIR/engine_sha256.txt"
 
@@ -60,21 +60,21 @@ class Stats(ctypes.Structure):
                 ("avg_accept", ctypes.c_double), ("avg_draft_ms", ctypes.c_double), ("avg_target_ms", ctypes.c_double),
                 ("reused_prompt_tokens", ctypes.c_int32), ("_reserved", ctypes.c_int32)]
 CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p)
-lib.glimmer_default_config.argtypes = [ctypes.c_char_p]; lib.glimmer_default_config.restype = Cfg
-lib.glimmer_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
-lib.glimmer_engine_create_with_shortlist.restype = ctypes.c_void_p
-lib.glimmer_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
-lib.glimmer_engine_destroy.argtypes = [ctypes.c_void_p]
-lib.glimmer_engine_vram_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+lib.smiddy_default_config.argtypes = [ctypes.c_char_p]; lib.smiddy_default_config.restype = Cfg
+lib.smiddy_engine_create_with_shortlist.argtypes = [ctypes.POINTER(Cfg), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
+lib.smiddy_engine_create_with_shortlist.restype = ctypes.c_void_p
+lib.smiddy_engine_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, CB, ctypes.c_void_p, ctypes.POINTER(Stats), ctypes.c_char_p, ctypes.c_size_t]
+lib.smiddy_engine_destroy.argtypes = [ctypes.c_void_p]
+lib.smiddy_engine_vram_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
 
-cfg = lib.glimmer_default_config(ptd)
+cfg = lib.smiddy_default_config(ptd)
 cfg.max_ctx = 131072; cfg.offload_mlps = 0; cfg.kv_dtype = 1; cfg.use_tidal = 1
 cfg.tree_size = 16; cfg.sam_in_tree = 0; cfg.use_pdl = 1; cfg.eos_token_id = 200008
 err = ctypes.create_string_buffer(512)
-eng = lib.glimmer_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
+eng = lib.smiddy_engine_create_with_shortlist(ctypes.byref(cfg), hi_arr, len(hi_list), err, 512)
 assert eng, err.value.decode(errors="replace")
 used, total = ctypes.c_uint64(0), ctypes.c_uint64(0)
-lib.glimmer_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
+lib.smiddy_engine_vram_info(eng, ctypes.byref(used), ctypes.byref(total))
 f_ids = nd["filler"]
 reps = max(1, (130000 - len(nd["prefix"]) - len(nd["needle"]) - len(nd["suffix"])) // len(f_ids))
 half = reps // 2
@@ -82,7 +82,7 @@ n_ids = (nd["prefix"] + f_ids * half + nd["needle"] + f_ids * (reps - half) + nd
 res = {"vram_gib": round(used.value/1e9, 2), "runs": []}
 for rep in range(2):
     g = []; s = Stats()
-    rc = lib.glimmer_engine_generate(eng, (ctypes.c_int32*len(n_ids))(*n_ids), len(n_ids), 64, 1, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
+    rc = lib.smiddy_engine_generate(eng, (ctypes.c_int32*len(n_ids))(*n_ids), len(n_ids), 64, 1, CB(lambda t,_:(g.append(int(t)),0)[1]), None, ctypes.byref(s), err, 512)
     assert rc == 0, err.value.decode()
     txt = decode_ids(g)
     res["runs"].append({
@@ -92,7 +92,7 @@ for rep in range(2):
     })
     # Bust prefix cache on second run by changing first token slightly? No, fresh engine avoids reuse.
     break
-lib.glimmer_engine_destroy(eng)
+lib.smiddy_engine_destroy(eng)
 print("JSON:" + json.dumps(res))
 '''
 

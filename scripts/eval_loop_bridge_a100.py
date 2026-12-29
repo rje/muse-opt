@@ -24,7 +24,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from muse_opt.loop_bridge import LoopBridge, load_loop_bridge  # noqa: E402
+from smiddy.loop_bridge import LoopBridge, load_loop_bridge  # noqa: E402
 
 
 def _load_sibling(name: str):

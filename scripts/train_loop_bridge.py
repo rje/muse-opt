@@ -37,7 +37,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from muse_opt.loop_bridge import (  # noqa: E402
+from smiddy.loop_bridge import (  # noqa: E402
     LoopBridge,
     LoopBridgeConfig,
     build_exclusion_keys,
@@ -630,7 +630,7 @@ def main() -> int:
             (out_dir / "train_history.json").write_text(json.dumps(history, indent=2) + "\n")
 
     # Reload best checkpoint for fast 3-domain & DFlash-2 compatibility report
-    from muse_opt.loop_bridge import load_loop_bridge
+    from smiddy.loop_bridge import load_loop_bridge
     best_bridge, best_meta = load_loop_bridge(best_path, map_location=device, dtype=torch.bfloat16)
     print('[train_lb] {"step": 92, "stage": "three_domain_and_dflash_val"}', flush=True)
     val_rep = _eval_three_domain_and_dflash(target, best_bridge, sci, tree_mod, pilot, tokenizer, args.draft_dir, device)

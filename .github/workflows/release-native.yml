@@ -1,4 +1,4 @@
-name: Native Cross-Platform Release Build
+name: Smiddy Cross-Platform Release Build
 
 on:
   workflow_dispatch:
@@ -32,7 +32,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/glimmer-serve
+          workspaces: native/smiddy-serve
       - name: Install CUDA 13.2 minimal toolchain (CPU-only)
         run: |
           set -euxo pipefail
@@ -46,19 +46,19 @@ jobs:
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
           echo "CUDACXX=/usr/local/cuda-13.2/bin/nvcc" >> "$GITHUB_ENV"
           echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
-      - name: Build libglimmer_engine.so (sm_86;89;120a, static cudart)
+      - name: Build libsmiddy_engine.so (sm_86;89;120a, static cudart)
         env:
           CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120a' }}
         run: |
           set -euxo pipefail
-          cmake -S native/glimmer-engine -B build-engine -G Ninja \
+          cmake -S native/smiddy-engine -B build-engine -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" \
             -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc \
             -DCUDAToolkit_ROOT=/usr/local/cuda-13.2 \
-            -DGLIMMER_ENABLE_PDL=ON
-          cmake --build build-engine --target glimmer_engine glimmer_c_api_test -j "$(nproc)"
-          for f in build-engine/libglimmer_engine.so; do
+            -DSMIDDY_ENABLE_PDL=ON
+          cmake --build build-engine --target smiddy_engine smiddy_c_api_test -j "$(nproc)"
+          for f in build-engine/libsmiddy_engine.so; do
             MAX_GLIBC="$(readelf -V "$f" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
             echo "$f max GLIBC: ${MAX_GLIBC:-none}"
             python3 -c '
@@ -68,33 +68,33 @@ jobs:
               assert tuple(int(x) for x in v.split("_")[1].split(".")) <= (2, 35), f"GLIBC {v} > 2.35"
           ' "$MAX_GLIBC"
           done
-      - name: Build glimmer-serve (ubuntu-22.04 / glibc 2.35)
+      - name: Build smiddy (ubuntu-22.04 / glibc 2.35)
         run: |
           set -euxo pipefail
-          cargo build --release --manifest-path native/glimmer-serve/Cargo.toml
-          BIN="native/glimmer-serve/target/release/glimmer-serve"
+          cargo build --release --manifest-path native/smiddy-serve/Cargo.toml
+          BIN="native/smiddy-serve/target/release/smiddy"
           MAX_GLIBC="$(readelf -V "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
-          echo "glimmer-serve max GLIBC: ${MAX_GLIBC:-none}"
+          echo "smiddy max GLIBC: ${MAX_GLIBC:-none}"
           python3 -c '
           import sys
           v = sys.argv[1]
           if v:
               assert tuple(int(x) for x in v.split("_")[1].split(".")) <= (2, 35), f"GLIBC {v} > 2.35"
           ' "$MAX_GLIBC"
-      - name: Package Linux native tarball
+      - name: Package Linux smiddy tarball
         run: |
           set -euxo pipefail
-          mkdir -p dist-linux/glimmer-native-linux-x86_64
-          cp -p build-engine/libglimmer_engine.so dist-linux/glimmer-native-linux-x86_64/
-          cp -p native/glimmer-serve/target/release/glimmer-serve dist-linux/glimmer-native-linux-x86_64/
-          (cd dist-linux/glimmer-native-linux-x86_64 && sha256sum * > SHA256SUMS)
-          tar -C dist-linux -czf dist-linux/glimmer-native-linux-x86_64-glibc235.tar.gz glimmer-native-linux-x86_64
-          rm -rf dist-linux/glimmer-native-linux-x86_64
+          mkdir -p dist-linux/smiddy-linux-x86_64
+          cp -p build-engine/libsmiddy_engine.so dist-linux/smiddy-linux-x86_64/
+          cp -p native/smiddy-serve/target/release/smiddy dist-linux/smiddy-linux-x86_64/
+          (cd dist-linux/smiddy-linux-x86_64 && sha256sum * > SHA256SUMS)
+          tar -C dist-linux -czf dist-linux/smiddy-linux-x86_64-glibc235.tar.gz smiddy-linux-x86_64
+          rm -rf dist-linux/smiddy-linux-x86_64
           ls -lh dist-linux
       - uses: actions/upload-artifact@v4
         with:
-          name: glimmer-native-linux
-          path: dist-linux/glimmer-native-linux-x86_64-glibc235.tar.gz
+          name: smiddy-linux
+          path: dist-linux/smiddy-linux-x86_64-glibc235.tar.gz
           retention-days: 14
 
   build-windows:
@@ -104,7 +104,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/glimmer-serve
+          workspaces: native/smiddy-serve
       - name: Install CUDA 13.2 minimal toolchain
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
@@ -122,45 +122,45 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Build glimmer_engine.dll (MSVC 2022 + Ninja, sm_86;89;120a, static cudart)
+      - name: Build smiddy_engine.dll (MSVC 2022 + Ninja, sm_86;89;120a, static cudart)
         shell: pwsh
         env:
           CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120a' }}
         run: |
           $ErrorActionPreference = "Stop"
           $nvcc = "$env:CUDA_PATH\bin\nvcc.exe" -replace '\\', '/'
-          cmake -S native/glimmer-engine -B build-engine -G Ninja `
+          cmake -S native/smiddy-engine -B build-engine -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_CUDA_COMPILER="$nvcc" `
             -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCHS" `
-            -DGLIMMER_ENABLE_PDL=ON
-          cmake --build build-engine --target glimmer_engine glimmer_c_api_test --parallel
+            -DSMIDDY_ENABLE_PDL=ON
+          cmake --build build-engine --target smiddy_engine smiddy_c_api_test --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem build-engine/glimmer_engine.dll
-      - name: Build glimmer-serve.exe (release)
+          Get-ChildItem build-engine/smiddy_engine.dll
+      - name: Build smiddy.exe (release)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release --manifest-path native/glimmer-serve/Cargo.toml
+          cargo build --release --manifest-path native/smiddy-serve/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem native/glimmer-serve/target/release/glimmer-serve.exe
-      - name: Package Windows native zip
+          Get-ChildItem native/smiddy-serve/target/release/smiddy.exe
+      - name: Package Windows smiddy zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist-win/glimmer-native-windows-x86_64 | Out-Null
-          Copy-Item build-engine/glimmer_engine.dll dist-win/glimmer-native-windows-x86_64/
-          Copy-Item native/glimmer-serve/target/release/glimmer-serve.exe dist-win/glimmer-native-windows-x86_64/
-          $hashes = Get-ChildItem dist-win/glimmer-native-windows-x86_64/* | ForEach-Object {
+          New-Item -ItemType Directory -Force -Path dist-win/smiddy-windows-x86_64 | Out-Null
+          Copy-Item build-engine/smiddy_engine.dll dist-win/smiddy-windows-x86_64/
+          Copy-Item native/smiddy-serve/target/release/smiddy.exe dist-win/smiddy-windows-x86_64/
+          $hashes = Get-ChildItem dist-win/smiddy-windows-x86_64/* | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           }
-          $hashes | Out-File -Encoding ascii dist-win/glimmer-native-windows-x86_64/SHA256SUMS
-          Compress-Archive -Path dist-win/glimmer-native-windows-x86_64 -DestinationPath dist-win/glimmer-native-windows-x86_64.zip -Force
-          Get-ChildItem dist-win/glimmer-native-windows-x86_64.zip
+          $hashes | Out-File -Encoding ascii dist-win/smiddy-windows-x86_64/SHA256SUMS
+          Compress-Archive -Path dist-win/smiddy-windows-x86_64 -DestinationPath dist-win/smiddy-windows-x86_64.zip -Force
+          Get-ChildItem dist-win/smiddy-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: glimmer-native-windows
-          path: dist-win/glimmer-native-windows-x86_64.zip
+          name: smiddy-windows
+          path: dist-win/smiddy-windows-x86_64.zip
           retention-days: 14
 
   package-and-attest:
@@ -169,27 +169,27 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: glimmer-native-linux
+          name: smiddy-linux
           path: dist
       - uses: actions/download-artifact@v4
         with:
-          name: glimmer-native-windows
+          name: smiddy-windows
           path: dist
-      - name: Generate SHA256SUMS
+      - name: Generate SMIDDY_SHA256SUMS
         run: |
           set -euxo pipefail
-          (cd dist && sha256sum glimmer-native-*.tar.gz glimmer-native-*.zip > NATIVE_SHA256SUMS)
+          (cd dist && sha256sum smiddy-*.tar.gz smiddy-*.zip > SMIDDY_SHA256SUMS)
           ls -lh dist
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/glimmer-native-*.tar.gz
-            dist/glimmer-native-*.zip
-            dist/NATIVE_SHA256SUMS
+            dist/smiddy-*.tar.gz
+            dist/smiddy-*.zip
+            dist/SMIDDY_SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: attested-native-dist
+          name: attested-smiddy-dist
           path: dist/*
           retention-days: 30
       - name: Upload to GitHub Release
@@ -203,5 +203,5 @@ jobs:
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "$TAG" dist/* --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "$TAG" --notes "Manual attested native Linux & Windows release build for \`${TAG}\` (\`sm_86;89;120a\`, zero Python)."
+            gh release create "$TAG" dist/* --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "$TAG" --notes "Attested native Linux & Windows release build for \`${TAG}\` (\`sm_86;89;120a\`, zero Python)."
           fi

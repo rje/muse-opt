@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-Python out-of-the-box smoke test for glimmer-serve on a clean Vast.ai GPU.
+# Zero-Python out-of-the-box smoke test for smiddy on a clean Vast.ai GPU.
 set -euo pipefail
 
 RUN_DIR="${1:-${RUN_DIR:?RUN_DIR required}}"
@@ -10,26 +10,26 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates tar jq >/dev/null
 
 echo '[oob] {"step": 5, "stage": "unpack_bundle"}'
-mkdir -p /opt/glimmer-serve
-tar -xzf "$WORK_DIR/data/native/glimmer-serve-c20-linux-x86_64-glibc234.tar.gz" -C /opt/glimmer-serve --strip-components=1
-ls -lh /opt/glimmer-serve /opt/glimmer-serve/workers
-ldd /opt/glimmer-serve/glimmer-serve
+mkdir -p /opt/smiddy
+tar -xzf "$WORK_DIR/data/native/smiddy-serve-c20-linux-x86_64-glibc234.tar.gz" -C /opt/smiddy --strip-components=1
+ls -lh /opt/smiddy /opt/smiddy/workers
+ldd /opt/smiddy/smiddy
 
 echo '[oob] {"step": 15, "stage": "info"}'
-/opt/glimmer-serve/glimmer-serve info | tee "$RUN_DIR/info.json"
+/opt/smiddy/smiddy info | tee "$RUN_DIR/info.json"
 
 echo '[oob] {"step": 20, "stage": "pull"}'
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HUB_TOKEN
-/opt/glimmer-serve/glimmer-serve pull --skip-worker
+/opt/smiddy/smiddy pull --skip-worker
 
 echo '[oob] {"step": 50, "stage": "serve"}'
-/opt/glimmer-serve/glimmer-serve serve --port 8000 --concurrency 1 > "$RUN_DIR/serve.log" 2>&1 &
+/opt/smiddy/smiddy serve --port 8000 --concurrency 1 > "$RUN_DIR/serve.log" 2>&1 &
 PID=$!
 trap 'kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EXIT
 
 for i in $(seq 1 180); do
   if ! kill -0 "$PID" 2>/dev/null; then
-    echo "[oob] ERROR: glimmer-serve exited early!" >&2
+    echo "[oob] ERROR: smiddy exited early!" >&2
     cat "$RUN_DIR/serve.log" >&2
     exit 1
   fi
