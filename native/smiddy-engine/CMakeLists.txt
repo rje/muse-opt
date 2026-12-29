@@ -72,6 +72,9 @@ if(SMIDDY_BUILD_TOOLS)
     add_executable(ptd_inspect tools/ptd_inspect.cpp)
     target_link_libraries(ptd_inspect PRIVATE smiddy_core)
 
+    add_executable(weight_archive_test tools/weight_archive_test.cpp)
+    target_link_libraries(weight_archive_test PRIVATE smiddy_core)
+
     if(SMIDDY_ENABLE_CUDA)
         add_executable(marlin_repack_bench tools/marlin_repack_bench.cpp)
         target_link_libraries(marlin_repack_bench PRIVATE smiddy_cuda)

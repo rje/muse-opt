@@ -17,19 +17,21 @@ enum class ArchiveFormat {
   None,
   Ptd,
   Safetensors,
+  SafetensorsDir,
 };
 
 struct TensorInfo {
   std::string name;
   std::string dtype;  // "F32", "BF16", "F16", "U8", "I8", "F8_E4M3", "I32", etc. ("" for legacy .ptd)
   std::vector<int64_t> shape;
-  uint64_t file_offset = 0;  // Absolute byte offset from start of file.
+  uint64_t file_offset = 0;  // Absolute byte offset from start of shard file.
   uint64_t nbytes = 0;
+  size_t shard_idx = 0;
 };
 
-// Unified zero-dependency mmap reader supporting both HuggingFace `.safetensors`
-// (self-describing JSON header + `__metadata__`) and legacy ExecuTorch `.ptd` files.
-// Format is auto-detected from file magic bytes, not filename extension.
+// Unified zero-dependency mmap reader supporting single-file `.safetensors`,
+// sharded HuggingFace `.safetensors` directories (`model.safetensors.index.json` +
+// `config.json`), and legacy ExecuTorch `.ptd` files.
 class WeightArchive {
  public:
   bool open(const std::string& path, std::string* err = nullptr);
@@ -39,6 +41,9 @@ class WeightArchive {
   ArchiveFormat format() const noexcept { return format_; }
   const char* format_name() const noexcept;
   uint64_t file_size() const noexcept;
+  size_t num_shards() const noexcept { return st_shards_.size(); }
+  bool has_config_json() const noexcept { return !config_json_.empty(); }
+  const std::string& config_json() const noexcept { return config_json_; }
 
   const std::vector<TensorInfo>& entries() const noexcept { return entries_; }
   const std::unordered_map<std::string, std::string>& metadata_map() const noexcept {
@@ -67,33 +72,49 @@ class WeightArchive {
 
  private:
   bool open_safetensors(const std::string& path, std::string* err);
+  bool open_safetensors_dir(const std::string& dir_path, std::string* err);
+  bool load_safetensors_shard(const std::string& path, size_t shard_idx, std::string* err);
 
   ArchiveFormat format_ = ArchiveFormat::None;
   PtdArchive ptd_;
-  MappedFile st_file_;
+  std::vector<MappedFile> st_shards_;
+  std::string config_json_;
   std::vector<TensorInfo> entries_;
   std::unordered_map<std::string, size_t> by_name_;
   std::unordered_map<std::string, std::string> metadata_;
 };
 
-// Structured model hyperparameters parsed from `.safetensors` `__metadata__`
+// Structured model hyperparameters parsed from `.safetensors` `__metadata__` or HF `config.json`
 // (with Glimmer 1.5 defaults when opening legacy `.ptd` files).
 struct ModelConfig {
+  std::string model_type = "muse_glimmer_text";
   int num_layers = 52;
   int hidden_size = 6656;
   int ffn_dim = 19968;
   int num_heads = 32;
   int num_kv_heads = 2;
   int head_dim = 128;
+  int global_head_dim = 0;          // 0 => same as head_dim (Gemma 4 = 512)
+  int num_global_kv_heads = 0;      // 0 => same as num_kv_heads (Gemma 4 = 4)
   int vocab_size = 202048;
   int vocab_padded = 202112;
   int sliding_window = 2048;
+  int max_position_embeddings = 1048576;
   int global_layer_period = 4;
   float norm_eps = 1e-5f;
   float post_norm_eps = 1e-8f;
   float rope_theta = 500000.0f;
+  float global_rope_theta = 0.0f;   // 0 => NoPE on global layers (Gemma 4 = 1e6, Qwen3.8 = 1e7)
+  float partial_rotary_factor = 1.0f;
+  float qk_scale_factor = 3.87f;
   float output_multiplier = 0.19611613513f;
   float logit_softcap = 20.0f;
+  std::string hidden_act = "silu";
+  bool has_og = true;
+  bool has_post_norm = true;
+  bool k_eq_v = false;
+  bool tie_word_embeddings = false;
+  std::vector<std::string> layer_types;
   int eos_token_id = 200001;
   int eot_token_id = 200008;
   int image_start_token_id = 200080;
@@ -122,11 +143,32 @@ struct ModelConfig {
 
   std::string weight_layout;
 
+  int q_dim() const noexcept { return num_heads * head_dim; }
+  int kv_dim() const noexcept { return num_kv_heads * head_dim; }
+  int qkv_out_dim() const noexcept { return q_dim() + 2 * kv_dim() + (has_og ? q_dim() : 0); }
+
+  bool is_linear_layer(int layer_idx) const noexcept {
+    return layer_idx >= 0 && layer_idx < static_cast<int>(layer_types.size()) &&
+           layer_types[layer_idx] == "linear_attention";
+  }
+
   bool is_global_layer(int layer_idx) const noexcept {
+    if (!layer_types.empty() && layer_idx >= 0 && layer_idx < static_cast<int>(layer_types.size())) {
+      return layer_types[layer_idx] == "full_attention";
+    }
     if (global_layer_period <= 0) return false;
     return ((num_layers - layer_idx - 1) % global_layer_period) == 0;
   }
 
+  int layer_head_dim(int layer_idx) const noexcept {
+    return (is_global_layer(layer_idx) && global_head_dim > 0) ? global_head_dim : head_dim;
+  }
+
+  int layer_kv_heads(int layer_idx) const noexcept {
+    return (is_global_layer(layer_idx) && num_global_kv_heads > 0) ? num_global_kv_heads : num_kv_heads;
+  }
+
+  static bool from_hf_config_json(const std::string& json_text, ModelConfig* out, std::string* err = nullptr);
   static bool from_archive(const WeightArchive& ar, ModelConfig* out, std::string* err = nullptr);
 };
 

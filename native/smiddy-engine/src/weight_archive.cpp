@@ -5,7 +5,10 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <set>
 #include <sstream>
 
 namespace smiddy {
@@ -162,6 +165,34 @@ struct JsonCursor {
     return true;
   }
 
+  bool parse_double(double* out) {
+    skip_ws();
+    if (p >= end) return fail("expected number in JSON");
+    const char* start = p;
+    if (*p == '-') ++p;
+    if (p >= end || !(*p >= '0' && *p <= '9')) return fail("invalid number in JSON");
+    while (p < end && *p >= '0' && *p <= '9') ++p;
+    if (p < end && *p == '.') { ++p; while (p < end && *p >= '0' && *p <= '9') ++p; }
+    if (p < end && (*p == 'e' || *p == 'E')) {
+      ++p;
+      if (p < end && (*p == '+' || *p == '-')) ++p;
+      while (p < end && *p >= '0' && *p <= '9') ++p;
+    }
+    std::string tmp(start, static_cast<size_t>(p - start));
+    char* endp = nullptr;
+    double v = std::strtod(tmp.c_str(), &endp);
+    if (endp == tmp.c_str() || *endp != '\0') return fail("failed parsing number in JSON");
+    *out = v;
+    return true;
+  }
+
+  bool parse_bool(bool* out) {
+    skip_ws();
+    if (end - p >= 4 && std::memcmp(p, "true", 4) == 0) { p += 4; *out = true; return true; }
+    if (end - p >= 5 && std::memcmp(p, "false", 5) == 0) { p += 5; *out = false; return true; }
+    return fail("expected boolean in JSON");
+  }
+
   bool skip_value(int depth = 0) {
     if (depth > 32) return fail("JSON nesting too deep");
     skip_ws();
@@ -238,27 +269,54 @@ const char* WeightArchive::format_name() const noexcept {
   switch (format_) {
     case ArchiveFormat::Ptd: return "ptd";
     case ArchiveFormat::Safetensors: return "safetensors";
+    case ArchiveFormat::SafetensorsDir: return "safetensors_dir";
     default: return "none";
   }
 }
 
 uint64_t WeightArchive::file_size() const noexcept {
   if (format_ == ArchiveFormat::Ptd) return ptd_.file_size();
-  if (format_ == ArchiveFormat::Safetensors) return st_file_.size();
+  if (format_ == ArchiveFormat::Safetensors || format_ == ArchiveFormat::SafetensorsDir) {
+    uint64_t total = 0;
+    for (const auto& s : st_shards_) total += s.size();
+    return total;
+  }
   return 0;
 }
 
 void WeightArchive::close() noexcept {
   format_ = ArchiveFormat::None;
   ptd_.close();
-  st_file_.close();
+  st_shards_.clear();
+  config_json_.clear();
   entries_.clear();
   by_name_.clear();
   metadata_.clear();
 }
 
+static std::string read_text_file_opt(const std::filesystem::path& p) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(p, ec)) return {};
+  std::ifstream ifs(p, std::ios::binary);
+  if (!ifs) return {};
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
 bool WeightArchive::open(const std::string& path, std::string* err) {
   close();
+
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path fp(path);
+  if (fs::is_directory(fp, ec)) {
+    return open_safetensors_dir(path, err);
+  }
+  const std::string fname = fp.filename().string();
+  if (fname == "model.safetensors.index.json" || fname == "config.json") {
+    return open_safetensors_dir(fp.parent_path().empty() ? "." : fp.parent_path().string(), err);
+  }
 
   // Sniff magic bytes without relying on file extension.
   // Legacy ExecuTorch FlatTensor `.ptd` has "FT01" at offset 4 and "FH01" at offset 8.
@@ -299,15 +357,130 @@ bool WeightArchive::open(const std::string& path, std::string* err) {
   return open_safetensors(path, err);
 }
 
-bool WeightArchive::open_safetensors(const std::string& path, std::string* err) {
-  if (!st_file_.open(path, err)) {
+bool WeightArchive::open_safetensors_dir(const std::string& dir_path, std::string* err) {
+  namespace fs = std::filesystem;
+  fs::path dir(dir_path);
+  std::vector<fs::path> shard_paths;
+
+  const fs::path idx_path = dir / "model.safetensors.index.json";
+  const std::string idx_text = read_text_file_opt(idx_path);
+  if (!idx_text.empty()) {
+    std::set<std::string> uniq_shards;
+    JsonCursor jc{idx_text.data(), idx_text.data() + idx_text.size(), ""};
+    if (!jc.expect('{')) {
+      if (err) *err = "invalid index.json: " + jc.err;
+      close();
+      return false;
+    }
+    jc.skip_ws();
+    if (jc.p < jc.end && *jc.p != '}') {
+      for (;;) {
+        std::string key;
+        if (!jc.parse_string(&key) || !jc.expect(':')) {
+          if (err) *err = "invalid index.json: " + jc.err;
+          close();
+          return false;
+        }
+        if (key == "weight_map") {
+          if (!jc.expect('{')) {
+            if (err) *err = "invalid weight_map in index.json: " + jc.err;
+            close();
+            return false;
+          }
+          jc.skip_ws();
+          if (jc.p < jc.end && *jc.p != '}') {
+            for (;;) {
+              std::string tname, sname;
+              if (!jc.parse_string(&tname) || !jc.expect(':') || !jc.parse_string(&sname)) {
+                if (err) *err = "invalid weight_map entry in index.json: " + jc.err;
+                close();
+                return false;
+              }
+              uniq_shards.insert(std::move(sname));
+              jc.skip_ws();
+              if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+              if (!jc.expect('}')) {
+                if (err) *err = "invalid weight_map closing brace: " + jc.err;
+                close();
+                return false;
+              }
+              break;
+            }
+          } else {
+            if (!jc.expect('}')) { close(); return false; }
+          }
+        } else if (!jc.skip_value()) {
+          if (err) *err = "invalid index.json value: " + jc.err;
+          close();
+          return false;
+        }
+        jc.skip_ws();
+        if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+        if (!jc.expect('}')) {
+          if (err) *err = "invalid index.json closing brace: " + jc.err;
+          close();
+          return false;
+        }
+        break;
+      }
+    }
+    for (const auto& s : uniq_shards) shard_paths.push_back(dir / s);
+  } else {
+    std::error_code ec;
+    std::vector<fs::path> all_st;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+      if (ent.is_regular_file(ec) && ent.path().extension() == ".safetensors") {
+        all_st.push_back(ent.path());
+      }
+    }
+    std::sort(all_st.begin(), all_st.end());
+    for (const auto& p : all_st) {
+      if (all_st.size() > 1 && p.filename() == "vision.safetensors") continue;
+      shard_paths.push_back(p);
+    }
+  }
+
+  if (shard_paths.empty()) {
+    if (err) *err = "no .safetensors shards found in directory: " + dir_path;
+    close();
     return false;
   }
-  const uint8_t* buf = st_file_.data();
-  const uint64_t fsize = st_file_.size();
+
+  st_shards_.reserve(shard_paths.size());
+  for (size_t s = 0; s < shard_paths.size(); ++s) {
+    if (!load_safetensors_shard(shard_paths[s].string(), s, err)) {
+      close();
+      return false;
+    }
+  }
+  config_json_ = read_text_file_opt(dir / "config.json");
+  format_ = ArchiveFormat::SafetensorsDir;
+  return true;
+}
+
+bool WeightArchive::open_safetensors(const std::string& path, std::string* err) {
+  if (!load_safetensors_shard(path, 0, err)) {
+    close();
+    return false;
+  }
+  if (metadata_.find("num_layers") == metadata_.end()) {
+    namespace fs = std::filesystem;
+    fs::path parent = fs::path(path).parent_path();
+    config_json_ = read_text_file_opt((parent.empty() ? fs::path(".") : parent) / "config.json");
+  }
+  format_ = ArchiveFormat::Safetensors;
+  return true;
+}
+
+bool WeightArchive::load_safetensors_shard(const std::string& path, size_t shard_idx, std::string* err) {
+  MappedFile mf;
+  if (!mf.open(path, err)) {
+    return false;
+  }
+  const uint8_t* buf = mf.data();
+  const uint64_t fsize = mf.size();
   if (fsize < 10) {
     if (err) *err = "safetensors file too small (<10 B): " + path;
-    close();
     return false;
   }
   const uint64_t header_len = read_u64_le(buf);
@@ -315,7 +488,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
     if (err) {
       *err = "invalid safetensors header length (" + std::to_string(header_len) + ") in " + path;
     }
-    close();
     return false;
   }
   const uint64_t data_base = 8 + header_len;
@@ -327,7 +499,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
 
   if (!jc.expect('{')) {
     if (err) *err = jc.err;
-    close();
     return false;
   }
   jc.skip_ws();
@@ -338,13 +509,11 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
       std::string key;
       if (!jc.parse_string(&key) || !jc.expect(':')) {
         if (err) *err = jc.err;
-        close();
         return false;
       }
       if (key == "__metadata__") {
         if (!jc.expect('{')) {
           if (err) *err = jc.err;
-          close();
           return false;
         }
         jc.skip_ws();
@@ -355,15 +524,15 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
             std::string mk, mv;
             if (!jc.parse_string(&mk) || !jc.expect(':') || !jc.parse_string(&mv)) {
               if (err) *err = jc.err;
-              close();
               return false;
             }
-            metadata_[std::move(mk)] = std::move(mv);
+            if (metadata_.find(mk) == metadata_.end()) {
+              metadata_[std::move(mk)] = std::move(mv);
+            }
             jc.skip_ws();
             if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
             if (!jc.expect('}')) {
               if (err) *err = jc.err;
-              close();
               return false;
             }
             break;
@@ -372,12 +541,12 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
       } else {
         TensorInfo ti{};
         ti.name = std::move(key);
+        ti.shard_idx = shard_idx;
         bool has_dtype = false, has_shape = false, has_offsets = false;
         uint64_t off_begin = 0, off_end = 0;
 
         if (!jc.expect('{')) {
           if (err) *err = jc.err;
-          close();
           return false;
         }
         jc.skip_ws();
@@ -388,20 +557,17 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
             std::string fk;
             if (!jc.parse_string(&fk) || !jc.expect(':')) {
               if (err) *err = jc.err;
-              close();
               return false;
             }
             if (fk == "dtype") {
               if (!jc.parse_string(&ti.dtype)) {
                 if (err) *err = jc.err;
-                close();
                 return false;
               }
               has_dtype = true;
             } else if (fk == "shape") {
               if (!jc.expect('[')) {
                 if (err) *err = jc.err;
-                close();
                 return false;
               }
               jc.skip_ws();
@@ -412,7 +578,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
                   int64_t d = 0;
                   if (!jc.parse_i64(&d) || d < 0) {
                     if (err) *err = jc.err.empty() ? "negative dimension in safetensors shape" : jc.err;
-                    close();
                     return false;
                   }
                   ti.shape.push_back(d);
@@ -420,7 +585,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
                   if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
                   if (!jc.expect(']')) {
                     if (err) *err = jc.err;
-                    close();
                     return false;
                   }
                   break;
@@ -431,14 +595,12 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
               if (!jc.expect('[') || !jc.parse_u64(&off_begin) ||
                   !jc.expect(',') || !jc.parse_u64(&off_end) || !jc.expect(']')) {
                 if (err) *err = jc.err;
-                close();
                 return false;
               }
               has_offsets = true;
             } else {
               if (!jc.skip_value()) {
                 if (err) *err = jc.err;
-                close();
                 return false;
               }
             }
@@ -446,7 +608,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
             if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
             if (!jc.expect('}')) {
               if (err) *err = jc.err;
-              close();
               return false;
             }
             break;
@@ -455,12 +616,10 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
 
         if (!has_dtype || !has_shape || !has_offsets) {
           if (err) *err = "incomplete tensor metadata for " + ti.name;
-          close();
           return false;
         }
         if (off_begin > off_end || off_end > data_span) {
           if (err) *err = "data_offsets out of bounds for " + ti.name;
-          close();
           return false;
         }
         const uint64_t nbytes = off_end - off_begin;
@@ -471,7 +630,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
             uint64_t ud = static_cast<uint64_t>(d);
             if (ud != 0 && elems > std::numeric_limits<uint64_t>::max() / ud) {
               if (err) *err = "shape element overflow for " + ti.name;
-              close();
               return false;
             }
             elems *= ud;
@@ -482,7 +640,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
               *err = "shape*dtype byte size mismatch for " + ti.name + ": got " +
                      std::to_string(nbytes) + " B, expected " + std::to_string(elems * item_sz) + " B";
             }
-            close();
             return false;
           }
         }
@@ -491,7 +648,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
         const size_t idx = entries_.size();
         if (!by_name_.emplace(ti.name, idx).second) {
           if (err) *err = "duplicate tensor key in safetensors: " + ti.name;
-          close();
           return false;
         }
         entries_.push_back(std::move(ti));
@@ -501,7 +657,6 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
       if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
       if (!jc.expect('}')) {
         if (err) *err = jc.err;
-        close();
         return false;
       }
       break;
@@ -511,11 +666,10 @@ bool WeightArchive::open_safetensors(const std::string& path, std::string* err) 
   jc.skip_ws();
   if (jc.p != jc.end) {
     if (err) *err = "unexpected trailing bytes in safetensors JSON header";
-    close();
     return false;
   }
 
-  format_ = ArchiveFormat::Safetensors;
+  st_shards_.push_back(std::move(mf));
   return true;
 }
 
@@ -538,12 +692,14 @@ const uint8_t* WeightArchive::data_ptr(const TensorInfo& info) const noexcept {
     const PtdEntry* e = ptd_.find(info.name);
     return e ? ptd_.data_ptr(*e) : nullptr;
   }
-  if (format_ == ArchiveFormat::Safetensors) {
-    if (!st_file_.is_open() || info.file_offset > st_file_.size() ||
-        info.nbytes > st_file_.size() - info.file_offset) {
+  if (format_ == ArchiveFormat::Safetensors || format_ == ArchiveFormat::SafetensorsDir) {
+    if (info.shard_idx >= st_shards_.size()) return nullptr;
+    const MappedFile& mf = st_shards_[info.shard_idx];
+    if (!mf.is_open() || info.file_offset > mf.size() ||
+        info.nbytes > mf.size() - info.file_offset) {
       return nullptr;
     }
-    return st_file_.data() + info.file_offset;
+    return mf.data() + info.file_offset;
   }
   return nullptr;
 }
@@ -648,9 +804,228 @@ std::vector<int> WeightArchive::meta_int_list(
   return out.empty() ? def : out;
 }
 
+static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_sub, std::string* err) {
+  auto apply_model_type_defaults = [&](const std::string& mt) {
+    c.model_type = mt;
+    if (mt == "gemma4_text" || mt == "gemma4") {
+      c.has_og = false;
+      c.has_post_norm = true;
+      c.output_multiplier = 1.0f;
+      c.qk_scale_factor = 0.0f;
+      c.global_rope_theta = 1000000.0f;
+      c.rope_theta = 10000.0f;
+    } else if (mt == "qwen3_5_text" || mt == "qwen3_5") {
+      c.has_og = true;
+      c.has_post_norm = false;
+      c.output_multiplier = 1.0f;
+      c.logit_softcap = 0.0f;
+      c.qk_scale_factor = 0.0f;
+      c.global_rope_theta = 10000000.0f;
+    } else if (mt == "qwen3" || mt == "llama" || mt == "qwen2") {
+      c.has_og = false;
+      c.has_post_norm = false;
+      c.output_multiplier = 1.0f;
+      c.logit_softcap = 0.0f;
+      c.qk_scale_factor = 0.0f;
+    } else if (mt == "muse_glimmer_text" || mt == "muse_glimmer") {
+      c.has_og = true;
+      c.has_post_norm = true;
+      c.global_rope_theta = 0.0f;
+    }
+  };
+
+  if (!jc.expect('{')) {
+    if (err) *err = jc.err;
+    return false;
+  }
+  jc.skip_ws();
+  if (jc.p < jc.end && *jc.p == '}') { ++jc.p; return true; }
+  for (;;) {
+    std::string k;
+    if (!jc.parse_string(&k) || !jc.expect(':')) {
+      if (err) *err = jc.err;
+      return false;
+    }
+    jc.skip_ws();
+    if (!is_text_sub && k == "text_config" && jc.p < jc.end && *jc.p == '{') {
+      if (!parse_hf_config_object(jc, c, true, err)) return false;
+    } else if (k == "model_type" && jc.p < jc.end && *jc.p == '"') {
+      std::string mt;
+      if (!jc.parse_string(&mt)) { if (err) *err = jc.err; return false; }
+      if (is_text_sub || c.model_type == "muse_glimmer_text") apply_model_type_defaults(mt);
+    } else if (k == "hidden_activation" || k == "hidden_act") {
+      if (!jc.parse_string(&c.hidden_act)) { if (err) *err = jc.err; return false; }
+    } else if (k == "num_hidden_layers") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.num_layers = static_cast<int>(v);
+    } else if (k == "hidden_size") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.hidden_size = static_cast<int>(v);
+    } else if (k == "intermediate_size") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.ffn_dim = static_cast<int>(v);
+    } else if (k == "num_attention_heads") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.num_heads = static_cast<int>(v);
+    } else if (k == "num_key_value_heads") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.num_kv_heads = static_cast<int>(v);
+    } else if (k == "head_dim") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.head_dim = static_cast<int>(v);
+    } else if (k == "global_head_dim") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.global_head_dim = static_cast<int>(v);
+    } else if (k == "num_global_key_value_heads") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.num_global_kv_heads = static_cast<int>(v);
+    } else if (k == "vocab_size") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.vocab_size = static_cast<int>(v);
+    } else if (k == "sliding_window" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.sliding_window = static_cast<int>(v);
+    } else if (k == "max_position_embeddings") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.max_position_embeddings = static_cast<int>(v);
+    } else if (k == "rms_norm_eps") {
+      double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      c.norm_eps = static_cast<float>(v);
+    } else if (k == "post_norm_eps") {
+      double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      c.post_norm_eps = static_cast<float>(v);
+    } else if (k == "output_multiplier") {
+      double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      c.output_multiplier = static_cast<float>(v);
+    } else if (k == "final_logit_softcapping" && jc.p < jc.end && *jc.p != 'n') {
+      double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      c.logit_softcap = static_cast<float>(v);
+    } else if (k == "qk_scale_factor" && jc.p < jc.end && *jc.p != 'n') {
+      double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      c.qk_scale_factor = static_cast<float>(v);
+    } else if (k == "rope_theta") {
+      double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      c.rope_theta = static_cast<float>(v);
+    } else if (k == "partial_rotary_factor") {
+      double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      c.partial_rotary_factor = static_cast<float>(v);
+    } else if (k == "attn_output_gate") {
+      if (!jc.parse_bool(&c.has_og)) { if (err) *err = jc.err; return false; }
+    } else if (k == "attention_k_eq_v") {
+      if (!jc.parse_bool(&c.k_eq_v)) { if (err) *err = jc.err; return false; }
+    } else if (k == "tie_word_embeddings") {
+      if (!jc.parse_bool(&c.tie_word_embeddings)) { if (err) *err = jc.err; return false; }
+    } else if (k == "eos_token_id") {
+      if (jc.p < jc.end && *jc.p == '[') {
+        ++jc.p;
+        int64_t first = 0;
+        if (jc.parse_i64(&first)) c.eos_token_id = static_cast<int>(first);
+        while (jc.p < jc.end && *jc.p != ']') {
+          jc.skip_ws();
+          if (jc.p < jc.end && *jc.p == ',') { ++jc.p; if (!jc.skip_value()) return false; }
+          else break;
+        }
+        if (!jc.expect(']')) { if (err) *err = jc.err; return false; }
+      } else if (jc.p < jc.end && *jc.p != 'n') {
+        int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+        c.eos_token_id = static_cast<int>(v);
+      } else {
+        if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+      }
+    } else if (k == "layer_types" && jc.p < jc.end && *jc.p == '[') {
+      c.layer_types.clear();
+      ++jc.p;
+      jc.skip_ws();
+      if (jc.p < jc.end && *jc.p == ']') {
+        ++jc.p;
+      } else {
+        for (;;) {
+          std::string lt;
+          if (!jc.parse_string(&lt)) { if (err) *err = jc.err; return false; }
+          c.layer_types.push_back(std::move(lt));
+          jc.skip_ws();
+          if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+          if (!jc.expect(']')) { if (err) *err = jc.err; return false; }
+          break;
+        }
+      }
+    } else if (k == "rope_parameters" && jc.p < jc.end && *jc.p == '{') {
+      ++jc.p;
+      jc.skip_ws();
+      if (jc.p < jc.end && *jc.p == '}') {
+        ++jc.p;
+      } else {
+        for (;;) {
+          std::string rk;
+          if (!jc.parse_string(&rk) || !jc.expect(':')) { if (err) *err = jc.err; return false; }
+          jc.skip_ws();
+          if (rk == "rope_theta") {
+            double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+            c.rope_theta = static_cast<float>(v);
+          } else if (rk == "partial_rotary_factor") {
+            double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+            c.partial_rotary_factor = static_cast<float>(v);
+          } else if ((rk == "full_attention" || rk == "sliding_attention") && jc.p < jc.end && *jc.p == '{') {
+            ++jc.p;
+            jc.skip_ws();
+            if (jc.p < jc.end && *jc.p == '}') {
+              ++jc.p;
+            } else {
+              for (;;) {
+                std::string sk;
+                if (!jc.parse_string(&sk) || !jc.expect(':')) { if (err) *err = jc.err; return false; }
+                if (sk == "rope_theta") {
+                  double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+                  if (rk == "full_attention") c.global_rope_theta = static_cast<float>(v);
+                  else c.rope_theta = static_cast<float>(v);
+                } else if (sk == "partial_rotary_factor") {
+                  double v = 0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+                  if (rk == "full_attention") c.partial_rotary_factor = static_cast<float>(v);
+                } else {
+                  if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+                }
+                jc.skip_ws();
+                if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+                if (!jc.expect('}')) { if (err) *err = jc.err; return false; }
+                break;
+              }
+            }
+          } else {
+            if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+          }
+          jc.skip_ws();
+          if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+          if (!jc.expect('}')) { if (err) *err = jc.err; return false; }
+          break;
+        }
+      }
+    } else {
+      if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+    }
+    jc.skip_ws();
+    if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+    if (!jc.expect('}')) { if (err) *err = jc.err; return false; }
+    break;
+  }
+  return true;
+}
+
+bool ModelConfig::from_hf_config_json(const std::string& json_text, ModelConfig* out, std::string* err) {
+  if (!out) return false;
+  ModelConfig c{};
+  JsonCursor jc{json_text.data(), json_text.data() + json_text.size(), ""};
+  if (!parse_hf_config_object(jc, c, false, err)) return false;
+  c.vocab_padded = ((c.vocab_size + 127) / 128) * 128;
+  *out = std::move(c);
+  return true;
+}
+
 bool ModelConfig::from_archive(const WeightArchive& ar, ModelConfig* out, std::string* err) {
   if (!out) return false;
   ModelConfig c{};
+  if (ar.has_config_json() && ar.meta_str("weight_layout").empty()) {
+    if (!from_hf_config_json(ar.config_json(), &c, err)) return false;
+  }
   c.num_layers = static_cast<int>(ar.meta_int("num_layers", c.num_layers));
   c.hidden_size = static_cast<int>(ar.meta_int("hidden_size", c.hidden_size));
   c.ffn_dim = static_cast<int>(ar.meta_int("ffn_dim", c.ffn_dim));
@@ -658,7 +1033,8 @@ bool ModelConfig::from_archive(const WeightArchive& ar, ModelConfig* out, std::s
   c.num_kv_heads = static_cast<int>(ar.meta_int("num_kv_heads", c.num_kv_heads));
   c.head_dim = static_cast<int>(ar.meta_int("head_dim", c.head_dim));
   c.vocab_size = static_cast<int>(ar.meta_int("vocab_size", c.vocab_size));
-  c.vocab_padded = static_cast<int>(ar.meta_int("vocab_padded", c.vocab_padded));
+  int default_vp = ((c.vocab_size + 127) / 128) * 128;
+  c.vocab_padded = static_cast<int>(ar.meta_int("vocab_padded", default_vp));
   c.sliding_window = static_cast<int>(ar.meta_int("sliding_window", c.sliding_window));
   c.global_layer_period = static_cast<int>(ar.meta_int("global_layer_period", c.global_layer_period));
   c.norm_eps = ar.meta_float("norm_eps", c.norm_eps);
@@ -691,15 +1067,14 @@ bool ModelConfig::from_archive(const WeightArchive& ar, ModelConfig* out, std::s
   c.draft_tap_layers = ar.meta_int_list("draft_tap_layers", c.draft_tap_layers);
   c.weight_layout = ar.meta_str("weight_layout", "");
 
-  if (c.hidden_size != 6656 || c.ffn_dim != 19968 || c.num_heads != 32 ||
-      c.num_kv_heads != 2 || c.head_dim != 128 || c.draft_hidden_size != 6656 ||
-      c.draft_ffn_dim != 19968 || c.draft_heads != 32 || c.draft_kv_heads != 8 ||
-      c.draft_head_dim != 128 || c.draft_selector_rank != 256 ||
-      c.draft_tap_layers.size() != 5 || c.num_layers <= 0 || c.num_layers > 256 ||
-      c.draft_layers <= 0 || c.draft_layers > 32 || c.vocab_padded < c.vocab_size ||
-      (c.vocab_padded % 128) != 0) {
+  if (c.num_layers <= 0 || c.num_layers > 256 ||
+      c.hidden_size <= 0 || (c.hidden_size % 64) != 0 ||
+      c.ffn_dim <= 0 || (c.ffn_dim % 64) != 0 ||
+      c.num_heads <= 0 || c.num_kv_heads <= 0 || (c.num_heads % c.num_kv_heads) != 0 ||
+      (c.head_dim != 64 && c.head_dim != 128 && c.head_dim != 256 && c.head_dim != 512) ||
+      c.vocab_size <= 0 || c.vocab_padded < c.vocab_size || (c.vocab_padded % 128) != 0) {
     if (err) {
-      *err = "unsupported model geometry in archive metadata (only Glimmer 1.5 30B kernel dims supported)";
+      *err = "invalid model geometry in archive metadata / config.json";
     }
     return false;
   }

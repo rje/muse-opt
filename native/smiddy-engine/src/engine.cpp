@@ -2968,6 +2968,15 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     delete E; return nullptr;
   }
   const auto& mc = E->mc;
+  if (mc.hidden_size != 6656 || mc.ffn_dim != 19968 || mc.num_heads != 32 ||
+      mc.num_kv_heads != 2 || mc.head_dim != 128) {
+    set_err(err_buf, err_cap,
+            "loaded model_type='" + mc.model_type + "' (" +
+            std::to_string(mc.num_layers) + "L, hidden=" + std::to_string(mc.hidden_size) +
+            ", head_dim=" + std::to_string(mc.head_dim) +
+            ") parsed cleanly, but CUDA kernels for non-Glimmer dims are not yet wired (Phase 1B-2)");
+    delete E; return nullptr;
+  }
   if (E->cfg.eos_token_id <= 0) E->cfg.eos_token_id = mc.eos_token_id;
   E->embed_q = E->archive.require_tensor_any(
       {"embed_tokens.qdata", "embed_tokens.parametrizations.weight.original0"},
