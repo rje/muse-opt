@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -2840,7 +2841,7 @@ static int32_t generate_core(
     if (E->use_split_head && !E->draft_full_head_turn) {
       bool is_miss = (tok < 0 || tok >= E->mc.vocab_size || E->h_inv_perm[tok] >= E->lm_head_hi_n);
       miss_ring = static_cast<uint16_t>((miss_ring << 1) | (is_miss ? 1u : 0u));
-      if (__builtin_popcount(static_cast<unsigned>(miss_ring)) >= 4) {
+      if (std::popcount(static_cast<unsigned>(miss_ring)) >= 4) {
         E->draft_full_head_turn = true;
       }
     }

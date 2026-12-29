@@ -379,7 +379,7 @@
             <td><strong>6/6 · 6/6 · 6/6</strong></td>
           </tr>
           <tr>
-            <td><strong>Native Engine v37</strong> (zero Python, <code>sm_86;89;120a</code>, <code>K8V4</code> + vision)</td>
+            <td><strong>Native Engine v40b</strong> (zero Python, <code>sm_86;89;120a</code>, Repo-SAM + <code>K8V4</code> + vision)</td>
             <td class="hl">481 / 551 tok/s <span class="tag">974 edit · v27 1,104</span></td>
             <td>17.3 s <span class="tag">v20 400W · 12.5 ms step</span></td>
             <td class="hl">9,642 / 9,467 / <strong>9,147</strong> tok/s <span class="tag">v27 600W: 11,720</span></td>
@@ -479,7 +479,7 @@
   <div class="wrap">
     <h2>What to expect on your GPU (RTX 3060+)</h2>
     <p class="sec-sub">
-      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) run both <strong><code>v1.4-frontier</code></strong> (<code>f7 + c22</code> on <code>sm120/</code>) and our single universal <strong>zero-Python native engine</strong> (<code>16 MB</code>, Linux + Windows, <code>v32</code>–<code>v37</code> self-describing <strong><code>.safetensors</code> + composable <code>vision.safetensors</code></strong>, lossless 6-bit <code>s_pack</code>, <code>v36</code> VRAM scratch compaction + workspace aliasing, and <code>v37</code> mixed-precision <strong><code>K8V4</code> KV cache</strong> auto-enabled on 24–32 GB GPUs — <strong><code>52/60</code> (<code>86.7%</code>) SWE-bench Verified at 256K context</strong> on a single 16 GB RTX 5080, down to <strong>5.9–6.5 GB VRAM</strong>; legacy <code>.ptd</code> still supported).
+      All three architectures (<strong>Blackwell <code>sm_120</code></strong>, <strong>Ada <code>sm_89</code></strong>, <strong>Ampere <code>sm_86</code></strong>) run both <strong><code>v1.4-frontier</code></strong> (<code>f7 + c22</code> on <code>sm120/</code>) and our single universal <strong>zero-Python native engine</strong> (<code>16 MB</code>, Linux + Windows, <code>v32</code>–<code>v40b</code> self-describing <strong><code>.safetensors</code> + composable <code>vision.safetensors</code></strong>, lossless 6-bit <code>s_pack</code>, 2-bit draft MLPs, 52L target CUDA graphs, flat <strong>Repo-SAM</strong> (<code>--sam-repo</code>), $O(1)$ streaming decoder, and <code>K8V4</code> KV cache auto-enabled on 24–32 GB GPUs — <strong><code>52/60</code> (<code>86.7%</code>) SWE-bench Verified at 256K context in <code>87.2s/task</code> (<code>2.06×</code> faster than <code>v32+v33</code>)</strong> on a single 16 GB RTX 5080, down to <strong>5.9–6.5 GB VRAM</strong>; legacy <code>.ptd</code> still supported).
       Every number below is measured on real hardware with exact saved benchmark artifacts — including the <strong>PCIe link speed</strong>, because on 12–16 GB cards your motherboard's PCIe slot matters more than the GPU chip!
     </p>
 
@@ -493,7 +493,7 @@
       </p>
     </div>
 
-    <h3>Universal Native Engine (<code>v37</code>, zero Python) — Verified 5-Card Sweep</h3>
+    <h3>Universal Native Engine (<code>v40b</code>, zero Python) — Verified 5-Card Sweep</h3>
     <div class="table-wrap" style="margin-bottom: 26px;">
       <table>
         <thead>
@@ -518,10 +518,10 @@
           <tr>
             <td><strong>RTX 5080</strong> (16 GB, Gen5)</td>
             <td><code>sm_120</code></td>
-            <td><code>NVFP4</code> / <code>tree32</code> / <code>8–21</code></td>
-            <td class="hl">225 tok/s @ 64K · 182 @ 256K <span class="tag">20-prompt avg</span></td>
-            <td>6× faster 256K startup (0.69s) · <strong>52/60 SWE-bench</strong> · <code>K8V4</code> <strong>12/12</strong> needles</td>
-            <td>40–88 MiB alloc</td>
+            <td><code>NVFP4</code> / <code>tree32</code> / <code>0–15</code></td>
+            <td class="hl">7.6K / 7.0K pf · 19.3–20.0 ms <span class="tag">v40b · sub-20ms @ 256K</span></td>
+            <td><strong>52/60 SWE-bench @ 256K</strong> in <strong>87.2s/task</strong> (<strong>2.06× faster</strong>) · Repo-SAM</td>
+            <td>150–194 MiB free</td>
           </tr>
           <tr>
             <td><strong>RTX 4080</strong> (<code>sm_89</code>, 225W)*</td>
@@ -730,15 +730,15 @@
   <div class="wrap">
     <h2>Try it with 1 download (Zero Python, Zero CUDA Toolkit)</h2>
     <p class="sec-sub">
-      Download our standalone, GitHub-attested <strong><code>v1.5-frontier</code></strong> native bundle (<strong>Linux <code>12 MB</code></strong> or <strong>Windows <code>11 MB</code></strong>, works on all RTX 30/40/50 GPUs). It automatically detects your graphics card, selects optimal <code>K8V4</code>/<code>NVFP4</code> + tree settings, downloads the universal weights from HuggingFace, verifies checksums, and starts an OpenAI-compatible API server.
+      Download our standalone, GitHub-attested <strong><code>v1.6-frontier</code></strong> native bundle (<strong>Linux <code>12 MB</code></strong> or <strong>Windows <code>11 MB</code></strong>, works on all RTX 30/40/50 GPUs). It automatically detects your graphics card, selects optimal <code>K8V4</code>/<code>NVFP4</code> + tree settings, downloads the universal weights from HuggingFace, verifies checksums, and starts an OpenAI-compatible API server.
     </p>
     <pre><code># Linux (Ubuntu 22.04+ / GLIBC_2.35)
-curl -LO https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
+curl -LO https://github.com/rje/muse-opt/releases/download/v1.6-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
 tar -xzf glimmer-native-linux-x86_64-glibc235.tar.gz
 ./glimmer-native-linux-x86_64/glimmer-serve serve
 
 # Windows x64 (PowerShell)
-Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.5-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
+Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.6-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
 Expand-Archive glimmer-native-windows-x86_64.zip -DestinationPath .
 .\glimmer-native-windows-x86_64\glimmer-serve.exe serve
 
@@ -768,7 +768,7 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 40
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/muse-opt">GitHub Repository</a>
-      <a href="https://github.com/rje/muse-opt/releases/tag/v1.5-frontier">Release v1.5-frontier</a>
+      <a href="https://github.com/rje/muse-opt/releases/tag/v1.6-frontier">Release v1.6-frontier</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
       <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">Technical Patch Log</a>
       <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4">Meta Upstream Model</a>
