@@ -91,6 +91,9 @@ struct InfoArgs {
     /// Force dense global attention above 16K context for `--backend native`
     #[arg(long)]
     no_tidal: bool,
+    /// Multi-GPU layer-split pipeline parallelism: `auto`, `all`, `single`, or explicit counts like `26,26` / `0:24,1:28`
+    #[arg(long, default_value = "auto")]
+    gpu_split: String,
 }
 
 #[derive(Parser, Clone)]
@@ -158,6 +161,9 @@ struct ServeArgs {
     /// Host-RAM multi-slot LRU KV prefix cache budget in MiB for `--backend native` (0 disables)
     #[arg(long, default_value_t = 4096)]
     kv_cache_ram_mb: usize,
+    /// Multi-GPU layer-split pipeline parallelism: `auto`, `all`, `single`, or explicit counts like `26,26` / `0:24,1:28`
+    #[arg(long, default_value = "auto")]
+    gpu_split: String,
 }
 
 fn collect_sam_repo_texts(root: &std::path::Path, max_bytes: usize) -> Vec<String> {
@@ -262,6 +268,14 @@ fn resolve_native_auto_offload(
         } else {
             60 // calibrated on RTX 3060 12 GB v40b (off=59 had 316 MiB alloc free; desktop-safe)
         }
+    } else if vram_total_mib >= 9_500 {
+        if max_ctx >= 196_608 {
+            80
+        } else if max_ctx >= 98_304 {
+            76 // calibrated on RTX 3080 10 GB v41 (512 MiB alloc free, 128K needle PASS)
+        } else {
+            74 // calibrated on RTX 3080 10 GB v41 (492 MiB alloc free, 64K needle PASS)
+        }
     } else {
         104
     };
@@ -289,6 +303,105 @@ fn resolve_native_default_tree(arch: Arch, vram_total_mib: u64) -> u32 {
         Arch::Sm86 if vram_total_mib >= 22_000 => 32, // verified faster on 350W RTX 3090 v40b (CODE 159 vs 148, REASON 143 vs 100)
         Arch::Sm86 => 16,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuSplitPlan {
+    devices: Vec<i32>,
+    layer_counts: Vec<i32>, // empty => auto VRAM-balanced inside C++ engine
+    effective_vram_mib: u64,
+}
+
+fn resolve_gpu_split(spec: &str, gpus: &[GpuInfo]) -> Result<GpuSplitPlan, String> {
+    if gpus.is_empty() {
+        return Err("no GPUs detected".into());
+    }
+    let s = spec.trim().to_ascii_lowercase();
+    if s == "single" || s == "none" || s == "0" {
+        return Ok(GpuSplitPlan {
+            devices: vec![0],
+            layer_counts: Vec::new(),
+            effective_vram_mib: gpus[0].vram_total_mib,
+        });
+    }
+    if s == "auto" {
+        // Auto-enable PP when >=2 GPUs are present and primary GPU alone cannot hold Glimmer resident (<22 GB).
+        if gpus.len() >= 2 && gpus[0].vram_total_mib < 22_000 {
+            let total: u64 = gpus.iter().map(|g| g.vram_total_mib).sum();
+            return Ok(GpuSplitPlan {
+                devices: (0..gpus.len() as i32).collect(),
+                layer_counts: Vec::new(),
+                effective_vram_mib: total,
+            });
+        }
+        return Ok(GpuSplitPlan {
+            devices: vec![0],
+            layer_counts: Vec::new(),
+            effective_vram_mib: gpus[0].vram_total_mib,
+        });
+    }
+    if s == "all" {
+        let total: u64 = gpus.iter().map(|g| g.vram_total_mib).sum();
+        return Ok(GpuSplitPlan {
+            devices: (0..gpus.len() as i32).collect(),
+            layer_counts: Vec::new(),
+            effective_vram_mib: total,
+        });
+    }
+    // Explicit counts: "26,26" or "0:24,1:28"
+    let mut devices = Vec::new();
+    let mut counts = Vec::new();
+    let mut total_vram = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    for (idx, part) in spec.split(',').enumerate() {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (dev, cnt) = if let Some((d_str, c_str)) = p.split_once(':') {
+            let d = d_str
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("invalid device index in --gpu-split `{spec}`"))?;
+            let c = c_str
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("invalid layer count in --gpu-split `{spec}`"))?;
+            (d, c)
+        } else {
+            let c = p
+                .parse::<i32>()
+                .map_err(|_| format!("invalid layer count in --gpu-split `{spec}`"))?;
+            (idx as i32, c)
+        };
+        if dev < 0 || (dev as usize) >= gpus.len() {
+            return Err(format!(
+                "device index {dev} out of range (detected {} GPU(s)) in --gpu-split `{spec}`",
+                gpus.len()
+            ));
+        }
+        if cnt <= 0 {
+            return Err(format!(
+                "layer counts must be positive in --gpu-split `{spec}`"
+            ));
+        }
+        devices.push(dev);
+        counts.push(cnt);
+        if seen.insert(dev) {
+            total_vram += gpus[dev as usize].vram_total_mib;
+        }
+    }
+    let sum: i32 = counts.iter().sum();
+    if devices.is_empty() || sum != 52 {
+        return Err(format!(
+            "--gpu-split `{spec}` must specify positive layer counts summing to 52 (got {sum})"
+        ));
+    }
+    Ok(GpuSplitPlan {
+        devices,
+        layer_counts: counts,
+        effective_vram_mib: total_vram,
+    })
 }
 
 fn resolve_arch(spec: &str, gpu: &GpuInfo) -> Result<Arch, Box<dyn std::error::Error>> {
@@ -322,7 +435,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cmd {
         Commands::Info(args) => {
-            let gpu = GpuInfo::detect()?;
+            let gpus = GpuInfo::detect_all()?;
+            let gpu = gpus[0].clone();
+            let split = resolve_gpu_split(&args.gpu_split, &gpus)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let arch = resolve_arch(&args.arch, &gpu)?;
             let tier = resolve_tier(&args.tier, &gpu)?;
             let home = args.home.unwrap_or_else(default_home);
@@ -343,7 +459,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 worker_dir: &worker_dir,
                 pos_embed_path: Some(&model_dir.join("pos_embed.bin")),
             });
-            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"gpu": gpu, "plan": plan}))?);
+            let eff_vram = if split.devices.len() > 1 { split.effective_vram_mib } else { gpu.vram_total_mib };
+            let (kv_dtype, kv_label) = resolve_native_kv_dtype("auto", eff_vram)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let native_offload = if split.devices.len() > 1 && split.effective_vram_mib >= 19_500 {
+                0
+            } else {
+                resolve_native_auto_offload(arch, eff_vram, plan.context as i32, args.vision, kv_dtype)
+            };
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "gpu": gpu,
+                "gpus": gpus,
+                "gpu_split": {
+                    "devices": split.devices,
+                    "layer_counts": split.layer_counts,
+                    "effective_vram_mib": split.effective_vram_mib,
+                    "native_kv_dtype": kv_label,
+                    "native_offload_mlps": args.offload_mlps.unwrap_or(native_offload),
+                },
+                "plan": plan,
+            }))?);
             Ok(())
         }
         Commands::Pull(args) => {
@@ -376,7 +511,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Commands::Serve(args) => {
-            let gpu = GpuInfo::detect()?;
+            let gpus = GpuInfo::detect_all()?;
+            let gpu = gpus[0].clone();
+            let split = resolve_gpu_split(&args.gpu_split, &gpus)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let arch = resolve_arch(&args.arch, &gpu)?;
             let tier = resolve_tier(&args.tier, &gpu)?;
             let home = args.home.unwrap_or_else(default_home);
@@ -492,16 +630,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let max_ctx = plan.context as i32;
                 let want_vis = args.vision || args.vision_path.is_some();
-                let (kv_dtype, kv_label) = resolve_native_kv_dtype(&args.kv_dtype, gpu.vram_total_mib)?;
-                let auto_offload = resolve_native_auto_offload(
-                    arch,
-                    gpu.vram_total_mib,
-                    max_ctx,
-                    want_vis,
-                    kv_dtype,
-                );
+                let multi_gpu = split.devices.len() > 1;
+                let eff_vram = if multi_gpu { split.effective_vram_mib } else { gpu.vram_total_mib };
+                let (kv_dtype, kv_label) = resolve_native_kv_dtype(&args.kv_dtype, eff_vram)?;
+                let auto_offload = if multi_gpu && split.effective_vram_mib >= 19_500 {
+                    0
+                } else {
+                    resolve_native_auto_offload(arch, eff_vram, max_ctx, want_vis, kv_dtype)
+                };
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
-                let default_tree = resolve_native_default_tree(arch, gpu.vram_total_mib);
+                let default_tree = resolve_native_default_tree(arch, eff_vram);
                 let req_tree = args.tree_verify.unwrap_or(default_tree);
                 let tree_size = if req_tree >= 64 { 64 } else if req_tree >= 32 { 32 } else { 16 };
                 let sam_in_tree = true;
@@ -512,7 +650,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
                 info!(
-                    "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv={}, kv_ram_mb={}, tidal={}, tree={}, sam={}, pdl=true)",
+                    "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv={}, kv_ram_mb={}, tidal={}, tree={}, sam={}, pdl=true, gpus={:?}, split={:?})",
                     lib_path.display(),
                     data_path.display(),
                     resolved_vision_path
@@ -526,7 +664,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     args.kv_cache_ram_mb,
                     use_tidal,
                     tree_size,
-                    sam_in_tree
+                    sam_in_tree,
+                    split.devices,
+                    split.layer_counts
                 );
                 let opts = glimmer_serve::native_engine::NativeEngineOptions {
                     lib_path,
@@ -534,7 +674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokenizer_path: tokenizer_path.clone(),
                     vision_path: resolved_vision_path.clone(),
                     pos_embed_path: vis_pos,
-                    vision_keep_on_host: gpu.vram_total_mib < 22_000,
+                    vision_keep_on_host: eff_vram < 22_000,
                     max_ctx,
                     offload_mlps: offload,
                     kv_dtype,
@@ -544,6 +684,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sam_in_tree,
                     use_pdl: true,
                     kv_cache_ram_mb: args.kv_cache_ram_mb,
+                    gpu_devices: split.devices.clone(),
+                    gpu_layer_counts: split.layer_counts.clone(),
                 };
                 let eng = tokio::task::spawn_blocking(move || {
                     glimmer_serve::native_engine::NativeEngine::load(opts)
@@ -634,6 +776,11 @@ mod tests {
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 131_072, false, 1), 62);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 262_144, false, 1), 66);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, true, 1), 64);
+
+        // 10 GB Ampere (RTX 3080 10 GB, v41 calibrated)
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 10_240, 65_536, false, 1), 74);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 10_240, 131_072, false, 1), 76);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 10_240, 262_144, false, 1), 80);
     }
 
     #[test]
@@ -651,5 +798,52 @@ mod tests {
         assert_eq!(resolve_use_native("auto", true).unwrap(), true);
         assert_eq!(resolve_use_native("auto", false).unwrap(), cfg!(windows));
         assert!(resolve_use_native("bogus", false).is_err());
+    }
+
+    #[test]
+    fn resolve_gpu_split_cases() {
+        let mk = |name: &str, vram: u64| GpuInfo {
+            name: name.into(),
+            compute_cap: 8.6,
+            vram_total_mib: vram,
+            pcie_gen_current: Some(4),
+            pcie_width_current: Some(16),
+            pcie_gen_max: Some(4),
+            pcie_width_max: Some(16),
+            driver_version: "595.0".into(),
+        };
+        // 2x 3060 12 GB => auto-enables PP, effective VRAM 24576 (>=19500 => off=0)
+        let two_3060 = vec![mk("RTX 3060", 12_288), mk("RTX 3060", 12_288)];
+        let sp = resolve_gpu_split("auto", &two_3060).unwrap();
+        assert_eq!(sp.devices, vec![0, 1]);
+        assert!(sp.layer_counts.is_empty());
+        assert_eq!(sp.effective_vram_mib, 24_576);
+
+        // 2x 3090 24 GB => stays single GPU on auto
+        let two_3090 = vec![mk("RTX 3090", 24_576), mk("RTX 3090", 24_576)];
+        let sp2 = resolve_gpu_split("auto", &two_3090).unwrap();
+        assert_eq!(sp2.devices, vec![0]);
+        assert_eq!(sp2.effective_vram_mib, 24_576);
+
+        // Asymmetric 16 GB + 12 GB => auto-enables PP, effective VRAM 28672
+        let mixed = vec![mk("RTX 4080", 16_384), mk("RTX 3060", 12_288)];
+        let sp3 = resolve_gpu_split("auto", &mixed).unwrap();
+        assert_eq!(sp3.devices, vec![0, 1]);
+        assert_eq!(sp3.effective_vram_mib, 28_672);
+
+        // 2x 3080 10 GB => auto-enables PP, effective VRAM 20480 (>=19500 => off=0)
+        let two_3080 = vec![mk("RTX 3080", 10_240), mk("RTX 3080", 10_240)];
+        let sp4 = resolve_gpu_split("auto", &two_3080).unwrap();
+        assert_eq!(sp4.devices, vec![0, 1]);
+        assert_eq!(sp4.effective_vram_mib, 20_480);
+
+        // Explicit split & validation
+        let sp5 = resolve_gpu_split("0:34,1:18", &mixed).unwrap();
+        assert_eq!(sp5.devices, vec![0, 1]);
+        assert_eq!(sp5.layer_counts, vec![34, 18]);
+        assert_eq!(sp5.effective_vram_mib, 28_672);
+        assert!(resolve_gpu_split("20,20", &two_3060).is_err());
+        assert!(resolve_gpu_split("0:26,2:26", &two_3060).is_err());
+        assert_eq!(resolve_gpu_split("single", &two_3060).unwrap().devices, vec![0]);
     }
 }

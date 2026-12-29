@@ -81,6 +81,23 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
     char* err_buf,
     size_t err_cap);
 
+/* Same as glimmer_engine_create_with_shortlist, plus optional multi-GPU layer-split
+ * pipeline parallelism (zero NCCL, zero NVLink required; works on asymmetric VRAM and
+ * mixed Ampere/Ada/Blackwell rigs).
+ *   - `gpu_devices`: optional array of CUDA device IDs (`n_gpus` elements). Pass NULL or
+ *     `n_gpus <= 0` to use the current device (or `GLIMMER_GPU_DEVICES` env var, e.g. "0,1").
+ *   - `gpu_layer_counts`: optional array of `n_gpus` layer counts summing to `num_layers` (52).
+ *     Pass NULL for automatic VRAM-balanced splitting (or `GLIMMER_GPU_SPLIT` env var). */
+GLIMMER_API GlimmerEngine* glimmer_engine_create_ex(
+    const GlimmerEngineConfig* cfg,
+    const int32_t* hi_ids,
+    int32_t n_hi,
+    const int32_t* gpu_devices,
+    const int32_t* gpu_layer_counts,
+    int32_t n_gpus,
+    char* err_buf,
+    size_t err_cap);
+
 /* Runs prefill + DFlash2 speculative decode synchronously, streaming tokens via `on_token`. */
 GLIMMER_API int32_t glimmer_engine_generate(
     GlimmerEngine* engine,

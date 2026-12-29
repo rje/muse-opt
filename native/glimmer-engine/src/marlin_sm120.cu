@@ -579,6 +579,7 @@ __global__ void res_rmsnorm_to_fp8_kernel(
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, off);
   __shared__ float red[8];
+  __shared__ float red_max[8];
   int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
   if (lane == 0) red[wid] = sum_sq;
   __syncthreads();
@@ -605,17 +606,17 @@ __global__ void res_rmsnorm_to_fp8_kernel(
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-  if (lane == 0) red[wid] = amax;
+  if (lane == 0) red_max[wid] = amax;
   __syncthreads();
   if (wid == 0) {
-    float v = (lane < (blockDim.x >> 5)) ? red[lane] : 0.0f;
+    float v = (lane < (blockDim.x >> 5)) ? red_max[lane] : 0.0f;
     #pragma unroll
     for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-    if (lane == 0) red[0] = fmaxf(v, 1e-12f);
+    if (lane == 0) red_max[0] = fmaxf(v, 1e-12f);
   }
   __syncthreads();
-  float sc = red[0] / fp8_max;
-  float inv_sc = fp8_max / red[0];
+  float sc = red_max[0] / fp8_max;
+  float inv_sc = fp8_max / red_max[0];
   if (threadIdx.x == 0) out_sc[m] = sc;
 
   __nv_fp8_e4m3* fp8_row = out_fp8 + static_cast<size_t>(m) * K;

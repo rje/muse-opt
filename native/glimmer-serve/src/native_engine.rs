@@ -71,6 +71,16 @@ type FnCreateWithShortlist = unsafe extern "C" fn(
     *mut std::os::raw::c_char,
     usize,
 ) -> *mut GlimmerEngineOpaque;
+type FnCreateEx = unsafe extern "C" fn(
+    *const GlimmerEngineConfig,
+    *const i32,
+    i32,
+    *const i32,
+    *const i32,
+    i32,
+    *mut std::os::raw::c_char,
+    usize,
+) -> *mut GlimmerEngineOpaque;
 type FnGenerateSampled = unsafe extern "C" fn(
     *mut GlimmerEngineOpaque,
     *const i32,
@@ -141,6 +151,8 @@ pub struct NativeEngineOptions {
     pub sam_in_tree: bool,
     pub use_pdl: bool,
     pub kv_cache_ram_mb: usize,
+    pub gpu_devices: Vec<i32>,
+    pub gpu_layer_counts: Vec<i32>,
 }
 
 struct Handle {
@@ -443,14 +455,44 @@ impl NativeEngine {
             cfg.use_pdl = if opts.use_pdl { 1 } else { 0 };
 
             let shortlist = build_ascii_special_shortlist(&tokenizer);
-            let ptr = if shortlist.len() >= 1_024 && shortlist.len() < 202_048 {
+            let (sl_ptr, sl_len) = if shortlist.len() >= 1_024 && shortlist.len() < 202_048 {
+                (shortlist.as_ptr(), shortlist.len() as i32)
+            } else {
+                (std::ptr::null(), 0)
+            };
+            let multi_gpu = opts.gpu_devices.len() > 1;
+            let lc_ptr = if opts.gpu_layer_counts.len() == opts.gpu_devices.len() && multi_gpu {
+                opts.gpu_layer_counts.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            let ptr = if let Ok(create_ex) = lib.get::<FnCreateEx>(b"glimmer_engine_create_ex\0") {
+                create_ex(
+                    &cfg,
+                    sl_ptr,
+                    sl_len,
+                    if opts.gpu_devices.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        opts.gpu_devices.as_ptr()
+                    },
+                    lc_ptr,
+                    opts.gpu_devices.len() as i32,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            } else if multi_gpu {
+                return Err(WorkerError::StartupFailed(
+                    "loaded libglimmer_engine lacks glimmer_engine_create_ex required for multi-GPU --gpu-split".into(),
+                ));
+            } else if sl_len > 0 {
                 if let Ok(create_sl) =
                     lib.get::<FnCreateWithShortlist>(b"glimmer_engine_create_with_shortlist\0")
                 {
                     create_sl(
                         &cfg,
-                        shortlist.as_ptr(),
-                        shortlist.len() as i32,
+                        sl_ptr,
+                        sl_len,
                         err_buf.as_mut_ptr(),
                         err_buf.len(),
                     )

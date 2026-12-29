@@ -300,7 +300,9 @@ __global__ void post_norm_res_add_rmsnorm_to_fp8_k6656_kernel(
   int b = threadIdx.x;
   constexpr int K = kTargetDim;
   constexpr int n_blocks16 = K >> 4;  // 416 <= 512
-  __shared__ float red[16];
+  __shared__ float red1[16];
+  __shared__ float red2[16];
+  __shared__ float red3[16];
 
   float vals[16];
   float sq1 = 0.0f;
@@ -321,7 +323,7 @@ __global__ void post_norm_res_add_rmsnorm_to_fp8_k6656_kernel(
       sq1 += f1.x * f1.x + f1.y * f1.y;
     }
   }
-  float inv_post = rsqrtf(block_sum_512(sq1, red) / static_cast<float>(K) + post_eps);
+  float inv_post = rsqrtf(block_sum_512(sq1, red1) / static_cast<float>(K) + post_eps);
 
   float sq2 = 0.0f;
   if (b < n_blocks16) {
@@ -368,7 +370,7 @@ __global__ void post_norm_res_add_rmsnorm_to_fp8_k6656_kernel(
       *reinterpret_cast<uint4*>(trow + 8) = out1;
     }
   }
-  float inv_next = rsqrtf(block_sum_512(sq2, red) / static_cast<float>(K) + next_eps);
+  float inv_next = rsqrtf(block_sum_512(sq2, red2) / static_cast<float>(K) + next_eps);
 
   float amax = 0.0f;
   if (b < n_blocks16) {
@@ -386,7 +388,7 @@ __global__ void post_norm_res_add_rmsnorm_to_fp8_k6656_kernel(
       amax = fmaxf(amax, fabsf(vals[j]));
     }
   }
-  float row_max = fmaxf(block_max_512(amax, red), 1e-12f);
+  float row_max = fmaxf(block_max_512(amax, red3), 1e-12f);
   float inv_sc = fp8_max / row_max;
   if (b == 0) out_sc[m] = row_max / fp8_max;
   if (b < n_blocks16) {
