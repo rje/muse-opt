@@ -1369,20 +1369,24 @@ sdpa_prefill_og_nvfp4_mma_kernel(
   if (sel_blocks) {
     int n_sel = sel_counts[kvh];
     const int32_t* sel_row = sel_blocks + static_cast<size_t>(kvh) * max_sel;
-    if (n_sel > 0) {
-      int p0 = sel_row[0] << 6;
-      if (p0 <= blk_max) stage_raw(p0);
-      for (int si = 0; si < n_sel; ++si) {
-        int base_p = sel_row[si] << 6;
-        int next_blk = (si + 1 < n_sel) ? (sel_row[si + 1] << 6) : -1;
-        if (next_blk > blk_max) next_blk = -1;
-        if (base_p <= blk_max) {
-          int next_t = (base_p + TILE_K <= blk_max) ? (base_p + TILE_K) : next_blk;
-          run_tile(base_p, next_t);
-        }
-        if (base_p + TILE_K <= blk_max) {
-          run_tile(base_p + TILE_K, next_blk);
-        }
+    auto find_next_valid = [&](int start_si) -> int {
+      for (int k = start_si; k < n_sel; ++k) {
+        int bp = sel_row[k] << 6;
+        if (bp <= blk_max) return bp;
+      }
+      return -1;
+    };
+    int first_bp = find_next_valid(0);
+    if (first_bp >= 0) stage_raw(first_bp);
+    for (int si = 0; si < n_sel; ++si) {
+      int base_p = sel_row[si] << 6;
+      if (base_p > blk_max) continue;
+      int next_blk = find_next_valid(si + 1);
+      if (base_p + TILE_K <= blk_max) {
+        run_tile(base_p, base_p + TILE_K);
+        run_tile(base_p + TILE_K, next_blk);
+      } else {
+        run_tile(base_p, next_blk);
       }
     }
   } else {
