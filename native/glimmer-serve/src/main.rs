@@ -155,6 +155,9 @@ struct ServeArgs {
     /// Optional repo/directory to pre-index into persistent Repo-SAM (0 VRAM, lossless coding acceleration)
     #[arg(long)]
     sam_repo: Option<PathBuf>,
+    /// Host-RAM multi-slot LRU KV prefix cache budget in MiB for `--backend native` (0 disables)
+    #[arg(long, default_value_t = 4096)]
+    kv_cache_ram_mb: usize,
 }
 
 fn collect_sam_repo_texts(root: &std::path::Path, max_bytes: usize) -> Vec<String> {
@@ -249,15 +252,15 @@ fn resolve_native_auto_offload(
         };
         match arch {
             Arch::Sm120 => base,
-            Arch::Sm89 | Arch::Sm86 => base + 2, // 2 / 6 / 10 / 17 on 16 GB Ada/Ampere
+            Arch::Sm89 | Arch::Sm86 => std::cmp::max(2, base + 1), // 2 / 5 / 9 / 16 (calibrated on RTX 4080 16 GB v40b)
         }
     } else if vram_total_mib >= 11_000 {
         if max_ctx >= 196_608 {
-            70
+            66
         } else if max_ctx >= 98_304 {
-            66 // verified on RTX 3060 12 GB (424 MiB alloc free, 128K needle PASS)
+            62 // calibrated on RTX 3060 12 GB v40b (off=61 had 336 MiB alloc free, 128K needle PASS)
         } else {
-            64 // verified on RTX 3060 12 GB (412 MiB alloc free; desktop-safe)
+            60 // calibrated on RTX 3060 12 GB v40b (off=59 had 316 MiB alloc free; desktop-safe)
         }
     } else {
         104
@@ -280,10 +283,11 @@ fn resolve_native_auto_offload(
     off
 }
 
-fn resolve_native_default_tree(arch: Arch) -> u32 {
+fn resolve_native_default_tree(arch: Arch, vram_total_mib: u64) -> u32 {
     match arch {
         Arch::Sm120 | Arch::Sm89 => 32, // verified faster on RTX 5090, 5080, and 4080
-        Arch::Sm86 => 16,               // verified faster on RTX 3090 (tree32 +47% target latency)
+        Arch::Sm86 if vram_total_mib >= 22_000 => 32, // verified faster on 350W RTX 3090 v40b (CODE 159 vs 148, REASON 143 vs 100)
+        Arch::Sm86 => 16,
     }
 }
 
@@ -497,7 +501,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kv_dtype,
                 );
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
-                let default_tree = resolve_native_default_tree(arch);
+                let default_tree = resolve_native_default_tree(arch, gpu.vram_total_mib);
                 let req_tree = args.tree_verify.unwrap_or(default_tree);
                 let tree_size = if req_tree >= 64 { 64 } else if req_tree >= 32 { 32 } else { 16 };
                 let sam_in_tree = true;
@@ -508,7 +512,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
                 info!(
-                    "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv={}, tidal={}, tree={}, sam={}, pdl=true)",
+                    "Loading native engine {} (weights={}, vision={}, max_ctx={}, offload_mlps={}, kv={}, kv_ram_mb={}, tidal={}, tree={}, sam={}, pdl=true)",
                     lib_path.display(),
                     data_path.display(),
                     resolved_vision_path
@@ -519,6 +523,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_ctx,
                     offload,
                     kv_label,
+                    args.kv_cache_ram_mb,
                     use_tidal,
                     tree_size,
                     sam_in_tree
@@ -538,6 +543,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tree_size,
                     sam_in_tree,
                     use_pdl: true,
+                    kv_cache_ram_mb: args.kv_cache_ram_mb,
                 };
                 let eng = tokio::task::spawn_blocking(move || {
                     glimmer_serve::native_engine::NativeEngine::load(opts)
@@ -617,24 +623,25 @@ mod tests {
         assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 262_144, false, 2), 20);
         assert_eq!(resolve_native_auto_offload(Arch::Sm120, 16_303, 65_536, true, 1), 8);
 
-        // 16 GB Ada / Ampere (Sm89 / Sm86) need +2 layers vs Blackwell
+        // 16 GB Ada / Ampere (Sm89 / Sm86, v40b RTX 4080 calibrated)
         assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 16_384, false, 1), 2);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 65_536, false, 1), 6);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 131_072, false, 1), 10);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 16_384, 262_144, false, 1), 17);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 65_536, false, 1), 5);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm89, 16_376, 131_072, false, 1), 9);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 16_384, 262_144, false, 1), 16);
 
-        // 12 GB Ampere (RTX 3060)
-        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, false, 1), 64);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 131_072, false, 1), 66);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 262_144, false, 1), 70);
-        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, true, 1), 68);
+        // 12 GB Ampere (RTX 3060, v40b calibrated)
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, false, 1), 60);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 131_072, false, 1), 62);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 262_144, false, 1), 66);
+        assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, true, 1), 64);
     }
 
     #[test]
     fn default_tree_by_arch() {
-        assert_eq!(resolve_native_default_tree(Arch::Sm120), 32);
-        assert_eq!(resolve_native_default_tree(Arch::Sm89), 32);
-        assert_eq!(resolve_native_default_tree(Arch::Sm86), 16);
+        assert_eq!(resolve_native_default_tree(Arch::Sm120, 16_303), 32);
+        assert_eq!(resolve_native_default_tree(Arch::Sm89, 16_376), 32);
+        assert_eq!(resolve_native_default_tree(Arch::Sm86, 24_576), 32);
+        assert_eq!(resolve_native_default_tree(Arch::Sm86, 12_288), 16);
     }
 
     #[test]

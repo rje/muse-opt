@@ -1124,6 +1124,190 @@ struct GlimmerEngine {
   int tgt_ring_cap = 0;
   int draft_ring_cap = 0;
 
+  // Host-RAM multi-slot LRU KV prefix cache (0 VRAM, bit-exact NVFP4/K8V4/BF16 snapshots).
+  struct KvHostSlot {
+    std::vector<int32_t> tokens;
+    int tgt_dirty = 0;
+    int draft_len = 0;
+    int draft_dirty = 0;
+    uint64_t lru_tick = 0;
+    std::vector<uint8_t> blob;
+  };
+  std::vector<KvHostSlot> kv_ram_slots;
+  size_t kv_ram_budget_bytes = 4096ULL * 1024 * 1024;
+  size_t kv_ram_used_bytes = 0;
+  uint64_t kv_ram_clock = 0;
+
+  int kv_tgt_rows(int layer_idx, int tok_len, int tgt_dirty) const {
+    const auto& L = layers[layer_idx];
+    if (L.is_global) return std::min(L.cache_cap, std::max(tok_len, 0));
+    return (tgt_dirty <= L.cache_cap) ? std::min(L.cache_cap, std::max(tok_len, tgt_dirty)) : L.cache_cap;
+  }
+
+  int kv_draft_rows(int layer_idx, int draft_len, int draft_dirty) const {
+    const auto& D = dlayers[layer_idx];
+    return (draft_dirty <= D.cache_cap) ? std::min(D.cache_cap, std::max(draft_len, draft_dirty)) : D.cache_cap;
+  }
+
+  size_t kv_snapshot_bytes(int tok_len, int tgt_dirty, int draft_len, int draft_dirty) const {
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
+    bool k8_kv = (cfg.kv_dtype == 2);
+    size_t total = 0;
+    for (int i = 0; i < mc.num_layers; ++i) {
+      size_t r = static_cast<size_t>(kTargetKvHeads) * static_cast<size_t>(kv_tgt_rows(i, tok_len, tgt_dirty));
+      if (nvfp4_kv) {
+        total += r * (k8_kv ? (128 + 64 + 8) : (64 + 8 + 64 + 8));
+      } else {
+        total += r * (2 * kTargetHeadDim * 2);
+      }
+    }
+    for (int i = 0; i < mc.draft_layers; ++i) {
+      size_t r = static_cast<size_t>(kDraftKvHeads) * static_cast<size_t>(kv_draft_rows(i, draft_len, draft_dirty));
+      total += r * (2 * kDraftHeadDim * 2);
+    }
+    return total;
+  }
+
+  void evict_kv_ram_to_budget(size_t reserve_bytes) {
+    while (!kv_ram_slots.empty() && (kv_ram_used_bytes + reserve_bytes > kv_ram_budget_bytes)) {
+      size_t oldest = 0;
+      for (size_t i = 1; i < kv_ram_slots.size(); ++i) {
+        if (kv_ram_slots[i].lru_tick < kv_ram_slots[oldest].lru_tick) oldest = i;
+      }
+      kv_ram_used_bytes -= kv_ram_slots[oldest].blob.size();
+      kv_ram_slots.erase(kv_ram_slots.begin() + static_cast<ptrdiff_t>(oldest));
+    }
+  }
+
+  void copy_kv_plane(uint8_t* dst_or_src_ram, uint8_t* gpu_ptr, int hkv, int cache_cap, int rows, size_t row_b, bool to_host) {
+    if (rows <= 0) return;
+    size_t w = static_cast<size_t>(rows) * row_b;
+    size_t gpu_pitch = static_cast<size_t>(cache_cap) * row_b;
+    if (to_host) {
+      cudaMemcpy2DAsync(dst_or_src_ram, w, gpu_ptr, gpu_pitch, w, static_cast<size_t>(hkv), cudaMemcpyDeviceToHost, stream);
+    } else {
+      cudaMemcpy2DAsync(gpu_ptr, gpu_pitch, dst_or_src_ram, w, w, static_cast<size_t>(hkv), cudaMemcpyHostToDevice, stream);
+    }
+  }
+
+  void save_gpu_kv_to_ram() {
+    if (kv_ram_budget_bytes == 0) return;
+    int tok_len = static_cast<int>(cached_tokens.size());
+    if (tok_len < 256 || cached_draft_len < tok_len) return;
+    size_t need = kv_snapshot_bytes(tok_len, cached_tgt_dirty, cached_draft_len, cached_draft_dirty);
+    if (need == 0 || need > kv_ram_budget_bytes) return;
+
+    // Deduplicate stale prefix snapshots from the same growing conversation thread.
+    for (size_t i = kv_ram_slots.size(); i-- > 0;) {
+      const auto& st = kv_ram_slots[i].tokens;
+      if (st.size() <= cached_tokens.size() &&
+          std::equal(st.begin(), st.end(), cached_tokens.begin())) {
+        kv_ram_used_bytes -= kv_ram_slots[i].blob.size();
+        kv_ram_slots.erase(kv_ram_slots.begin() + static_cast<ptrdiff_t>(i));
+      }
+    }
+    evict_kv_ram_to_budget(need);
+
+    KvHostSlot slot;
+    slot.tokens = cached_tokens;
+    slot.tgt_dirty = cached_tgt_dirty;
+    slot.draft_len = cached_draft_len;
+    slot.draft_dirty = cached_draft_dirty;
+    slot.lru_tick = ++kv_ram_clock;
+    try {
+      slot.blob.resize(need);
+    } catch (...) {
+      return;
+    }
+
+    uint8_t* ptr = slot.blob.data();
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
+    bool k8_kv = (cfg.kv_dtype == 2);
+    for (int i = 0; i < mc.num_layers; ++i) {
+      auto& L = layers[i];
+      int rows = kv_tgt_rows(i, tok_len, cached_tgt_dirty);
+      if (nvfp4_kv) {
+        size_t kb = k8_kv ? 128 : 64;
+        copy_kv_plane(ptr, L.k_q_cache, kTargetKvHeads, L.cache_cap, rows, kb, true);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * kb;
+        if (!k8_kv) {
+          copy_kv_plane(ptr, L.k_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, true);
+          ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
+        }
+        copy_kv_plane(ptr, L.v_q_cache, kTargetKvHeads, L.cache_cap, rows, 64, true);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * 64;
+        copy_kv_plane(ptr, L.v_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, true);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
+      } else {
+        size_t eb = static_cast<size_t>(kTargetHeadDim) * 2;
+        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.k_cache), kTargetKvHeads, L.cache_cap, rows, eb, true);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
+        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.v_cache), kTargetKvHeads, L.cache_cap, rows, eb, true);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
+      }
+    }
+    for (int i = 0; i < mc.draft_layers; ++i) {
+      auto& D = dlayers[i];
+      int rows = kv_draft_rows(i, cached_draft_len, cached_draft_dirty);
+      size_t eb = static_cast<size_t>(kDraftHeadDim) * 2;
+      copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.k_cache), kDraftKvHeads, D.cache_cap, rows, eb, true);
+      ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
+      copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.v_cache), kDraftKvHeads, D.cache_cap, rows, eb, true);
+      ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    kv_ram_used_bytes += slot.blob.size();
+    kv_ram_slots.push_back(std::move(slot));
+  }
+
+  bool restore_ram_kv_to_gpu(const KvHostSlot& slot) {
+    int tok_len = static_cast<int>(slot.tokens.size());
+    size_t need = kv_snapshot_bytes(tok_len, slot.tgt_dirty, slot.draft_len, slot.draft_dirty);
+    if (need != slot.blob.size()) return false;
+    uint8_t* ptr = const_cast<uint8_t*>(slot.blob.data());
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
+    bool k8_kv = (cfg.kv_dtype == 2);
+    for (int i = 0; i < mc.num_layers; ++i) {
+      auto& L = layers[i];
+      int rows = kv_tgt_rows(i, tok_len, slot.tgt_dirty);
+      if (nvfp4_kv) {
+        size_t kb = k8_kv ? 128 : 64;
+        copy_kv_plane(ptr, L.k_q_cache, kTargetKvHeads, L.cache_cap, rows, kb, false);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * kb;
+        if (!k8_kv) {
+          copy_kv_plane(ptr, L.k_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, false);
+          ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
+        }
+        copy_kv_plane(ptr, L.v_q_cache, kTargetKvHeads, L.cache_cap, rows, 64, false);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * 64;
+        copy_kv_plane(ptr, L.v_s_cache, kTargetKvHeads, L.cache_cap, rows, 8, false);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * 8;
+      } else {
+        size_t eb = static_cast<size_t>(kTargetHeadDim) * 2;
+        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.k_cache), kTargetKvHeads, L.cache_cap, rows, eb, false);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
+        copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(L.v_cache), kTargetKvHeads, L.cache_cap, rows, eb, false);
+        ptr += static_cast<size_t>(kTargetKvHeads) * rows * eb;
+      }
+    }
+    for (int i = 0; i < mc.draft_layers; ++i) {
+      auto& D = dlayers[i];
+      int rows = kv_draft_rows(i, slot.draft_len, slot.draft_dirty);
+      size_t eb = static_cast<size_t>(kDraftHeadDim) * 2;
+      copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.k_cache), kDraftKvHeads, D.cache_cap, rows, eb, false);
+      ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
+      copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.v_cache), kDraftKvHeads, D.cache_cap, rows, eb, false);
+      ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    cached_tokens = slot.tokens;
+    cached_tgt_dirty = slot.tgt_dirty;
+    cached_draft_len = slot.draft_len;
+    cached_draft_dirty = slot.draft_dirty;
+    sam_synced = false;
+    return true;
+  }
+
   // Cross-platform two-tier flat Suffix Automaton (session 256K + persistent Repo-SAM 1M, 0 VRAM)
   glimmer::SuffixAutomaton sam{262144};
   glimmer::SuffixAutomaton corpus_sam{1048576};
@@ -1964,6 +2148,10 @@ GLIMMER_API GlimmerEngine* glimmer_engine_create_with_shortlist(
   if (const char* ds = std::getenv("GLIMMER_DSCALE")) {
     E->enable_dscale = (std::atoi(ds) != 0);
   }
+  if (const char* kr = std::getenv("GLIMMER_KV_RAM_MB")) {
+    long long mb = std::atoll(kr);
+    E->kv_ram_budget_bytes = (mb > 0) ? (static_cast<size_t>(mb) * 1024ULL * 1024ULL) : 0ULL;
+  }
   const MarlinMode qkv_mode = (E->prefill_qkv_a4 && E->has_w4a4) ? MarlinMode::W4A4 : (E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16);
   const MarlinMode o_mode = (E->prefill_o_mode == 2 && E->has_w4a4) ? MarlinMode::W4A4 : ((E->prefill_o_mode >= 1 && E->has_w4a8) ? MarlinMode::W4A8 : MarlinMode::W4A16);
   E->qkv_mode_active = qkv_mode;
@@ -2756,11 +2944,54 @@ static int32_t generate_core(
                      (E->cached_tgt_dirty - lcp <= E->tgt_ring_cap - E->mc.sliding_window);
   bool draft_ring_ok = (E->cached_draft_dirty <= E->draft_ring_cap) ||
                        (E->cached_draft_dirty - lcp <= E->draft_ring_cap - E->mc.draft_window);
-  int reused = (lcp > 0 && E->cached_draft_len >= lcp && tgt_ring_ok && draft_ring_ok) ? lcp : 0;
-  if (reused == 0) {
-    E->reset_kv_prefix();
+  int gpu_reused = (lcp > 0 && E->cached_draft_len >= lcp && tgt_ring_ok && draft_ring_ok) ? lcp : 0;
+
+  // Check host-RAM multi-slot LRU KV prefix cache for a significantly longer match.
+  int best_slot_idx = -1;
+  int best_slot_reused = 0;
+  if (E->kv_ram_budget_bytes > 0 && !E->kv_ram_slots.empty()) {
+    for (size_t si = 0; si < E->kv_ram_slots.size(); ++si) {
+      const auto& sl = E->kv_ram_slots[si];
+      int smax = std::min(static_cast<int>(sl.tokens.size()), n_prompt - 1);
+      if (has_overlays) smax = std::min(smax, min_ov_start);
+      int slcp = 0;
+      while (slcp < smax && sl.tokens[slcp] == prompt_ids[slcp]) ++slcp;
+      bool st_ok = (sl.tgt_dirty <= E->tgt_ring_cap) ||
+                   (sl.tgt_dirty - slcp <= E->tgt_ring_cap - E->mc.sliding_window);
+      bool sd_ok = (sl.draft_dirty <= E->draft_ring_cap) ||
+                   (sl.draft_dirty - slcp <= E->draft_ring_cap - E->mc.draft_window);
+      int sre = (slcp > 0 && sl.draft_len >= slcp && st_ok && sd_ok) ? slcp : 0;
+      if (sre > best_slot_reused) {
+        best_slot_reused = sre;
+        best_slot_idx = static_cast<int>(si);
+      }
+    }
+  }
+
+  int reused = gpu_reused;
+  if (best_slot_idx >= 0 && best_slot_reused > gpu_reused + 256) {
+    // Move slot out first so saving the outgoing GPU thread cannot invalidate its buffer.
+    GlimmerEngine::KvHostSlot incoming = std::move(E->kv_ram_slots[best_slot_idx]);
+    E->kv_ram_used_bytes -= incoming.blob.size();
+    E->kv_ram_slots.erase(E->kv_ram_slots.begin() + best_slot_idx);
+    E->save_gpu_kv_to_ram();
+    if (E->restore_ram_kv_to_gpu(incoming)) {
+      reused = best_slot_reused;
+      E->cached_tokens.resize(reused);
+    } else {
+      E->reset_kv_prefix();
+      reused = 0;
+    }
   } else {
-    E->cached_tokens.resize(reused);
+    // Save outgoing thread whenever switching away discards >256 tokens (even if threads share a system prompt!).
+    if (static_cast<int>(E->cached_tokens.size()) > gpu_reused + 256) {
+      E->save_gpu_kv_to_ram();
+    }
+    if (gpu_reused == 0) {
+      E->reset_kv_prefix();
+    } else {
+      E->cached_tokens.resize(reused);
+    }
   }
 
   int pos = reused, ctx_start = reused, n_new = 0;
@@ -2885,7 +3116,7 @@ static int32_t generate_core(
   int32_t draft_blk[64];
   int32_t tree_parent[64], tree_depth[64], tree_pos[64];
   uint64_t tree_mask[64];
-  int32_t sam_toks[32];
+  int32_t sam_toks[64];
   int total_steps = 0, total_acc = 0;
   double draft_ms = 0.0, target_ms = 0.0;
   int req_tree = ((E->cfg.kv_dtype == 1 || E->cfg.kv_dtype == 2) && E->d_kv_tmp_acc != nullptr) ? E->cfg.tree_size : 16;
@@ -2967,13 +3198,35 @@ static int32_t generate_core(
       }
     }
 
-    bool trigger_sam32 = use_tree && E->enable_sam32 && E->cfg.sam_in_tree &&
-        ((mlen >= 9 && sam_n >= 20) || (mlen >= 7 && sam_n >= 24 && sam_br_hits[0] <= 2));
+    int sam_hits_long = 0;
+    bool trigger_sam64 = false;
+    if (use_tree && req_tree == 64 && E->enable_sam32 && E->cfg.sam_in_tree) {
+      int32_t lt[64]; int ln = 0, lh = 0;
+      int lml = E->sam.match_continuation_long(
+          E->sam_hist.data(), static_cast<int>(E->sam_hist.size()), 63, lt, &ln, &lh);
+      if (E->corpus_sam.size() > 0 && lml < 8) {
+        int32_t ct[64]; int cn = 0, ch = 0;
+        int cml = E->corpus_sam.match_continuation_long(
+            E->sam_hist.data(), static_cast<int>(E->sam_hist.size()), 63, ct, &cn, &ch);
+        if (cml > lml) {
+          lml = cml; ln = cn; lh = ch;
+          std::memcpy(lt, ct, cn * sizeof(int32_t));
+        }
+      }
+      if (lml >= 10 && ln >= 32) {
+        mlen = lml; sam_n = ln; sam_hits_long = lh;
+        std::memcpy(sam_toks, lt, ln * sizeof(int32_t));
+        trigger_sam64 = true;
+      }
+    }
+    bool trigger_sam32 = trigger_sam64 || (use_tree && E->enable_sam32 && E->cfg.sam_in_tree &&
+        ((mlen >= 9 && sam_n >= 20) || (mlen >= 7 && sam_n >= 24 && sam_br_hits[0] <= 2)));
     if (trigger_sam32) {
       cudaError_t _fe = E->flush_draft_ctx(n_new, ctx_start, false);
       if (_fe != cudaSuccess) { E->reset_kv_prefix(); set_err(err_buf, err_cap, std::string("CUDA error in sam32 flush: ") + cudaGetErrorString(_fe)); return -1; }
-      int live_m = std::min(32, sam_n + 1);
-      prop_m = 32;  // always pad to exact discrete bucket 32 so target_graphs never thrashes
+      (void)sam_hits_long;
+      prop_m = trigger_sam64 ? 64 : 32;  // exact discrete bucket so target_graphs never thrashes
+      int live_m = std::min(prop_m, sam_n + 1);
       draft_blk[0] = anchor;
       tree_parent[0] = -1;
       tree_depth[0] = 0;
@@ -3532,6 +3785,12 @@ GLIMMER_API int64_t glimmer_engine_sam_ingest(
 GLIMMER_API void glimmer_engine_sam_clear(GlimmerEngine* engine) {
   if (!engine) return;
   engine->corpus_sam.reset();
+}
+
+GLIMMER_API void glimmer_engine_set_kv_ram_mb(GlimmerEngine* engine, size_t max_mb) {
+  if (!engine) return;
+  engine->kv_ram_budget_bytes = max_mb * 1024ULL * 1024ULL;
+  engine->evict_kv_ram_to_budget(0);
 }
 
 GLIMMER_API int32_t glimmer_engine_vram_info(

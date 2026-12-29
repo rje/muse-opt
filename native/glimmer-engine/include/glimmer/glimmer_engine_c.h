@@ -189,6 +189,9 @@ GLIMMER_API int64_t glimmer_engine_sam_ingest(
 /* Clears all tokens from the persistent Corpus-SAM. */
 GLIMMER_API void glimmer_engine_sam_clear(GlimmerEngine* engine);
 
+/* Sets host-RAM multi-slot KV prefix cache budget in MiB (0 disables; default 4096 MiB). */
+GLIMMER_API void glimmer_engine_set_kv_ram_mb(GlimmerEngine* engine, size_t max_mb);
+
 /* Queries current device VRAM usage in bytes. */
 GLIMMER_API int32_t glimmer_engine_vram_info(
     const GlimmerEngine* engine,

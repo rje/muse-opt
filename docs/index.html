@@ -190,7 +190,7 @@
 
 <nav>
   <div class="wrap nav-inner">
-    <a class="brand" href="#">muse-opt · v1.6</a>
+    <a class="brand" href="#">muse-opt · v1.7</a>
     <div class="nav-links">
       <a href="#what">What is it</a>
       <a href="#special">What’s special</a>
@@ -203,14 +203,14 @@
 
 <header class="hero">
   <div class="wrap">
-    <span class="badge">v1.6-frontier · Apache-2.0 · Zero Quality Loss · Linux &amp; Windows</span>
+    <span class="badge">v1.7-frontier · Apache-2.0 · Zero Quality Loss · Linux &amp; Windows</span>
     <h1>Run Muse Glimmer 1.5 (30B) fast on everyday RTX GPUs.</h1>
     <p class="lead">
       <strong>muse-opt</strong> is a tiny, zero-Python inference engine built specifically for Meta’s 30B coding and reasoning model. Download one file, run it on an RTX 3060 through RTX 5090, and get full 4-bit quality with up to 480K memory.
     </p>
     <div class="cta-row">
       <a class="btn btn-primary" href="#use">How to use it</a>
-      <a class="btn" href="https://github.com/rje/muse-opt/releases/tag/v1.6-frontier">Release v1.6-frontier</a>
+      <a class="btn" href="https://github.com/rje/muse-opt/releases/tag/v1.7-frontier">Release v1.7-frontier</a>
       <a class="btn" href="https://github.com/rje/muse-opt">GitHub Repo</a>
       <a class="btn" href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">Weights</a>
     </div>
@@ -282,8 +282,8 @@
         <p>Runs on RTX 3060 12 GB (and down to 5.9 GB VRAM with gate/up offload), fits 256K context on 16 GB cards, and reaches 480K on RTX 5090 with <strong>13.2–13.9 GiB VRAM still free</strong>.</p>
       </div>
       <div class="card">
-        <h3><span class="card-num">4</span> Zero-VRAM Repo-SAM</h3>
-        <p>Pass <code>--sam-repo /path/to/repo</code> to index your codebase in CPU RAM. When the model quotes or edits existing code, the suffix matcher proposes exact multi-line matches for instant bursts.</p>
+        <h3><span class="card-num">4</span> Host-RAM KV cache + Repo-SAM</h3>
+        <p>Switches between coding threads in milliseconds (<strong>10.5–12.2× faster TTFT @ 8K</strong>, <code>99.2%</code> hit rate, 0 VRAM, default <code>4 GiB</code> RAM), while <code>--sam-repo</code> indexes your codebase for instant multi-line bursts.</p>
       </div>
       <div class="card">
         <h3><span class="card-num">5</span> Built-in native CUDA Vision</h3>
@@ -319,7 +319,7 @@
         </thead>
         <tbody>
           <tr>
-            <td><strong>muse-opt v1.6</strong> (<code>v40b</code> native, zero Python)</td>
+            <td><strong>muse-opt v1.7</strong> (<code>v41</code> native, zero Python)</td>
             <td class="hl">498 / 600 tok/s <span class="tag">400W</span></td>
             <td class="hl">1,209 tok/s</td>
             <td class="hl">8,285–11,215 tok/s <span class="tag">42.8s</span></td>
@@ -441,20 +441,20 @@
   <div class="wrap">
     <h2>4. How can I use it?</h2>
     <p class="sec-sub">
-      Download the attested <strong><code>v1.6-frontier</code></strong> bundle for your OS (all RTX 30/40/50 GPUs). <code>glimmer-serve</code> auto-detects your GPU, picks optimal KV precision, tree width, and offload, downloads the universal <code>.safetensors</code> weights from HuggingFace, verifies checksums, and exposes an OpenAI-compatible API at <code>http://127.0.0.1:8000/v1</code>.
+      Download the attested <strong><code>v1.7-frontier</code></strong> bundle for your OS (all RTX 30/40/50 GPUs). <code>glimmer-serve</code> auto-detects your GPU, picks optimal KV precision, tree width, and offload, enables the 4 GiB host-RAM multi-slot KV cache, downloads the universal <code>.safetensors</code> weights from HuggingFace, verifies checksums, and exposes an OpenAI-compatible API at <code>http://127.0.0.1:8000/v1</code>.
     </p>
     <pre><code># Linux (Ubuntu 22.04+ / GLIBC_2.35, 12 MB)
-curl -LO https://github.com/rje/muse-opt/releases/download/v1.6-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
+curl -LO https://github.com/rje/muse-opt/releases/download/v1.7-frontier/glimmer-native-linux-x86_64-glibc235.tar.gz
 tar -xzf glimmer-native-linux-x86_64-glibc235.tar.gz
 ./glimmer-native-linux-x86_64/glimmer-serve serve
 
 # Windows x64 (PowerShell, 11 MB)
-Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.6-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
+Invoke-WebRequest -Uri https://github.com/rje/muse-opt/releases/download/v1.7-frontier/glimmer-native-windows-x86_64.zip -OutFile glimmer-native-windows-x86_64.zip
 Expand-Archive glimmer-native-windows-x86_64.zip -DestinationPath .
 .\glimmer-native-windows-x86_64\glimmer-serve.exe serve
 
-# Optional flags: Repo-SAM code index, native CUDA Vision, or custom context
-./glimmer-native-linux-x86_64/glimmer-serve serve --sam-repo /path/to/your/repo --vision --context 262144
+# Optional flags: Repo-SAM code index, host-RAM KV cache budget, native CUDA Vision
+./glimmer-native-linux-x86_64/glimmer-serve serve --sam-repo /path/to/your/repo --kv-cache-ram-mb 8192 --vision --context 262144
 
 # Optional: verify GitHub SLSA build provenance (gh >= 2.49)
 gh attestation verify glimmer-native-linux-x86_64-glibc235.tar.gz --repo rje/muse-opt
@@ -486,8 +486,10 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 40
 
     <div class="grid-2">
       <div class="card">
-        <h3>A. Standalone Native Engine (<code>v1</code>–<code>v40b</code>, zero Python)</h3>
+        <h3>A. Standalone Native Engine (<code>v1</code>–<code>v41</code>, zero Python)</h3>
         <ul class="change-list">
+          <li><strong>Host-RAM Multi-Slot KV Cache (<code>v41a</code>):</strong> Zero-VRAM LRU prefix snapshots via ring-safe <code>cudaMemcpy2DAsync</code> (<code>--kv-cache-ram-mb 4096</code>, bit-exact across <code>NVFP4</code>/<code>K8V4</code>/<code>BF16</code>, shared-system-prompt thread switching).</li>
+          <li><strong>Long-context <code>WARPS=16</code> prefill &amp; <code>sam64</code> (<code>v41b</code>–<code>v41c</code>):</strong> Parallel K/V dequant in <code>NVFP4</code> Tidal prefill (<code>+100–119 tok/s</code> @ 64K–240K), 64-token verbatim SAM bursts on <code>tree64</code>, and <code>v40b</code>-calibrated auto-offloads (<code>4080</code>: <code>2/5/9/16</code>, <code>3060</code>: <code>60/62/66</code>, <code>3090</code>: <code>tree32</code>).</li>
           <li><strong>Self-describing weights (<code>v32</code>):</strong> Replaced OS-specific <code>.pte</code> exports and hardcoded configs with direct mmap of cross-platform <code>.safetensors</code> + composable <code>vision.safetensors</code> (legacy <code>.ptd</code> still supported).</li>
           <li><strong>Marlin <code>sm_86/89/120a</code> kernels &amp; <code>v40b</code> suite:</strong> Custom W4A4/W4A8/W4A16 GEMMs with XOR swizzled shared memory, <code>ldmatrix.x4</code>, branchless <code>e4m3x2</code>/<code>e2m1x8</code> dequant, bounded FP16-accum prefill, hoisted 6-bit scale unpack, tuned decode SDPA <code>n_splits</code>, 1-stage <code>cp.async</code> NVFP4 prefill prefetch (with <code>bffea7b</code> block-order fix), and AVX2+FMA CPU embedding lookup.</li>
           <li><strong>Memory compaction (<code>v33</code>–<code>v38b</code>):</strong> Universal lossless 6-bit <code>s_pack</code>, GPU-packed 2-bit Lloyd-Max draft MLPs, draft-first loading, deferred KV allocation (<code>-224 MB</code> peak), workspace aliasing, and zero-extra-VRAM split <code>lm_head</code> shortlist.</li>
@@ -516,7 +518,7 @@ bash scripts/serve_local_12gb.sh --profile balanced-128k      # 12 GB (5070 / 40
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/muse-opt">GitHub</a>
-      <a href="https://github.com/rje/muse-opt/releases/tag/v1.6-frontier">Release v1.6-frontier</a>
+      <a href="https://github.com/rje/muse-opt/releases/tag/v1.7-frontier">Release v1.7-frontier</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">HuggingFace Weights</a>
       <a href="https://github.com/rje/muse-opt/blob/main/docs/HARDWARE_MATRIX_V13.md">14-Card Matrix</a>
       <a href="https://github.com/rje/muse-opt/blob/main/docs/UPSTREAM_PATCHES.md">Upstream Patch Log</a>
