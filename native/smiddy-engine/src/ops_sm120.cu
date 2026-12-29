@@ -295,11 +295,11 @@ __global__ void post_norm_res_add_rmsnorm_to_fp8_k6656_kernel(
     float* __restrict__ out_sc,
     float post_eps,
     float next_eps,
-    float fp8_max) {
+    float fp8_max,
+    int K) {
   int m = blockIdx.x;
   int b = threadIdx.x;
-  constexpr int K = kTargetDim;
-  constexpr int n_blocks16 = K >> 4;  // 416 <= 512
+  const int n_blocks16 = K >> 4;  // <= 512 for K <= 8192
   __shared__ float red1[16];
   __shared__ float red2[16];
   __shared__ float red3[16];
@@ -415,11 +415,11 @@ __global__ void post_norm_res_add_rmsnorm_to_nvfp4_k6656_kernel(
     uint8_t* __restrict__ out_fp4,
     uint8_t* __restrict__ out_sc,
     float post_eps,
-    float next_eps) {
+    float next_eps,
+    int K) {
   int m = blockIdx.x;
   int b = threadIdx.x;
-  constexpr int K = kTargetDim;
-  constexpr int n_blocks16 = K >> 4;  // 416 <= 512
+  const int n_blocks16 = K >> 4;  // <= 512 for K <= 8192
   __shared__ float red[16];
   float act_gs = act_gs_ptr ? act_gs_ptr[0] : 1.0f;
 
@@ -2280,13 +2280,13 @@ cudaError_t post_norm_res_add_rmsnorm_to_fp8_fp32w(
     float* out_sc,
     int M, int K, float post_eps, float next_eps, cudaStream_t stream) {
   if (!x || !residual_in || !post_weight_fp32 || !next_weight_fp32 || !residual_out ||
-      !out_fp8 || !out_sc || M <= 0 || K != kTargetDim) {
+      !out_fp8 || !out_sc || M <= 0 || K <= 0 || K > 8192 || (K & 15) != 0) {
     return cudaErrorInvalidValue;
   }
   float fp8_max = (M >= 128 && get_marlin_prefill_f16acc_enabled()) ? 16.0f : 240.0f;
   post_norm_res_add_rmsnorm_to_fp8_k6656_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(
       x, residual_in, post_weight_fp32, next_weight_fp32, residual_out,
-      tap_out_opt, tap_stride_elems, out_fp8, out_sc, post_eps, next_eps, fp8_max);
+      tap_out_opt, tap_stride_elems, out_fp8, out_sc, post_eps, next_eps, fp8_max, K);
   return cudaGetLastError();
 }
 
@@ -2301,12 +2301,12 @@ cudaError_t post_norm_res_add_rmsnorm_to_nvfp4_fp32w(
     uint8_t* out_sc,
     int M, int K, float post_eps, float next_eps, cudaStream_t stream) {
   if (!x || !residual_in || !post_weight_fp32 || !next_weight_fp32 || !residual_out ||
-      !out_fp4 || !out_sc || M <= 0 || K != kTargetDim) {
+      !out_fp4 || !out_sc || M <= 0 || K <= 0 || K > 8192 || (K & 15) != 0) {
     return cudaErrorInvalidValue;
   }
   post_norm_res_add_rmsnorm_to_nvfp4_k6656_kernel<<<static_cast<unsigned>(M), 512, 0, stream>>>(
       x, residual_in, post_weight_fp32, next_weight_fp32, residual_out,
-      act_gs_ptr, out_fp4, out_sc, post_eps, next_eps);
+      act_gs_ptr, out_fp4, out_sc, post_eps, next_eps, K);
   return cudaGetLastError();
 }
 
