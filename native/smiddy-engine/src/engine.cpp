@@ -3264,11 +3264,19 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
 
   size_t free_init_rs = 0, total_vram_rs = 0;
   cudaMemGetInfo(&free_init_rs, &total_vram_rs);
+  bool multi_stage_rs = (E->stages.size() > 1);
   int ring_slack = (total_vram_rs >= (22ULL << 30) && cfg->max_ctx >= 16384 && cfg->offload_mlps == 0) ? 4096
-                 : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 8) ? 512
+                 : (total_vram_rs >= (22ULL << 30) && cfg->max_ctx >= 16384) ? 2048
+                 : (multi_stage_rs && cfg->max_ctx >= 8192) ? 2048
                  : (cfg->max_ctx >= 8192 && cfg->offload_mlps <= 16) ? 512
-                 : (cfg->max_ctx >= 8192) ? 256
-                 : 64;
+                 : 256;
+  if (const char* pc_rs = (std::getenv("SMIDDY_PREFILL_CHUNK") ? std::getenv("SMIDDY_PREFILL_CHUNK") : std::getenv("GLIMMER_PREFILL_CHUNK"))) {
+    int v_rs = std::atoi(pc_rs);
+    if (v_rs >= 128) {
+      int want_rs = std::min(SmiddyEngine::kMaxPrefillM, (v_rs / 64) * 64);
+      if (want_rs > ring_slack) ring_slack = want_rs;
+    }
+  }
 
   // Load draft weights FIRST while VRAM is nearly empty to avoid peak staging spikes after target layers.
   if (cudaMalloc(&sq, uint64_t(2 * kTargetFfnDim) * (kTargetDim / 2)) != cudaSuccess ||
@@ -3288,7 +3296,10 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
   if (!E->draft_hidden_norm || !E->draft_out_norm || !E->draft_hproj_w) {
     cudaFree(sq); cudaFree(ss); return fail();
   }
-  int draft_cap = std::min(mc.draft_window + ring_slack, cfg->max_ctx + 64);
+  int draft_ring_slack = (total_vram_rs >= (22ULL << 30) && cfg->max_ctx >= 16384 && cfg->offload_mlps == 0)
+                       ? 4096
+                       : std::min(ring_slack, 1024);
+  int draft_cap = std::min(mc.draft_window + draft_ring_slack, cfg->max_ctx + 64);
   E->draft_ring_cap = draft_cap;
   E->dlayers.resize(mc.draft_layers);
   for (int i = 0; i < mc.draft_layers; ++i) {
@@ -3589,6 +3600,14 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     int v = std::atoi(pc);
     if (v >= 128) PM_max = std::min(PM_max, (v / 64) * 64);
   }
+  // SWA ring-buffer safety invariant: prefill writes M=PM keys into slot = pos % tgt_ring_cap
+  // BEFORE SDPA reads [start_pos - sliding_window + 1 .. start_pos + M - 1].
+  // Unless the ring never wraps (tgt_ring_cap >= max_ctx), enforce PM <= tgt_ring_cap - sliding_window
+  // so the tail of a chunk can never overwrite live SWA keys needed by earlier queries in the same chunk.
+  if (E->tgt_ring_cap < cfg->max_ctx) {
+    int safe_pm = std::max(64, E->tgt_ring_cap - mc.sliding_window);
+    PM_max = std::min(PM_max, (safe_pm / 64) * 64);
+  }
   if (nvfp4_kv && cfg->max_ctx > 1024) {
     E->tidal_max_blocks = (cfg->max_ctx + 64) / 64 + 1;
     E->tidal_max_sel = std::min(E->tidal_max_blocks, 4 + (PM_max + 63) / 64 + 16 + E->cfg.tidal_topk);
@@ -3664,11 +3683,12 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
 
   constexpr size_t kDriverReserve = 160ULL * 1024 * 1024;
   size_t avail_b = (free_b > kDriverReserve) ? (free_b - kDriverReserve) : 0;
-  int PM = 256;
+  int PM_min = std::min(256, PM_max);
+  int PM = PM_min;
   int tap_cap = MM;
   bool found_fast = false;
-  for (int cand = PM_max; cand >= 256; cand >>= 1) {
-    if (cand < 256) break;
+  for (int cand = PM_max; cand >= PM_min; cand >>= 1) {
+    if (cand < PM_min) break;
     if (total_scratch_need(cand, cand) <= avail_b) {
       PM = cand;
       tap_cap = cand;
@@ -3677,7 +3697,7 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     }
   }
   if (!found_fast) {
-    PM = 256;
+    PM = PM_min;
     tap_cap = MM;
   }
   E->prefill_chunk = PM;
