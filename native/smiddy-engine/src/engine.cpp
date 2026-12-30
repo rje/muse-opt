@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <sstream>
 #include <string>
@@ -1393,6 +1394,7 @@ struct SmiddyEngine {
   int32_t* h_pp_tidal_cnt = nullptr;
 
   smiddy::WeightArchive archive;
+  smiddy::WeightArchive draft_archive;
   smiddy::WeightArchive vision_archive;
   smiddy::ModelConfig mc{};
   SmiddyEngineConfig cfg{};
@@ -3261,9 +3263,56 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
   bool archive_has_draft = (E->archive.find("draft.fc.b_pack") != nullptr) ||
                            (E->archive.find("draft.fc.qdata") != nullptr) ||
                            (E->archive.find("draft.fc.weight") != nullptr);
+  bool draft_is_modelopt = false;
   E->has_draft = archive_has_draft && !env_no_draft;
   E->has_draft_conv = E->has_draft && (E->archive.find("draft.layers.0.attention_conv.base_kernel") != nullptr);
   E->has_draft_selector = E->has_draft && (E->archive.find("draft.candidate_selector.hidden_projection.weight") != nullptr);
+  if (!archive_has_draft && !env_no_draft && cfg->ptd_path) {
+    std::string base_path(cfg->ptd_path);
+    while (base_path.size() > 1 && base_path.back() == '/') base_path.pop_back();
+    std::vector<std::string> cands;
+    if (const char* dm = std::getenv("SMIDDY_DRAFT_MODEL")) {
+      if (dm[0] != '\0') cands.emplace_back(dm);
+    }
+    cands.push_back(base_path + "-assistant");
+    cands.push_back(base_path + "/assistant");
+    for (const auto& cand : cands) {
+      std::error_code ec;
+      if (!std::filesystem::exists(cand, ec)) continue;
+      std::string derr;
+      if (E->draft_archive.open(cand, &derr) &&
+          E->draft_archive.find("encoder.fc.weight_scale_2") != nullptr) {
+        smiddy::ModelConfig dmc = E->mc;
+        if (!smiddy::parse_draft_config(E->draft_archive, &dmc, &derr)) {
+          std::fprintf(stderr, "smiddy_engine: skipping companion assistant %s: %s\n", cand.c_str(), derr.c_str());
+          E->draft_archive.close();
+          continue;
+        }
+        if (dmc.draft_hidden_size != kDraftDim || dmc.draft_ffn_dim != kDraftFfnDim ||
+            dmc.draft_heads != kDraftHeads || dmc.draft_kv_heads != kDraftKvHeads ||
+            dmc.draft_head_dim != kDraftHeadDim || dmc.draft_layers <= 0 ||
+            dmc.draft_tap_layers.size() != 5) {
+          std::fprintf(
+              stderr,
+              "smiddy_engine: skipping incompatible companion assistant %s "
+              "(hidden=%d, ffn=%d, heads=%d/%d, head_dim=%d, layers=%d, taps=%zu)\n",
+              cand.c_str(), dmc.draft_hidden_size, dmc.draft_ffn_dim,
+              dmc.draft_heads, dmc.draft_kv_heads, dmc.draft_head_dim,
+              dmc.draft_layers, dmc.draft_tap_layers.size());
+          E->draft_archive.close();
+          continue;
+        }
+        E->mc = std::move(dmc);
+        E->has_draft = true;
+        E->has_draft_conv = false;
+        E->has_draft_selector = false;
+        draft_is_modelopt = true;
+        std::fprintf(stderr, "smiddy_engine: loaded ModelOpt DFlash1 companion assistant from %s\n", cand.c_str());
+        break;
+      }
+      E->draft_archive.close();
+    }
+  }
 
   if (E->has_draft_selector) {
     E->pred_cb = reinterpret_cast<const __nv_bfloat16*>(
@@ -3624,58 +3673,115 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     cudaFree(sq); cudaFree(ss); return fail();
   }
   if (E->has_draft) {
-    if (!load_std(E->archive, "draft.fc", kDraftDim, kDraftDim, 5 * kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->draft_fc, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b)) {
-      cudaFree(sq); cudaFree(ss); return fail();
-    }
-    E->draft_hidden_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.hidden_norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-    E->draft_out_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-    if (E->has_draft_selector) {
-      E->draft_hproj_w = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.candidate_selector.hidden_projection.weight", size_t(kDraftSelectorRank) * kDraftDim * 2, E->stream, err_buf, err_cap));
-    }
-    if (!E->draft_hidden_norm || !E->draft_out_norm || (E->has_draft_selector && !E->draft_hproj_w)) {
-      cudaFree(sq); cudaFree(ss); return fail();
-    }
     int draft_ring_slack = (total_vram_rs >= (22ULL << 30) && cfg->max_ctx >= 16384 && cfg->offload_mlps == 0)
                          ? 4096
                          : std::min(ring_slack, 1024);
     int draft_cap = std::min(mc.draft_window + draft_ring_slack, cfg->max_ctx + 64);
     E->draft_ring_cap = draft_cap;
     E->dlayers.resize(mc.draft_layers);
-    for (int i = 0; i < mc.draft_layers; ++i) {
-      auto& D = E->dlayers[i];
-      std::string p = "draft.layers." + std::to_string(i);
-      D.cache_cap = draft_cap;
-      D.input_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".input_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-      D.post_attn_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".post_attention_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
-      D.q_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.q_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
-      D.k_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.k_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
-      D.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (kDraftHeadDim / 2) * 4, E->stream, err_buf, err_cap));
-      if (E->has_draft_conv) {
-        D.attn_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
-        D.attn_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
-        D.attn_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
-        D.mlp_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
-        D.mlp_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
-        D.mlp_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
-      }
-      bool has_new_gu = (E->archive.find(p + ".mlp.gate_up.qdata") != nullptr);
-      bool conv_ok = !E->has_draft_conv ||
-                     (D.attn_conv_base && D.attn_conv_q && D.attn_conv_sc &&
-                      D.mlp_conv_base && D.mlp_conv_q && D.mlp_conv_sc);
-      if (!D.input_ln || !D.post_attn_ln || !D.q_norm || !D.k_norm || !D.inv_freq || !conv_ok ||
-          !load_std(E->archive, p + ".self_attn.q_proj", kDraftQDim, kDraftQDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.q, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
-          !load_draft_kv(E->archive, p, MarlinMode::W4A16, sq, ss, E->stream, D.kv, err_buf, err_cap, E->enable_s6b) ||
-          !load_std(E->archive, p + ".self_attn.o_proj", kDraftDim, kDraftDim, kDraftQDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.o, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
-          !load_linear(E->archive,
-                       has_new_gu ? (p + ".mlp.gate_up.qdata") : (p + ".mlp.gate_up_q"),
-                       has_new_gu ? (p + ".mlp.gate_up.scale") : (p + ".mlp.gate_up_s"),
-                       has_new_gu ? (p + ".mlp.gate_up.w_pts") : (p + ".mlp.pts_g"),
-                       "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.gate_up, err_buf, err_cap, E->enable_s6b, E->enable_draft_2b) ||
-          !load_std(E->archive, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.down, err_buf, err_cap, marlin_mode_from_int(mc.draft_down_marlin_mode), true, E->enable_s6b, E->enable_draft_2b)) {
+    if (draft_is_modelopt) {
+      if (!load_modelopt_nvfp4_concat(
+              E->draft_archive, {"encoder.fc"}, {kDraftDim}, kDraftDim, 5 * kDraftDim,
+              MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr,
+              E->stream, E->draft_fc, err_buf, err_cap, E->enable_s6b)) {
         cudaFree(sq); cudaFree(ss); return fail();
       }
+      E->draft_hidden_norm = static_cast<__nv_bfloat16*>(
+          load_raw(E->draft_archive, "encoder.output_norm_enc.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+      E->draft_out_norm = static_cast<__nv_bfloat16*>(
+          load_raw(E->draft_archive, "norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+      if (!E->draft_hidden_norm || !E->draft_out_norm) {
+        cudaFree(sq); cudaFree(ss); return fail();
+      }
+      const float draft_rope_theta = (mc.draft_rope_theta > 0.0f) ? mc.draft_rope_theta : 500000.0f;
+      std::vector<float> h_inv_freq(kDraftHeadDim / 2);
+      for (int j = 0; j < kDraftHeadDim / 2; ++j) {
+        h_inv_freq[j] = 1.0f / std::pow(draft_rope_theta, (2.0f * static_cast<float>(j)) / static_cast<float>(kDraftHeadDim));
+      }
+      MarlinMode mo_draft_mlp = E->has_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16;
+      for (int i = 0; i < mc.draft_layers; ++i) {
+        auto& D = E->dlayers[i];
+        std::string p = "layers." + std::to_string(i);
+        D.cache_cap = draft_cap;
+        D.input_ln = static_cast<__nv_bfloat16*>(load_raw(E->draft_archive, p + ".input_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+        D.post_attn_ln = static_cast<__nv_bfloat16*>(load_raw(E->draft_archive, p + ".post_attention_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+        D.q_norm = static_cast<__nv_bfloat16*>(load_raw(E->draft_archive, p + ".self_attn.q_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
+        D.k_norm = static_cast<__nv_bfloat16*>(load_raw(E->draft_archive, p + ".self_attn.k_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
+        if (cudaMalloc(&D.inv_freq, size_t(kDraftHeadDim / 2) * 4) != cudaSuccess ||
+            cudaMemcpyAsync(D.inv_freq, h_inv_freq.data(), size_t(kDraftHeadDim / 2) * 4, cudaMemcpyHostToDevice, E->stream) != cudaSuccess) {
+          set_err(err_buf, err_cap, "OOM allocating ModelOpt draft inv_freq");
+          cudaFree(sq); cudaFree(ss); return fail();
+        }
+        if (!D.input_ln || !D.post_attn_ln || !D.q_norm || !D.k_norm ||
+            !load_modelopt_nvfp4_concat(E->draft_archive, {p + ".self_attn.q_proj"}, {kDraftQDim}, kDraftQDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.q, err_buf, err_cap, E->enable_s6b) ||
+            !load_modelopt_nvfp4_concat(E->draft_archive, {p + ".self_attn.k_proj", p + ".self_attn.v_proj"}, {kDraftKvDim, kDraftKvDim}, 2 * kDraftKvDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.kv, err_buf, err_cap, E->enable_s6b) ||
+            !load_modelopt_nvfp4_concat(E->draft_archive, {p + ".self_attn.o_proj"}, {kDraftDim}, kDraftDim, kDraftQDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.o, err_buf, err_cap, E->enable_s6b) ||
+            !load_modelopt_nvfp4_concat(E->draft_archive, {p + ".mlp.gate_proj", p + ".mlp.up_proj"}, {kDraftFfnDim, kDraftFfnDim}, 2 * kDraftFfnDim, kDraftDim, mo_draft_mlp, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.gate_up, err_buf, err_cap, E->enable_s6b) ||
+            !load_modelopt_nvfp4_concat(E->draft_archive, {p + ".mlp.down_proj"}, {kDraftDim}, kDraftDim, kDraftFfnDim, mo_draft_mlp, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.down, err_buf, err_cap, E->enable_s6b)) {
+          cudaFree(sq); cudaFree(ss); return fail();
+        }
+        // D.kv is invoked with per_channel=true in emit_draft_body/flush_draft_ctx; expand its shared scale_2 to 2*kDraftKvDim floats.
+        float kv_s2 = 1.0f;
+        const uint8_t* kv_s2h = E->draft_archive.require_tensor(p + ".self_attn.k_proj.weight_scale_2", 4, nullptr);
+        if (kv_s2h) std::memcpy(&kv_s2, kv_s2h, 4);
+        std::vector<float> wp(2 * kDraftKvDim, kv_s2);
+        if (D.kv.w_pts) cudaFree(D.kv.w_pts);
+        D.kv.w_pts = nullptr;
+        if (cudaMalloc(&D.kv.w_pts, size_t(2 * kDraftKvDim) * 4) != cudaSuccess ||
+            cudaMemcpyAsync(D.kv.w_pts, wp.data(), size_t(2 * kDraftKvDim) * 4, cudaMemcpyHostToDevice, E->stream) != cudaSuccess) {
+          set_err(err_buf, err_cap, "OOM expanding ModelOpt draft kv w_pts");
+          cudaFree(sq); cudaFree(ss); return fail();
+        }
+      }
+      cudaStreamSynchronize(E->stream);
+    } else {
+      if (!load_std(E->archive, "draft.fc", kDraftDim, kDraftDim, 5 * kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, E->draft_fc, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b)) {
+        cudaFree(sq); cudaFree(ss); return fail();
+      }
+      E->draft_hidden_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.hidden_norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+      E->draft_out_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.norm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+      if (E->has_draft_selector) {
+        E->draft_hproj_w = static_cast<__nv_bfloat16*>(load_raw(E->archive, "draft.candidate_selector.hidden_projection.weight", size_t(kDraftSelectorRank) * kDraftDim * 2, E->stream, err_buf, err_cap));
+      }
+      if (!E->draft_hidden_norm || !E->draft_out_norm || (E->has_draft_selector && !E->draft_hproj_w)) {
+        cudaFree(sq); cudaFree(ss); return fail();
+      }
+      for (int i = 0; i < mc.draft_layers; ++i) {
+        auto& D = E->dlayers[i];
+        std::string p = "draft.layers." + std::to_string(i);
+        D.cache_cap = draft_cap;
+        D.input_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".input_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+        D.post_attn_ln = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".post_attention_layernorm.weight", kDraftDim * 2, E->stream, err_buf, err_cap));
+        D.q_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.q_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
+        D.k_norm = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".self_attn.k_norm.weight", kDraftHeadDim * 2, E->stream, err_buf, err_cap));
+        D.inv_freq = static_cast<float*>(load_raw(E->archive, p + ".self_attn.inv_freq", (kDraftHeadDim / 2) * 4, E->stream, err_buf, err_cap));
+        if (E->has_draft_conv) {
+          D.attn_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
+          D.attn_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
+          D.attn_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".attention_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
+          D.mlp_conv_base = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.base_kernel", size_t(2 * kDraftConvTaps) * kDraftDim * 2, E->stream, err_buf, err_cap));
+          D.mlp_conv_q = static_cast<int8_t*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.q", size_t(kDraftConvProjOut) * kDraftDim, E->stream, err_buf, err_cap));
+          D.mlp_conv_sc = static_cast<__nv_bfloat16*>(load_raw(E->archive, p + ".mlp_conv.kernel_projection.scale", kDraftConvProjOut * 2, E->stream, err_buf, err_cap));
+        }
+        bool has_new_gu = (E->archive.find(p + ".mlp.gate_up.qdata") != nullptr);
+        bool conv_ok = !E->has_draft_conv ||
+                       (D.attn_conv_base && D.attn_conv_q && D.attn_conv_sc &&
+                        D.mlp_conv_base && D.mlp_conv_q && D.mlp_conv_sc);
+        if (!D.input_ln || !D.post_attn_ln || !D.q_norm || !D.k_norm || !D.inv_freq || !conv_ok ||
+            !load_std(E->archive, p + ".self_attn.q_proj", kDraftQDim, kDraftQDim, kDraftDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.q, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
+            !load_draft_kv(E->archive, p, MarlinMode::W4A16, sq, ss, E->stream, D.kv, err_buf, err_cap, E->enable_s6b) ||
+            !load_std(E->archive, p + ".self_attn.o_proj", kDraftDim, kDraftDim, kDraftQDim, MarlinMode::W4A16, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.o, err_buf, err_cap, MarlinMode::W4A4, false, E->enable_s6b) ||
+            !load_linear(E->archive,
+                         has_new_gu ? (p + ".mlp.gate_up.qdata") : (p + ".mlp.gate_up_q"),
+                         has_new_gu ? (p + ".mlp.gate_up.scale") : (p + ".mlp.gate_up_s"),
+                         has_new_gu ? (p + ".mlp.gate_up.w_pts") : (p + ".mlp.pts_g"),
+                         "", 2 * kDraftFfnDim, 2 * kDraftFfnDim, kDraftDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.gate_up, err_buf, err_cap, E->enable_s6b, E->enable_draft_2b) ||
+            !load_std(E->archive, p + ".mlp.down_proj", kDraftDim, kDraftDim, kDraftFfnDim, draft_mlp_mode, false, false, false, sq, ss, nullptr, nullptr, E->stream, D.down, err_buf, err_cap, marlin_mode_from_int(mc.draft_down_marlin_mode), true, E->enable_s6b, E->enable_draft_2b)) {
+          cudaFree(sq); cudaFree(ss); return fail();
+        }
+      }
+      cudaStreamSynchronize(E->stream);
     }
-    cudaStreamSynchronize(E->stream);
   }
 
   // Free draft staging buffers before loading target layers per stage.

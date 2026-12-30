@@ -1155,6 +1155,112 @@ bool ModelConfig::from_archive(const WeightArchive& ar, ModelConfig* out, std::s
   return true;
 }
 
+bool parse_draft_config(const WeightArchive& draft_ar, ModelConfig* out, std::string* err) {
+  if (!out) return false;
+  const std::string& json_text = draft_ar.config_json();
+  if (json_text.empty()) return true;
+
+  JsonCursor jc{json_text.data(), json_text.data() + json_text.size(), ""};
+  if (!jc.expect('{')) {
+    if (err) *err = "invalid draft config.json: " + jc.err;
+    return false;
+  }
+  jc.skip_ws();
+  if (jc.p < jc.end && *jc.p == '}') {
+    ++jc.p;
+    return true;
+  }
+  for (;;) {
+    std::string k;
+    if (!jc.parse_string(&k) || !jc.expect(':')) {
+      if (err) *err = "invalid draft config.json: " + jc.err;
+      return false;
+    }
+    jc.skip_ws();
+    if (k == "num_hidden_layers") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_layers = static_cast<int>(v);
+    } else if (k == "hidden_size") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_hidden_size = static_cast<int>(v);
+    } else if (k == "intermediate_size") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_ffn_dim = static_cast<int>(v);
+    } else if (k == "num_attention_heads") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_heads = static_cast<int>(v);
+    } else if (k == "num_key_value_heads") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_kv_heads = static_cast<int>(v);
+    } else if (k == "head_dim") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_head_dim = static_cast<int>(v);
+    } else if (k == "sliding_window") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_window = static_cast<int>(v);
+    } else if (k == "mask_token_id") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_mask_token_id = static_cast<int>(v);
+    } else if (k == "rms_norm_eps") {
+      double v = 0.0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_norm_eps = static_cast<float>(v);
+    } else if (k == "rope_theta") {
+      double v = 0.0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+      out->draft_rope_theta = static_cast<float>(v);
+    } else if (k == "rope_parameters" && jc.p < jc.end && *jc.p == '{') {
+      ++jc.p;
+      jc.skip_ws();
+      if (jc.p < jc.end && *jc.p == '}') {
+        ++jc.p;
+      } else {
+        for (;;) {
+          std::string rk;
+          if (!jc.parse_string(&rk) || !jc.expect(':')) { if (err) *err = jc.err; return false; }
+          if (rk == "rope_theta") {
+            double v = 0.0; if (!jc.parse_double(&v)) { if (err) *err = jc.err; return false; }
+            out->draft_rope_theta = static_cast<float>(v);
+          } else if (!jc.skip_value()) {
+            if (err) *err = jc.err;
+            return false;
+          }
+          jc.skip_ws();
+          if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+          if (!jc.expect('}')) { if (err) *err = jc.err; return false; }
+          break;
+        }
+      }
+    } else if (k == "target_layer_ids" && jc.p < jc.end && *jc.p == '[') {
+      ++jc.p;
+      std::vector<int> taps;
+      jc.skip_ws();
+      if (jc.p < jc.end && *jc.p == ']') {
+        ++jc.p;
+      } else {
+        for (;;) {
+          int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+          taps.push_back(static_cast<int>(v) + 1);
+          jc.skip_ws();
+          if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+          if (!jc.expect(']')) { if (err) *err = jc.err; return false; }
+          break;
+        }
+      }
+      if (!taps.empty()) out->draft_tap_layers = std::move(taps);
+    } else if (!jc.skip_value()) {
+      if (err) *err = jc.err;
+      return false;
+    }
+    jc.skip_ws();
+    if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+    if (!jc.expect('}')) {
+      if (err) *err = "invalid draft config.json closing brace: " + jc.err;
+      return false;
+    }
+    break;
+  }
+  return true;
+}
+
 bool VisionConfig::from_archive(const WeightArchive& ar, VisionConfig* out, std::string* err) {
   if (!out) return false;
   VisionConfig c{};

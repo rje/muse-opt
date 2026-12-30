@@ -149,6 +149,7 @@ struct ModelConfig {
   int draft_mask_token_id = 201818;
   int draft_selector_rank = 256;
   float draft_norm_eps = 1e-5f;
+  float draft_rope_theta = 500000.0f;
   std::vector<int> draft_tap_layers = {2, 14, 26, 38, 50};
 
   std::string weight_layout;
@@ -191,6 +192,10 @@ struct ModelConfig {
   static bool from_hf_config_json(const std::string& json_text, ModelConfig* out, std::string* err = nullptr);
   static bool from_archive(const WeightArchive& ar, ModelConfig* out, std::string* err = nullptr);
 };
+
+// Parses optional companion drafter `config.json` hyperparameters into `out->draft_*`.
+// Maps 0-indexed `target_layer_ids` to 1-indexed hidden-state tap slots (`id + 1`).
+bool parse_draft_config(const WeightArchive& draft_ar, ModelConfig* out, std::string* err = nullptr);
 
 // Structured vision encoder hyperparameters parsed from `.safetensors` `__metadata__`
 // (with Glimmer 1.5 ViT defaults for legacy `.ptd` files).

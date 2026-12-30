@@ -214,6 +214,44 @@ int main() {
     check(approx(g4.attn_scale, 1.0f) && approx(g4.logit_softcap, 30.0f) && approx(g4.embed_scale, std::sqrt(5376.0f)), "Gemma 4 scales");
   }
 
+  // Test 4: Companion DFlash1 assistant config.json parsing
+  {
+    fs::path ddir = tmp / "glimmer10_assistant";
+    fs::create_directories(ddir, ec);
+    std::vector<uint8_t> d0 = {1, 2, 3, 4};
+    write_safetensors(ddir / "model.safetensors",
+                      R"({"encoder.fc.weight_scale_2":{"dtype":"F32","shape":[],"data_offsets":[0,4]}})", d0);
+    write_text(ddir / "config.json", R"({
+      "model_type": "muse_glimmer_assistant",
+      "num_hidden_layers": 5,
+      "hidden_size": 6656,
+      "intermediate_size": 19968,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 8,
+      "head_dim": 128,
+      "sliding_window": 2048,
+      "mask_token_id": 201818,
+      "rms_norm_eps": 1e-5,
+      "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+      "target_layer_ids": [1, 13, 25, 37, 49]
+    })");
+    smiddy::WeightArchive dar;
+    std::string err;
+    check(dar.open(ddir.string(), &err), "open assistant dir");
+    smiddy::ModelConfig mc;
+    mc.draft_rope_theta = 10000.0f;
+    mc.draft_tap_layers = {0};
+    check(smiddy::parse_draft_config(dar, &mc, &err), "parse_draft_config");
+    check(mc.draft_layers == 5 && mc.draft_hidden_size == 6656 && mc.draft_ffn_dim == 19968, "draft dims");
+    check(mc.draft_heads == 32 && mc.draft_kv_heads == 8 && mc.draft_head_dim == 128, "draft attn dims");
+    check(mc.draft_window == 2048 && mc.draft_mask_token_id == 201818, "draft window/mask");
+    check(approx(mc.draft_norm_eps, 1e-5f, 1e-7f) && approx(mc.draft_rope_theta, 500000.0f, 1.0f), "draft eps/rope_theta");
+    check(mc.draft_tap_layers.size() == 5 &&
+          mc.draft_tap_layers[0] == 2 && mc.draft_tap_layers[1] == 14 &&
+          mc.draft_tap_layers[2] == 26 && mc.draft_tap_layers[3] == 38 &&
+          mc.draft_tap_layers[4] == 50, "draft target_layer_ids mapped to +1");
+  }
+
   fs::remove_all(tmp, ec);
   std::printf("PASS: weight_archive_test (%d checks)\n", g_checks);
   return 0;
