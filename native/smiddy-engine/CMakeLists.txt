@@ -106,9 +106,6 @@ if(SMIDDY_BUILD_TOOLS)
         target_link_libraries(smiddy_engine PRIVATE
             smiddy_cuda
         )
-        if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-            target_compile_options(smiddy_engine PRIVATE -mavx2 -mfma)
-        endif()
 
         add_executable(smiddy_spec_cli tools/smiddy_spec_cli.cpp)
         target_link_libraries(smiddy_spec_cli PRIVATE smiddy_cuda)

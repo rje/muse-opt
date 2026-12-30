@@ -6,11 +6,17 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #define SMIDDY_CPU_AVX2 1
+#define SMIDDY_AVX2_TARGET __attribute__((target("avx2,fma")))
+#elif defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define SMIDDY_CPU_AVX2 1
+#define SMIDDY_AVX2_TARGET
 #else
 #define SMIDDY_CPU_AVX2 0
+#define SMIDDY_AVX2_TARGET
 #endif
 
 namespace smiddy::cpu {
@@ -79,7 +85,17 @@ inline float act_f32(float g, float u, bool use_geglu) {
 }
 
 #if SMIDDY_CPU_AVX2
-inline float hsum_m256(__m256 v) {
+static bool cpu_has_avx2_fma() {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool has =
+      (__builtin_cpu_supports("avx2") != 0) && (__builtin_cpu_supports("fma") != 0);
+  return has;
+#else
+  return true;
+#endif
+}
+
+SMIDDY_AVX2_TARGET static inline float hsum_m256(__m256 v) {
   __m128 hi = _mm256_extractf128_ps(v, 1);
   __m128 lo = _mm256_castps256_ps128(v);
   __m128 s = _mm_add_ps(lo, hi);
@@ -90,7 +106,7 @@ inline float hsum_m256(__m256 v) {
 
 // Computes raw dot(x_f32[0..K), row_w[0..K)) * w_pts for a single NVFP4 row.
 // Requires K % 16 == 0.
-inline float nvfp4_dot_row_avx2(
+SMIDDY_AVX2_TARGET static float nvfp4_dot_row_avx2(
     const float* __restrict__ x,
     const uint8_t* __restrict__ b_row,
     const uint8_t* __restrict__ s_row,
@@ -123,7 +139,7 @@ inline float nvfp4_dot_row_avx2(
 }
 
 // Paired 2-row dot for fused gate+up (reads x_f32 once per 16-block).
-inline void nvfp4_dot_pair_avx2(
+SMIDDY_AVX2_TARGET static void nvfp4_dot_pair_avx2(
     const float* __restrict__ x,
     const uint8_t* __restrict__ b0,
     const uint8_t* __restrict__ s0,
@@ -221,7 +237,7 @@ inline void nvfp4_dot_row_batch_scalar(
 }
 
 #if SMIDDY_CPU_AVX2
-inline void nvfp4_dot_row_batch_avx2(
+SMIDDY_AVX2_TARGET static void nvfp4_dot_row_batch_avx2(
     const float* __restrict__ x,
     int M,
     const uint8_t* __restrict__ b_row,
@@ -257,7 +273,7 @@ inline void nvfp4_dot_row_batch_avx2(
   }
 }
 
-inline void nvfp4_dot_pair_batch_avx2(
+SMIDDY_AVX2_TARGET static void nvfp4_dot_pair_batch_avx2(
     const float* __restrict__ x,
     int M,
     const uint8_t* __restrict__ b0,
@@ -325,7 +341,7 @@ inline void nvfp4_dot_row_batch(
     int K,
     float* out_m) {
 #if SMIDDY_CPU_AVX2
-  if ((K & 15) == 0 && M <= 9) {
+  if (cpu_has_avx2_fma() && (K & 15) == 0 && M <= 9) {
     nvfp4_dot_row_batch_avx2(x, M, b_row, s_row, lut, half_w_pts, K, out_m);
     return;
   }
@@ -347,7 +363,7 @@ inline void nvfp4_dot_pair_batch(
     float* out0,
     float* out1) {
 #if SMIDDY_CPU_AVX2
-  if ((K & 15) == 0 && M <= 9) {
+  if (cpu_has_avx2_fma() && (K & 15) == 0 && M <= 9) {
     nvfp4_dot_pair_batch_avx2(x, M, b0, s0, half_pts0, b1, s1, half_pts1, lut, K, out0, out1);
     return;
   }
@@ -366,7 +382,7 @@ inline float nvfp4_dot_row(
     float half_w_pts,
     int K) {
 #if SMIDDY_CPU_AVX2
-  if ((K & 15) == 0) {
+  if (cpu_has_avx2_fma() && (K & 15) == 0) {
     return nvfp4_dot_row_avx2(x, b_row, s_row, lut, half_w_pts, K);
   }
 #endif
@@ -386,7 +402,7 @@ inline void nvfp4_dot_pair(
     float* out0,
     float* out1) {
 #if SMIDDY_CPU_AVX2
-  if ((K & 15) == 0) {
+  if (cpu_has_avx2_fma() && (K & 15) == 0) {
     nvfp4_dot_pair_avx2(x, b0, s0, half_pts0, b1, s1, half_pts1, lut, K, out0, out1);
     return;
   }
