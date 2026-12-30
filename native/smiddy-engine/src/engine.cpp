@@ -3226,7 +3226,8 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
       mc.model_type == "qwen4_moe_text" || mc.model_type == "qwen4_moe";
   if (is_generic_model) {
     E->generic = smiddy::GenericEngine::create(
-        std::move(E->archive), mc, &E->cfg, err_buf, err_cap);
+        std::move(E->archive), mc, &E->cfg, err_buf, err_cap,
+        gpu_devices, gpu_layer_counts, n_gpus);
     if (!E->generic) { delete E; return nullptr; }
     return E;
   }

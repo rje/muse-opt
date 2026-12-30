@@ -39,8 +39,14 @@ struct RuntimeContext {
   static constexpr int kMaxVerifyM = 9;
   static constexpr int kQsaBatch = 64;
   int chunk_m = kDefaultChunkM;
+  int device_id = 0;
+  int li_begin = 0;
+  int li_end = 0;
+  bool is_first_stage = true;
+  bool is_last_stage = true;
+  cudaEvent_t pp_done_ev = nullptr;
+  __nv_bfloat16* tap_recv_buf = nullptr;
 
-  WeightArchive archive;
   ModelConfig mc;
   SmiddyEngineConfig cfg{};
   cudaStream_t stream = nullptr;
@@ -215,7 +221,10 @@ struct RuntimeContext {
   int32_t* qsa_sel_groups = nullptr;
 
   ~RuntimeContext() {
+    cudaSetDevice(device_id);
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    if (pp_done_ev) { cudaEventDestroy(pp_done_ev); pp_done_ev = nullptr; }
+    f(tap_recv_buf);
     if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
     if (decode_graph_sparse) { cudaGraphExecDestroy(decode_graph_sparse); decode_graph_sparse = nullptr; }
     if (res_prefix_graph) { cudaGraphExecDestroy(res_prefix_graph); res_prefix_graph = nullptr; }

@@ -42,6 +42,7 @@ class IDrafter {
     (void)n_prompt; (void)stream;
   }
   virtual bool needs_layer_taps() const { return false; }
+  virtual bool wants_tap(int tap_id) const { (void)tap_id; return false; }
   virtual cudaError_t on_layer_output(
       int tap_id,
       const __nv_bfloat16* d_x,

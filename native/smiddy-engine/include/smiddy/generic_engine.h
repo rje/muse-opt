@@ -20,7 +20,10 @@ class GenericEngine {
       const ModelConfig& mc,
       const SmiddyEngineConfig* cfg,
       char* err_buf,
-      size_t err_cap);
+      size_t err_cap,
+      const int32_t* gpu_devices = nullptr,
+      const int32_t* gpu_layer_counts = nullptr,
+      int32_t n_gpus = 0);
 
   int32_t generate(
       const int32_t* prompt_ids,

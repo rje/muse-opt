@@ -7,12 +7,29 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace smiddy {
+
+namespace {
+std::vector<int32_t> parse_dev_csv(const char* s) {
+  std::vector<int32_t> out;
+  if (!s || !*s) return out;
+  std::stringstream ss(s);
+  std::string tok;
+  while (std::getline(ss, tok, ',')) {
+    if (!tok.empty()) out.push_back(std::atoi(tok.c_str()));
+  }
+  return out;
+}
+}  // namespace
 
 using runtime::CompiledLayer;
 using runtime::DensePrefetchState;
@@ -25,18 +42,68 @@ using runtime::sample_logits_host;
 using runtime::set_err;
 
 struct GenericEngine::Impl {
-  std::unique_ptr<RuntimeContext> ctx;
+  WeightArchive archive;
+  std::vector<std::unique_ptr<RuntimeContext>> stages;
+  std::vector<bool> p2p_next;
+  std::vector<bool> p2p_to_last;
+  std::vector<bool> stage_has_remote_tap;
+  __nv_bfloat16* h_pp_bounce = nullptr;
+  size_t pp_bounce_elems = 0;
+  bool pp_force_bounce = false;
+
+  RuntimeContext& first() { return *stages.front(); }
+  const RuntimeContext& first() const { return *stages.front(); }
+  RuntimeContext& last() { return *stages.back(); }
+  const RuntimeContext& last() const { return *stages.back(); }
+  bool is_multi_gpu() const { return stages.size() > 1; }
+
+  ~Impl() {
+    if (h_pp_bounce) { cudaFreeHost(h_pp_bounce); h_pp_bounce = nullptr; }
+    stages.clear();
+    archive.close();
+  }
+
+  cudaError_t transfer_device_buf(
+      RuntimeContext& src_c, const __nv_bfloat16* src_p,
+      RuntimeContext& dst_c, __nv_bfloat16* dst_p,
+      size_t elems, bool can_p2p) {
+    if (elems == 0) return cudaSuccess;
+    const size_t bytes = elems * sizeof(__nv_bfloat16);
+    if (can_p2p && !pp_force_bounce && src_c.device_id != dst_c.device_id) {
+      cudaSetDevice(src_c.device_id);
+      cudaError_t ce = cudaEventRecord(src_c.pp_done_ev, src_c.stream);
+      if (ce != cudaSuccess) return ce;
+      cudaSetDevice(dst_c.device_id);
+      ce = cudaStreamWaitEvent(dst_c.stream, src_c.pp_done_ev, 0);
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyPeerAsync(dst_p, dst_c.device_id, src_p, src_c.device_id, bytes, dst_c.stream);
+      }
+      return ce;
+    }
+    cudaSetDevice(src_c.device_id);
+    cudaError_t ce = cudaMemcpyAsync(h_pp_bounce, src_p, bytes, cudaMemcpyDeviceToHost, src_c.stream);
+    if (ce == cudaSuccess) ce = cudaEventRecord(src_c.pp_done_ev, src_c.stream);
+    if (ce != cudaSuccess) return ce;
+    cudaSetDevice(dst_c.device_id);
+    ce = cudaStreamWaitEvent(dst_c.stream, src_c.pp_done_ev, 0);
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(dst_p, h_pp_bounce, bytes, cudaMemcpyHostToDevice, dst_c.stream);
+    }
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(dst_c.stream);
+    return ce;
+  }
 
   cudaError_t gather_embed_host(const int32_t* host_toks, int M) {
-    const int H = ctx->mc.hidden_size;
-    const float sc = ctx->mc.embed_scale;
+    auto& F = first();
+    const int H = F.mc.hidden_size;
+    const float sc = F.mc.embed_scale;
     const bool apply_scale = (sc != 1.0f);
     for (int m = 0; m < M; ++m) {
       int tid = host_toks[m];
-      if (tid < 0 || tid >= ctx->mc.vocab_size) tid = 0;
-      __nv_bfloat16* dst = ctx->h_embed_pin + static_cast<size_t>(m) * H;
-      if (ctx->h_embed_mmap != nullptr) {
-        const __nv_bfloat16* src = ctx->h_embed_mmap + static_cast<size_t>(tid) * H;
+      if (tid < 0 || tid >= F.mc.vocab_size) tid = 0;
+      __nv_bfloat16* dst = F.h_embed_pin + static_cast<size_t>(m) * H;
+      if (F.h_embed_mmap != nullptr) {
+        const __nv_bfloat16* src = F.h_embed_mmap + static_cast<size_t>(tid) * H;
         if (!apply_scale) {
           std::memcpy(dst, src, static_cast<size_t>(H) * sizeof(__nv_bfloat16));
         } else {
@@ -45,37 +112,59 @@ struct GenericEngine::Impl {
           }
         }
       } else {
-        const float* src = ctx->h_embed_mmap_f32 + static_cast<size_t>(tid) * H;
+        const float* src = F.h_embed_mmap_f32 + static_cast<size_t>(tid) * H;
         for (int i = 0; i < H; ++i) {
           dst[i] = __float2bfloat16_rn(src[i] * sc);
         }
       }
     }
-    return cudaMemcpyAsync(ctx->x, ctx->h_embed_pin, static_cast<size_t>(M) * H * sizeof(__nv_bfloat16),
-                           cudaMemcpyHostToDevice, ctx->stream);
+    return cudaMemcpyAsync(F.x, F.h_embed_pin, static_cast<size_t>(M) * H * sizeof(__nv_bfloat16),
+                           cudaMemcpyHostToDevice, F.stream);
   }
 
-  cudaError_t run_embed_if_gpu(int M) {
-    if (ctx->embed_tokens == nullptr) return cudaSuccess;
+  cudaError_t run_embed_if_gpu(RuntimeContext& F, int M) {
+    if (F.embed_tokens == nullptr) return cudaSuccess;
     return cuda::generic_embed_bf16(
-        ctx->embed_tokens, ctx->d_toks, ctx->x, M,
-        ctx->mc.vocab_size, ctx->mc.hidden_size, ctx->mc.embed_scale, ctx->stream);
+        F.embed_tokens, F.d_toks, F.x, M,
+        F.mc.vocab_size, F.mc.hidden_size, F.mc.embed_scale, F.stream);
   }
 
   cudaError_t prepare_ple_host(const int32_t* host_toks, int M) {
-    if (!host_toks || !ctx->hc_active) return cudaSuccess;
-    for (auto& L : ctx->layers) {
-      if (L.ple.enabled) {
-        cudaError_t ce = L.ple.prepare_host(*ctx, host_toks, M);
-        if (ce != cudaSuccess) return ce;
+    if (!host_toks || !first().hc_active) return cudaSuccess;
+    for (auto& S : stages) {
+      cudaSetDevice(S->device_id);
+      for (int li = S->li_begin; li < S->li_end; ++li) {
+        if (S->layers[li].ple.enabled) {
+          cudaError_t ce = S->layers[li].ple.prepare_host(*S, host_toks, M);
+          if (ce != cudaSuccess) return ce;
+        }
       }
     }
     return cudaSuccess;
   }
 
-  cudaError_t run_layers(
+  cudaError_t emit_tap(
+      size_t stage_idx, RuntimeContext& C, int tap_id,
+      const __nv_bfloat16* tap_ptr, int M, int start_pos, int H) {
+    auto& Lc = last();
+    if (!Lc.drafter || !Lc.drafter->needs_layer_taps()) return cudaSuccess;
+    if (!is_multi_gpu() || C.is_last_stage) {
+      return Lc.drafter->on_layer_output(tap_id, tap_ptr, M, start_pos, H, C.stream);
+    }
+    if (!Lc.drafter->wants_tap(tap_id)) return cudaSuccess;
+    cudaError_t ce = transfer_device_buf(
+        C, tap_ptr, Lc, Lc.tap_recv_buf, static_cast<size_t>(M) * H, p2p_to_last[stage_idx]);
+    if (ce == cudaSuccess) {
+      cudaSetDevice(Lc.device_id);
+      ce = Lc.drafter->on_layer_output(tap_id, Lc.tap_recv_buf, M, start_pos, H, Lc.stream);
+    }
+    cudaSetDevice(C.device_id);
+    return ce;
+  }
+
+  cudaError_t run_stage_layers(
+      size_t stage_idx, RuntimeContext& C,
       int li_begin, int li_end, int M, int start_pos, const int32_t* d_pos_opt) {
-    auto& C = *ctx;
     cudaError_t ce = cudaSuccess;
     if (C.hc_active && li_begin == 0) {
       ce = cuda::generic_hc_init_bf16(C.x, C.x_hc, M, C.mc.hc_count, C.mc.hidden_size, C.stream);
@@ -108,7 +197,10 @@ struct GenericEngine::Impl {
     }
 
     const int H = C.mc.hidden_size;
-    const bool tap_active = ((!C.in_graph_capture || C.in_spec_verify) && C.drafter && C.drafter->needs_layer_taps());
+    auto& Lc = last();
+    const bool tap_active =
+        ((!C.in_graph_capture || C.in_spec_verify) && Lc.drafter && Lc.drafter->needs_layer_taps() &&
+         (!is_multi_gpu() || C.is_last_stage || !C.in_graph_capture));
     static const bool prof_layers =
         (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
     const bool do_prof = prof_layers && !C.in_graph_capture;
@@ -130,7 +222,7 @@ struct GenericEngine::Impl {
       }
     };
     if (tap_active && li_begin == 0 && !C.hc_active) {
-      ce = C.drafter->on_layer_output(0, C.x, M, start_pos, H, C.stream);
+      ce = emit_tap(stage_idx, C, 0, C.x, M, start_pos, H);
       if (ce != cudaSuccess) {
         if (do_prof) { cudaEventDestroy(p_ev0); cudaEventDestroy(p_ev1); }
         return ce;
@@ -150,9 +242,7 @@ struct GenericEngine::Impl {
           prof_end(p_hc);
         }
         if (ce == cudaSuccess && tap_active) {
-          // Matches SGLang Qwen4ExpLayerExtensionMixin::_prepare_attn_stage:
-          // target_layer_ids [19,23,27,31,35] maps to tap_id [20,24,28,32,36] (mixed [M, H]).
-          ce = C.drafter->on_layer_output(li, C.h, M, start_pos, H, C.stream);
+          ce = emit_tap(stage_idx, C, li, C.h, M, start_pos, H);
         }
         if (ce == cudaSuccess) {
           prof_begin();
@@ -224,7 +314,7 @@ struct GenericEngine::Impl {
         prof_end(p_norm);
       }
       if (ce == cudaSuccess && tap_active && !C.hc_active) {
-        ce = C.drafter->on_layer_output(li + 1, C.x, M, start_pos, H, C.stream);
+        ce = emit_tap(stage_idx, C, li + 1, C.x, M, start_pos, H);
       }
       if (ce != cudaSuccess) {
         if (do_prof) { cudaEventDestroy(p_ev0); cudaEventDestroy(p_ev1); }
@@ -239,17 +329,40 @@ struct GenericEngine::Impl {
       if (emit) {
         float total = p_ple + p_hc + p_gdn + p_attn + p_moe_res + p_moe_off + p_dense_res + p_dense_off + p_norm;
         std::fprintf(stderr,
-                     "[prof] M=%d start_pos=%d total=%.2fms | ple=%.2f hc=%.2f gdn=%.2f attn=%.2f "
+                     "[prof] gpu=%d M=%d start_pos=%d total=%.2fms | ple=%.2f hc=%.2f gdn=%.2f attn=%.2f "
                      "moe_res=%.2f moe_off=%.2f dense_res=%.2f dense_off=%.2f norm=%.2f\n",
-                     M, start_pos, total, p_ple, p_hc, p_gdn, p_attn,
+                     C.device_id, M, start_pos, total, p_ple, p_hc, p_gdn, p_attn,
                      p_moe_res, p_moe_off, p_dense_res, p_dense_off, p_norm);
       }
     }
     return cudaSuccess;
   }
 
+  cudaError_t run_all_stages(int M, int start_pos, bool spec_verify) {
+    const size_t act_elems =
+        static_cast<size_t>(M) * static_cast<size_t>(first().mc.hidden_size) *
+        static_cast<size_t>(first().hc_active ? first().mc.hc_count : 1);
+    for (size_t s = 0; s < stages.size(); ++s) {
+      auto& S = *stages[s];
+      cudaSetDevice(S.device_id);
+      S.in_spec_verify = spec_verify && S.has_stateful_layers;
+      cudaError_t ce = run_stage_layers(s, S, S.li_begin, S.li_end, M, start_pos, nullptr);
+      S.in_spec_verify = false;
+      if (ce != cudaSuccess) return ce;
+      if (s + 1 < stages.size()) {
+        auto& N = *stages[s + 1];
+        const __nv_bfloat16* src_p = S.hc_active ? S.x_hc : S.x;
+        __nv_bfloat16* dst_p = N.hc_active ? N.x_hc : N.x;
+        ce = transfer_device_buf(S, src_p, N, dst_p, act_elems, p2p_next[s]);
+        if (ce != cudaSuccess) return ce;
+      }
+    }
+    return cudaSuccess;
+  }
+
   cudaError_t run_head(int M, bool greedy_fast) {
-    auto& C = *ctx;
+    auto& C = last();
+    cudaSetDevice(C.device_id);
     cudaError_t ce = cudaSuccess;
     if (C.hc_active) {
       const size_t hcH = size_t(C.mc.hc_count) * C.mc.hidden_size;
@@ -288,8 +401,7 @@ struct GenericEngine::Impl {
   }
 
   cudaError_t run_head_batch_gpu(int M, int start_pos) {
-    auto& C = *ctx;
-    // Runs final norm / final HC mix for all M rows into `h` (reused to seed companion drafter).
+    auto& C = last();
     cudaError_t ce = C.hc_active
         ? C.final_hc.mix_in(C, C.x_hc, C.h, nullptr, M)
         : cuda::generic_rmsnorm_bf16(
@@ -321,7 +433,8 @@ struct GenericEngine::Impl {
   }
 
   cudaError_t run_head_batch(int M, int start_pos, int32_t* h_preds_out) {
-    auto& C = *ctx;
+    auto& C = last();
+    cudaSetDevice(C.device_id);
     cudaError_t ce = run_head_batch_gpu(M, start_pos);
     if (ce == cudaSuccess) {
       ce = cudaMemcpyAsync(h_preds_out, C.d_argmax_batch, static_cast<size_t>(M) * sizeof(int32_t),
@@ -332,36 +445,129 @@ struct GenericEngine::Impl {
   }
 
   cudaError_t commit_spec_state(int n_commit, int start_pos) {
-    auto& C = *ctx;
-    if (!C.has_stateful_layers || n_commit <= 0) return cudaSuccess;
-    for (auto& L : C.layers) {
-      cudaError_t ce = L.ple.commit_verify(C, n_commit);
-      if (ce == cudaSuccess) ce = L.seq_mixer.commit_verify(C, n_commit, start_pos);
-      if (ce != cudaSuccess) return ce;
+    if (n_commit <= 0) return cudaSuccess;
+    for (auto& S : stages) {
+      if (!S->has_stateful_layers) continue;
+      cudaSetDevice(S->device_id);
+      for (int li = S->li_begin; li < S->li_end; ++li) {
+        cudaError_t ce = S->layers[li].ple.commit_verify(*S, n_commit);
+        if (ce == cudaSuccess) ce = S->layers[li].seq_mixer.commit_verify(*S, n_commit, start_pos);
+        if (ce != cudaSuccess) return ce;
+      }
     }
     return cudaSuccess;
   }
 
   cudaError_t forward_verify_eager(const int32_t* host_toks, int M, int start_pos, int32_t* h_preds_out) {
-    auto& C = *ctx;
+    auto& F = first();
+    cudaSetDevice(F.device_id);
     cudaError_t ce = cudaSuccess;
-    if (C.embed_tokens != nullptr) {
-      ce = cudaMemcpyAsync(C.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, C.stream);
-      if (ce == cudaSuccess) ce = run_embed_if_gpu(M);
+    if (F.embed_tokens != nullptr) {
+      ce = cudaMemcpyAsync(F.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, F.stream);
+      if (ce == cudaSuccess) ce = run_embed_if_gpu(F, M);
     } else {
       ce = gather_embed_host(host_toks, M);
     }
     if (ce != cudaSuccess) return ce;
-    C.in_spec_verify = C.has_stateful_layers;
+    for (auto& S : stages) S->in_spec_verify = S->has_stateful_layers;
     ce = prepare_ple_host(host_toks, M);
-    if (ce == cudaSuccess) ce = run_layers(0, C.mc.num_layers, M, start_pos, nullptr);
-    C.in_spec_verify = false;
+    if (ce == cudaSuccess) ce = run_all_stages(M, start_pos, /*spec_verify=*/true);
+    for (auto& S : stages) S->in_spec_verify = false;
     if (ce != cudaSuccess) return ce;
     return run_head_batch(M, start_pos, h_preds_out);
   }
 
+  cudaError_t forward_verify_batch_multi(const int32_t* host_toks, int M, int start_pos, int32_t* h_preds_out) {
+    auto& F = first();
+    cudaSetDevice(F.device_id);
+    cudaError_t ce = cudaSuccess;
+    if (F.embed_tokens != nullptr) {
+      ce = cudaMemcpyAsync(F.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, F.stream);
+      if (ce == cudaSuccess) ce = run_embed_if_gpu(F, M);
+    } else {
+      ce = gather_embed_host(host_toks, M);
+    }
+    for (auto& S : stages) S->in_spec_verify = S->has_stateful_layers;
+    if (ce == cudaSuccess) ce = prepare_ple_host(host_toks, M);
+    if (ce != cudaSuccess) {
+      for (auto& S : stages) S->in_spec_verify = false;
+      return ce;
+    }
+
+    const size_t act_elems =
+        static_cast<size_t>(M) * static_cast<size_t>(F.mc.hidden_size) *
+        static_cast<size_t>(F.hc_active ? F.mc.hc_count : 1);
+    const bool cross_qsa = (last().qsa_budget > 0 && start_pos < last().qsa_budget && start_pos + M > last().qsa_budget);
+    const bool sparse_regime = (last().qsa_budget > 0 && start_pos >= last().qsa_budget);
+
+    for (size_t s = 0; s < stages.size(); ++s) {
+      auto& S = *stages[s];
+      cudaSetDevice(S.device_id);
+      const bool stage_can_graph =
+          S.use_verify_graph && S.use_full_decode_graph && !stage_has_remote_tap[s] &&
+          M >= 2 && M <= RuntimeContext::kMaxVerifyM && !cross_qsa &&
+          S.d_verify_pos != nullptr && S.h_verify_pos_pin != nullptr &&
+          S.verify_warmed_up[M];
+      S.in_spec_verify = S.has_stateful_layers;
+      if (stage_can_graph) {
+        *S.h_verify_pos_pin = start_pos;
+        ce = cudaMemcpyAsync(S.d_verify_pos, S.h_verify_pos_pin, sizeof(int32_t), cudaMemcpyHostToDevice, S.stream);
+        cudaGraphExec_t& slot = sparse_regime ? S.verify_graph_sparse[M] : S.verify_graph[M];
+        if (ce == cudaSuccess && !slot) {
+          cudaGraph_t g = nullptr;
+          S.in_graph_capture = true;
+          ce = cudaStreamBeginCapture(S.stream, cudaStreamCaptureModeThreadLocal);
+          if (ce == cudaSuccess) ce = run_stage_layers(s, S, S.li_begin, S.li_end, M, start_pos, S.d_verify_pos);
+          if (ce == cudaSuccess && S.is_last_stage) ce = run_head_batch_gpu(M, start_pos);
+          cudaError_t ec = cudaStreamEndCapture(S.stream, &g);
+          S.in_graph_capture = false;
+          if (ce == cudaSuccess) ce = ec;
+          if (ce == cudaSuccess && g != nullptr) {
+            ce = cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0);
+            cudaGraphDestroy(g);
+          } else if (g != nullptr) {
+            cudaGraphDestroy(g);
+          }
+          if (ce != cudaSuccess || !slot) {
+            cudaGetLastError();
+            slot = nullptr;
+            S.use_verify_graph = false;
+            ce = run_stage_layers(s, S, S.li_begin, S.li_end, M, start_pos, nullptr);
+            if (ce == cudaSuccess && S.is_last_stage) ce = run_head_batch_gpu(M, start_pos);
+          } else {
+            ce = cudaGraphLaunch(slot, S.stream);
+          }
+        } else if (ce == cudaSuccess) {
+          ce = cudaGraphLaunch(slot, S.stream);
+        }
+      } else {
+        ce = run_stage_layers(s, S, S.li_begin, S.li_end, M, start_pos, nullptr);
+        if (ce == cudaSuccess && S.is_last_stage) ce = run_head_batch_gpu(M, start_pos);
+        if (ce == cudaSuccess && M >= 2 && M <= RuntimeContext::kMaxVerifyM && !cross_qsa) {
+          S.verify_warmed_up[M] = true;
+        }
+      }
+      S.in_spec_verify = false;
+      if (ce != cudaSuccess) return ce;
+      if (s + 1 < stages.size()) {
+        auto& N = *stages[s + 1];
+        const __nv_bfloat16* src_p = S.hc_active ? S.x_hc : S.x;
+        __nv_bfloat16* dst_p = N.hc_active ? N.x_hc : N.x;
+        ce = transfer_device_buf(S, src_p, N, dst_p, act_elems, p2p_next[s]);
+        if (ce != cudaSuccess) return ce;
+      }
+    }
+    auto& Lc = last();
+    cudaSetDevice(Lc.device_id);
+    ce = cudaMemcpyAsync(h_preds_out, Lc.d_argmax_batch, static_cast<size_t>(M) * sizeof(int32_t),
+                         cudaMemcpyDeviceToHost, Lc.stream);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(Lc.stream);
+    return ce;
+  }
+
   cudaError_t forward_verify_batch(const int32_t* host_toks, int M, int start_pos, int32_t* h_preds_out) {
-    auto& C = *ctx;
+    if (is_multi_gpu()) return forward_verify_batch_multi(host_toks, M, start_pos, h_preds_out);
+    auto& C = first();
     const bool cross_qsa_boundary =
         (C.qsa_budget > 0 && start_pos < C.qsa_budget && start_pos + M > C.qsa_budget);
     const bool can_graph =
@@ -399,8 +605,8 @@ struct GenericEngine::Impl {
         cudaGraph_t g = nullptr;
         C.in_graph_capture = true;
         ce = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
-        if (ce == cudaSuccess) ce = run_embed_if_gpu(M);
-        if (ce == cudaSuccess) ce = run_layers(0, C.mc.num_layers, M, start_pos, C.d_verify_pos);
+        if (ce == cudaSuccess) ce = run_embed_if_gpu(C, M);
+        if (ce == cudaSuccess) ce = run_stage_layers(0, C, 0, C.mc.num_layers, M, start_pos, C.d_verify_pos);
         if (ce == cudaSuccess) ce = run_head_batch_gpu(M, start_pos);
         cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
         C.in_graph_capture = false;
@@ -436,8 +642,8 @@ struct GenericEngine::Impl {
       cudaGraph_t g = nullptr;
       C.in_graph_capture = true;
       ce = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
-      if (ce == cudaSuccess) ce = run_embed_if_gpu(M);
-      if (ce == cudaSuccess) ce = run_layers(0, C.first_offload_layer, M, start_pos, C.d_verify_pos);
+      if (ce == cudaSuccess) ce = run_embed_if_gpu(C, M);
+      if (ce == cudaSuccess) ce = run_stage_layers(0, C, 0, C.first_offload_layer, M, start_pos, C.d_verify_pos);
       cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
       C.in_graph_capture = false;
       if (ce == cudaSuccess) ce = ec;
@@ -458,30 +664,33 @@ struct GenericEngine::Impl {
       }
     }
     ce = cudaGraphLaunch(pslot, C.stream);
-    if (ce == cudaSuccess) ce = run_layers(C.first_offload_layer, C.mc.num_layers, M, start_pos, nullptr);
+    if (ce == cudaSuccess) ce = run_stage_layers(0, C, C.first_offload_layer, C.mc.num_layers, M, start_pos, nullptr);
     C.in_spec_verify = false;
     if (ce == cudaSuccess) ce = run_head_batch(M, start_pos, h_preds_out);
     return ce;
   }
 
   cudaError_t forward_chunk(const int32_t* host_toks, int M, int start_pos, bool need_logits, bool greedy_fast = false) {
+    auto& F = first();
+    cudaSetDevice(F.device_id);
     cudaError_t ce = cudaSuccess;
-    if (ctx->embed_tokens != nullptr) {
-      ce = cudaMemcpyAsync(ctx->d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, ctx->stream);
-      if (ce == cudaSuccess) ce = run_embed_if_gpu(M);
+    if (F.embed_tokens != nullptr) {
+      ce = cudaMemcpyAsync(F.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, F.stream);
+      if (ce == cudaSuccess) ce = run_embed_if_gpu(F, M);
     } else {
       ce = gather_embed_host(host_toks, M);
     }
     if (ce != cudaSuccess) return ce;
-    if (ce == cudaSuccess) ce = prepare_ple_host(host_toks, M);
+    ce = prepare_ple_host(host_toks, M);
     if (ce != cudaSuccess) return ce;
-    ce = run_layers(0, ctx->mc.num_layers, M, start_pos, nullptr);
+    ce = run_all_stages(M, start_pos, /*spec_verify=*/false);
     if (ce != cudaSuccess || !need_logits) return ce;
     return run_head(M, greedy_fast);
   }
 
   cudaError_t forward_decode_fast(int32_t tok, int32_t pos) {
-    auto& C = *ctx;
+    if (is_multi_gpu()) return forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
+    auto& C = first();
     if (!C.decode_warmed_up || (!C.use_full_decode_graph && !C.use_prefix_decode_graph)) {
       cudaError_t ce = forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
       if (ce == cudaSuccess) C.decode_warmed_up = true;
@@ -506,8 +715,8 @@ struct GenericEngine::Impl {
         cudaGraph_t g = nullptr;
         C.in_graph_capture = true;
         ce = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
-        if (ce == cudaSuccess) ce = run_embed_if_gpu(1);
-        if (ce == cudaSuccess) ce = run_layers(0, C.mc.num_layers, 1, pos, d_pos);
+        if (ce == cudaSuccess) ce = run_embed_if_gpu(C, 1);
+        if (ce == cudaSuccess) ce = run_stage_layers(0, C, 0, C.mc.num_layers, 1, pos, d_pos);
         if (ce == cudaSuccess) ce = run_head(1, /*greedy_fast=*/true);
         cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
         C.in_graph_capture = false;
@@ -535,8 +744,8 @@ struct GenericEngine::Impl {
       cudaGraph_t g = nullptr;
       C.in_graph_capture = true;
       ce = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
-      if (ce == cudaSuccess) ce = run_embed_if_gpu(1);
-      if (ce == cudaSuccess) ce = run_layers(0, C.first_offload_layer, 1, pos, d_pos);
+      if (ce == cudaSuccess) ce = run_embed_if_gpu(C, 1);
+      if (ce == cudaSuccess) ce = run_stage_layers(0, C, 0, C.first_offload_layer, 1, pos, d_pos);
       cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
       C.in_graph_capture = false;
       if (ce == cudaSuccess) ce = ec;
@@ -556,13 +765,14 @@ struct GenericEngine::Impl {
       }
     }
     ce = cudaGraphLaunch(pslot, C.stream);
-    if (ce == cudaSuccess) ce = run_layers(C.first_offload_layer, C.mc.num_layers, 1, pos, nullptr);
+    if (ce == cudaSuccess) ce = run_stage_layers(0, C, C.first_offload_layer, C.mc.num_layers, 1, pos, nullptr);
     if (ce == cudaSuccess) ce = run_head(1, /*greedy_fast=*/true);
     return ce;
   }
 
   cudaError_t pick_next_token(const SmiddySampleParams* sample, std::mt19937_64& rng, int32_t* out_tok) {
-    auto& C = *ctx;
+    auto& C = last();
+    cudaSetDevice(C.device_id);
     if (sample && sample->temperature > 0.0f) {
       C.h_logits.resize(C.mc.vocab_size);
       cudaError_t ce = cudaMemcpyAsync(C.h_logits.data(), C.logits_f32, size_t(C.mc.vocab_size) * 4,
@@ -577,18 +787,20 @@ struct GenericEngine::Impl {
     return ce;
   }
 
-  TargetDraftContext make_draft_context() const {
+  TargetDraftContext make_draft_context() {
+    auto& Lc = last();
+    auto& F = first();
     TargetDraftContext tc;
-    tc.mc = &ctx->mc;
-    tc.rctx = ctx.get();
-    tc.stream = ctx->stream;
-    tc.use_i8_kv = ctx->use_i8_kv;
-    tc.kv_mode = ctx->kv_mode;
-    tc.d_toks = ctx->d_toks;
-    tc.embed_tokens = ctx->embed_tokens;
-    tc.h_embed_mmap = ctx->h_embed_mmap;
-    tc.h_embed_mmap_f32 = ctx->h_embed_mmap_f32;
-    tc.layers = &ctx->layers;
+    tc.mc = &Lc.mc;
+    tc.rctx = &Lc;
+    tc.stream = Lc.stream;
+    tc.use_i8_kv = Lc.use_i8_kv;
+    tc.kv_mode = Lc.kv_mode;
+    tc.d_toks = Lc.d_toks;
+    tc.embed_tokens = Lc.embed_tokens ? Lc.embed_tokens : F.embed_tokens;
+    tc.h_embed_mmap = Lc.h_embed_mmap ? Lc.h_embed_mmap : F.h_embed_mmap;
+    tc.h_embed_mmap_f32 = Lc.h_embed_mmap_f32 ? Lc.h_embed_mmap_f32 : F.h_embed_mmap_f32;
+    tc.layers = &Lc.layers;
     return tc;
   }
 };
@@ -602,12 +814,174 @@ GenericEngine* GenericEngine::create(
     const ModelConfig& mc,
     const SmiddyEngineConfig* cfg,
     char* err_buf,
-    size_t err_cap) {
-  auto ctx = runtime::build_runtime(std::move(archive), mc, cfg, err_buf, err_cap);
-  if (!ctx) return nullptr;
-  auto* ge = new GenericEngine();
+    size_t err_cap,
+    const int32_t* gpu_devices,
+    const int32_t* gpu_layer_counts,
+    int32_t n_gpus) {
+  std::vector<int32_t> devs;
+  if (gpu_devices && n_gpus > 0) {
+    devs.assign(gpu_devices, gpu_devices + n_gpus);
+  } else if (const char* gd = std::getenv("SMIDDY_GPU_DEVICES")) {
+    devs = parse_dev_csv(gd);
+  }
+  if (devs.empty()) {
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    devs.push_back(cur_dev);
+  }
+
+  std::vector<int32_t> counts;
+  if (gpu_layer_counts && n_gpus == static_cast<int32_t>(devs.size()) && devs.size() > 1) {
+    counts.assign(gpu_layer_counts, gpu_layer_counts + n_gpus);
+  } else if (devs.size() > 1) {
+    if (const char* gs = std::getenv("SMIDDY_GPU_SPLIT")) {
+      counts = parse_dev_csv(gs);
+    }
+  }
+  const int ng = static_cast<int>(devs.size());
+  if (ng == 1) {
+    counts = {mc.num_layers};
+  } else if (static_cast<int>(counts.size()) != ng) {
+    // Auto VRAM-balanced layer split (reserving 1.5 GB on the last GPU for head + drafter).
+    counts.assign(ng, 0);
+    std::vector<double> weights(ng, 1.0);
+    for (int s = 0; s < ng; ++s) {
+      size_t fr = 0, tot = 0;
+      cudaSetDevice(devs[s]);
+      if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+        double eff = static_cast<double>(fr);
+        if (s == ng - 1) eff = std::max(eff * 0.5, eff - 1.5e9);
+        weights[s] = std::max(eff, 1e9);
+      }
+    }
+    double wsum = 0.0;
+    for (double w : weights) wsum += w;
+    int assigned = 0;
+    for (int s = 0; s < ng; ++s) {
+      int c = (s == ng - 1) ? (mc.num_layers - assigned)
+                            : std::max(1, static_cast<int>(mc.num_layers * (weights[s] / wsum)));
+      counts[s] = c;
+      assigned += c;
+    }
+    // Ensure Gemma4 last stage contains at least 2 layers (last_swa + last_full for MTP assistant).
+    if (mc.model_type.find("gemma4") != std::string::npos && counts.back() < 2 && counts.front() > 2) {
+      int need = 2 - counts.back();
+      counts.front() -= need;
+      counts.back() += need;
+    }
+  }
+  int sum_c = 0;
+  for (int c : counts) {
+    if (c <= 0) {
+      set_err(err_buf, err_cap, "GenericEngine: invalid gpu_layer_counts (must be > 0)");
+      return nullptr;
+    }
+    sum_c += c;
+  }
+  if (sum_c != mc.num_layers) {
+    set_err(err_buf, err_cap, "GenericEngine: gpu_layer_counts must sum to num_layers=" + std::to_string(mc.num_layers));
+    return nullptr;
+  }
+
+  int common_chunk_m = 0;
+  if (ng > 1) {
+    size_t min_tot = static_cast<size_t>(-1);
+    for (int d : devs) {
+      size_t fr = 0, tot = 0;
+      cudaSetDevice(d);
+      if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && tot < min_tot) min_tot = tot;
+    }
+    if (mc.num_experts > 0 && mc.hidden_size <= 2048) {
+      common_chunk_m = (min_tot >= 20ULL * 1024 * 1024 * 1024) ? 2048 : 1024;
+    } else if (mc.num_experts == 0 && mc.hidden_size <= 5376) {
+      common_chunk_m = (min_tot >= 20ULL * 1024 * 1024 * 1024) ? 512 : RuntimeContext::kDefaultChunkM;
+    } else {
+      common_chunk_m = RuntimeContext::kDefaultChunkM;
+    }
+  }
+
   auto* I = new Impl();
-  I->ctx = std::move(ctx);
+  I->archive = std::move(archive);
+  I->pp_force_bounce =
+      (std::getenv("SMIDDY_PP_FORCE_BOUNCE") && std::string(std::getenv("SMIDDY_PP_FORCE_BOUNCE")) == "1");
+  int li = 0;
+  for (int s = 0; s < ng; ++s) {
+    runtime::StageBuildOptions opt;
+    opt.device_id = devs[s];
+    opt.li_begin = li;
+    opt.li_end = li + counts[s];
+    opt.is_first_stage = (s == 0);
+    opt.is_last_stage = (s == ng - 1);
+    opt.chunk_m_override = common_chunk_m;
+    auto st = runtime::build_runtime(I->archive, mc, cfg, opt, err_buf, err_cap);
+    if (!st) {
+      delete I;
+      return nullptr;
+    }
+    I->stages.push_back(std::move(st));
+    li += counts[s];
+  }
+
+  if (ng > 1) {
+    I->p2p_next.assign(ng, false);
+    I->p2p_to_last.assign(ng, false);
+    I->stage_has_remote_tap.assign(ng, false);
+    auto& Lc = I->last();
+    for (int s = 0; s < ng; ++s) {
+      int sd = devs[s];
+      if (s + 1 < ng && sd != devs[s + 1] && !I->pp_force_bounce) {
+        int can = 0;
+        cudaDeviceCanAccessPeer(&can, devs[s + 1], sd);
+        if (can) {
+          cudaSetDevice(devs[s + 1]);
+          cudaError_t ce = cudaDeviceEnablePeerAccess(sd, 0);
+          if (ce == cudaSuccess || ce == cudaErrorPeerAccessAlreadyEnabled) {
+            cudaGetLastError();
+            I->p2p_next[s] = true;
+          }
+        }
+      }
+      if (s < ng - 1 && sd != devs.back() && !I->pp_force_bounce) {
+        int can = 0;
+        cudaDeviceCanAccessPeer(&can, devs.back(), sd);
+        if (can) {
+          cudaSetDevice(devs.back());
+          cudaError_t ce = cudaDeviceEnablePeerAccess(sd, 0);
+          if (ce == cudaSuccess || ce == cudaErrorPeerAccessAlreadyEnabled) {
+            cudaGetLastError();
+            I->p2p_to_last[s] = true;
+          }
+        }
+      }
+      if (s < ng - 1 && Lc.drafter && Lc.drafter->needs_layer_taps()) {
+        for (int l = I->stages[s]->li_begin; l < I->stages[s]->li_end; ++l) {
+          int tid = I->stages[s]->hc_active ? l : (l + 1);
+          if (Lc.drafter->wants_tap(tid) || (!I->stages[s]->hc_active && l == 0 && Lc.drafter->wants_tap(0))) {
+            I->stage_has_remote_tap[s] = true;
+            break;
+          }
+        }
+      }
+    }
+    I->pp_bounce_elems =
+        static_cast<size_t>(I->first().chunk_m) * static_cast<size_t>(mc.hidden_size) *
+        static_cast<size_t>(I->first().hc_active ? mc.hc_count : 1);
+    if (cudaMallocHost(&I->h_pp_bounce, I->pp_bounce_elems * sizeof(__nv_bfloat16)) != cudaSuccess) {
+      set_err(err_buf, err_cap, "GenericEngine: OOM allocating PP pinned bounce buffer");
+      delete I;
+      return nullptr;
+    }
+    std::fprintf(stderr, "[smiddy] GenericEngine multi-GPU PP ready: n_gpus=%d devices=[", ng);
+    for (int s = 0; s < ng; ++s) std::fprintf(stderr, "%s%d", s ? "," : "", devs[s]);
+    std::fprintf(stderr, "] split=[");
+    for (int s = 0; s < ng; ++s) std::fprintf(stderr, "%s%d", s ? "," : "", counts[s]);
+    std::fprintf(stderr, "] p2p=[");
+    for (int s = 0; s + 1 < ng; ++s) std::fprintf(stderr, "%s%d", s ? "," : "", I->p2p_next[s] ? 1 : 0);
+    std::fprintf(stderr, "] force_bounce=%d\n", I->pp_force_bounce ? 1 : 0);
+  }
+  cudaSetDevice(I->first().device_id);
+
+  auto* ge = new GenericEngine();
   ge->impl_ = I;
   return ge;
 }
@@ -624,39 +998,46 @@ int32_t GenericEngine::generate(
     char* err_buf,
     size_t err_cap) {
   auto* I = impl_;
-  if (!I || !I->ctx || !prompt_ids || n_prompt <= 0 || max_new_tokens < 0) {
+  if (!I || I->stages.empty() || !prompt_ids || n_prompt <= 0 || max_new_tokens < 0) {
     set_err(err_buf, err_cap, "GenericEngine::generate: invalid arguments");
     return -1;
   }
-  auto& C = *I->ctx;
+  auto& F = I->first();
+  auto& C = I->last();
   auto t0 = std::chrono::steady_clock::now();
   std::mt19937_64 rng((sample && sample->seed != 0) ? sample->seed : 0x9e3779b97f4a7c15ULL);
 
   const bool is_sampling = (sample && sample->temperature > 0.0f);
-  if (C.has_stateful_layers) {
-    for (auto& L : C.layers) {
-      L.ple.reset_state(C.stream);
-      L.seq_mixer.reset_state(C.stream);
+  for (auto& S : I->stages) {
+    if (!S->has_stateful_layers) continue;
+    cudaSetDevice(S->device_id);
+    for (int li = S->li_begin; li < S->li_end; ++li) {
+      S->layers[li].ple.reset_state(S->stream);
+      S->layers[li].seq_mixer.reset_state(S->stream);
     }
   }
   const bool want_spec = (C.drafter && C.drafter->enabled() && !is_sampling && max_new_tokens > 1);
   if (want_spec) {
+    cudaSetDevice(C.device_id);
     C.drafter->on_generate_begin(n_prompt, C.stream);
   }
   int pos = 0;
   while (pos < n_prompt) {
-    int ch = std::min(C.chunk_m, n_prompt - pos);
-    bool last = (pos + ch == n_prompt);
-    cudaError_t ce = I->forward_chunk(prompt_ids + pos, ch, pos, last, /*greedy_fast=*/!is_sampling);
+    int ch = std::min(F.chunk_m, n_prompt - pos);
+    bool is_last_chunk = (pos + ch == n_prompt);
+    cudaError_t ce = I->forward_chunk(prompt_ids + pos, ch, pos, is_last_chunk, /*greedy_fast=*/!is_sampling);
     if (ce == cudaSuccess && want_spec) {
+      cudaSetDevice(C.device_id);
       ce = C.drafter->on_prefill_chunk_done(ch, pos, C.stream);
     }
     if (ce != cudaSuccess) {
       set_err(err_buf, err_cap, std::string("GenericEngine prefill error: ") + cudaGetErrorString(ce));
+      cudaSetDevice(F.device_id);
       return -1;
     }
     pos += ch;
   }
+  cudaSetDevice(C.device_id);
   cudaStreamSynchronize(C.stream);
   auto t1 = std::chrono::steady_clock::now();
 
@@ -671,15 +1052,18 @@ int32_t GenericEngine::generate(
     cudaError_t ce = I->pick_next_token(sample, rng, &next_tok);
     if (ce != cudaSuccess) {
       set_err(err_buf, err_cap, std::string("GenericEngine sampling error: ") + cudaGetErrorString(ce));
+      cudaSetDevice(F.device_id);
       return -1;
     }
   }
 
   const bool use_spec = (C.drafter && C.drafter->enabled() && !is_sampling && pos >= 1 && max_new_tokens > 1);
   if (use_spec) {
+    cudaSetDevice(C.device_id);
     cudaError_t ce = C.drafter->seed_hidden(C.h, C.mc.hidden_size, C.stream);
     if (ce != cudaSuccess) {
       set_err(err_buf, err_cap, std::string("GenericEngine assistant init error: ") + cudaGetErrorString(ce));
+      cudaSetDevice(F.device_id);
       return -1;
     }
     if (on_token && on_token(next_tok, user_data) != 0) {
@@ -699,6 +1083,7 @@ int32_t GenericEngine::generate(
         if (ce == cudaSuccess) ce = I->pick_next_token(sample, rng, &next_tok);
         if (ce != cudaSuccess) {
           set_err(err_buf, err_cap, std::string("GenericEngine decode error: ") + cudaGetErrorString(ce));
+          cudaSetDevice(F.device_id);
           return -1;
         }
         if (on_token && on_token(next_tok, user_data) != 0) break;
@@ -707,11 +1092,13 @@ int32_t GenericEngine::generate(
         if (stop_eos && C.mc.is_eos(next_tok)) hit_eos = 1;
         break;
       }
+      cudaSetDevice(C.device_id);
       auto td0 = std::chrono::steady_clock::now();
       ce = C.drafter->draft_tokens(tctx, next_tok, pos, k_step, draft_toks);
       auto td1 = std::chrono::steady_clock::now();
       if (ce != cudaSuccess) {
         set_err(err_buf, err_cap, std::string("GenericEngine assistant draft error: ") + cudaGetErrorString(ce));
+        cudaSetDevice(F.device_id);
         return -1;
       }
       v_toks[0] = next_tok;
@@ -722,6 +1109,7 @@ int32_t GenericEngine::generate(
       auto tt1 = std::chrono::steady_clock::now();
       if (ce != cudaSuccess) {
         set_err(err_buf, err_cap, std::string("GenericEngine verify error: ") + cudaGetErrorString(ce));
+        cudaSetDevice(F.device_id);
         return -1;
       }
       draft_ms_sum += std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -732,12 +1120,11 @@ int32_t GenericEngine::generate(
       while (n_acc < k_step && v_preds[n_acc] == draft_toks[n_acc]) ++n_acc;
       total_accepted += (n_acc + 1);
       const int commit_start = pos;
-      if (C.has_stateful_layers) {
-        ce = I->commit_spec_state(n_acc + 1, commit_start);
-        if (ce != cudaSuccess) {
-          set_err(err_buf, err_cap, std::string("GenericEngine state commit error: ") + cudaGetErrorString(ce));
-          return -1;
-        }
+      ce = I->commit_spec_state(n_acc + 1, commit_start);
+      if (ce != cudaSuccess) {
+        set_err(err_buf, err_cap, std::string("GenericEngine state commit error: ") + cudaGetErrorString(ce));
+        cudaSetDevice(F.device_id);
+        return -1;
       }
 
       bool stopped = false;
@@ -759,11 +1146,13 @@ int32_t GenericEngine::generate(
       }
       pos += (n_acc + 1);
       if (stopped) break;
+      cudaSetDevice(C.device_id);
       ce = C.drafter->on_verify_commit(
           n_acc + 1, commit_start,
           C.h + static_cast<size_t>(n_acc) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
       if (ce != cudaSuccess) {
         set_err(err_buf, err_cap, std::string("GenericEngine hidden copy error: ") + cudaGetErrorString(ce));
+        cudaSetDevice(F.device_id);
         return -1;
       }
     }
@@ -782,11 +1171,13 @@ int32_t GenericEngine::generate(
       if (ce == cudaSuccess) ce = I->pick_next_token(sample, rng, &next_tok);
       if (ce != cudaSuccess) {
         set_err(err_buf, err_cap, std::string("GenericEngine decode error: ") + cudaGetErrorString(ce));
+        cudaSetDevice(F.device_id);
         return -1;
       }
       ++pos;
     }
   }
+  cudaSetDevice(F.device_id);
   auto t2 = std::chrono::steady_clock::now();
   if (out_stats) {
     std::memset(out_stats, 0, sizeof(*out_stats));

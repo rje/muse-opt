@@ -688,6 +688,10 @@ class DFlashDrafter final : public IDrafter {
   uint64_t vram_bytes() const override { return vram_bytes_; }
   const char* dtype_label() const override { return draft_quant_label(quant_mode_); }
   bool needs_layer_taps() const override { return enabled_; }
+  bool wants_tap(int tap_id) const override {
+    return tap_id >= 0 && tap_id < static_cast<int>(tap_id_to_slot_.size()) &&
+           tap_id_to_slot_[tap_id] >= 0;
+  }
 
   cudaError_t seed_hidden(
       const __nv_bfloat16* d_h, int hidden_size, cudaStream_t stream) override {
