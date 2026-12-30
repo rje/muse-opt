@@ -96,24 +96,50 @@ cudaError_t GatedResidual::mix_in(
     __nv_bfloat16* inj_out_opt,
     int M) const {
   const int hcH = hc_count * H;
-  cudaError_t ce = cuda::generic_group_rmsnorm_bf16(
-      x_hc, hc_norm, ctx.hc_norm_buf, M, hcH, H, ctx.mc.norm_eps, true, ctx.stream);
-  if (ce == cudaSuccess) {
-    ce = run_linear(ctx, mix_down, ctx.hc_norm_buf, ctx.hc_down_buf, M);
+  const bool use_fused = (hc_count == 4 && (H % 64) == 0 && H <= 4096);
+  const bool fuse_inj =
+      use_fused && use_combine && inj_out_opt != nullptr &&
+      !block_inject.offloaded && !block_inject.is_nvfp4 &&
+      block_inject.bias == nullptr && block_inject.N <= 8;
+  const bool down_w4a4 = use_fused && can_w4a4_linear(ctx, mix_down, M);
+  cudaError_t ce = cudaSuccess;
+  if (use_fused) {
+    ce = cuda::generic_hc_norm_quant_inject_bf16(
+        x_hc, hc_norm,
+        fuse_inj ? block_inject.w_bf16 : nullptr,
+        ctx.hc_norm_buf,
+        down_w4a4 ? ctx.w4a4_a_fp4 : nullptr,
+        down_w4a4 ? ctx.w4a4_a_sc : nullptr,
+        fuse_inj ? inj_out_opt : nullptr,
+        M, hc_count, H, fuse_inj ? block_inject.N : 0,
+        ctx.mc.norm_eps, ctx.stream);
+  } else {
+    ce = cuda::generic_group_rmsnorm_bf16(
+        x_hc, hc_norm, ctx.hc_norm_buf, M, hcH, H, ctx.mc.norm_eps, true, ctx.stream);
   }
   if (ce == cudaSuccess) {
-    ce = cuda::generic_hc_silu_div_bf16(
-        ctx.hc_down_buf, ctx.hc_down_buf, int64_t(M) * lowrank,
-        static_cast<float>(hc_count), ctx.stream);
+    ce = run_linear_w4a4_prequant(ctx, mix_down, ctx.hc_norm_buf, ctx.hc_down_buf, M, down_w4a4);
+  }
+  const bool up_w4a4 = can_w4a4_linear(ctx, mix_up, M) && (lowrank % 16) == 0;
+  if (ce == cudaSuccess) {
+    if (up_w4a4) {
+      ce = cuda::generic_hc_silu_div_to_nvfp4(
+          ctx.hc_down_buf, ctx.w4a4_a_fp4, ctx.w4a4_a_sc,
+          M, lowrank, static_cast<float>(hc_count), ctx.stream);
+    } else {
+      ce = cuda::generic_hc_silu_div_bf16(
+          ctx.hc_down_buf, ctx.hc_down_buf, int64_t(M) * lowrank,
+          static_cast<float>(hc_count), ctx.stream);
+    }
   }
   if (ce == cudaSuccess) {
-    ce = run_linear(ctx, mix_up, ctx.hc_down_buf, ctx.hc_up_buf, M);
+    ce = run_linear_w4a4_prequant(ctx, mix_up, ctx.hc_down_buf, ctx.hc_up_buf, M, up_w4a4);
   }
   if (ce == cudaSuccess) {
     ce = cuda::generic_hc_mix_reduce_bf16(
         ctx.hc_up_buf, ctx.hc_norm_buf, out_h, M, hc_count, H, ctx.stream);
   }
-  if (ce == cudaSuccess && use_combine && inj_out_opt != nullptr) {
+  if (ce == cudaSuccess && use_combine && inj_out_opt != nullptr && !fuse_inj) {
     ce = run_linear(ctx, block_inject, ctx.hc_norm_buf, inj_out_opt, M);
   }
   return ce;

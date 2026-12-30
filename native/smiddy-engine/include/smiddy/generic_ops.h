@@ -874,4 +874,41 @@ cudaError_t generic_marlin_w4a4b_w4a16_linear_bf16(
     cudaStream_t stream,
     int s_base = -1);
 
+// Single-pass row-wise split: src [M, dim_a + dim_b] -> dst_a [M, dim_a], dst_b [M, dim_b].
+cudaError_t generic_split_2d_bf16(
+    const __nv_bfloat16* src,
+    __nv_bfloat16* dst_a,
+    __nv_bfloat16* dst_b,
+    int M,
+    int dim_a,
+    int dim_b,
+    cudaStream_t stream);
+
+// Fused HyperConnection Group RMSNorm(1+w) + optional NVFP4 activation quant + optional small-N block_inject.
+// Fast path specialized for hc_count == 4 && (H % 64) == 0 && H <= 4096 && inject_n <= 8.
+cudaError_t generic_hc_norm_quant_inject_bf16(
+    const __nv_bfloat16* x_hc,
+    const __nv_bfloat16* norm_w,
+    const __nv_bfloat16* inject_w_opt,
+    __nv_bfloat16* norm_out,
+    uint8_t* out_fp4_opt,
+    uint8_t* out_sc_opt,
+    __nv_bfloat16* inject_out_opt,
+    int M,
+    int hc_count,
+    int H,
+    int inject_n,
+    float eps,
+    cudaStream_t stream);
+
+// Fused SiLU(x / div_val) -> NVFP4 activation quant (block-16 ue4m3 scale, e2m1 codes).
+cudaError_t generic_hc_silu_div_to_nvfp4(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    float div_val,
+    cudaStream_t stream);
+
 }  // namespace smiddy::cuda

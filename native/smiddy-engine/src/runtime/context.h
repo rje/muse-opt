@@ -38,6 +38,7 @@ struct RuntimeContext {
   static constexpr int kMoeGroupedSubM = 256;
   static constexpr int kMaxVerifyM = 9;
   static constexpr int kQsaBatch = 64;
+  int qsa_batch = kQsaBatch;
   int chunk_m = kDefaultChunkM;
   int device_id = 0;
   int li_begin = 0;

@@ -249,7 +249,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
       : 0ULL;
   const uint64_t mixer_scratch_bytes = std::max({q_gate_bytes, gdn_bytes, ple_work_bytes});
   const uint64_t gdn_chunk_bytes = has_gdn
-      ? (uint64_t(max_gdn_nv) * 147712ULL * 4ULL)
+      ? (uint64_t(max_gdn_nv) * 147968ULL * 4ULL)
       : 0ULL;
   uint64_t qwen4_scratch_bytes = mixer_scratch_bytes + gdn_chunk_bytes;
   if (I->hc_active) {
@@ -261,7 +261,10 @@ std::unique_ptr<RuntimeContext> build_runtime(
     qwen4_scratch_bytes += cm_u64 * uint64_t(pdim) * 2ULL;
   }
   if (has_qsa) {
-    qwen4_scratch_bytes += uint64_t(RuntimeContext::kQsaBatch) * uint64_t(max_qsa_groups) * 4ULL +
+    I->qsa_batch = std::clamp<int>(
+        static_cast<int>((16ULL * 1024 * 1024) / (static_cast<uint64_t>(std::max(1, max_qsa_groups)) * 4ULL)),
+        RuntimeContext::kQsaBatch, 512);
+    qwen4_scratch_bytes += uint64_t(I->qsa_batch) * uint64_t(max_qsa_groups) * 4ULL +
                            cm_u64 * uint64_t(max_qsa_gb) * 4ULL;
   }
   const uint64_t base_reserve_bytes =
@@ -1064,7 +1067,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     q4_ok = q4_ok && alloc_b(I->qsa_qk_buf, cm * (max_qsa_q + max_qsa_k)) &&
             alloc_b(I->qsa_q_buf, cm * max_qsa_q) &&
             alloc_b(I->qsa_k_buf, cm * max_qsa_k) &&
-            cudaMalloc(&I->qsa_scores_buf, size_t(RuntimeContext::kQsaBatch) * max_qsa_groups * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&I->qsa_scores_buf, size_t(I->qsa_batch) * max_qsa_groups * sizeof(float)) == cudaSuccess &&
             cudaMalloc(&I->qsa_sel_groups, cm * max_qsa_gb * sizeof(int32_t)) == cudaSuccess;
   }
   if (I->use_w4a4) {

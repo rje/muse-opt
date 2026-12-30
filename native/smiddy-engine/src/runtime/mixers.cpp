@@ -138,20 +138,17 @@ cudaError_t AttentionMixer::run(
         ctx.stream, d_pos_opt, norm_1plus, rotary_dim);
   }
   const bool use_sparse = qsa.enabled && (start_pos + M > qsa.budget);
+  const bool split_dense_sparse =
+      use_sparse && start_pos < qsa.budget && d_pos_opt == nullptr;
+  const int m_dense = split_dense_sparse ? (qsa.budget - start_pos) : 0;
+  const int m_sparse = split_dense_sparse ? (M - m_dense) : M;
   if (ce == cudaSuccess && qsa.enabled) {
     int qi_dim = qsa.n_q_heads * qsa.head_dim;
     int ki_dim = qsa.head_dim;
     ce = run_linear_w4a4_prequant(ctx, qsa.index_qk_proj, ctx.h, ctx.qsa_qk_buf, M, qsa_reuse_h);
     if (ce == cudaSuccess) {
-      size_t row_bytes = size_t(qi_dim + ki_dim) * sizeof(__nv_bfloat16);
-      ce = cudaMemcpy2DAsync(
-          ctx.qsa_q_buf, size_t(qi_dim) * 2,
-          ctx.qsa_qk_buf, row_bytes, size_t(qi_dim) * 2, M, cudaMemcpyDeviceToDevice, ctx.stream);
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpy2DAsync(
-            ctx.qsa_k_buf, size_t(ki_dim) * 2,
-            ctx.qsa_qk_buf + qi_dim, row_bytes, size_t(ki_dim) * 2, M, cudaMemcpyDeviceToDevice, ctx.stream);
-      }
+      ce = cuda::generic_split_2d_bf16(
+          ctx.qsa_qk_buf, ctx.qsa_q_buf, ctx.qsa_k_buf, M, qi_dim, ki_dim, ctx.stream);
     }
     if (ce == cudaSuccess && ctx.in_spec_verify && qsa.idx_k_tail_saved && qsa.verify_k_buf) {
       ce = cudaMemcpyAsync(
@@ -173,14 +170,16 @@ cudaError_t AttentionMixer::run(
           qsa.max_groups, ctx.mc.norm_eps, ctx.stream, d_pos_opt);
     }
     if (ce == cudaSuccess && use_sparse) {
-      for (int r = 0; r < M && ce == cudaSuccess; r += RuntimeContext::kQsaBatch) {
-        int b = std::min(RuntimeContext::kQsaBatch, M - r);
+      const int qb_step = std::max(1, ctx.qsa_batch);
+      const int sp_off = split_dense_sparse ? m_dense : 0;
+      for (int r = 0; r < m_sparse && ce == cudaSuccess; r += qb_step) {
+        int b = std::min(qb_step, m_sparse - r);
         ce = cuda::generic_qsa_score_and_topk_bf16(
-            ctx.qsa_q_buf + static_cast<size_t>(r) * qi_dim,
+            ctx.qsa_q_buf + static_cast<size_t>(sp_off + r) * qi_dim,
             qsa.q_layernorm, qsa.idx_k_cache, qsa.inv_freq,
             ctx.qsa_scores_buf,
-            ctx.qsa_sel_groups + static_cast<size_t>(r) * qsa.group_budget,
-            b, start_pos + r, qsa.n_q_heads, qsa.head_dim, qsa.rotary_dim,
+            ctx.qsa_sel_groups + static_cast<size_t>(sp_off + r) * qsa.group_budget,
+            b, start_pos + sp_off + r, qsa.n_q_heads, qsa.head_dim, qsa.rotary_dim,
             qsa.compress_ratio, qsa.group_budget, qsa.max_groups,
             ctx.mc.norm_eps, ctx.stream, d_pos_opt);
       }
@@ -188,27 +187,39 @@ cudaError_t AttentionMixer::run(
   }
   if (ce == cudaSuccess) {
     if (use_sparse) {
-      if (kv.kv_mode == 2) {
-        ce = cuda::generic_sdpa_sparse_q4(
-            ctx.q_rope, kv.k_cache_q4, kv.v_cache_q4, kv.k_scale_q4, kv.v_scale_q4,
-            ctx.qsa_sel_groups, ctx.attn_out,
-            M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
-            start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
-            scale, ctx.stream, d_pos_opt);
-      } else if (kv.kv_mode == 1) {
-        ce = cuda::generic_sdpa_sparse_i8(
-            ctx.q_rope, kv.k_cache_i8, kv.v_cache_i8, kv.k_scale, kv.v_scale,
-            ctx.qsa_sel_groups, ctx.attn_out,
-            M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
-            start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
-            scale, ctx.stream, d_pos_opt);
-      } else {
-        ce = cuda::generic_sdpa_sparse_bf16(
-            ctx.q_rope, kv.k_cache, kv.v_cache,
-            ctx.qsa_sel_groups, ctx.attn_out,
-            M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
-            start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
-            scale, ctx.stream, d_pos_opt);
+      if (split_dense_sparse && m_dense > 0) {
+        ce = kv.attend(
+            ctx.q_rope, ctx.attn_out,
+            m_dense, ctx.mc.num_heads, start_pos, scale,
+            ctx.stream, nullptr);
+      }
+      const __nv_bfloat16* qr_sp = ctx.q_rope + static_cast<size_t>(m_dense) * q_dim;
+      __nv_bfloat16* ao_sp = ctx.attn_out + static_cast<size_t>(m_dense) * q_dim;
+      const int32_t* sg_sp = ctx.qsa_sel_groups + static_cast<size_t>(m_dense) * qsa.group_budget;
+      const int sp_pos = start_pos + m_dense;
+      if (ce == cudaSuccess && m_sparse > 0) {
+        if (kv.kv_mode == 2) {
+          ce = cuda::generic_sdpa_sparse_q4(
+              qr_sp, kv.k_cache_q4, kv.v_cache_q4, kv.k_scale_q4, kv.v_scale_q4,
+              sg_sp, ao_sp,
+              m_sparse, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
+              sp_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
+              scale, ctx.stream, d_pos_opt);
+        } else if (kv.kv_mode == 1) {
+          ce = cuda::generic_sdpa_sparse_i8(
+              qr_sp, kv.k_cache_i8, kv.v_cache_i8, kv.k_scale, kv.v_scale,
+              sg_sp, ao_sp,
+              m_sparse, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
+              sp_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
+              scale, ctx.stream, d_pos_opt);
+        } else {
+          ce = cuda::generic_sdpa_sparse_bf16(
+              qr_sp, kv.k_cache, kv.v_cache,
+              sg_sp, ao_sp,
+              m_sparse, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
+              sp_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
+              scale, ctx.stream, d_pos_opt);
+        }
       }
     } else {
       ce = kv.attend(
