@@ -107,6 +107,11 @@ struct RuntimeContext {
   int32_t* d_verify_pos = nullptr;       // [start_pos]
 
   // Reusable device staging buffers for offloaded projections (d_stage_b/s alias slot 0).
+  bool is_sm120 = false;
+  bool use_w4a4 = false;
+  uint8_t* w4a4_a_fp4 = nullptr;
+  uint8_t* w4a4_a_sc = nullptr;
+  size_t w4a4_a_cap_elems = 0;
   uint8_t* d_stage_b = nullptr;
   uint8_t* d_stage_s = nullptr;
   uint8_t* d_lin_b[2] = {nullptr, nullptr};
@@ -243,6 +248,8 @@ struct RuntimeContext {
                    exp_cache_slots);
     }
     f(d_exp_cache);
+    f(w4a4_a_fp4);
+    f(w4a4_a_sc);
     if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
     for (auto ev : exp_dma_ev) { if (ev) cudaEventDestroy(ev); }
     exp_dma_ev.clear();

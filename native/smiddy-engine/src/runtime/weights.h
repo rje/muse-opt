@@ -11,6 +11,9 @@ namespace smiddy::runtime {
 
 struct RuntimeContext;
 
+void set_w4a4_build_mode(bool enabled);
+bool get_w4a4_build_mode();
+
 __nv_bfloat16* load_bf16_tensor(
     const WeightArchive& ar,
     const std::string& name,

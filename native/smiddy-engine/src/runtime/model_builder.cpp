@@ -69,9 +69,21 @@ std::unique_ptr<RuntimeContext> build_runtime(
     set_err(err_buf, err_cap, "GenericEngine: CUDA stream / Marlin scratch init failed");
     return nullptr;
   }
+  struct W4A4BuildGuard {
+    bool prev_;
+    explicit W4A4BuildGuard(bool on) : prev_(get_w4a4_build_mode()) { set_w4a4_build_mode(on); }
+    ~W4A4BuildGuard() { set_w4a4_build_mode(prev_); }
+  };
   {
-    int cc_major = 0;
+    int cc_major = 0, cc_minor = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, opt.device_id);
+    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, opt.device_id);
+    I->is_sm120 = (cc_major == 12 && cc_minor == 0);
+    I->use_w4a4 = I->is_sm120;
+    if (const char* we = std::getenv("SMIDDY_W4A4")) {
+      if (std::string(we) == "0") I->use_w4a4 = false;
+      else if (std::string(we) == "1" && I->is_sm120) I->use_w4a4 = true;
+    }
     bool f16acc = true;
     if (const char* fe = std::getenv("SMIDDY_PREFILL_F16ACC")) f16acc = (std::string(fe) != "0");
     bool pdl = (cc_major >= 9);
@@ -79,6 +91,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     cuda::set_marlin_prefill_f16acc_enabled(f16acc);
     cuda::set_marlin_pdl_enabled(pdl);
   }
+  W4A4BuildGuard w4a4_guard(I->use_w4a4);
 
   // Auto-detect HF prefix ("model.language_model" for Gemma 4 multimodal checkpoints, else "model").
   const std::string base_pfx =
@@ -736,6 +749,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
 
   // ==================== COMPANION DRAFTER (reserved on last stage before Pass B) ====================
   if (I->is_last_stage) {
+    W4A4BuildGuard draft_guard(false);
     I->drafter = try_load_companion_drafter(
         cfg->ptd_path, mc, I->layers, RuntimeContext::kMaxVerifyM,
         max_ctx, I->chunk_m,
@@ -1022,6 +1036,23 @@ std::unique_ptr<RuntimeContext> build_runtime(
             alloc_b(I->qsa_k_buf, cm * max_qsa_k) &&
             cudaMalloc(&I->qsa_scores_buf, size_t(RuntimeContext::kQsaBatch) * max_qsa_groups * sizeof(float)) == cudaSuccess &&
             cudaMalloc(&I->qsa_sel_groups, cm * max_qsa_gb * sizeof(int32_t)) == cudaSuccess;
+  }
+  if (I->use_w4a4) {
+    size_t max_k = static_cast<size_t>(std::max({
+        mc.hidden_size,
+        mc.hc_count * mc.hidden_size,
+        I->max_ffn,
+        I->max_q_dim,
+        max_gdn_val,
+        std::max(1, mc.hc_lowrank),
+    }));
+    max_k = (max_k + 63ULL) & ~63ULL;
+    I->w4a4_a_cap_elems = cm * max_k;
+    if (cudaMalloc(&I->w4a4_a_fp4, I->w4a4_a_cap_elems / 2ULL) != cudaSuccess ||
+        cudaMalloc(&I->w4a4_a_sc, I->w4a4_a_cap_elems / 16ULL) != cudaSuccess) {
+      set_err(err_buf, err_cap, "GenericEngine: OOM allocating W4A4 activation scratch");
+      return nullptr;
+    }
   }
   if (!q4_ok) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating Qwen4 scratch buffers");

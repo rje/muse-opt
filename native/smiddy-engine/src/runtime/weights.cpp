@@ -4,6 +4,7 @@
 #include "smiddy/cpu_nvfp4.h"
 #include "smiddy/generic_ops.h"
 #include "smiddy/marlin_sm120.h"
+#include "smiddy/ops_sm120.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,15 @@
 namespace smiddy::runtime {
 
 using cuda::MarlinMode;
+
+static thread_local bool g_build_w4a4 = false;
+
+void set_w4a4_build_mode(bool enabled) { g_build_w4a4 = enabled; }
+bool get_w4a4_build_mode() { return g_build_w4a4; }
+
+static bool use_w4a4_for_shape(int N, int K) {
+  return g_build_w4a4 && (N % 128) == 0 && (K % 64) == 0;
+}
 
 __nv_bfloat16* load_bf16_tensor(
     const WeightArchive& ar,
@@ -252,8 +262,10 @@ bool load_quantized_nvfp4_parts_raw(
       cudaMalloc(&d_s_rep, s_raw_bytes) != cudaSuccess) {
     return fail("load_quantized_nvfp4: OOM allocating Marlin buffers");
   }
+  const bool use_w4a4 = use_w4a4_for_shape(N, K);
   cudaError_t ce = cuda::marlin_repack_nvfp4(
-      d_q, d_s_raw, d_b, d_s_rep, N, K, MarlinMode::W4A16, false, st);
+      d_q, d_s_raw, d_b, d_s_rep, N, K,
+      use_w4a4 ? MarlinMode::W4A4 : MarlinMode::W4A16, false, st);
   if (ce == cudaSuccess) ce = cudaStreamSynchronize(st);
   cudaFree(d_q);
   d_q = nullptr;
@@ -301,6 +313,7 @@ bool load_quantized_nvfp4_parts_raw(
     }
   }
   out.is_nvfp4 = true;
+  out.is_w4a4 = use_w4a4;
   out.offloaded = false;
   out.N = N;
   out.K = K;
@@ -411,8 +424,11 @@ bool load_linear_proj(
     cudaError_t ce = cudaMemcpyAsync(sq, qh, q_bytes, cudaMemcpyHostToDevice, st);
     if (ce == cudaSuccess) ce = cudaMemcpyAsync(ss, sh, s_raw_bytes, cudaMemcpyHostToDevice, st);
     if (ce == cudaSuccess) ce = cudaMemcpyAsync(out.w_pts, s2h, 4, cudaMemcpyHostToDevice, st);
+    const bool use_w4a4 = use_w4a4_for_shape(N, K);
+    out.is_w4a4 = use_w4a4;
     if (ce == cudaSuccess) {
-      ce = cuda::marlin_repack_nvfp4(sq, ss, db, ds_raw, N, K, MarlinMode::W4A16, false, st);
+      ce = cuda::marlin_repack_nvfp4(sq, ss, db, ds_raw, N, K,
+                                     use_w4a4 ? MarlinMode::W4A4 : MarlinMode::W4A16, false, st);
     }
     if (ce == cudaSuccess && s_base >= 0) {
       ce = cuda::marlin_pack_s6b_device(ds_raw, s_raw_bytes, ds, s_base, false, st);
@@ -608,8 +624,11 @@ int load_fused_linear_proj(
     cudaError_t ce = cudaMemcpyAsync(sq, q_cat.data(), q_bytes, cudaMemcpyHostToDevice, st);
     if (ce == cudaSuccess) ce = cudaMemcpyAsync(ss, s_cat.data(), s_raw_bytes, cudaMemcpyHostToDevice, st);
     if (ce == cudaSuccess) ce = cudaMemcpyAsync(out.w_pts, ref_s2, 4, cudaMemcpyHostToDevice, st);
+    const bool use_w4a4 = use_w4a4_for_shape(N_total, K);
+    out.is_w4a4 = use_w4a4;
     if (ce == cudaSuccess) {
-      ce = cuda::marlin_repack_nvfp4(sq, ss, db, ds_raw, N_total, K, MarlinMode::W4A16, false, st);
+      ce = cuda::marlin_repack_nvfp4(sq, ss, db, ds_raw, N_total, K,
+                                     use_w4a4 ? MarlinMode::W4A4 : MarlinMode::W4A16, false, st);
     }
     if (ce == cudaSuccess && s_base >= 0) {
       ce = cuda::marlin_pack_s6b_device(ds_raw, s_raw_bytes, ds, s_base, false, st);
@@ -1335,18 +1354,31 @@ cudaError_t run_linear(
       b_ptr = ctx.d_stage_b;
       s_ptr = ctx.d_stage_s;
     }
-    ce = cuda::marlin_w4a16_linear(
-        in,
-        reinterpret_cast<const uint4*>(b_ptr),
-        reinterpret_cast<const uint4*>(s_ptr),
-        proj.w_pts,
-        false,
-        out,
-        M,
-        proj.N,
-        proj.K,
-        ctx.stream,
-        proj.s_base);
+    if (proj.is_w4a4 && ctx.w4a4_a_fp4 != nullptr &&
+        static_cast<size_t>(M) * proj.K <= ctx.w4a4_a_cap_elems) {
+      ce = cuda::quant_bf16_to_nvfp4(
+          in, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, proj.K, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = cuda::marlin_w4a4_linear(
+            ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
+            reinterpret_cast<const uint4*>(b_ptr),
+            reinterpret_cast<const uint4*>(s_ptr),
+            proj.w_pts, false, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
+      }
+    } else {
+      ce = cuda::marlin_w4a16_linear(
+          in,
+          reinterpret_cast<const uint4*>(b_ptr),
+          reinterpret_cast<const uint4*>(s_ptr),
+          proj.w_pts,
+          false,
+          out,
+          M,
+          proj.N,
+          proj.K,
+          ctx.stream,
+          proj.s_base);
+    }
   } else {
     const __nv_bfloat16* w_ptr = proj.w_bf16;
     if (proj.offloaded) {
@@ -1385,11 +1417,24 @@ cudaError_t run_prefetched_nvfp4(
     int M) {
   cudaError_t ce = cudaStreamWaitEvent(ctx.stream, ctx.dma_ready_ev[slot], 0);
   if (ce == cudaSuccess) {
-    ce = cuda::marlin_w4a16_linear(
-        in,
-        reinterpret_cast<const uint4*>(ctx.d_lin_b[slot]),
-        reinterpret_cast<const uint4*>(ctx.d_lin_s[slot]),
-        p.w_pts, false, out, M, p.N, p.K, ctx.stream, p.s_base);
+    if (p.is_w4a4 && ctx.w4a4_a_fp4 != nullptr &&
+        static_cast<size_t>(M) * p.K <= ctx.w4a4_a_cap_elems) {
+      ce = cuda::quant_bf16_to_nvfp4(
+          in, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, p.K, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = cuda::marlin_w4a4_linear(
+            ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
+            reinterpret_cast<const uint4*>(ctx.d_lin_b[slot]),
+            reinterpret_cast<const uint4*>(ctx.d_lin_s[slot]),
+            p.w_pts, false, out, M, p.N, p.K, ctx.stream, p.s_base);
+      }
+    } else {
+      ce = cuda::marlin_w4a16_linear(
+          in,
+          reinterpret_cast<const uint4*>(ctx.d_lin_b[slot]),
+          reinterpret_cast<const uint4*>(ctx.d_lin_s[slot]),
+          p.w_pts, false, out, M, p.N, p.K, ctx.stream, p.s_base);
+    }
   }
   if (ce == cudaSuccess) {
     ce = cudaEventRecord(ctx.dma_done_ev[slot], ctx.stream);
