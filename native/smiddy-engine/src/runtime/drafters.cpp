@@ -17,6 +17,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace smiddy::runtime {
 
@@ -940,9 +943,23 @@ class DFlashDrafter final : public IDrafter {
         if (prev_tok < 0 || prev_tok >= target_vocab_size_) prev_tok = 0;
         const uint16_t* pr = reinterpret_cast<const uint16_t*>(pred_cb_mmap_ + static_cast<size_t>(prev_tok) * R);
         const uint16_t* hp = reinterpret_cast<const uint16_t*>(h_sel_h_proj_pin_ + static_cast<size_t>(p) * R);
+#if defined(__AVX2__) && defined(__FMA__)
+        int r = 0;
+        for (; r + 8 <= R; r += 8) {
+          __m256 pv = _mm256_castsi256_ps(
+              _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + r))), 16));
+          __m256 hv = _mm256_castsi256_ps(
+              _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(hp + r))), 16));
+          _mm256_storeu_ps(ph + r, _mm256_mul_ps(pv, hv));
+        }
+        for (; r < R; ++r) {
+          ph[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hp[r]);
+        }
+#else
         for (int r = 0; r < R; ++r) {
           ph[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hp[r]);
         }
+#endif
         const float* tv = h_topk_vals_pin_ + static_cast<size_t>(p) * K;
         const int32_t* ti = h_topk_ids_pin_ + static_cast<size_t>(p) * K;
         float best_score = -1e30f;
@@ -953,13 +970,42 @@ class DFlashDrafter final : public IDrafter {
             if (ncid < 0 || ncid >= target_vocab_size_) ncid = 0;
             __builtin_prefetch(succ_cb_mmap_ + static_cast<size_t>(ncid) * R, 0, 0);
           }
+          if (c + 2 < K) {
+            int32_t ncid2 = ti[c + 2];
+            if (ncid2 < 0 || ncid2 >= target_vocab_size_) ncid2 = 0;
+            __builtin_prefetch(succ_cb_mmap_ + static_cast<size_t>(ncid2) * R, 0, 0);
+          }
           int32_t cid = ti[c];
           if (cid < 0 || cid >= target_vocab_size_) cid = 0;
           const uint16_t* sr = reinterpret_cast<const uint16_t*>(succ_cb_mmap_ + static_cast<size_t>(cid) * R);
           float dot = 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+          __m256 acc0 = _mm256_setzero_ps();
+          __m256 acc1 = _mm256_setzero_ps();
+          int rr = 0;
+          for (; rr + 16 <= R; rr += 16) {
+            __m256 sv0 = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + rr))), 16));
+            __m256 sv1 = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + rr + 8))), 16));
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ph + rr), sv0, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ph + rr + 8), sv1, acc1);
+          }
+          __m256 sum = _mm256_add_ps(acc0, acc1);
+          __m128 hi = _mm256_extractf128_ps(sum, 1);
+          __m128 lo = _mm256_castps256_ps128(sum);
+          __m128 s4 = _mm_add_ps(lo, hi);
+          __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+          __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+          dot = _mm_cvtss_f32(s1);
+          for (; rr < R; ++rr) {
+            dot += ph[rr] * bf16_bits_to_f32(sr[rr]);
+          }
+#else
           for (int r = 0; r < R; ++r) {
             dot += ph[r] * bf16_bits_to_f32(sr[r]);
           }
+#endif
           float sc = tv[c] + dot;
           if (sc > best_score) {
             best_score = sc;

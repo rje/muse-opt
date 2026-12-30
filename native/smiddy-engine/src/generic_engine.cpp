@@ -867,8 +867,13 @@ struct GenericEngine::Impl {
         ce = gather_embed_host(host_toks, M);
       }
     }
+    static const bool defer_ple_env =
+        !(std::getenv("SMIDDY_DEFER_PLE") && std::string(std::getenv("SMIDDY_DEFER_PLE")) == "0");
+    const bool defer_ple =
+        defer_ple_env && can_layer_graph && !C.use_full_decode_graph && !can_gpu_moe_graph &&
+        C.hc_active && C.mc.num_layers > 0 && !C.layers[0].ple.enabled;
     C.in_spec_verify = C.has_stateful_layers;
-    if (ce == cudaSuccess) ce = prepare_ple_host(host_toks, M);
+    if (ce == cudaSuccess && !defer_ple) ce = prepare_ple_host(host_toks, M);
     if (do_step) {
       _st1 = std::chrono::steady_clock::now();
       sp_step.step_embed_ple_ms += std::chrono::duration<double, std::milli>(_st1 - _st0).count();
@@ -999,6 +1004,10 @@ struct GenericEngine::Impl {
       for (int li = 0; li < C.mc.num_layers && ce == cudaSuccess; ++li) {
         const auto& L = C.layers[li];
         const bool is_off_moe = L.ffn.moe.enabled() && L.ffn.moe.moe.offloaded;
+        if (defer_ple && L.ple.enabled) {
+          ce = const_cast<runtime::PleNgramModule&>(L.ple).upload_host_async(C, M);
+          if (ce != cudaSuccess) break;
+        }
         if (!gvec[li]) {
           cudaGraph_t g = nullptr;
           C.in_graph_capture = true;
@@ -1085,6 +1094,9 @@ struct GenericEngine::Impl {
           }
         }
         ce = cudaGraphLaunch(gvec[li], C.stream);
+        if (ce == cudaSuccess && defer_ple && li + 1 < C.mc.num_layers && C.layers[li + 1].ple.enabled) {
+          ce = const_cast<runtime::PleNgramModule&>(C.layers[li + 1].ple).prepare_host_cpu(C, host_toks, M);
+        }
         if (ce == cudaSuccess) {
           ce = L.ffn.run(C, li, M, no_pf, nullptr, /*skip_router_d2h=*/is_off_moe);
         }

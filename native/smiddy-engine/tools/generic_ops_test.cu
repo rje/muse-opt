@@ -5738,6 +5738,156 @@ void test_sprint_6q() {
   check_dense_q4_d256(7, 1800, 512, 512, true, true, 2048, "sprint_6q_dense_q4_d256_m7_ring_dpos");
 }
 
+void test_sprint_6r() {
+  std::mt19937 rng(6018);
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+  // 1. GDN interleaved ab_stride = 2 * NV parity (M=1, M=6, M=128 chunked WY)
+  auto check_gdn_ab = [&](int M, bool use_chunk, const char* label) {
+    constexpr int NK = 4, NV = 8, DK = 128, DV = 128;
+    const int key_dim = NK * DK, val_dim = NV * DV, qkv_dim = 2 * key_dim + val_dim;
+    std::vector<__nv_bfloat16> hqkv(size_t(M) * qkv_dim);
+    std::vector<__nv_bfloat16> ha(size_t(M) * NV), hb(size_t(M) * NV);
+    std::vector<__nv_bfloat16> hab(size_t(M) * 2 * NV);
+    std::vector<float> hA(NV), hdt(NV), hS0(size_t(NV) * DK * DV);
+    for (auto& v : hqkv) v = __float2bfloat16_rn(dist(rng));
+    for (int m = 0; m < M; ++m) {
+      for (int h = 0; h < NV; ++h) {
+        ha[size_t(m) * NV + h] = __float2bfloat16_rn(dist(rng));
+        hb[size_t(m) * NV + h] = __float2bfloat16_rn(dist(rng));
+        hab[size_t(m) * 2 * NV + h] = ha[size_t(m) * NV + h];
+        hab[size_t(m) * 2 * NV + NV + h] = hb[size_t(m) * NV + h];
+      }
+    }
+    for (auto& v : hA) v = -1.0f + dist(rng);
+    for (auto& v : hdt) v = dist(rng);
+    for (auto& v : hS0) v = dist(rng) * 0.1f;
+
+    __nv_bfloat16 *dqkv = nullptr, *da = nullptr, *db = nullptr, *dab = nullptr, *do1 = nullptr, *do2 = nullptr;
+    float *dA = nullptr, *ddt = nullptr, *dS1 = nullptr, *dS2 = nullptr, *dscr = nullptr;
+    size_t out_n = size_t(M) * val_dim;
+    check_cuda(cudaMalloc(&dqkv, hqkv.size() * 2), "6r_gdn_qkv");
+    check_cuda(cudaMalloc(&da, ha.size() * 2), "6r_gdn_a");
+    check_cuda(cudaMalloc(&db, hb.size() * 2), "6r_gdn_b");
+    check_cuda(cudaMalloc(&dab, hab.size() * 2), "6r_gdn_ab");
+    check_cuda(cudaMalloc(&dA, hA.size() * 4), "6r_gdn_A");
+    check_cuda(cudaMalloc(&ddt, hdt.size() * 4), "6r_gdn_dt");
+    check_cuda(cudaMalloc(&dS1, hS0.size() * 4), "6r_gdn_S1");
+    check_cuda(cudaMalloc(&dS2, hS0.size() * 4), "6r_gdn_S2");
+    check_cuda(cudaMalloc(&do1, out_n * 2), "6r_gdn_o1");
+    check_cuda(cudaMalloc(&do2, out_n * 2), "6r_gdn_o2");
+    if (use_chunk) {
+      size_t scr_b = (size_t(5) * 512 * NV * 128 + size_t(8) * NV * 64 * 64) * 2 + size_t(512) * NV * 4;
+      check_cuda(cudaMalloc(&dscr, scr_b), "6r_gdn_scr");
+    }
+    check_cuda(cudaMemcpy(dqkv, hqkv.data(), hqkv.size() * 2, cudaMemcpyHostToDevice), "6r_gdn_cq");
+    check_cuda(cudaMemcpy(da, ha.data(), ha.size() * 2, cudaMemcpyHostToDevice), "6r_gdn_ca");
+    check_cuda(cudaMemcpy(db, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice), "6r_gdn_cb");
+    check_cuda(cudaMemcpy(dab, hab.data(), hab.size() * 2, cudaMemcpyHostToDevice), "6r_gdn_cab");
+    check_cuda(cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice), "6r_gdn_cA");
+    check_cuda(cudaMemcpy(ddt, hdt.data(), hdt.size() * 4, cudaMemcpyHostToDevice), "6r_gdn_cdt");
+    check_cuda(cudaMemcpy(dS1, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice), "6r_gdn_cS1");
+    check_cuda(cudaMemcpy(dS2, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice), "6r_gdn_cS2");
+
+    check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+        dqkv, da, db, dA, ddt, dS1, do1, M, NK, NV, DK, DV, nullptr, dscr, true, 0), label);
+    check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+        dqkv, dab, dab + NV, dA, ddt, dS2, do2, M, NK, NV, DK, DV, nullptr, dscr, true, 2 * NV), label);
+    check_cuda(cudaDeviceSynchronize(), "6r_gdn_sync");
+
+    std::vector<__nv_bfloat16> o1(out_n), o2(out_n);
+    std::vector<float> s1(hS0.size()), s2(hS0.size());
+    check_cuda(cudaMemcpy(o1.data(), do1, out_n * 2, cudaMemcpyDeviceToHost), "6r_gdn_do1");
+    check_cuda(cudaMemcpy(o2.data(), do2, out_n * 2, cudaMemcpyDeviceToHost), "6r_gdn_do2");
+    check_cuda(cudaMemcpy(s1.data(), dS1, s1.size() * 4, cudaMemcpyDeviceToHost), "6r_gdn_ds1");
+    check_cuda(cudaMemcpy(s2.data(), dS2, s2.size() * 4, cudaMemcpyDeviceToHost), "6r_gdn_ds2");
+    float max_o = 0.0f, max_s = 0.0f;
+    for (size_t i = 0; i < out_n; ++i) max_o = std::max(max_o, std::fabs(__bfloat162float(o1[i]) - __bfloat162float(o2[i])));
+    for (size_t i = 0; i < s1.size(); ++i) max_s = std::max(max_s, std::fabs(s1[i] - s2[i]));
+    if (max_o > 1e-4f || max_s > 1e-4f) {
+      std::fprintf(stderr, "FAIL %s: max_o=%.6f max_s=%.6f\n", label, max_o, max_s);
+      std::exit(1);
+    }
+    cudaFree(dqkv); cudaFree(da); cudaFree(db); cudaFree(dab); cudaFree(dA); cudaFree(ddt);
+    cudaFree(dS1); cudaFree(dS2); cudaFree(do1); cudaFree(do2);
+    if (dscr) cudaFree(dscr);
+    ++g_checks;
+  };
+  check_gdn_ab(1, false, "sprint_6r_gdn_ab_m1");
+  check_gdn_ab(6, false, "sprint_6r_gdn_ab_m6");
+  check_gdn_ab(128, true, "sprint_6r_gdn_ab_m128_chunked");
+
+  // 2. Small-N multi-M BF16 linear + N=256 router (2 warps/CTA)
+  test_bf16_linear_case(2, 1, 2048, "sprint_6r_smalln_m2_n1");
+  test_bf16_linear_case(6, 32, 2048, "sprint_6r_smalln_m6_n32");
+  test_bf16_linear_case(8, 64, 2048, "sprint_6r_smalln_m8_n64");
+  test_bf16_linear_case(12, 64, 2048, "sprint_6r_smalln_m12_n64");
+  test_bf16_linear_case(6, 256, 2048, "sprint_6r_router_m6_n256");
+
+  // 3. Vectorized uint4 MoE reduce with & without fused gated shared add
+  auto check_moe_red = [&](int M, int tk, int H, bool with_shared, bool with_gate, const char* label) {
+    std::vector<__nv_bfloat16> heo(size_t(M) * tk * H);
+    std::vector<float> hw(size_t(M) * tk);
+    std::vector<__nv_bfloat16> hsh(size_t(M) * H);
+    std::vector<__nv_bfloat16> hsg(static_cast<size_t>(M));
+    for (auto& v : heo) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hw) v = 0.05f + std::fabs(dist(rng));
+    for (auto& v : hsh) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hsg) v = __float2bfloat16_rn(dist(rng) * 4.0f);
+
+    __nv_bfloat16 *deo = nullptr, *dout = nullptr, *dsh = nullptr, *dsg = nullptr;
+    float* dw = nullptr;
+    check_cuda(cudaMalloc(&deo, heo.size() * 2), "6r_mr_eo");
+    check_cuda(cudaMalloc(&dw, hw.size() * 4), "6r_mr_w");
+    check_cuda(cudaMalloc(&dout, size_t(M) * H * 2), "6r_mr_out");
+    check_cuda(cudaMemcpy(deo, heo.data(), heo.size() * 2, cudaMemcpyHostToDevice), "6r_mr_ceo");
+    check_cuda(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice), "6r_mr_cw");
+    if (with_shared) {
+      check_cuda(cudaMalloc(&dsh, hsh.size() * 2), "6r_mr_sh");
+      check_cuda(cudaMemcpy(dsh, hsh.data(), hsh.size() * 2, cudaMemcpyHostToDevice), "6r_mr_csh");
+      if (with_gate) {
+        check_cuda(cudaMalloc(&dsg, hsg.size() * 2), "6r_mr_sg");
+        check_cuda(cudaMemcpy(dsg, hsg.data(), hsg.size() * 2, cudaMemcpyHostToDevice), "6r_mr_csg");
+      }
+    }
+    check_cuda(smiddy::cuda::generic_moe_reduce_weighted_bf16(
+        deo, dw, dout, tk, H, nullptr, M, dsh, dsg), label);
+    check_cuda(cudaDeviceSynchronize(), "6r_mr_sync");
+    std::vector<__nv_bfloat16> ho(size_t(M) * H);
+    check_cuda(cudaMemcpy(ho.data(), dout, ho.size() * 2, cudaMemcpyDeviceToHost), "6r_mr_do");
+    float max_err = 0.0f;
+    for (int m = 0; m < M; ++m) {
+      float sg = 1.0f;
+      if (with_shared && with_gate) {
+        float g = __bfloat162float(hsg[m]);
+        sg = 1.0f / (1.0f + std::exp(-g));
+      }
+      for (int h = 0; h < H; ++h) {
+        float acc = 0.0f;
+        for (int k = 0; k < tk; ++k) {
+          acc += hw[size_t(m) * tk + k] * __bfloat162float(heo[(size_t(m) * tk + k) * H + h]);
+        }
+        if (with_shared) acc += sg * __bfloat162float(hsh[size_t(m) * H + h]);
+        float ref = __bfloat162float(__float2bfloat16_rn(acc));
+        float got = __bfloat162float(ho[size_t(m) * H + h]);
+        max_err = std::max(max_err, std::fabs(got - ref));
+      }
+    }
+    if (max_err > 0.01f) {
+      std::fprintf(stderr, "FAIL %s: max_err=%.6f\n", label, max_err);
+      std::exit(1);
+    }
+    cudaFree(deo); cudaFree(dw); cudaFree(dout);
+    if (dsh) cudaFree(dsh);
+    if (dsg) cudaFree(dsg);
+    ++g_checks;
+  };
+  check_moe_red(6, 8, 2048, false, false, "sprint_6r_moe_red_u4");
+  check_moe_red(6, 8, 2048, true, true, "sprint_6r_moe_red_u4_shared_gated");
+  check_moe_red(6, 8, 2048, true, false, "sprint_6r_moe_red_u4_shared_ungated");
+  check_moe_red(3, 8, 2050, true, true, "sprint_6r_moe_red_scalar_shared_gated");
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -5842,6 +5992,8 @@ int main() {
   test_sprint_6p();
   // Sprint 6Q: 3-stage MoE + Split-K=4 small-tile misses + dense Q4 D=256 2-token MMA
   test_sprint_6q();
+  // Sprint 6R: interleaved GDN ab_stride, small-N multi-M BF16, vectorized MoE reduce + fused shared gate-add
+  test_sprint_6r();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }

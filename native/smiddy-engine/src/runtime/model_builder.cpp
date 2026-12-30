@@ -940,11 +940,22 @@ std::unique_ptr<RuntimeContext> build_runtime(
         const size_t qkv_d = size_t(2 * gdn.n_k_heads * gdn.dk + gdn.n_v_heads * gdn.dv);
         const size_t qkv_b = vm * qkv_d * sizeof(__nv_bfloat16);
         const size_t ab_b = vm * size_t(gdn.n_v_heads) * sizeof(__nv_bfloat16);
-        if (cudaMalloc(&gdn.verify_qkv, qkv_b) != cudaSuccess ||
-            cudaMalloc(&gdn.verify_a, ab_b) != cudaSuccess ||
-            cudaMalloc(&gdn.verify_b, ab_b) != cudaSuccess) {
-          set_err(err_buf, err_cap, "GDN: OOM allocating verify rollback buffers");
-          return nullptr;
+        if (gdn.in_proj_ab.w_bf16 != nullptr && !gdn.in_proj_ab.offloaded) {
+          if (cudaMalloc(&gdn.verify_qkv, qkv_b) != cudaSuccess ||
+              cudaMalloc(&gdn.verify_a, 2ULL * ab_b) != cudaSuccess) {
+            set_err(err_buf, err_cap, "GDN: OOM allocating verify rollback buffers");
+            return nullptr;
+          }
+          gdn.verify_b = gdn.verify_a + gdn.n_v_heads;
+          gdn.verify_ab_interleaved = true;
+        } else {
+          if (cudaMalloc(&gdn.verify_qkv, qkv_b) != cudaSuccess ||
+              cudaMalloc(&gdn.verify_a, ab_b) != cudaSuccess ||
+              cudaMalloc(&gdn.verify_b, ab_b) != cudaSuccess) {
+            set_err(err_buf, err_cap, "GDN: OOM allocating verify rollback buffers");
+            return nullptr;
+          }
+          gdn.verify_ab_interleaved = false;
         }
         resident_bytes += qkv_b + 2ULL * ab_b;
       } else if (L.seq_mixer.attn.qsa.enabled) {

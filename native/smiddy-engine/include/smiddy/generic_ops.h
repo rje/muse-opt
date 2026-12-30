@@ -187,7 +187,8 @@ cudaError_t generic_geglu_concat_bf16(
     int F,
     cudaStream_t stream);
 
-// Reduce top_k expert outputs: out[m, h] = sum_{k=0..top_k-1} topk_weights[m, k] * exp_out[(m*top_k + k) * H + h].
+// Reduce top_k expert outputs: out[m, h] = sum_{k=0..top_k-1} topk_weights[m, k] * exp_out[(m*top_k + k) * H + h]
+// + (shared_out ? (shared_gate ? sigmoid(shared_gate[m]) : 1.0f) * shared_out[m, h] : 0.0f).
 cudaError_t generic_moe_reduce_weighted_bf16(
     const __nv_bfloat16* exp_out,
     const float* topk_weights,
@@ -195,7 +196,9 @@ cudaError_t generic_moe_reduce_weighted_bf16(
     int top_k,
     int H,
     cudaStream_t stream,
-    int M = 1);
+    int M = 1,
+    const __nv_bfloat16* shared_out = nullptr,
+    const __nv_bfloat16* shared_gate = nullptr);
 
 // Split concatenated [M, q_dim + 2*kv_dim] BF16 QKV buffer into contiguous q, k, v buffers.
 cudaError_t generic_split_qkv_bf16(
@@ -585,7 +588,8 @@ cudaError_t generic_gated_delta_rule_bf16(
     int dv,
     cudaStream_t stream,
     float* chunk_scratch = nullptr,
-    bool update_state = true);
+    bool update_state = true,
+    int ab_stride = 0);
 
 // DFlash2 grouped dynamic 2-tap depthwise convolution across a draft block (runtime H & group_size).
 // out must NOT alias x because row m reads x[m - 1].

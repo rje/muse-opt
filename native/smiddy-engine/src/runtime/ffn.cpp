@@ -298,8 +298,10 @@ cudaError_t RoutedMoeMlp::run(
     const LinearProj* shared_gate_overlap,
     bool* shared_ran_out,
     bool skip_router_d2h,
-    int next_prefill_li) const {
+    int next_prefill_li,
+    bool* shared_added_out) const {
   if (shared_ran_out) *shared_ran_out = false;
+  if (shared_added_out) *shared_added_out = false;
   auto& sp = subop_prof();
   const bool do_sp = sp.enabled_subops() && !ctx.in_graph_capture;
   auto run_shared_now = [&]() -> cudaError_t {
@@ -528,8 +530,20 @@ cudaError_t RoutedMoeMlp::run(
       }
     }
     if (ce == cudaSuccess) {
-      ce = cuda::generic_moe_reduce_weighted_bf16(
-          ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+      if (shared_overlap != nullptr && shared_added_out != nullptr) {
+        ce = run_shared_now();
+        if (ce == cudaSuccess) {
+          const __nv_bfloat16* sg_ptr =
+              (shared_gate_overlap && shared_gate_overlap->N > 0) ? ctx.shared_gate_buf : nullptr;
+          ce = cuda::generic_moe_reduce_weighted_bf16(
+              ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M,
+              ctx.shared_mlp_out, sg_ptr);
+          if (ce == cudaSuccess) *shared_added_out = true;
+        }
+      } else {
+        ce = cuda::generic_moe_reduce_weighted_bf16(
+            ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+      }
     }
     return ce;
   }
@@ -1360,9 +1374,22 @@ cudaError_t RoutedMoeMlp::run(
             }
           }
           if (ce == cudaSuccess) {
-            SubopScope _s(sp.moe_reduce, ctx.stream, do_sp, ctx.device_id);
-            ce = cuda::generic_moe_reduce_weighted_bf16(
-                ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+            if (shared_overlap != nullptr && shared_added_out != nullptr) {
+              ce = run_shared_now();
+              if (ce == cudaSuccess) {
+                SubopScope _s(sp.moe_reduce, ctx.stream, do_sp, ctx.device_id);
+                const __nv_bfloat16* sg_ptr =
+                    (shared_gate_overlap && shared_gate_overlap->N > 0) ? ctx.shared_gate_buf : nullptr;
+                ce = cuda::generic_moe_reduce_weighted_bf16(
+                    ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M,
+                    ctx.shared_mlp_out, sg_ptr);
+                if (ce == cudaSuccess) *shared_added_out = true;
+              }
+            } else {
+              SubopScope _s(sp.moe_reduce, ctx.stream, do_sp, ctx.device_id);
+              ce = cuda::generic_moe_reduce_weighted_bf16(
+                  ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+            }
           }
           for (int pi = 0; pi < n_pinned; ++pi) ctx.lru_slot_pin[pinned_slots[pi]] = 0;
           return ce;
@@ -3036,14 +3063,16 @@ cudaError_t ChannelMixer::run(
   if (moe.enabled()) {
     const bool overlap_shared = shared_expert.enabled && moe.moe.offloaded && (M >= 2);
     bool shared_ran = false;
+    bool shared_added = false;
     cudaError_t ce = moe.run(
         ctx, li, M,
         overlap_shared ? &shared_expert : nullptr,
         (overlap_shared && shared_expert_gate.N > 0) ? &shared_expert_gate : nullptr,
         overlap_shared ? &shared_ran : nullptr,
         skip_router_d2h,
-        next_prefill_li);
-    if (ce == cudaSuccess && shared_expert.enabled) {
+        next_prefill_li,
+        overlap_shared ? &shared_added : nullptr);
+    if (ce == cudaSuccess && shared_expert.enabled && !shared_added) {
       auto& sp = subop_prof();
       const bool do_sp = sp.enabled_subops() && !ctx.in_graph_capture;
       SubopScope _s(sp.moe_shared, ctx.stream, do_sp, ctx.device_id);

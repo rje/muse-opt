@@ -95,8 +95,9 @@ struct GatedDeltaNetMixer {
   float* S_state = nullptr;            // [n_v_heads, dk, dv] F32
   // Speculative verify replay buffers (allocated only when a drafter is loaded).
   __nv_bfloat16* verify_qkv = nullptr; // [kMaxVerifyM, qkv_dim]
-  __nv_bfloat16* verify_a = nullptr;   // [kMaxVerifyM, n_v_heads]
-  __nv_bfloat16* verify_b = nullptr;   // [kMaxVerifyM, n_v_heads]
+  __nv_bfloat16* verify_a = nullptr;   // [kMaxVerifyM, n_v_heads] (or [kMaxVerifyM, 2*n_v_heads] if interleaved)
+  __nv_bfloat16* verify_b = nullptr;   // [kMaxVerifyM, n_v_heads] (or verify_a + n_v_heads if interleaved)
+  bool verify_ab_interleaved = false;
 
   void free_all();
   void reset_state(cudaStream_t st);

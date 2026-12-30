@@ -53,7 +53,8 @@ struct RoutedMoeMlp {
       const LinearProj* shared_gate_overlap = nullptr,
       bool* shared_ran_out = nullptr,
       bool skip_router_d2h = false,
-      int next_prefill_li = -1) const;
+      int next_prefill_li = -1,
+      bool* shared_added_out = nullptr) const;
 };
 
 struct ChannelMixer {

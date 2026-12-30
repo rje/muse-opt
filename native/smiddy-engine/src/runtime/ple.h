@@ -90,6 +90,13 @@ struct PleNgramModule {
 
   // Hoisted host-side n-gram hash + gather + async H2D into ctx.ple_emb_buf.
   // Safe to call before CUDA graph capture/launch.
+  cudaError_t prepare_host_cpu(
+      RuntimeContext& ctx,
+      const int32_t* host_toks,
+      int M);
+  cudaError_t upload_host_async(
+      RuntimeContext& ctx,
+      int M);
   cudaError_t prepare_host(
       RuntimeContext& ctx,
       const int32_t* host_toks,

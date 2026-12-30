@@ -297,6 +297,10 @@ void GatedDeltaNetMixer::free_all() {
   f(conv_state);
   f(S_state);
   f(verify_qkv);
+  if (verify_ab_interleaved) {
+    verify_b = nullptr;
+    verify_ab_interleaved = false;
+  }
   f(verify_a);
   f(verify_b);
 }
@@ -328,8 +332,9 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   cudaError_t ce = cudaSuccess;
   const bool direct_verify = (ctx.in_spec_verify && verify_qkv && verify_a && verify_b);
   __nv_bfloat16* qkv_dst = direct_verify ? verify_qkv : ctx.gdn_qkv_buf;
-  __nv_bfloat16* a_dst = direct_verify ? verify_a : ctx.gdn_a_buf;
-  __nv_bfloat16* b_dst = direct_verify ? verify_b : ctx.gdn_b_buf;
+  __nv_bfloat16* a_ptr = direct_verify ? verify_a : ctx.gdn_a_buf;
+  __nv_bfloat16* b_ptr = direct_verify ? verify_b : ctx.gdn_b_buf;
+  int ab_stride = n_v_heads;
   {
     SubopScope _s(sp.gdn_in_proj, ctx.stream, do_sp, ctx.device_id);
     bool gdn_q = can_w4a4_linear(ctx, in_proj_qkv, M) &&
@@ -340,14 +345,14 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
     if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M, gdn_q);
     if (ce == cudaSuccess) {
       if (in_proj_ab.w_bf16 != nullptr && !in_proj_ab.offloaded && ctx.gdn_ab_buf != nullptr) {
-        ce = run_linear(ctx, in_proj_ab, ctx.h, ctx.gdn_ab_buf, M);
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_split_2d_bf16(
-              ctx.gdn_ab_buf, a_dst, b_dst, M, n_v_heads, n_v_heads, ctx.stream);
-        }
+        __nv_bfloat16* ab_dst = (direct_verify && verify_ab_interleaved) ? verify_a : ctx.gdn_ab_buf;
+        ce = run_linear(ctx, in_proj_ab, ctx.h, ab_dst, M);
+        a_ptr = ab_dst;
+        b_ptr = ab_dst + n_v_heads;
+        ab_stride = 2 * n_v_heads;
       } else {
-        ce = run_linear(ctx, in_proj_a, ctx.h, a_dst, M);
-        if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, b_dst, M);
+        ce = run_linear(ctx, in_proj_a, ctx.h, a_ptr, M);
+        if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, b_ptr, M);
       }
     }
   }
@@ -361,9 +366,9 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   if (ce == cudaSuccess) {
     SubopScope _s(sp.gdn_delta, ctx.stream, do_sp, ctx.device_id);
     ce = cuda::generic_gated_delta_rule_bf16(
-        ctx.gdn_conv_out, a_dst, b_dst, A_log, dt_bias,
+        ctx.gdn_conv_out, a_ptr, b_ptr, A_log, dt_bias,
         S_state, ctx.gdn_y_buf, M, n_k_heads, n_v_heads, dk, dv, ctx.stream,
-        ctx.gdn_chunk_scratch, update_state);
+        ctx.gdn_chunk_scratch, update_state, ab_stride);
   }
   if (ce == cudaSuccess) {
     SubopScope _s(sp.gdn_norm_gate, ctx.stream, do_sp, ctx.device_id);
@@ -387,10 +392,11 @@ cudaError_t GatedDeltaNetMixer::commit_verify(RuntimeContext& ctx, int n_commit)
       verify_qkv, conv1d_w, conv_state, ctx.gdn_conv_out,
       n_commit, qkv_dim, conv_k, /*dilation=*/1, /*apply_silu=*/true, ctx.stream, /*update_state=*/true);
   if (ce == cudaSuccess) {
+    const int ab_stride = verify_ab_interleaved ? (2 * n_v_heads) : n_v_heads;
     ce = cuda::generic_gated_delta_rule_bf16(
         ctx.gdn_conv_out, verify_a, verify_b, A_log, dt_bias,
         S_state, /*out=*/nullptr, n_commit, n_k_heads, n_v_heads, dk, dv,
-        ctx.stream, /*chunk_scratch=*/nullptr, /*update_state=*/true);
+        ctx.stream, /*chunk_scratch=*/nullptr, /*update_state=*/true, ab_stride);
   }
   return ce;
 }
