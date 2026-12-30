@@ -3060,6 +3060,21 @@ generic_sdpa_dense_q4_d256_decode_mma_kernel(
   }
 }
 
+static inline int sdpa_target_ctas_2x_sm() {
+  static int cached[16] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 168;
+  if (cached[dev] == 0) {
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+      cached[dev] = std::max(32, 2 * sms);
+    } else {
+      cached[dev] = 168;
+    }
+  }
+  return cached[dev];
+}
+
 template <int KV_MODE>
 static cudaError_t dispatch_generic_sdpa(
     const __nv_bfloat16* q,
@@ -3128,11 +3143,12 @@ static cudaError_t dispatch_generic_sdpa(
         const int gqa = Hq / Hkv;
         if (use_dense_q4_mma && (D == 128 || D == 256) && gqa <= 8) {
           const int m_pairs = (M + 1) / 2;
+          const int target_ctas = sdpa_target_ctas_2x_sm();
           const int target_splits = (d_pos_opt != nullptr)
-              ? std::min(kSdpaMaxSplits, std::max(4, (168 + Hkv * m_pairs - 1) / std::max(1, Hkv * m_pairs)))
+              ? std::min(kSdpaMaxSplits, std::max(4, (target_ctas + Hkv * m_pairs - 1) / std::max(1, Hkv * m_pairs)))
               : std::min(kSdpaMaxSplits,
                          std::max(2, std::min(eff_len / 64,
-                                              std::max(2, (168 + Hkv * m_pairs - 1) / std::max(1, Hkv * m_pairs)))));
+                                              std::max(2, (target_ctas + Hkv * m_pairs - 1) / std::max(1, Hkv * m_pairs)))));
           const int num_splits = std::max(2, std::min(kSdpaMaxSplits, target_splits));
           if (ensure_sdpa_scratch(M, Hq, num_splits, D, /*allow_alloc=*/(d_pos_opt == nullptr)) == cudaSuccess) {
             int dev = 0;
@@ -3182,11 +3198,12 @@ static cudaError_t dispatch_generic_sdpa(
           cudaGetLastError();
         }
       }
+      const int target_ctas_fb = sdpa_target_ctas_2x_sm();
       int target_splits = (d_pos_opt != nullptr)
           ? std::min(kSdpaMaxSplits, std::max(2, eff_len / 128))
           : std::min(kSdpaMaxSplits,
                      std::max(2, std::min(eff_len / 64,
-                                          std::max(2, (168 + Hkv * M - 1) / std::max(1, Hkv * M)))));
+                                          std::max(2, (target_ctas_fb + Hkv * M - 1) / std::max(1, Hkv * M)))));
       int num_splits = std::max(2, std::min(kSdpaMaxSplits, target_splits));
       if (ensure_sdpa_scratch(M, Hq, num_splits, D, /*allow_alloc=*/(d_pos_opt == nullptr)) == cudaSuccess) {
         int dev = 0;
@@ -4962,7 +4979,7 @@ cudaError_t generic_dflash_sdpa_bf16(
     int num_splits = 1;
     float* part_o = nullptr;
     float2* part_ml = nullptr;
-    int want_splits = std::min(kSdpaMaxSplits, std::max(2, (168 + Hkv * M - 1) / std::max(1, Hkv * M)));
+    int want_splits = std::min(kSdpaMaxSplits, std::max(2, (sdpa_target_ctas_2x_sm() + Hkv * M - 1) / std::max(1, Hkv * M)));
     if (ensure_sdpa_scratch(M, Hq, want_splits, D, /*allow_alloc=*/(d_pos_opt == nullptr)) == cudaSuccess) {
       int dev = 0;
       cudaGetDevice(&dev);
@@ -11444,7 +11461,7 @@ static cudaError_t dispatch_sdpa_sparse(
   float* part_o = nullptr;
   float2* part_ml = nullptr;
   if (M <= 9) {
-    int want_splits = std::min(kSdpaMaxSplits, std::max(2, (168 + Hkv * M - 1) / std::max(1, Hkv * M)));
+    int want_splits = std::min(kSdpaMaxSplits, std::max(2, (sdpa_target_ctas_2x_sm() + Hkv * M - 1) / std::max(1, Hkv * M)));
     if (ensure_sdpa_scratch(M, Hq, want_splits, D, /*allow_alloc=*/(d_pos_opt == nullptr)) == cudaSuccess) {
       int dev = 0;
       cudaGetDevice(&dev);
