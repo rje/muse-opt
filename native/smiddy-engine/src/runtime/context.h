@@ -51,6 +51,7 @@ struct RuntimeContext {
   bool cpu_offload_gemv = false;
   bool cpu_offload_moe = false;
   bool use_tied_i8_lm_head = false;
+  bool use_tied_nvfp4_lm_head = false;
   bool in_graph_capture = false;
   bool in_spec_verify = false;
 
@@ -173,6 +174,8 @@ struct RuntimeContext {
   int moe_tile_meta_cap = 0;   // n_assign_max + max_E (3 int32 per tile)
   int32_t* d_moe_tile_meta = nullptr;
   int32_t* h_moe_tile_meta_pin = nullptr;
+  int32_t* d_moe_tile_exp_ids = nullptr;
+  int32_t* h_moe_tile_exp_ids_pin = nullptr;
   int moe_batch_meta_cap = 0;  // max_slots = kMaxVerifyM * max_top_k
   int32_t* d_moe_batch_meta = nullptr;
   int32_t* h_moe_batch_meta_pin = nullptr;
@@ -272,9 +275,11 @@ struct RuntimeContext {
     if (h_exp_weights_pin) cudaFreeHost(h_exp_weights_pin);
     if (h_red_meta_pin) cudaFreeHost(h_red_meta_pin);
     if (h_moe_tile_meta_pin) cudaFreeHost(h_moe_tile_meta_pin);
+    if (h_moe_tile_exp_ids_pin) cudaFreeHost(h_moe_tile_exp_ids_pin);
     if (h_moe_batch_meta_pin) cudaFreeHost(h_moe_batch_meta_pin);
     f(d_red_meta);
     f(d_moe_tile_meta);
+    f(d_moe_tile_exp_ids);
     f(d_moe_batch_meta);
     f(x); f(h); f(qkv_buf); f(q_buf); f(q_rope); f(k_buf); f(v_buf);
     f(attn_out); f(o_out); f(gate_buf); f(up_buf); f(mid_buf); f(mlp_out);

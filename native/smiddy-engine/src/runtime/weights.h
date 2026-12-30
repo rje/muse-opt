@@ -39,6 +39,31 @@ float* load_scalar_f32_opt(
 uint64_t estimate_proj_bytes(
     const WeightArchive& ar, const std::string& prefix, int N, int K);
 
+bool load_quantized_nvfp4_proj_raw(
+    const uint8_t* raw_data,
+    bool is_f32,
+    int N,
+    int K,
+    cudaStream_t st,
+    LinearProj& out,
+    uint64_t* resident_bytes,
+    char* err_buf,
+    size_t err_cap);
+
+bool load_quantized_nvfp4_fused_proj_raw(
+    const uint8_t* raw0,
+    bool is_f32_0,
+    int N0,
+    const uint8_t* raw1,
+    bool is_f32_1,
+    int N1,
+    int K,
+    cudaStream_t st,
+    LinearProj& out,
+    uint64_t* resident_bytes,
+    char* err_buf,
+    size_t err_cap);
+
 bool load_linear_proj(
     const WeightArchive& ar,
     const std::string& prefix,

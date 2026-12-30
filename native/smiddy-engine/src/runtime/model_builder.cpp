@@ -37,7 +37,9 @@ std::unique_ptr<RuntimeContext> build_runtime(
     } else if (cpu_env && std::string(cpu_env) == "1") {
       I->cpu_offload_gemv = true;
     } else {
-      I->cpu_offload_gemv = (std::thread::hardware_concurrency() >= 8);
+      // GPU double-buffered dense_async_dma beats CPU AVX-512 GEMV for drafted verify (M>=2)
+      // on PCIe 4/5 rigs; keep SMIDDY_CPU_OFFLOAD_GEMV=1 opt-in for slow-PCIe hosts.
+      I->cpu_offload_gemv = false;
     }
   }
   I->dense_async_dma =
@@ -278,9 +280,9 @@ std::unique_ptr<RuntimeContext> build_runtime(
     if (const char* le = std::getenv("SMIDDY_TIED_LM_HEAD_DTYPE")) {
       lm_mode = le;
     }
-    bool want_i8_tied = false;
-    if (lm_mode == "i8") {
-      want_i8_tied = true;
+    bool want_quant_tied = false;
+    if (lm_mode == "i8" || lm_mode == "nvfp4") {
+      want_quant_tied = true;
     } else if (lm_mode != "bf16" && embed_bf16_bytes >= (1ULL << 30)) {
       uint64_t text_bytes = 0;
       for (const auto& te : I->archive.entries()) {
@@ -297,17 +299,17 @@ std::unique_ptr<RuntimeContext> build_runtime(
         uint64_t budget = (cur_free > base_reserve_bytes + total_kv_bytes)
                               ? (uint64_t(cur_free) - base_reserve_bytes - total_kv_bytes)
                               : 0ULL;
-        if (text_bytes > budget) want_i8_tied = true;
+        if (text_bytes > budget) want_quant_tied = true;
       }
     }
-    if (want_i8_tied) {
+    if (want_quant_tied) {
       const TensorInfo* eti = I->archive.find(embed_name);
       const uint8_t* raw_ptr = eti ? I->archive.data_ptr(*eti) : nullptr;
       const size_t elems = size_t(mc.vocab_size) * mc.hidden_size;
       const bool is_bf16 = (eti && eti->dtype == "BF16" && eti->nbytes == elems * 2);
       const bool is_f32 = (eti && eti->dtype == "F32" && eti->nbytes == elems * 4);
       if (!raw_ptr || (!is_bf16 && !is_f32)) {
-        set_err(err_buf, err_cap, "unexpected dtype/size for tied INT8 embed_tokens: " + embed_name);
+        set_err(err_buf, err_cap, "unexpected dtype/size for tied quantized embed_tokens: " + embed_name);
         return nullptr;
       }
       if (is_bf16) I->h_embed_mmap = reinterpret_cast<const __nv_bfloat16*>(raw_ptr);
@@ -318,49 +320,62 @@ std::unique_ptr<RuntimeContext> build_runtime(
       }
       embed_mmap = true;
 
-      std::vector<int8_t> hq(elems);
-      std::vector<float> hsc(mc.vocab_size);
-      const int V = mc.vocab_size;
-      const int H = mc.hidden_size;
-      const int nt = std::max(1, std::min<int>(16, static_cast<int>(std::thread::hardware_concurrency())));
-      std::vector<std::thread> threads;
-      threads.reserve(nt);
-      for (int t = 0; t < nt; ++t) {
-        threads.emplace_back([&, t]() {
-          int v0 = static_cast<int>((static_cast<int64_t>(t) * V) / nt);
-          int v1 = static_cast<int>((static_cast<int64_t>(t + 1) * V) / nt);
-          const __nv_bfloat16* bf = is_bf16 ? I->h_embed_mmap : nullptr;
-          const float* ff = is_f32 ? I->h_embed_mmap_f32 : nullptr;
-          for (int v = v0; v < v1; ++v) {
-            size_t row = size_t(v) * H;
-            float amax = 0.0f;
-            for (int k = 0; k < H; ++k) {
-              float val = is_bf16 ? __bfloat162float(bf[row + k]) : ff[row + k];
-              float av = std::fabs(val);
-              if (av > amax) amax = av;
+      const bool want_nvfp4_tied =
+          (lm_mode != "i8") && ((mc.vocab_size % 64) == 0) && ((mc.hidden_size % 64) == 0);
+      if (want_nvfp4_tied) {
+        if (!load_quantized_nvfp4_proj_raw(
+                raw_ptr, is_f32, mc.vocab_size, mc.hidden_size,
+                I->stream, I->lm_head_proj, &resident_bytes, err_buf, err_cap)) {
+          return nullptr;
+        }
+        I->has_untied_head = true;
+        I->use_tied_nvfp4_lm_head = true;
+        if (I->lm_head_proj.s_base >= 0) ++s6b_lin;
+      } else {
+        std::vector<int8_t> hq(elems);
+        std::vector<float> hsc(mc.vocab_size);
+        const int V = mc.vocab_size;
+        const int H = mc.hidden_size;
+        const int nt = std::max(1, std::min<int>(16, static_cast<int>(std::thread::hardware_concurrency())));
+        std::vector<std::thread> threads;
+        threads.reserve(nt);
+        for (int t = 0; t < nt; ++t) {
+          threads.emplace_back([&, t]() {
+            int v0 = static_cast<int>((static_cast<int64_t>(t) * V) / nt);
+            int v1 = static_cast<int>((static_cast<int64_t>(t + 1) * V) / nt);
+            const __nv_bfloat16* bf = is_bf16 ? I->h_embed_mmap : nullptr;
+            const float* ff = is_f32 ? I->h_embed_mmap_f32 : nullptr;
+            for (int v = v0; v < v1; ++v) {
+              size_t row = size_t(v) * H;
+              float amax = 0.0f;
+              for (int k = 0; k < H; ++k) {
+                float val = is_bf16 ? __bfloat162float(bf[row + k]) : ff[row + k];
+                float av = std::fabs(val);
+                if (av > amax) amax = av;
+              }
+              float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+              float inv = 1.0f / sc;
+              hsc[v] = sc;
+              for (int k = 0; k < H; ++k) {
+                float val = is_bf16 ? __bfloat162float(bf[row + k]) : ff[row + k];
+                float qf = std::clamp(val * inv, -127.0f, 127.0f);
+                hq[row + k] = static_cast<int8_t>(std::lrintf(qf));
+              }
             }
-            float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
-            float inv = 1.0f / sc;
-            hsc[v] = sc;
-            for (int k = 0; k < H; ++k) {
-              float val = is_bf16 ? __bfloat162float(bf[row + k]) : ff[row + k];
-              float qf = std::clamp(val * inv, -127.0f, 127.0f);
-              hq[row + k] = static_cast<int8_t>(std::lrintf(qf));
-            }
-          }
-        });
+          });
+        }
+        for (auto& th : threads) th.join();
+        if (cudaMalloc(&I->lm_head_i8, elems) != cudaSuccess ||
+            cudaMalloc(&I->lm_head_i8_scale, size_t(V) * 4) != cudaSuccess ||
+            cudaMemcpyAsync(I->lm_head_i8, hq.data(), elems, cudaMemcpyHostToDevice, I->stream) != cudaSuccess ||
+            cudaMemcpyAsync(I->lm_head_i8_scale, hsc.data(), size_t(V) * 4, cudaMemcpyHostToDevice, I->stream) != cudaSuccess ||
+            cudaStreamSynchronize(I->stream) != cudaSuccess) {
+          set_err(err_buf, err_cap, "GenericEngine: OOM/error uploading tied INT8 lm_head");
+          return nullptr;
+        }
+        I->use_tied_i8_lm_head = true;
+        resident_bytes += elems + uint64_t(V) * 4ULL;
       }
-      for (auto& th : threads) th.join();
-      if (cudaMalloc(&I->lm_head_i8, elems) != cudaSuccess ||
-          cudaMalloc(&I->lm_head_i8_scale, size_t(V) * 4) != cudaSuccess ||
-          cudaMemcpyAsync(I->lm_head_i8, hq.data(), elems, cudaMemcpyHostToDevice, I->stream) != cudaSuccess ||
-          cudaMemcpyAsync(I->lm_head_i8_scale, hsc.data(), size_t(V) * 4, cudaMemcpyHostToDevice, I->stream) != cudaSuccess ||
-          cudaStreamSynchronize(I->stream) != cudaSuccess) {
-        set_err(err_buf, err_cap, "GenericEngine: OOM/error uploading tied INT8 lm_head");
-        return nullptr;
-      }
-      I->use_tied_i8_lm_head = true;
-      resident_bytes += elems + uint64_t(V) * 4ULL;
     } else {
       I->embed_tokens = load_bf16_tensor(
           I->archive, embed_name,
@@ -998,6 +1013,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMallocHost(&I->h_red_meta_pin, n_assign * 3 * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&I->d_moe_tile_meta, tile_meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_tile_meta_pin, tile_meta_bytes) != cudaSuccess ||
+        cudaMalloc(&I->d_moe_tile_exp_ids, static_cast<size_t>(I->moe_tile_meta_cap) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&I->h_moe_tile_exp_ids_pin, static_cast<size_t>(I->moe_tile_meta_cap) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&I->d_moe_batch_meta, meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_batch_meta_pin, meta_bytes) != cudaSuccess ||
         !alloc_b(I->exp_in_buf, cm * mc.hidden_size) ||
@@ -1147,7 +1164,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
                "exp_lru_slots=%d (%.0f MiB), draft=%s(K=%d, dtype=%s, vram=%.2fGB)\n",
                mc.model_type.c_str(), mc.num_layers, base_pfx.c_str(), mc.hidden_act.c_str(),
                I->use_i8_kv ? "i8" : "bf16",
-               I->use_tied_i8_lm_head ? "i8" : "bf16",
+               I->use_tied_nvfp4_lm_head ? "nvfp4" : (I->use_tied_i8_lm_head ? "i8" : "bf16"),
                static_cast<double>(resident_bytes) / 1e9,
                static_cast<double>(offloaded_bytes) / 1e9,
                static_cast<double>(total_kv_bytes) / 1e9,

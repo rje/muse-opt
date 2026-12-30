@@ -126,6 +126,213 @@ uint64_t estimate_proj_bytes(const WeightArchive& ar, const std::string& prefix,
   return static_cast<uint64_t>(N) * K * sizeof(__nv_bfloat16);
 }
 
+namespace {
+
+bool load_quantized_nvfp4_parts_raw(
+    const uint8_t* raw0, bool is_f32_0, int N0,
+    const uint8_t* raw1, bool is_f32_1, int N1,
+    int K,
+    cudaStream_t st,
+    LinearProj& out,
+    uint64_t* resident_bytes,
+    char* err_buf,
+    size_t err_cap) {
+  const int N = N0 + N1;
+  if (!raw0 || N0 <= 0 || N1 < 0 || (N1 > 0 && !raw1) || (N % 64) != 0 || (K % 64) != 0) {
+    set_err(err_buf, err_cap, "load_quantized_nvfp4: invalid shape or null ptr");
+    return false;
+  }
+  const int stripe_rows = std::min(N, 16384);
+  const size_t q_bytes = static_cast<size_t>(N) * (K / 2);
+  const size_t s_raw_bytes = static_cast<size_t>(N) * (K / 16);
+  const size_t tmp_bytes = static_cast<size_t>(stripe_rows) * K * sizeof(__nv_bfloat16);
+
+  __nv_bfloat16* d_tmp = nullptr;
+  float* d_amax = nullptr;
+  uint8_t *d_q = nullptr, *d_s_raw = nullptr, *d_b = nullptr, *d_s_rep = nullptr, *d_s6b = nullptr;
+  auto fail = [&](const std::string& msg) {
+    if (d_tmp) cudaFree(d_tmp);
+    if (d_amax) cudaFree(d_amax);
+    if (d_q) cudaFree(d_q);
+    if (d_s_raw) cudaFree(d_s_raw);
+    if (d_b) cudaFree(d_b);
+    if (d_s_rep) cudaFree(d_s_rep);
+    if (d_s6b) cudaFree(d_s6b);
+    out.free_all();
+    set_err(err_buf, err_cap, msg);
+    return false;
+  };
+
+  if (cudaMalloc(&d_tmp, tmp_bytes) != cudaSuccess ||
+      cudaMalloc(&d_amax, sizeof(float)) != cudaSuccess ||
+      cudaMemsetAsync(d_amax, 0, sizeof(float), st) != cudaSuccess) {
+    return fail("load_quantized_nvfp4: OOM allocating temp BF16/amax buffer");
+  }
+
+  std::vector<__nv_bfloat16> h_cv;
+  auto upload_stripe = [&](int r0, int cnt) -> bool {
+    int rem = cnt;
+    int dst_r = 0;
+    while (rem > 0) {
+      int cur_r = r0 + dst_r;
+      const bool in1 = (cur_r >= N0);
+      int part_end = in1 ? N : N0;
+      int take = std::min(rem, part_end - cur_r);
+      const uint8_t* base = in1 ? raw1 : raw0;
+      bool is_f32 = in1 ? is_f32_1 : is_f32_0;
+      int local_r = in1 ? (cur_r - N0) : cur_r;
+      size_t elems = static_cast<size_t>(take) * K;
+      __nv_bfloat16* dst = d_tmp + static_cast<size_t>(dst_r) * K;
+      if (is_f32) {
+        h_cv.resize(elems);
+        const float* fp = reinterpret_cast<const float*>(base) + static_cast<size_t>(local_r) * K;
+        for (size_t i = 0; i < elems; ++i) h_cv[i] = __float2bfloat16_rn(fp[i]);
+        if (cudaMemcpyAsync(dst, h_cv.data(), elems * 2, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+          return false;
+        }
+      } else {
+        const uint8_t* src = base + static_cast<size_t>(local_r) * K * 2;
+        if (cudaMemcpyAsync(dst, src, elems * 2, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+          return false;
+        }
+      }
+      dst_r += take;
+      rem -= take;
+    }
+    return true;
+  };
+
+  // Pass 1: global absmax across all stripes.
+  for (int r0 = 0; r0 < N; r0 += stripe_rows) {
+    int cnt = std::min(stripe_rows, N - r0);
+    if (!upload_stripe(r0, cnt) ||
+        cuda::generic_absmax_bf16(d_tmp, static_cast<int64_t>(cnt) * K, d_amax, st) != cudaSuccess) {
+      return fail("load_quantized_nvfp4: absmax pass failed");
+    }
+  }
+  float h_amax = 0.0f;
+  if (cudaMemcpyAsync(&h_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return fail("load_quantized_nvfp4: failed reading absmax");
+  }
+  cudaFree(d_amax);
+  d_amax = nullptr;
+
+  float w_pts = (h_amax > 0.0f) ? (h_amax / (6.0f * 448.0f)) : 1.0f;
+  if (cudaMalloc(&out.w_pts, sizeof(float)) != cudaSuccess ||
+      cudaMemcpyAsync(out.w_pts, &w_pts, sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaMalloc(&d_q, q_bytes) != cudaSuccess ||
+      cudaMalloc(&d_s_raw, s_raw_bytes) != cudaSuccess) {
+    return fail("load_quantized_nvfp4: OOM allocating raw NVFP4 buffers");
+  }
+
+  // Pass 2: quantize BF16 stripes into raw NVFP4 (skip re-upload when single stripe).
+  for (int r0 = 0; r0 < N; r0 += stripe_rows) {
+    int cnt = std::min(stripe_rows, N - r0);
+    if (stripe_rows < N && !upload_stripe(r0, cnt)) {
+      return fail("load_quantized_nvfp4: stripe upload failed in quant pass");
+    }
+    if (cuda::generic_quantize_bf16_to_nvfp4(
+            d_tmp, w_pts,
+            d_q + static_cast<size_t>(r0) * (K / 2),
+            d_s_raw + static_cast<size_t>(r0) * (K / 16),
+            cnt, K, st) != cudaSuccess) {
+      return fail("load_quantized_nvfp4: quant kernel failed");
+    }
+  }
+  cudaStreamSynchronize(st);
+  cudaFree(d_tmp);
+  d_tmp = nullptr;
+  h_cv.clear();
+  h_cv.shrink_to_fit();
+
+  // Repack to Marlin W4A16 layout on GPU.
+  if (cudaMalloc(&d_b, q_bytes) != cudaSuccess ||
+      cudaMalloc(&d_s_rep, s_raw_bytes) != cudaSuccess) {
+    return fail("load_quantized_nvfp4: OOM allocating Marlin buffers");
+  }
+  cudaError_t ce = cuda::marlin_repack_nvfp4(
+      d_q, d_s_raw, d_b, d_s_rep, N, K, MarlinMode::W4A16, false, st);
+  if (ce == cudaSuccess) ce = cudaStreamSynchronize(st);
+  cudaFree(d_q);
+  d_q = nullptr;
+  if (ce != cudaSuccess) {
+    return fail(std::string("load_quantized_nvfp4: marlin repack failed: ") + cudaGetErrorString(ce));
+  }
+
+  // Check lossless 6-bit scale packing (s6b).
+  std::vector<uint8_t> h_s(s_raw_bytes);
+  ce = cudaMemcpyAsync(h_s.data(), d_s_raw, s_raw_bytes, cudaMemcpyDeviceToHost, st);
+  if (ce == cudaSuccess) ce = cudaStreamSynchronize(st);
+  cudaFree(d_s_raw);
+  d_s_raw = nullptr;
+  if (ce != cudaSuccess) {
+    return fail("load_quantized_nvfp4: failed copying scales for s6b check");
+  }
+  int s_base = -1;
+  if ((s_raw_bytes % 64) == 0 && cuda::marlin_can_pack_s6b_raw(h_s.data(), s_raw_bytes, &s_base, false)) {
+    s_base = std::min(s_base, 192);
+  } else {
+    s_base = -1;
+  }
+  uint64_t s_store_bytes = s_raw_bytes;
+  uint8_t* ds_final = d_s_rep;
+  if (s_base >= 0) {
+    s_store_bytes = (s_raw_bytes / 4) * 3;
+    if (cudaMalloc(&d_s6b, s_store_bytes) == cudaSuccess) {
+      ce = cuda::marlin_pack_s6b_device(d_s_rep, s_raw_bytes, d_s6b, s_base, false, st);
+      if (ce == cudaSuccess) ce = cudaStreamSynchronize(st);
+      if (ce == cudaSuccess) {
+        cudaFree(d_s_rep);
+        d_s_rep = nullptr;
+        ds_final = d_s6b;
+        d_s6b = nullptr;
+      } else {
+        cudaFree(d_s6b);
+        d_s6b = nullptr;
+        s_base = -1;
+        s_store_bytes = s_raw_bytes;
+      }
+    } else {
+      cudaGetLastError();
+      s_base = -1;
+      s_store_bytes = s_raw_bytes;
+    }
+  }
+  out.is_nvfp4 = true;
+  out.offloaded = false;
+  out.N = N;
+  out.K = K;
+  out.s_base = s_base;
+  out.b = d_b;
+  out.s = ds_final;
+  out.b_bytes = q_bytes;
+  out.s_bytes = s_store_bytes;
+  d_b = nullptr;
+  d_s_rep = nullptr;
+  if (resident_bytes) *resident_bytes += q_bytes + s_store_bytes + 4ULL;
+  return true;
+}
+
+}  // namespace
+
+bool load_quantized_nvfp4_proj_raw(
+    const uint8_t* raw_data, bool is_f32, int N, int K, cudaStream_t st,
+    LinearProj& out, uint64_t* resident_bytes, char* err_buf, size_t err_cap) {
+  return load_quantized_nvfp4_parts_raw(
+      raw_data, is_f32, N, nullptr, false, 0, K, st, out, resident_bytes, err_buf, err_cap);
+}
+
+bool load_quantized_nvfp4_fused_proj_raw(
+    const uint8_t* raw0, bool is_f32_0, int N0,
+    const uint8_t* raw1, bool is_f32_1, int N1,
+    int K, cudaStream_t st,
+    LinearProj& out, uint64_t* resident_bytes, char* err_buf, size_t err_cap) {
+  return load_quantized_nvfp4_parts_raw(
+      raw0, is_f32_0, N0, raw1, is_f32_1, N1, K, st, out, resident_bytes, err_buf, err_cap);
+}
+
 bool load_linear_proj(
     const WeightArchive& ar,
     const std::string& prefix,

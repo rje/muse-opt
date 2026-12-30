@@ -4,6 +4,9 @@
 #include "runtime/weights.h"
 #include "smiddy/generic_ops.h"
 
+#include <cstdlib>
+#include <string>
+
 namespace smiddy::runtime {
 
 bool GatedResidual::load(
@@ -32,16 +35,31 @@ bool GatedResidual::load(
   if (!hc_norm) return false;
   if (resident_bytes) *resident_bytes += uint64_t(hcH) * sizeof(__nv_bfloat16);
 
-  if (!load_linear_proj(
-          ar, prefix + ".input_mix_weight_down", lowrank, hcH,
-          false, reserve_bytes, resident_bytes, offloaded_bytes,
-          max_stage_b, max_stage_s, max_stage_bf16, st, mix_down, err_buf, err_cap)) {
+  bool want_hc_nvfp4 = true;
+  if (const char* hq = std::getenv("SMIDDY_HC_QUANT")) {
+    if (std::string(hq) == "bf16" || std::string(hq) == "0") want_hc_nvfp4 = false;
+  }
+  auto load_hc_proj = [&](const std::string& pfx, int N, int K, LinearProj& dst) -> bool {
+    if (want_hc_nvfp4 && (N % 64) == 0 && (K % 64) == 0 &&
+        ar.find(pfx + ".weight_scale_2") == nullptr) {
+      const TensorInfo* ti = ar.find(pfx + ".weight");
+      const uint8_t* raw = ti ? ar.data_ptr(*ti) : nullptr;
+      const size_t elems = static_cast<size_t>(N) * K;
+      const bool is_b = (ti && ti->dtype == "BF16" && ti->nbytes == elems * 2);
+      const bool is_f = (ti && ti->dtype == "F32" && ti->nbytes == elems * 4);
+      if (raw && (is_b || is_f)) {
+        return load_quantized_nvfp4_proj_raw(
+            raw, is_f, N, K, st, dst, resident_bytes, err_buf, err_cap);
+      }
+    }
+    return load_linear_proj(
+        ar, pfx, N, K, false, reserve_bytes, resident_bytes, offloaded_bytes,
+        max_stage_b, max_stage_s, max_stage_bf16, st, dst, err_buf, err_cap);
+  };
+  if (!load_hc_proj(prefix + ".input_mix_weight_down", lowrank, hcH, mix_down)) {
     return false;
   }
-  if (!load_linear_proj(
-          ar, prefix + ".input_mix_weight_up", hcH, lowrank,
-          false, reserve_bytes, resident_bytes, offloaded_bytes,
-          max_stage_b, max_stage_s, max_stage_bf16, st, mix_up, err_buf, err_cap)) {
+  if (!load_hc_proj(prefix + ".input_mix_weight_up", hcH, lowrank, mix_up)) {
     return false;
   }
   if (use_combine) {

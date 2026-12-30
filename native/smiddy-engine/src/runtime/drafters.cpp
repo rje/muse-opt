@@ -3,6 +3,7 @@
 #include "runtime/context.h"
 #include "runtime/weights.h"
 #include "smiddy/generic_ops.h"
+#include "smiddy/marlin_sm120.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,19 +45,24 @@ namespace {
 
 struct AsstProj {
   bool is_i8 = false;
+  bool is_nvfp4 = false;
   int N = 0;
   int K = 0;
   __nv_bfloat16* w_bf16 = nullptr;
   int8_t* w_i8 = nullptr;
   float* scale_i8 = nullptr;
+  LinearProj nvfp4;
 
   void free_all() {
     if (w_bf16) cudaFree(w_bf16);
     if (w_i8) cudaFree(w_i8);
     if (scale_i8) cudaFree(scale_i8);
+    nvfp4.free_all();
     w_bf16 = nullptr;
     w_i8 = nullptr;
     scale_i8 = nullptr;
+    is_i8 = false;
+    is_nvfp4 = false;
   }
 };
 
@@ -73,23 +79,35 @@ struct AsstLayer {
   float* inv_freq = nullptr;
   AsstProj q_proj;
   AsstProj o_proj;
-  AsstProj gate_proj;
-  AsstProj up_proj;
+  AsstProj gate_up_proj;
   AsstProj down_proj;
 
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     f(input_ln); f(q_norm); f(post_attn_ln); f(pre_ffn_ln); f(post_ffn_ln); f(inv_freq);
-    q_proj.free_all(); o_proj.free_all(); gate_proj.free_all(); up_proj.free_all(); down_proj.free_all();
+    q_proj.free_all(); o_proj.free_all(); gate_up_proj.free_all(); down_proj.free_all();
   }
 };
+
+int parse_draft_quant_mode() {
+  const char* dd = std::getenv("SMIDDY_DRAFT_DTYPE");
+  if (!dd || dd[0] == '\0') return 2;  // default: nvfp4
+  std::string s(dd);
+  if (s == "bf16") return 0;
+  if (s == "i8") return 1;
+  return 2;
+}
+
+const char* draft_quant_label(int mode) {
+  return (mode == 2) ? "nvfp4" : ((mode == 1) ? "i8" : "bf16");
+}
 
 bool load_asst_proj(
     const WeightArchive& ar,
     const std::string& name,
     int N,
     int K,
-    bool use_i8,
+    int quant_mode,
     cudaStream_t st,
     AsstProj& out,
     uint64_t* vram_bytes,
@@ -116,7 +134,12 @@ bool load_asst_proj(
     set_err(err_buf, err_cap, "Assistant: missing/bad tensor " + detail);
     return false;
   }
-  if (use_i8 && (K & 15) == 0) {
+  if (quant_mode == 2 && (N % 64) == 0 && (K % 64) == 0) {
+    out.is_nvfp4 = true;
+    return load_quantized_nvfp4_proj_raw(
+        raw, is_f32, N, K, st, out.nvfp4, vram_bytes, err_buf, err_cap);
+  }
+  if (quant_mode >= 1 && (K & 15) == 0) {
     out.is_i8 = true;
     std::vector<int8_t> hq(elems);
     std::vector<float> hsc(N);
@@ -194,7 +217,7 @@ bool load_asst_fused_proj(
     int N0,
     int N1,
     int K,
-    bool use_i8,
+    int quant_mode,
     cudaStream_t st,
     AsstProj& out,
     uint64_t* vram_bytes,
@@ -217,8 +240,13 @@ bool load_asst_fused_proj(
     set_err(err_buf, err_cap, "DFlashDrafter: missing/bad fused tensors " + name0 + " + " + name1);
     return false;
   }
+  if (quant_mode == 2 && (N % 64) == 0 && (K % 64) == 0) {
+    out.is_nvfp4 = true;
+    return load_quantized_nvfp4_fused_proj_raw(
+        r0, f0, N0, r1, f1, N1, K, st, out.nvfp4, vram_bytes, err_buf, err_cap);
+  }
   const size_t elems = e0 + e1;
-  if (use_i8 && (K & 15) == 0) {
+  if (quant_mode >= 1 && (K & 15) == 0) {
     out.is_i8 = true;
     std::vector<int8_t> hq(elems);
     std::vector<float> hsc(N);
@@ -292,6 +320,13 @@ bool load_asst_fused_proj(
 
 inline cudaError_t run_asst_proj(
     const AsstProj& p, const __nv_bfloat16* in, __nv_bfloat16* out, int M, cudaStream_t st) {
+  if (p.is_nvfp4) {
+    return cuda::marlin_w4a16_linear(
+        in,
+        reinterpret_cast<const uint4*>(p.nvfp4.b),
+        reinterpret_cast<const uint4*>(p.nvfp4.s),
+        p.nvfp4.w_pts, false, out, M, p.N, p.K, st, p.nvfp4.s_base);
+  }
   if (p.is_i8) return cuda::generic_i8_gemv_bf16(in, p.w_i8, p.scale_i8, out, M, p.N, p.K, st);
   return cuda::generic_bf16_linear(in, p.w_bf16, out, M, p.N, p.K, st);
 }
@@ -305,7 +340,7 @@ class Gemma4MtpDrafter final : public IDrafter {
   int draft_k() const override { return draft_k_; }
   int max_verify_m() const override { return draft_k_ + 1; }
   uint64_t vram_bytes() const override { return vram_bytes_; }
-  const char* dtype_label() const override { return use_i8_ ? "i8" : "bf16"; }
+  const char* dtype_label() const override { return draft_quant_label(quant_mode_); }
 
   cudaError_t seed_hidden(
       const __nv_bfloat16* d_h, int hidden_size, cudaStream_t stream) override {
@@ -390,9 +425,8 @@ class Gemma4MtpDrafter final : public IDrafter {
         if (ce == cudaSuccess) {
           ce = cuda::generic_rmsnorm_bf16(x_, AL.pre_ffn_ln, nullptr, h_, 1, aH, norm_eps_, stream);
         }
-        if (ce == cudaSuccess) ce = run_asst_proj(AL.gate_proj, h_, gate_, 1, stream);
-        if (ce == cudaSuccess) ce = run_asst_proj(AL.up_proj, h_, up_, 1, stream);
-        if (ce == cudaSuccess) ce = cuda::generic_geglu_bf16(gate_, up_, mid_, 1, ffn_size_, stream);
+        if (ce == cudaSuccess) ce = run_asst_proj(AL.gate_up_proj, h_, gate_, 1, stream);
+        if (ce == cudaSuccess) ce = cuda::generic_geglu_concat_bf16(gate_, mid_, 1, ffn_size_, stream);
         if (ce == cudaSuccess) ce = run_asst_proj(AL.down_proj, mid_, mlp_out_, 1, stream);
         if (ce == cudaSuccess && AL.post_ffn_ln != nullptr) {
           ce = cuda::generic_rmsnorm_bf16(mlp_out_, AL.post_ffn_ln, nullptr, mlp_out_, 1, aH, norm_eps_, stream);
@@ -457,10 +491,7 @@ class Gemma4MtpDrafter final : public IDrafter {
       int kv = std::atoi(dk);
       if (kv >= 1 && kv <= max_verify_m - 1) A->draft_k_ = kv;
     }
-    A->use_i8_ = true;
-    if (const char* dd = std::getenv("SMIDDY_DRAFT_DTYPE")) {
-      if (std::string(dd) == "bf16") A->use_i8_ = false;
-    }
+    A->quant_mode_ = parse_draft_quant_mode();
     int last_swa = -1, last_full = -1;
     for (int li = 0; li < mc.num_layers; ++li) {
       if (target_layers[li].seq_mixer.attn.kv.is_global) last_full = li;
@@ -470,9 +501,9 @@ class Gemma4MtpDrafter final : public IDrafter {
 
     bool ok = true;
     uint64_t avram = 0;
-    ok = ok && load_asst_proj(A->archive_, "pre_projection.weight", A->hidden_size_, 2 * bH, A->use_i8_, stream, A->pre_proj_, &avram, err_buf, err_cap);
-    ok = ok && load_asst_proj(A->archive_, "post_projection.weight", bH, A->hidden_size_, A->use_i8_, stream, A->post_proj_, &avram, err_buf, err_cap);
-    ok = ok && load_asst_proj(A->archive_, "model.embed_tokens.weight", A->vocab_size_, A->hidden_size_, A->use_i8_, stream, A->lm_head_, &avram, err_buf, err_cap);
+    ok = ok && load_asst_proj(A->archive_, "pre_projection.weight", A->hidden_size_, 2 * bH, A->quant_mode_, stream, A->pre_proj_, &avram, err_buf, err_cap);
+    ok = ok && load_asst_proj(A->archive_, "post_projection.weight", bH, A->hidden_size_, A->quant_mode_, stream, A->post_proj_, &avram, err_buf, err_cap);
+    ok = ok && load_asst_proj(A->archive_, "model.embed_tokens.weight", A->vocab_size_, A->hidden_size_, A->quant_mode_, stream, A->lm_head_, &avram, err_buf, err_cap);
     if (ok) {
       A->norm_ = load_bf16_tensor(A->archive_, "model.norm.weight", A->hidden_size_, stream, err_buf, err_cap);
       ok = (A->norm_ != nullptr);
@@ -517,11 +548,11 @@ class Gemma4MtpDrafter final : public IDrafter {
           cudaMemcpyAsync(AL.inv_freq, hinv.data(), size_t(half_d) * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         ok = false;
       }
-      ok = ok && load_asst_proj(A->archive_, lp + ".self_attn.q_proj.weight", q_dim, A->hidden_size_, A->use_i8_, stream, AL.q_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(A->archive_, lp + ".self_attn.o_proj.weight", A->hidden_size_, q_dim, A->use_i8_, stream, AL.o_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(A->archive_, lp + ".mlp.gate_proj.weight", A->ffn_size_, A->hidden_size_, A->use_i8_, stream, AL.gate_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(A->archive_, lp + ".mlp.up_proj.weight", A->ffn_size_, A->hidden_size_, A->use_i8_, stream, AL.up_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(A->archive_, lp + ".mlp.down_proj.weight", A->hidden_size_, A->ffn_size_, A->use_i8_, stream, AL.down_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(A->archive_, lp + ".self_attn.q_proj.weight", q_dim, A->hidden_size_, A->quant_mode_, stream, AL.q_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(A->archive_, lp + ".self_attn.o_proj.weight", A->hidden_size_, q_dim, A->quant_mode_, stream, AL.o_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_fused_proj(A->archive_, lp + ".mlp.gate_proj.weight", lp + ".mlp.up_proj.weight",
+                                      A->ffn_size_, A->ffn_size_, A->hidden_size_, A->quant_mode_, stream, AL.gate_up_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(A->archive_, lp + ".mlp.down_proj.weight", A->hidden_size_, A->ffn_size_, A->quant_mode_, stream, AL.down_proj, &avram, err_buf, err_cap);
     }
     auto ab = [&](__nv_bfloat16*& p, size_t n) -> bool {
       avram += n * 2ULL;
@@ -530,7 +561,7 @@ class Gemma4MtpDrafter final : public IDrafter {
     if (ok &&
         ab(A->in_2h_, 2ULL * bH) && ab(A->x_, A->hidden_size_) && ab(A->h_, A->hidden_size_) &&
         ab(A->q_, max_aq) && ab(A->q_rope_, max_aq) && ab(A->attn_out_, max_aq) &&
-        ab(A->o_out_, A->hidden_size_) && ab(A->gate_, A->ffn_size_) && ab(A->up_, A->ffn_size_) &&
+        ab(A->o_out_, A->hidden_size_) && ab(A->gate_, 2ULL * A->ffn_size_) &&
         ab(A->mid_, A->ffn_size_) && ab(A->mlp_out_, A->hidden_size_) && ab(A->logits_, A->vocab_size_) &&
         ab(A->last_hidden_, bH) &&
         cudaMalloc(&A->d_argmax_, 4) == cudaSuccess &&
@@ -565,7 +596,7 @@ class Gemma4MtpDrafter final : public IDrafter {
   }
 
   bool enabled_ = false;
-  bool use_i8_ = true;
+  int quant_mode_ = 2;
   int draft_k_ = 4;
   int hidden_size_ = 0;
   int ffn_size_ = 0;
@@ -650,7 +681,7 @@ class DFlashDrafter final : public IDrafter {
   int draft_k() const override { return draft_k_; }
   int max_verify_m() const override { return block_size_; }
   uint64_t vram_bytes() const override { return vram_bytes_; }
-  const char* dtype_label() const override { return use_i8_ ? "i8" : "bf16"; }
+  const char* dtype_label() const override { return draft_quant_label(quant_mode_); }
   bool needs_layer_taps() const override { return enabled_; }
 
   cudaError_t seed_hidden(
@@ -767,98 +798,56 @@ class DFlashDrafter final : public IDrafter {
       return cudaErrorInvalidDevicePointer;
     }
 
-    for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
-      const auto& L = layers_[li];
-      ce = cuda::generic_rmsnorm_bf16(x_, L.input_ln, nullptr, h_, blk, H, norm_eps_, stream);
-      const __nv_bfloat16* attn_in = h_;
-      if (ce == cudaSuccess && L.has_conv) {
-        ce = run_asst_proj(L.attn_conv_proj, h_, conv_coeff_, blk, stream);
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_dflash_grouped_conv_apply_bf16(
-              h_, L.attn_conv_base, conv_coeff_, /*side=*/0, conv_tmp_,
-              blk, H, conv_group_size_, stream);
-        }
-        attn_in = conv_tmp_;
-      }
-      if (ce == cudaSuccess) ce = run_asst_proj(L.q_proj, attn_in, q_, blk, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(L.k_proj, attn_in, k_noise_, blk, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, attn_in, v_noise_, blk, stream);
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_q_norm_rope_bf16(q_, L.q_norm, inv_freq_, q_rope_, blk, Hq, D, kv_len, norm_eps_, stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_q_norm_rope_bf16(
-            k_noise_, L.k_norm, inv_freq_, k_noise_rope_, blk, Hkv, D, kv_len, norm_eps_, stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_dflash_sdpa_bf16(
-            q_rope_, L.k_cache, L.v_cache, k_noise_rope_, v_noise_, attn_out_,
-            blk, Hq, Hkv, D, kv_len, L.cache_cap, L.window_size, L.ring_mode, L.block_causal, attn_scale, stream);
-      }
-      if (ce == cudaSuccess) ce = run_asst_proj(L.o_proj, attn_out_, o_out_, blk, stream);
-      const __nv_bfloat16* attn_res = o_out_;
-      if (ce == cudaSuccess && L.has_conv) {
-        ce = cuda::generic_dflash_grouped_conv_apply_bf16(
-            o_out_, L.attn_conv_base, conv_coeff_, /*side=*/1, conv_tmp_,
-            blk, H, conv_group_size_, stream);
-        attn_res = conv_tmp_;
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_residual_add_scale_bf16(x_, attn_res, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_rmsnorm_bf16(x_, L.post_attn_ln, nullptr, h_, blk, H, norm_eps_, stream);
-      }
-      const __nv_bfloat16* mlp_in = h_;
-      if (ce == cudaSuccess && L.has_conv) {
-        ce = run_asst_proj(L.mlp_conv_proj, h_, conv_coeff_, blk, stream);
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_dflash_grouped_conv_apply_bf16(
-              h_, L.mlp_conv_base, conv_coeff_, /*side=*/0, conv_tmp_,
-              blk, H, conv_group_size_, stream);
-        }
-        mlp_in = conv_tmp_;
-      }
-      if (ce == cudaSuccess) ce = run_asst_proj(L.gate_up_proj, mlp_in, gate_up_, blk, stream);
-      if (ce == cudaSuccess) ce = cuda::generic_swiglu_concat_bf16(gate_up_, mid_, blk, F, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(L.down_proj, mid_, mlp_out_, blk, stream);
-      const __nv_bfloat16* mlp_res = mlp_out_;
-      if (ce == cudaSuccess && L.has_conv) {
-        ce = cuda::generic_dflash_grouped_conv_apply_bf16(
-            mlp_out_, L.mlp_conv_base, conv_coeff_, /*side=*/1, conv_tmp_,
-            blk, H, conv_group_size_, stream);
-        mlp_res = conv_tmp_;
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_residual_add_scale_bf16(x_, mlp_res, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
-      }
-    }
+    if (ce != cudaSuccess) return ce;
 
-    const int slot_start = sample_from_anchor_ ? 0 : 1;
-    if (ce == cudaSuccess) {
-      ce = cuda::generic_rmsnorm_bf16(
-          x_ + static_cast<size_t>(slot_start) * H, norm_, nullptr, h_, n_pred, H, norm_eps_, stream);
+    const bool can_graph =
+        use_draft_graph_ && d_kv_len_ != nullptr && h_kv_len_pin_ != nullptr &&
+        !(use_target_lm_head_ && tctx.rctx && tctx.rctx->lm_head_proj.offloaded);
+    if (can_graph && draft_warmed_up_) {
+      *h_kv_len_pin_ = kv_len;
+      ce = cudaMemcpyAsync(d_kv_len_, h_kv_len_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+      if (ce == cudaSuccess && (!draft_graph_ || graph_blk_ != blk || graph_n_pred_ != n_pred)) {
+        if (draft_graph_) {
+          cudaGraphExecDestroy(draft_graph_);
+          draft_graph_ = nullptr;
+        }
+        cudaGraph_t g = nullptr;
+        ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) ce = run_draft_body_gpu(tctx, blk, n_pred, kv_len, d_kv_len_);
+        cudaError_t ec = cudaStreamEndCapture(stream, &g);
+        if (ce == cudaSuccess) ce = ec;
+        if (ce == cudaSuccess && g != nullptr) {
+          ce = cudaGraphInstantiate(&draft_graph_, g, nullptr, nullptr, 0);
+          cudaGraphDestroy(g);
+        } else if (g != nullptr) {
+          cudaGraphDestroy(g);
+        }
+        if (ce != cudaSuccess || !draft_graph_) {
+          std::fprintf(stderr, "[smiddy] warn: DFlash CUDA graph capture failed (blk=%d n_pred=%d: %s); falling back to eager\n",
+                       blk, n_pred, cudaGetErrorString(ce));
+          cudaGetLastError();
+          draft_graph_ = nullptr;
+          use_draft_graph_ = false;
+          ce = run_draft_body_gpu(tctx, blk, n_pred, kv_len, nullptr);
+        } else {
+          graph_blk_ = blk;
+          graph_n_pred_ = n_pred;
+        }
+      } else if (ce == cudaSuccess) {
+        ce = cudaGraphLaunch(draft_graph_, stream);
+      }
+    } else {
+      ce = run_draft_body_gpu(tctx, blk, n_pred, kv_len, nullptr);
+      if (ce == cudaSuccess && can_graph) draft_warmed_up_ = true;
     }
-    if (ce == cudaSuccess) {
-      ce = use_target_lm_head_
-          ? tctx.run_target_lm_head(h_, logits_, n_pred)
-          : run_asst_proj(lm_head_, h_, logits_, n_pred, stream);
-    }
+    if (ce != cudaSuccess) return ce;
+
     if (has_selector_) {
       const int K = selector_top_k_;
       const int R = selector_rank_;
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_topk_rows_bf16(
-            logits_, n_pred, lm_vocab_size_, K, d_topk_vals_, d_topk_ids_, output_multiplier_, stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = run_asst_proj(sel_hidden_proj_, h_, sel_h_proj_, n_pred, stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(h_topk_vals_pin_, d_topk_vals_,
-                             static_cast<size_t>(n_pred) * K * sizeof(float),
-                             cudaMemcpyDeviceToHost, stream);
-      }
+      ce = cudaMemcpyAsync(h_topk_vals_pin_, d_topk_vals_,
+                           static_cast<size_t>(n_pred) * K * sizeof(float),
+                           cudaMemcpyDeviceToHost, stream);
       if (ce == cudaSuccess) {
         ce = cudaMemcpyAsync(h_topk_ids_pin_, d_topk_ids_,
                              static_cast<size_t>(n_pred) * K * sizeof(int32_t),
@@ -906,15 +895,9 @@ class DFlashDrafter final : public IDrafter {
       (void)kv_dim;
       return cudaSuccess;
     }
-    for (int i = 0; i < n_pred && ce == cudaSuccess; ++i) {
-      ce = cuda::generic_argmax_bf16(
-          logits_ + static_cast<size_t>(i) * lm_vocab_size_, lm_vocab_size_, d_argmax_batch_ + i, stream);
-    }
     int32_t h_raw[16];
-    if (ce == cudaSuccess) {
-      ce = cudaMemcpyAsync(h_raw, d_argmax_batch_, static_cast<size_t>(n_pred) * sizeof(int32_t),
-                           cudaMemcpyDeviceToHost, stream);
-    }
+    ce = cudaMemcpyAsync(h_raw, d_argmax_batch_, static_cast<size_t>(n_pred) * sizeof(int32_t),
+                         cudaMemcpyDeviceToHost, stream);
     if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) return ce;
     for (int i = 0; i < n_pred; ++i) {
@@ -1046,10 +1029,9 @@ class DFlashDrafter final : public IDrafter {
       int max_k = D->sample_from_anchor_ ? D->block_size_ : (D->block_size_ - 1);
       if (kv >= 1 && kv <= max_verify_m - 1 && kv <= max_k) D->draft_k_ = kv;
     }
-    D->use_i8_ = true;
-    if (const char* dd = std::getenv("SMIDDY_DRAFT_DTYPE")) {
-      if (std::string(dd) == "bf16") D->use_i8_ = false;
-    }
+    D->quant_mode_ = parse_draft_quant_mode();
+    D->use_draft_graph_ =
+        !(std::getenv("SMIDDY_NO_DRAFT_GRAPH") && std::string(std::getenv("SMIDDY_NO_DRAFT_GRAPH")) == "1");
     D->tap_id_to_slot_.assign(mc.num_layers + 1, -1);
     for (int s = 0; s < D->n_taps_; ++s) {
       D->tap_id_to_slot_[aux_ids[s]] = s;
@@ -1082,7 +1064,7 @@ class DFlashDrafter final : public IDrafter {
     const int fc_in = D->n_taps_ * D->target_hidden_size_;
     const std::string pfx_fc = (D->archive_.find("fc.weight") != nullptr) ? "" : "model.";
     ok = ok && load_asst_proj(D->archive_, pfx_fc + "fc.weight", D->hidden_size_, fc_in,
-                              D->use_i8_, stream, D->fc_, &avram, err_buf, err_cap);
+                              D->quant_mode_, stream, D->fc_, &avram, err_buf, err_cap);
     if (ok) {
       D->hidden_norm_ = load_bf16_tensor(D->archive_, pfx_fc + "hidden_norm.weight", D->hidden_size_, stream, err_buf, err_cap);
       D->norm_ = load_bf16_tensor(D->archive_, pfx_fc + "norm.weight", D->hidden_size_, stream, err_buf, err_cap);
@@ -1096,7 +1078,7 @@ class DFlashDrafter final : public IDrafter {
         const std::string lm_name =
             (D->archive_.find("lm_head.weight") != nullptr) ? "lm_head.weight" : "model.lm_head.weight";
         ok = load_asst_proj(D->archive_, lm_name, D->lm_vocab_size_, D->hidden_size_,
-                            D->use_i8_, stream, D->lm_head_, &avram, err_buf, err_cap);
+                            D->quant_mode_, stream, D->lm_head_, &avram, err_buf, err_cap);
       } else {
         D->use_target_lm_head_ = true;
         D->use_draft_vocab_ = false;
@@ -1109,7 +1091,7 @@ class DFlashDrafter final : public IDrafter {
           : "model.candidate_selector.";
       // Keep the small [R, H] hidden projection in BF16 for exact selector scoring.
       ok = load_asst_proj(D->archive_, spfx + "hidden_projection.weight",
-                          D->selector_rank_, D->hidden_size_, /*use_i8=*/false,
+                          D->selector_rank_, D->hidden_size_, /*quant_mode=*/0,
                           stream, D->sel_hidden_proj_, &avram, err_buf, err_cap);
       const size_t cb_bytes = static_cast<size_t>(D->target_vocab_size_) * D->selector_rank_ * sizeof(__nv_bfloat16);
       const TensorInfo* pti = D->archive_.find(spfx + "predecessor_codebook");
@@ -1171,13 +1153,13 @@ class DFlashDrafter final : public IDrafter {
       if (!L.input_ln || !L.post_attn_ln || !L.q_norm || !L.k_norm) ok = false;
       avram += 2ULL * (H + head_d) * sizeof(__nv_bfloat16);
 
-      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.q_proj.weight", q_dim, H, D->use_i8_, stream, L.q_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.k_proj.weight", kv_dim, H, D->use_i8_, stream, L.k_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.v_proj.weight", kv_dim, H, D->use_i8_, stream, L.v_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.o_proj.weight", H, q_dim, D->use_i8_, stream, L.o_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.q_proj.weight", q_dim, H, D->quant_mode_, stream, L.q_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.k_proj.weight", kv_dim, H, D->quant_mode_, stream, L.k_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.v_proj.weight", kv_dim, H, D->quant_mode_, stream, L.v_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.o_proj.weight", H, q_dim, D->quant_mode_, stream, L.o_proj, &avram, err_buf, err_cap);
       ok = ok && load_asst_fused_proj(D->archive_, lp + ".mlp.gate_proj.weight", lp + ".mlp.up_proj.weight",
-                                      F, F, H, D->use_i8_, stream, L.gate_up_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(D->archive_, lp + ".mlp.down_proj.weight", H, F, D->use_i8_, stream, L.down_proj, &avram, err_buf, err_cap);
+                                      F, F, H, D->quant_mode_, stream, L.gate_up_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(D->archive_, lp + ".mlp.down_proj.weight", H, F, D->quant_mode_, stream, L.down_proj, &avram, err_buf, err_cap);
       if (ok && D->conv_kernel_size_ == 2) {
         const int conv_out = 4 * (H / D->conv_group_size_);
         L.attn_conv_base = load_bf16_tensor(D->archive_, lp + ".attention_conv.base_kernel", 4ULL * H, stream, err_buf, err_cap);
@@ -1185,9 +1167,9 @@ class DFlashDrafter final : public IDrafter {
         avram += 8ULL * H * sizeof(__nv_bfloat16);
         if (!L.attn_conv_base || !L.mlp_conv_base) ok = false;
         ok = ok && load_asst_proj(D->archive_, lp + ".attention_conv.kernel_projection.weight",
-                                  conv_out, H, D->use_i8_, stream, L.attn_conv_proj, &avram, err_buf, err_cap);
+                                  conv_out, H, D->quant_mode_, stream, L.attn_conv_proj, &avram, err_buf, err_cap);
         ok = ok && load_asst_proj(D->archive_, lp + ".mlp_conv.kernel_projection.weight",
-                                  conv_out, H, D->use_i8_, stream, L.mlp_conv_proj, &avram, err_buf, err_cap);
+                                  conv_out, H, D->quant_mode_, stream, L.mlp_conv_proj, &avram, err_buf, err_cap);
         if (ok) L.has_conv = true;
       }
 
@@ -1227,6 +1209,8 @@ class DFlashDrafter final : public IDrafter {
           cudaMallocHost(&D->h_topk_ids_pin_, blk * static_cast<size_t>(D->selector_top_k_) * sizeof(int32_t)) == cudaSuccess &&
           cudaMallocHost(&D->h_sel_h_proj_pin_, blk * static_cast<size_t>(D->selector_rank_) * sizeof(__nv_bfloat16)) == cudaSuccess)) &&
         cudaMalloc(&D->d_argmax_batch_, blk * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&D->d_kv_len_, sizeof(int32_t)) == cudaSuccess &&
+        cudaMallocHost(&D->h_kv_len_pin_, sizeof(int32_t)) == cudaSuccess &&
         cudaMallocHost(&D->h_embed_pin_, blk * H * sizeof(__nv_bfloat16)) == cudaSuccess) {
       D->vram_bytes_ = avram;
       D->enabled_ = true;
@@ -1242,6 +1226,115 @@ class DFlashDrafter final : public IDrafter {
   }
 
  private:
+  cudaError_t run_draft_body_gpu(
+      TargetDraftContext& tctx,
+      int blk,
+      int n_pred,
+      int kv_len,
+      const int32_t* d_kv_len_opt) {
+    const auto stream = tctx.stream;
+    const int H = hidden_size_;
+    const int Hq = num_heads_;
+    const int Hkv = num_kv_heads_;
+    const int D = head_dim_;
+    const int F = ffn_size_;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+    cudaError_t ce = cudaSuccess;
+    for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
+      const auto& L = layers_[li];
+      ce = cuda::generic_rmsnorm_bf16(x_, L.input_ln, nullptr, h_, blk, H, norm_eps_, stream);
+      const __nv_bfloat16* attn_in = h_;
+      if (ce == cudaSuccess && L.has_conv) {
+        ce = run_asst_proj(L.attn_conv_proj, h_, conv_coeff_, blk, stream);
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_dflash_grouped_conv_apply_bf16(
+              h_, L.attn_conv_base, conv_coeff_, /*side=*/0, conv_tmp_,
+              blk, H, conv_group_size_, stream);
+        }
+        attn_in = conv_tmp_;
+      }
+      if (ce == cudaSuccess) ce = run_asst_proj(L.q_proj, attn_in, q_, blk, stream);
+      if (ce == cudaSuccess) ce = run_asst_proj(L.k_proj, attn_in, k_noise_, blk, stream);
+      if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, attn_in, v_noise_, blk, stream);
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_q_norm_rope_bf16(
+            q_, L.q_norm, inv_freq_, q_rope_, blk, Hq, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+      }
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_q_norm_rope_bf16(
+            k_noise_, L.k_norm, inv_freq_, k_noise_rope_, blk, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+      }
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_dflash_sdpa_bf16(
+            q_rope_, L.k_cache, L.v_cache, k_noise_rope_, v_noise_, attn_out_,
+            blk, Hq, Hkv, D, kv_len, L.cache_cap, L.window_size, L.ring_mode, L.block_causal, attn_scale, stream, d_kv_len_opt);
+      }
+      if (ce == cudaSuccess) ce = run_asst_proj(L.o_proj, attn_out_, o_out_, blk, stream);
+      const __nv_bfloat16* attn_res = o_out_;
+      if (ce == cudaSuccess && L.has_conv) {
+        ce = cuda::generic_dflash_grouped_conv_apply_bf16(
+            o_out_, L.attn_conv_base, conv_coeff_, /*side=*/1, conv_tmp_,
+            blk, H, conv_group_size_, stream);
+        attn_res = conv_tmp_;
+      }
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_residual_add_scale_bf16(x_, attn_res, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_rmsnorm_bf16(x_, L.post_attn_ln, nullptr, h_, blk, H, norm_eps_, stream);
+      }
+      const __nv_bfloat16* mlp_in = h_;
+      if (ce == cudaSuccess && L.has_conv) {
+        ce = run_asst_proj(L.mlp_conv_proj, h_, conv_coeff_, blk, stream);
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_dflash_grouped_conv_apply_bf16(
+              h_, L.mlp_conv_base, conv_coeff_, /*side=*/0, conv_tmp_,
+              blk, H, conv_group_size_, stream);
+        }
+        mlp_in = conv_tmp_;
+      }
+      if (ce == cudaSuccess) ce = run_asst_proj(L.gate_up_proj, mlp_in, gate_up_, blk, stream);
+      if (ce == cudaSuccess) ce = cuda::generic_swiglu_concat_bf16(gate_up_, mid_, blk, F, stream);
+      if (ce == cudaSuccess) ce = run_asst_proj(L.down_proj, mid_, mlp_out_, blk, stream);
+      const __nv_bfloat16* mlp_res = mlp_out_;
+      if (ce == cudaSuccess && L.has_conv) {
+        ce = cuda::generic_dflash_grouped_conv_apply_bf16(
+            mlp_out_, L.mlp_conv_base, conv_coeff_, /*side=*/1, conv_tmp_,
+            blk, H, conv_group_size_, stream);
+        mlp_res = conv_tmp_;
+      }
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_residual_add_scale_bf16(x_, mlp_res, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
+      }
+    }
+    const int slot_start = sample_from_anchor_ ? 0 : 1;
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_rmsnorm_bf16(
+          x_ + static_cast<size_t>(slot_start) * H, norm_, nullptr, h_, n_pred, H, norm_eps_, stream);
+    }
+    if (ce == cudaSuccess) {
+      ce = use_target_lm_head_
+          ? tctx.run_target_lm_head(h_, logits_, n_pred)
+          : run_asst_proj(lm_head_, h_, logits_, n_pred, stream);
+    }
+    if (has_selector_) {
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_topk_rows_bf16(
+            logits_, n_pred, lm_vocab_size_, selector_top_k_,
+            d_topk_vals_, d_topk_ids_, output_multiplier_, stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = run_asst_proj(sel_hidden_proj_, h_, sel_h_proj_, n_pred, stream);
+      }
+    } else {
+      for (int i = 0; i < n_pred && ce == cudaSuccess; ++i) {
+        ce = cuda::generic_argmax_bf16(
+            logits_ + static_cast<size_t>(i) * lm_vocab_size_, lm_vocab_size_, d_argmax_batch_ + i, stream);
+      }
+    }
+    return ce;
+  }
+
   cudaError_t ingest_context_taps(int row_offset, int n_rows, int start_pos, cudaStream_t stream) {
     if (n_rows <= 0) return cudaSuccess;
     const int H = hidden_size_;
@@ -1274,6 +1367,9 @@ class DFlashDrafter final : public IDrafter {
 
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    if (draft_graph_) { cudaGraphExecDestroy(draft_graph_); draft_graph_ = nullptr; }
+    f(d_kv_len_);
+    if (h_kv_len_pin_) { cudaFreeHost(h_kv_len_pin_); h_kv_len_pin_ = nullptr; }
     fc_.free_all();
     lm_head_.free_all();
     sel_hidden_proj_.free_all();
@@ -1300,7 +1396,14 @@ class DFlashDrafter final : public IDrafter {
 
   bool enabled_ = false;
   bool is_dflash2_ = false;
-  bool use_i8_ = true;
+  int quant_mode_ = 2;
+  bool use_draft_graph_ = true;
+  bool draft_warmed_up_ = false;
+  int graph_blk_ = 0;
+  int graph_n_pred_ = 0;
+  cudaGraphExec_t draft_graph_ = nullptr;
+  int32_t* d_kv_len_ = nullptr;
+  int32_t* h_kv_len_pin_ = nullptr;
   bool use_draft_vocab_ = false;
   bool use_target_lm_head_ = false;
   bool has_selector_ = false;

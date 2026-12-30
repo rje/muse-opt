@@ -48,6 +48,24 @@ cudaError_t generic_bf16_linear(
     cudaStream_t stream);
 
 // Lightweight Q-only RMSNorm + RoPE (no K/V or KV write) for KV-sharing assistant layers.
+// Computes max_i |x[i]| and updates *d_amax via atomicMax (caller zeros d_amax once before stripes).
+cudaError_t generic_absmax_bf16(
+    const __nv_bfloat16* x,
+    int64_t numel,
+    float* d_amax,
+    cudaStream_t stream);
+
+// Quantizes BF16 [rows, K] into ModelOpt raw NVFP4 (q [rows, K/2], UE4M3 scale [rows, K/16])
+// using a shared per-tensor scale w_pts = amax / (6.0f * 448.0f). Requires (K % 16) == 0.
+cudaError_t generic_quantize_bf16_to_nvfp4(
+    const __nv_bfloat16* w_bf16,
+    float w_pts,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    int rows,
+    int K,
+    cudaStream_t stream);
+
 cudaError_t generic_q_norm_rope_bf16(
     const __nv_bfloat16* q_in,
     const __nv_bfloat16* q_norm_bf16,
@@ -58,7 +76,8 @@ cudaError_t generic_q_norm_rope_bf16(
     int D,
     int start_pos,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // K-only RMSNorm + HF rotate_half RoPE + V copy into BF16 ring/linear KV cache (DFlash context ingest).
 cudaError_t generic_kv_norm_rope_write_bf16(
@@ -96,7 +115,8 @@ cudaError_t generic_dflash_sdpa_bf16(
     bool ring_mode,
     bool block_causal,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // Symmetric per-row INT8 linear (for compact tied lm_head and INT8 assistant projections):
 //   y[m, n] = (sum_k x[m, k] * float(w[n, k])) * row_scale[n]
@@ -676,6 +696,8 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     int K,
     cudaStream_t stream,
     int s_base = -1,
-    int tile_m = 16);
+    int tile_m = 16,
+    const int32_t* d_tile_exp_ids = nullptr,
+    bool force_fp32acc = false);
 
 }  // namespace smiddy::cuda

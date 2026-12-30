@@ -761,6 +761,120 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
           }
         }
 
+        static const bool use_grouped_verify =
+            (std::getenv("SMIDDY_MOE_GROUPED_VERIFY") && std::string(std::getenv("SMIDDY_MOE_GROUPED_VERIFY")) == "1");
+        const size_t stride_u4 = ctx.exp_cache_stride / 16;
+        if (use_grouped_verify && (moe.H % 64) == 0 && (moe.moe_ffn % 64) == 0 &&
+            ctx.d_moe_tile_meta != nullptr && ctx.d_moe_tile_exp_ids != nullptr &&
+            ctx.h_exp_row_ids_pin != nullptr && ctx.h_exp_slot_ids_pin != nullptr) {
+          std::sort(hits.begin(), hits.end(), [](const SlotRec& a, const SlotRec& b) {
+            return (a.cs != b.cs) ? (a.cs < b.cs) : (a.out < b.out);
+          });
+          std::sort(misses.begin(), misses.end(), [](const SlotRec& a, const SlotRec& b) {
+            return (a.cs != b.cs) ? (a.cs < b.cs) : (a.out < b.out);
+          });
+          auto pack_tiles = [&](const std::vector<SlotRec>& recs, int off, int& n_tiles_out) {
+            int r_n = static_cast<int>(recs.size());
+            for (int i = 0; i < r_n; ++i) {
+              ctx.h_exp_row_ids_pin[off + i] = recs[i].row;
+              ctx.h_exp_slot_ids_pin[off + i] = recs[i].out;
+            }
+            int p = 0;
+            while (p < r_n) {
+              int cs = recs[p].cs;
+              int e = recs[p].e;
+              int end = p + 1;
+              while (end < r_n && recs[end].cs == cs) ++end;
+              for (int p0 = p; p0 < end; p0 += 16) {
+                int cnt = std::min(16, end - p0);
+                ctx.h_moe_tile_meta_pin[n_tiles_out * 3 + 0] = cs;
+                ctx.h_moe_tile_meta_pin[n_tiles_out * 3 + 1] = p0;
+                ctx.h_moe_tile_meta_pin[n_tiles_out * 3 + 2] = cnt;
+                ctx.h_moe_tile_exp_ids_pin[n_tiles_out] = e;
+                ++n_tiles_out;
+              }
+              p = end;
+            }
+          };
+          int n_hit_tiles = 0;
+          pack_tiles(hits, 0, n_hit_tiles);
+          int total_tiles = n_hit_tiles;
+          pack_tiles(misses, n_hit, total_tiles);
+          int n_miss_tiles = total_tiles - n_hit_tiles;
+
+          if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(ctx.d_exp_row_ids, ctx.h_exp_row_ids_pin, size_t(n_assign) * 4,
+                                 cudaMemcpyHostToDevice, ctx.stream);
+          }
+          if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(ctx.d_exp_slot_ids, ctx.h_exp_slot_ids_pin, size_t(n_assign) * 4,
+                                 cudaMemcpyHostToDevice, ctx.stream);
+          }
+          if (ce == cudaSuccess && total_tiles > 0) {
+            ce = cudaMemcpyAsync(ctx.d_moe_tile_meta, ctx.h_moe_tile_meta_pin, size_t(total_tiles) * 3 * 4,
+                                 cudaMemcpyHostToDevice, ctx.stream);
+          }
+          if (ce == cudaSuccess && total_tiles > 0) {
+            ce = cudaMemcpyAsync(ctx.d_moe_tile_exp_ids, ctx.h_moe_tile_exp_ids_pin, size_t(total_tiles) * 4,
+                                 cudaMemcpyHostToDevice, ctx.stream);
+          }
+          if (n_hit > 0 && ce == cudaSuccess) {
+            ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+                ctx.h,
+                reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_b),
+                reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_s),
+                moe.gate_up_s2, ctx.d_moe_tile_meta, n_hit_tiles, stride_u4, stride_u4,
+                ctx.d_exp_row_ids, nullptr, ctx.gate_buf, 2 * moe.moe_ffn, moe.H,
+                ctx.stream, moe.gu_s_base, 16, ctx.d_moe_tile_exp_ids, /*force_fp32acc=*/true);
+            if (ce == cudaSuccess) {
+              ce = ctx.use_geglu
+                  ? cuda::generic_geglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, n_hit, moe.moe_ffn, ctx.stream)
+                  : cuda::generic_swiglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, n_hit, moe.moe_ffn, ctx.stream);
+            }
+            if (ce == cudaSuccess) {
+              ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+                  ctx.mid_buf,
+                  reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_b),
+                  reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_s),
+                  moe.down_s2, ctx.d_moe_tile_meta, n_hit_tiles, stride_u4, stride_u4,
+                  nullptr, ctx.d_exp_slot_ids, ctx.exp_out_buf, moe.H, moe.moe_ffn,
+                  ctx.stream, moe.dn_s_base, 16, ctx.d_moe_tile_exp_ids, /*force_fp32acc=*/true);
+            }
+          }
+          if (n_miss > 0 && ce == cudaSuccess) {
+            ce = cudaStreamWaitEvent(ctx.stream, ctx.exp_dma_ev[n_umiss - 1], 0);
+            if (ce == cudaSuccess) {
+              ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+                  ctx.h,
+                  reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_b),
+                  reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_s),
+                  moe.gate_up_s2, ctx.d_moe_tile_meta + n_hit_tiles * 3, n_miss_tiles, stride_u4, stride_u4,
+                  ctx.d_exp_row_ids + n_hit, nullptr, ctx.gate_buf, 2 * moe.moe_ffn, moe.H,
+                  ctx.stream, moe.gu_s_base, 16, ctx.d_moe_tile_exp_ids + n_hit_tiles, /*force_fp32acc=*/true);
+            }
+            if (ce == cudaSuccess) {
+              ce = ctx.use_geglu
+                  ? cuda::generic_geglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, n_miss, moe.moe_ffn, ctx.stream)
+                  : cuda::generic_swiglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, n_miss, moe.moe_ffn, ctx.stream);
+            }
+            if (ce == cudaSuccess) {
+              ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+                  ctx.mid_buf,
+                  reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_b),
+                  reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_s),
+                  moe.down_s2, ctx.d_moe_tile_meta + n_hit_tiles * 3, n_miss_tiles, stride_u4, stride_u4,
+                  nullptr, ctx.d_exp_slot_ids + n_hit, ctx.exp_out_buf, moe.H, moe.moe_ffn,
+                  ctx.stream, moe.dn_s_base, 16, ctx.d_moe_tile_exp_ids + n_hit_tiles, /*force_fp32acc=*/true);
+            }
+          }
+          if (ce == cudaSuccess) {
+            ce = cuda::generic_moe_reduce_weighted_bf16(
+                ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+          }
+          for (int s : pinned_slots) ctx.lru_slot_pin[s] = 0;
+          return ce;
+        }
+
         const int cap = ctx.moe_batch_meta_cap;
         int32_t* h_e = ctx.h_moe_batch_meta_pin;
         int32_t* h_cs = h_e + cap;
@@ -789,7 +903,6 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
         const int32_t* d_cs = d_e + cap;
         const int32_t* d_row = d_cs + cap;
         const int32_t* d_out = d_row + cap;
-        const size_t stride_u4 = ctx.exp_cache_stride / 16;
 
         if (n_hit > 0 && ce == cudaSuccess) {
           ce = cuda::marlin_w4a16_moe_decode(

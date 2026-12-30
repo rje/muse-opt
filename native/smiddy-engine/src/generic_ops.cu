@@ -289,6 +289,64 @@ __global__ void generic_geglu_to_nvfp4_kernel(
   }
 }
 
+__global__ void generic_absmax_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    int64_t numel,
+    float* __restrict__ d_amax) {
+  float local_max = 0.0f;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = idx; i < numel; i += stride) {
+    float v = fabsf(__bfloat162float(x[i]));
+    if (v > local_max) local_max = v;
+  }
+  float bmax = block_reduce_max(local_max);
+  if (threadIdx.x == 0 && bmax > 0.0f) {
+    atomicMax(reinterpret_cast<int*>(d_amax), __float_as_int(bmax));
+  }
+}
+
+__global__ void generic_quantize_bf16_to_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ w_bf16,
+    float w_pts,
+    uint8_t* __restrict__ out_q,
+    uint8_t* __restrict__ out_s,
+    int rows,
+    int K) {
+  int n_groups = K >> 4;
+  int64_t group_id = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 4;
+  int lane = threadIdx.x & 15;
+  int64_t total_groups = static_cast<int64_t>(rows) * n_groups;
+  if (group_id >= total_groups) return;
+
+  int64_t row = group_id / n_groups;
+  int grp = static_cast<int>(group_id - row * n_groups);
+  float val = __bfloat162float(w_bf16[row * K + (grp << 4) + lane]);
+
+  float amax = fabsf(val);
+  unsigned mask = __activemask();
+  amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 8));
+  amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 4));
+  amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+
+  float raw_sc = (w_pts > 0.0f) ? fminf(amax / (kFp4Max * w_pts), kFp8E4M3Max) : 0.0f;
+  __nv_fp8_storage_t sc_byte = __nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3);
+  float sc_f = __half2float(__half_raw{__nv_cvt_fp8_to_halfraw(sc_byte, __NV_E4M3)});
+  float eff = sc_f * w_pts;
+
+  float scaled = (eff > 0.0f) ? (val / eff) : 0.0f;
+  uint8_t code = fp32_to_fp4_e2m1_rn(scaled);
+  uint8_t partner = static_cast<uint8_t>(__shfl_down_sync(mask, code, 1));
+
+  if ((lane & 1) == 0) {
+    out_q[row * (K >> 1) + (grp << 3) + (lane >> 1)] = (code & 0x0Fu) | ((partner & 0x0Fu) << 4);
+  }
+  if (lane == 0) {
+    out_s[row * n_groups + grp] = static_cast<uint8_t>(sc_byte);
+  }
+}
+
 // Q-only RMSNorm + RoPE (for KV-sharing assistant layers).
 __global__ void generic_q_norm_rope_kernel(
     const __nv_bfloat16* __restrict__ q_in,
@@ -298,10 +356,11 @@ __global__ void generic_q_norm_rope_kernel(
     int Hq,
     int D,
     int start_pos,
-    float eps) {
+    float eps,
+    const int32_t* __restrict__ d_pos_opt) {
   int m = blockIdx.y;
   int h_idx = blockIdx.x;
-  int pos = start_pos + m;
+  int pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
   int half_d = D >> 1;
   extern __shared__ float smem_head[];
   const __nv_bfloat16* src = q_in + (static_cast<size_t>(m) * Hq + h_idx) * D;
@@ -2563,6 +2622,37 @@ cudaError_t generic_bf16_linear(
   return cudaGetLastError();
 }
 
+cudaError_t generic_absmax_bf16(
+    const __nv_bfloat16* x,
+    int64_t numel,
+    float* d_amax,
+    cudaStream_t stream) {
+  if (!x || !d_amax || numel <= 0) return cudaErrorInvalidValue;
+  constexpr int threads = 256;
+  int blocks = static_cast<int>(std::min<int64_t>(1024, (numel + threads - 1) / threads));
+  generic_absmax_bf16_kernel<<<blocks, threads, 0, stream>>>(x, numel, d_amax);
+  return cudaGetLastError();
+}
+
+cudaError_t generic_quantize_bf16_to_nvfp4(
+    const __nv_bfloat16* w_bf16,
+    float w_pts,
+    uint8_t* out_q,
+    uint8_t* out_s,
+    int rows,
+    int K,
+    cudaStream_t stream) {
+  if (!w_bf16 || !out_q || !out_s || rows <= 0 || K <= 0 || (K & 15) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  int64_t total_groups = static_cast<int64_t>(rows) * (K >> 4);
+  constexpr int groups_per_block = 16;
+  int blocks = static_cast<int>((total_groups + groups_per_block - 1) / groups_per_block);
+  generic_quantize_bf16_to_nvfp4_kernel<<<blocks, groups_per_block * 16, 0, stream>>>(
+      w_bf16, w_pts, out_q, out_s, rows, K);
+  return cudaGetLastError();
+}
+
 cudaError_t generic_q_norm_rope_bf16(
     const __nv_bfloat16* q_in,
     const __nv_bfloat16* q_norm_bf16,
@@ -2573,13 +2663,14 @@ cudaError_t generic_q_norm_rope_bf16(
     int D,
     int start_pos,
     float eps,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   if (M <= 0 || Hq <= 0 || D <= 0) return cudaErrorInvalidValue;
   dim3 grid(Hq, M);
   int threads = (D >= 256) ? 256 : 128;
   size_t smem = static_cast<size_t>(D) * sizeof(float);
   generic_q_norm_rope_kernel<<<grid, threads, smem, stream>>>(
-      q_in, q_norm_bf16, inv_freq, q_out, Hq, D, start_pos, eps);
+      q_in, q_norm_bf16, inv_freq, q_out, Hq, D, start_pos, eps, d_pos_opt);
   return cudaGetLastError();
 }
 
@@ -2730,7 +2821,8 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
     int window_size,
     bool ring_mode,
     bool block_causal,
-    float scale) {
+    float scale,
+    const int32_t* __restrict__ d_pos_opt) {
   constexpr int D = VEC * 32;
   constexpr int kWarps = 8;
   const int h = blockIdx.x;
@@ -2740,9 +2832,10 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
   const int lane = threadIdx.x & 31;
   const int d0 = lane * VEC;
 
-  const int q_pos = ctx_len + m;
+  const int eff_ctx = d_pos_opt ? *d_pos_opt : ctx_len;
+  const int q_pos = eff_ctx + m;
   const int t_start = (window_size > 0) ? max(0, q_pos - window_size + 1) : 0;
-  const int ctx_n = max(0, ctx_len - t_start);
+  const int ctx_n = max(0, eff_ctx - t_start);
   const int noise_n = block_causal ? (m + 1) : M;
   const int total_k = ctx_n + noise_n;
 
@@ -2862,8 +2955,9 @@ cudaError_t generic_dflash_sdpa_bf16(
     bool ring_mode,
     bool block_causal,
     float scale,
-    cudaStream_t stream) {
-  if (M <= 0 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0 || ctx_len < 0 || cache_cap <= 0) {
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
+  if (M <= 0 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0 || (ctx_len < 0 && !d_pos_opt) || cache_cap <= 0) {
     return cudaErrorInvalidValue;
   }
   dim3 grid(Hq, M);
@@ -2872,22 +2966,22 @@ cudaError_t generic_dflash_sdpa_bf16(
     case 64:
       generic_dflash_sdpa_bf16_kernel<2><<<grid, threads, 0, stream>>>(
           q, k_ctx, v_ctx, k_noise, v_noise, out, M, Hq, Hkv,
-          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale);
+          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale, d_pos_opt);
       break;
     case 128:
       generic_dflash_sdpa_bf16_kernel<4><<<grid, threads, 0, stream>>>(
           q, k_ctx, v_ctx, k_noise, v_noise, out, M, Hq, Hkv,
-          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale);
+          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale, d_pos_opt);
       break;
     case 256:
       generic_dflash_sdpa_bf16_kernel<8><<<grid, threads, 0, stream>>>(
           q, k_ctx, v_ctx, k_noise, v_noise, out, M, Hq, Hkv,
-          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale);
+          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale, d_pos_opt);
       break;
     case 512:
       generic_dflash_sdpa_bf16_kernel<16><<<grid, threads, 0, stream>>>(
           q, k_ctx, v_ctx, k_noise, v_noise, out, M, Hq, Hkv,
-          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale);
+          ctx_len, cache_cap, window_size, ring_mode, block_causal, scale, d_pos_opt);
       break;
     default:
       return cudaErrorInvalidValue;
@@ -5200,7 +5294,8 @@ __global__ void generic_marlin_w4a16_moe_grouped_bf16_kernel(
     __nv_bfloat16* __restrict__ C_out,
     int N,
     int K,
-    uint32_t s_base4) {
+    uint32_t s_base4,
+    const int32_t* __restrict__ d_tile_exp_ids) {
   constexpr int STAGES = 2;
   constexpr int M_MAX = M_TILES * 16;
   constexpr int BN_WARPS = 4;
@@ -5218,10 +5313,11 @@ __global__ void generic_marlin_w4a16_moe_grouped_bf16_kernel(
   int e = d_tile_meta[tile_idx * 3 + 0];
   int pos_start = d_tile_meta[tile_idx * 3 + 1];
   int row_count = d_tile_meta[tile_idx * 3 + 2];
+  int w_e = d_tile_exp_ids ? d_tile_exp_ids[tile_idx] : e;
 
   const uint4* B_slot = B_pack_all + static_cast<size_t>(e) * b_stride_u4;
   const uint4* S_slot = S_pack_all + static_cast<size_t>(e) * s_stride_u4;
-  const float g_sc = (w_pts_all ? w_pts_all[e] : 1.0f) * 256.0f;
+  const float g_sc = (w_pts_all ? w_pts_all[w_e] : 1.0f) * 256.0f;
 
   int warp_id = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -5421,14 +5517,16 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     int K,
     cudaStream_t stream,
     int s_base,
-    int tile_m) {
+    int tile_m,
+    const int32_t* d_tile_exp_ids,
+    bool force_fp32acc) {
   if (!a_bf16 || !b_pack_all || !s_pack_all || !d_tile_meta || !c_out ||
       n_tiles <= 0 || (N % 64) != 0 || (K % 64) != 0 || (tile_m != 16 && tile_m != 32)) {
     return (n_tiles == 0) ? cudaSuccess : cudaErrorInvalidValue;
   }
   const int gn = N / 64;
   const bool use_s6b = (s_base >= 0);
-  const bool use_f16acc = cuda::get_marlin_prefill_f16acc_enabled();
+  const bool use_f16acc = !force_fp32acc && cuda::get_marlin_prefill_f16acc_enabled();
   const uint32_t s_base4 = use_s6b ? (static_cast<uint32_t>(s_base & 0xFF) * 0x01010101u) : 0u;
   auto launch = [&]<bool S6B, bool F16A, int MT>() {
     constexpr size_t a_vec = (MT * 16 * 64) / 8;
@@ -5436,7 +5534,7 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     size_t smem = 2ULL * (a_vec + 128ULL + s_vec) * sizeof(uint4);
     generic_marlin_w4a16_moe_grouped_bf16_kernel<S6B, F16A, MT><<<dim3(gn, 1, n_tiles), 128, smem, stream>>>(
         a_bf16, b_pack_all, s_pack_all, w_pts_all, d_tile_meta, b_stride_u4, s_stride_u4,
-        d_in_rows, d_out_rows, c_out, N, K, s_base4);
+        d_in_rows, d_out_rows, c_out, N, K, s_base4, d_tile_exp_ids);
   };
   if (tile_m == 32) {
     if (use_s6b) {
