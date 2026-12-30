@@ -622,6 +622,14 @@ struct GenericEngine::Impl {
     return ce;
   }
 
+  cudaError_t wait_pending_commit(RuntimeContext& C, bool host_sync = false) {
+    if (!C.commit_pending || !C.commit_done_ev) return cudaSuccess;
+    C.commit_pending = false;
+    return host_sync
+        ? cudaEventSynchronize(C.commit_done_ev)
+        : cudaStreamWaitEvent(C.stream, C.commit_done_ev, 0);
+  }
+
   cudaError_t commit_spec_state(int n_commit, int start_pos) {
     if (n_commit <= 0) return cudaSuccess;
     if (!is_multi_gpu()) {
@@ -634,10 +642,32 @@ struct GenericEngine::Impl {
           cudaError_t ce = C.layers[li].ple.commit_verify_host(n_commit);
           if (ce != cudaSuccess) return ce;
         }
-        *C.h_verify_pos_pin = start_pos;
-        cudaError_t ce = cudaMemcpyAsync(C.d_verify_pos, C.h_verify_pos_pin, sizeof(int32_t),
-                                         cudaMemcpyHostToDevice, C.stream);
+        static const bool async_commit_env =
+            !(std::getenv("SMIDDY_ASYNC_COMMIT") &&
+              std::string(std::getenv("SMIDDY_ASYNC_COMMIT")) == "0");
+        const bool use_async =
+            async_commit_env && C.aux_stream != nullptr &&
+            C.commit_start_ev != nullptr && C.commit_done_ev != nullptr &&
+            C.d_commit_pos != nullptr && C.h_commit_pos_pin != nullptr;
+        if (use_async && C.commit_pending) {
+          cudaError_t we = wait_pending_commit(C, /*host_sync=*/true);
+          if (we != cudaSuccess) return we;
+        }
+        cudaStream_t run_st = use_async ? C.aux_stream : C.stream;
+        int32_t* h_pos = use_async ? C.h_commit_pos_pin : C.h_verify_pos_pin;
+        int32_t* d_pos = use_async ? C.d_commit_pos : C.d_verify_pos;
+        cudaError_t ce = cudaSuccess;
+        if (use_async) {
+          ce = cudaEventRecord(C.commit_start_ev, C.stream);
+          if (ce == cudaSuccess) ce = cudaStreamWaitEvent(C.aux_stream, C.commit_start_ev, 0);
+        }
+        *h_pos = start_pos;
+        if (ce == cudaSuccess) {
+          ce = cudaMemcpyAsync(d_pos, h_pos, sizeof(int32_t), cudaMemcpyHostToDevice, run_st);
+        }
         cudaGraphExec_t& slot = C.commit_graph[n_commit];
+        cudaStream_t saved_st = C.stream;
+        C.stream = run_st;
         if (ce == cudaSuccess && !slot) {
           cudaGraph_t g = nullptr;
           C.in_graph_capture = true;
@@ -645,7 +675,7 @@ struct GenericEngine::Impl {
           for (int li = C.li_begin; li < C.li_end && cap == cudaSuccess; ++li) {
             cap = C.layers[li].ple.commit_verify_gpu(C, n_commit);
             if (cap == cudaSuccess) {
-              cap = C.layers[li].seq_mixer.commit_verify(C, n_commit, start_pos, C.d_verify_pos);
+              cap = C.layers[li].seq_mixer.commit_verify(C, n_commit, start_pos, d_pos);
             }
           }
           cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
@@ -665,12 +695,23 @@ struct GenericEngine::Impl {
             for (int li = C.li_begin; li < C.li_end; ++li) {
               ce = C.layers[li].ple.commit_verify_gpu(C, n_commit);
               if (ce == cudaSuccess) ce = C.layers[li].seq_mixer.commit_verify(C, n_commit, start_pos, nullptr);
-              if (ce != cudaSuccess) return ce;
+              if (ce != cudaSuccess) break;
             }
-            return cudaSuccess;
+            if (ce == cudaSuccess && use_async) {
+              ce = cudaEventRecord(C.commit_done_ev, C.aux_stream);
+              if (ce == cudaSuccess) C.commit_pending = true;
+            }
+            C.stream = saved_st;
+            return ce;
           }
         }
-        return (ce == cudaSuccess) ? cudaGraphLaunch(slot, C.stream) : ce;
+        if (ce == cudaSuccess) ce = cudaGraphLaunch(slot, C.stream);
+        if (ce == cudaSuccess && use_async) {
+          ce = cudaEventRecord(C.commit_done_ev, C.aux_stream);
+          if (ce == cudaSuccess) C.commit_pending = true;
+        }
+        C.stream = saved_st;
+        return ce;
       }
     }
     for (auto& S : stages) {
@@ -692,7 +733,8 @@ struct GenericEngine::Impl {
     std::chrono::steady_clock::time_point t0, t1, t2;
     if (do_step) t0 = std::chrono::steady_clock::now();
     cudaSetDevice(F.device_id);
-    cudaError_t ce = cudaSuccess;
+    cudaError_t ce = wait_pending_commit(F, /*host_sync=*/false);
+    if (ce != cudaSuccess) return ce;
     if (F.embed_tokens != nullptr) {
       ce = cudaMemcpyAsync(F.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, F.stream);
       if (ce == cudaSuccess) ce = run_embed_if_gpu(F, M);
@@ -848,6 +890,7 @@ struct GenericEngine::Impl {
     std::chrono::steady_clock::time_point _st0, _st1;
     if (do_step) _st0 = std::chrono::steady_clock::now();
     cudaError_t ce = wait_lru_promote(C, /*host_sync=*/(can_gpu_moe_graph && C.d_exp_to_slot_dirty));
+    if (ce == cudaSuccess) ce = wait_pending_commit(C, /*host_sync=*/false);
     if (ce == cudaSuccess && can_gpu_moe_graph && C.d_exp_to_slot_dirty) {
       const size_t e2s_bytes = C.exp_to_slot.size() * sizeof(int32_t);
       std::memcpy(C.h_exp_to_slot_pin, C.exp_to_slot.data(), e2s_bytes);
@@ -1200,6 +1243,7 @@ struct GenericEngine::Impl {
     auto& F = first();
     cudaSetDevice(F.device_id);
     cudaError_t ce = wait_lru_promote(F, /*host_sync=*/false);
+    if (ce == cudaSuccess) ce = wait_pending_commit(F, /*host_sync=*/false);
     if (ce != cudaSuccess) return ce;
     if (F.embed_tokens != nullptr) {
       ce = cudaMemcpyAsync(F.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, F.stream);
@@ -1219,6 +1263,7 @@ struct GenericEngine::Impl {
     if (is_multi_gpu()) return forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
     auto& C = first();
     cudaError_t we = wait_lru_promote(C, /*host_sync=*/false);
+    if (we == cudaSuccess) we = wait_pending_commit(C, /*host_sync=*/false);
     if (we != cudaSuccess) return we;
     if (!C.decode_warmed_up || (!C.use_full_decode_graph && !C.use_prefix_decode_graph)) {
       cudaError_t ce = forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
@@ -1540,6 +1585,7 @@ int32_t GenericEngine::generate(
   for (auto& S : I->stages) {
     if (!S->has_stateful_layers) continue;
     cudaSetDevice(S->device_id);
+    I->wait_pending_commit(*S, /*host_sync=*/true);
     for (int li = S->li_begin; li < S->li_end; ++li) {
       S->layers[li].ple.reset_state(S->stream);
       S->layers[li].seq_mixer.reset_state(S->stream);

@@ -116,6 +116,13 @@ struct RuntimeContext {
   int32_t* h_decode_meta_pin = nullptr;  // [tok_id, pos]
   int32_t* h_verify_pos_pin = nullptr;   // [start_pos]
   int32_t* d_verify_pos = nullptr;       // [start_pos]
+  // Dedicated non-blocking stream for async commit_spec_state overlapped with DFlash2 drafting.
+  cudaStream_t aux_stream = nullptr;
+  cudaEvent_t commit_start_ev = nullptr;
+  cudaEvent_t commit_done_ev = nullptr;
+  bool commit_pending = false;
+  int32_t* h_commit_pos_pin = nullptr;
+  int32_t* d_commit_pos = nullptr;
 
   // Reusable device staging buffers for offloaded projections (d_stage_b/s alias slot 0).
   bool is_sm120 = false;
@@ -371,6 +378,15 @@ struct RuntimeContext {
     if (h_decode_meta_pin) { cudaFreeHost(h_decode_meta_pin); h_decode_meta_pin = nullptr; }
     if (h_verify_pos_pin) { cudaFreeHost(h_verify_pos_pin); h_verify_pos_pin = nullptr; }
     f(d_verify_pos);
+    if (aux_stream) {
+      cudaStreamSynchronize(aux_stream);
+      cudaStreamDestroy(aux_stream);
+      aux_stream = nullptr;
+    }
+    if (commit_start_ev) { cudaEventDestroy(commit_start_ev); commit_start_ev = nullptr; }
+    if (commit_done_ev) { cudaEventDestroy(commit_done_ev); commit_done_ev = nullptr; }
+    if (h_commit_pos_pin) { cudaFreeHost(h_commit_pos_pin); h_commit_pos_pin = nullptr; }
+    f(d_commit_pos);
     f(embed_tokens);
     f(lm_head_i8);
     f(lm_head_i8_scale);

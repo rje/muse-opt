@@ -1416,7 +1416,10 @@ class DFlashDrafter final : public IDrafter {
     cudaError_t ce = cudaSuccess;
     for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
       const auto& L = layers_[li];
-      ce = cuda::generic_rmsnorm_bf16(x_, L.input_ln, nullptr, h_, blk, H, norm_eps_, stream);
+      const bool prev_fused_ln = (li > 0 && layers_[li - 1].has_conv);
+      if (!prev_fused_ln) {
+        ce = cuda::generic_rmsnorm_bf16(x_, L.input_ln, nullptr, h_, blk, H, norm_eps_, stream);
+      }
       const __nv_bfloat16* attn_in = h_;
       if (ce == cudaSuccess && L.has_conv) {
         ce = run_asst_proj(L.attn_conv_proj, h_, conv_coeff_, blk, stream);
@@ -1432,20 +1435,23 @@ class DFlashDrafter final : public IDrafter {
         if (L.kv_proj.N > 0) {
           ce = run_asst_proj(L.kv_proj, attn_in, kv_tmp_, blk, stream);
           if (ce == cudaSuccess) {
-            ce = cuda::generic_split_2d_bf16(kv_tmp_, k_noise_, v_noise_, blk, Hkv * D, Hkv * D, stream);
+            ce = cuda::generic_dflash_qkv_norm_rope_bf16(
+                q_, kv_tmp_, L.q_norm, L.k_norm, inv_freq_,
+                q_rope_, k_noise_rope_, v_noise_,
+                blk, Hq, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
           }
         } else {
           ce = run_asst_proj(L.k_proj, attn_in, k_noise_, blk, stream);
           if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, attn_in, v_noise_, blk, stream);
+          if (ce == cudaSuccess) {
+            ce = cuda::generic_q_norm_rope_bf16(
+                q_, L.q_norm, inv_freq_, q_rope_, blk, Hq, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+          }
+          if (ce == cudaSuccess) {
+            ce = cuda::generic_q_norm_rope_bf16(
+                k_noise_, L.k_norm, inv_freq_, k_noise_rope_, blk, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+          }
         }
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_q_norm_rope_bf16(
-            q_, L.q_norm, inv_freq_, q_rope_, blk, Hq, D, kv_len, norm_eps_, stream, d_kv_len_opt);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_q_norm_rope_bf16(
-            k_noise_, L.k_norm, inv_freq_, k_noise_rope_, blk, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
       }
       if (ce == cudaSuccess) {
         ce = cuda::generic_dflash_sdpa_bf16(
@@ -1453,18 +1459,15 @@ class DFlashDrafter final : public IDrafter {
             blk, Hq, Hkv, D, kv_len, L.cache_cap, L.window_size, L.ring_mode, L.block_causal, attn_scale, stream, d_kv_len_opt);
       }
       if (ce == cudaSuccess) ce = run_asst_proj(L.o_proj, attn_out_, o_out_, blk, stream);
-      const __nv_bfloat16* attn_res = o_out_;
       if (ce == cudaSuccess && L.has_conv) {
-        ce = cuda::generic_dflash_grouped_conv_apply_bf16(
-            o_out_, L.attn_conv_base, conv_coeff_, /*side=*/1, conv_tmp_,
-            blk, H, conv_group_size_, stream);
-        attn_res = conv_tmp_;
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_residual_add_scale_bf16(x_, attn_res, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_rmsnorm_bf16(x_, L.post_attn_ln, nullptr, h_, blk, H, norm_eps_, stream);
+        ce = cuda::generic_dflash_conv_res_norm_bf16(
+            o_out_, L.attn_conv_base, conv_coeff_, x_, L.post_attn_ln, h_,
+            blk, H, conv_group_size_, norm_eps_, stream);
+      } else if (ce == cudaSuccess) {
+        ce = cuda::generic_residual_add_scale_bf16(x_, o_out_, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_rmsnorm_bf16(x_, L.post_attn_ln, nullptr, h_, blk, H, norm_eps_, stream);
+        }
       }
       const __nv_bfloat16* mlp_in = h_;
       if (ce == cudaSuccess && L.has_conv) {
@@ -1479,15 +1482,13 @@ class DFlashDrafter final : public IDrafter {
       if (ce == cudaSuccess) ce = run_asst_proj(L.gate_up_proj, mlp_in, gate_up_, blk, stream);
       if (ce == cudaSuccess) ce = cuda::generic_swiglu_concat_bf16(gate_up_, mid_, blk, F, stream);
       if (ce == cudaSuccess) ce = run_asst_proj(L.down_proj, mid_, mlp_out_, blk, stream);
-      const __nv_bfloat16* mlp_res = mlp_out_;
       if (ce == cudaSuccess && L.has_conv) {
-        ce = cuda::generic_dflash_grouped_conv_apply_bf16(
-            mlp_out_, L.mlp_conv_base, conv_coeff_, /*side=*/1, conv_tmp_,
-            blk, H, conv_group_size_, stream);
-        mlp_res = conv_tmp_;
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_residual_add_scale_bf16(x_, mlp_res, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
+        const __nv_bfloat16* next_ln = (li + 1 < layers_.size()) ? layers_[li + 1].input_ln : nullptr;
+        ce = cuda::generic_dflash_conv_res_norm_bf16(
+            mlp_out_, L.mlp_conv_base, conv_coeff_, x_, next_ln, next_ln ? h_ : nullptr,
+            blk, H, conv_group_size_, norm_eps_, stream);
+      } else if (ce == cudaSuccess) {
+        ce = cuda::generic_residual_add_scale_bf16(x_, mlp_out_, x_, int64_t(blk) * H, 1.0f, nullptr, stream);
       }
     }
     const int slot_start = sample_from_anchor_ ? 0 : 1;

@@ -6913,6 +6913,186 @@ cudaError_t generic_dflash_grouped_conv_apply_bf16(
   return cudaGetLastError();
 }
 
+__global__ void generic_dflash_qkv_norm_rope_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ kv_cat,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq,
+    __nv_bfloat16* __restrict__ q_rope_out,
+    __nv_bfloat16* __restrict__ k_rope_out,
+    __nv_bfloat16* __restrict__ v_out,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    float eps,
+    const int32_t* __restrict__ d_pos_opt) {
+  const int bh = blockIdx.x;
+  const int m = blockIdx.y;
+  const int pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
+  const int half_d = D >> 1;
+  const bool is_q = (bh < Hq);
+  const int h_idx = is_q ? bh : (bh - Hq);
+  const int kv_dim = Hkv * D;
+  const __nv_bfloat16* src = is_q
+      ? (q_in + (static_cast<size_t>(m) * Hq + h_idx) * D)
+      : (kv_cat + static_cast<size_t>(m) * (2 * kv_dim) + static_cast<size_t>(h_idx) * D);
+  const __nv_bfloat16* nw = is_q ? q_norm_w : k_norm_w;
+  __nv_bfloat16* dst = is_q
+      ? (q_rope_out + (static_cast<size_t>(m) * Hq + h_idx) * D)
+      : (k_rope_out + (static_cast<size_t>(m) * Hkv + h_idx) * D);
+
+  extern __shared__ float smem_head[];
+  float sq = 0.0f;
+  for (int d = threadIdx.x; d < D; d += blockDim.x) {
+    float v = __bfloat162float(src[d]);
+    smem_head[d] = v;
+    sq += v * v;
+  }
+  if (nw != nullptr) {
+    float inv_rms = rsqrtf(block_reduce_sum(sq) / static_cast<float>(D) + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      smem_head[d] = smem_head[d] * inv_rms * __bfloat162float(nw[d]);
+    }
+  }
+  __syncthreads();
+  for (int j = threadIdx.x; j < half_d; j += blockDim.x) {
+    float x0 = smem_head[j];
+    float x1 = smem_head[j + half_d];
+    float c = 1.0f, s = 0.0f;
+    if (inv_freq != nullptr) {
+      float ang = static_cast<float>(pos) * inv_freq[j];
+      c = cosf(ang);
+      s = sinf(ang);
+    }
+    dst[j] = __float2bfloat16_rn(x0 * c - x1 * s);
+    dst[j + half_d] = __float2bfloat16_rn(x1 * c + x0 * s);
+  }
+  if (!is_q) {
+    const __nv_bfloat16* v_src = kv_cat + static_cast<size_t>(m) * (2 * kv_dim) + kv_dim + static_cast<size_t>(h_idx) * D;
+    __nv_bfloat16* v_dst = v_out + (static_cast<size_t>(m) * Hkv + h_idx) * D;
+    const bool al16 = ((D & 7) == 0) &&
+        (((reinterpret_cast<uintptr_t>(v_src) | reinterpret_cast<uintptr_t>(v_dst)) & 15u) == 0);
+    if (al16) {
+      const int d8 = D >> 3;
+      const uint4* vs8 = reinterpret_cast<const uint4*>(v_src);
+      uint4* vd8 = reinterpret_cast<uint4*>(v_dst);
+      for (int i = threadIdx.x; i < d8; i += blockDim.x) vd8[i] = vs8[i];
+    } else {
+      for (int d = threadIdx.x; d < D; d += blockDim.x) v_dst[d] = v_src[d];
+    }
+  }
+}
+
+cudaError_t generic_dflash_qkv_norm_rope_bf16(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* kv_cat,
+    const __nv_bfloat16* q_norm_w,
+    const __nv_bfloat16* k_norm_w,
+    const float* inv_freq,
+    __nv_bfloat16* q_rope_out,
+    __nv_bfloat16* k_rope_out,
+    __nv_bfloat16* v_out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    float eps,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
+  if (!q_in || !kv_cat || !q_rope_out || !k_rope_out || !v_out ||
+      M <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(Hq + Hkv, M);
+  int threads = (D >= 256) ? 256 : 128;
+  size_t smem = static_cast<size_t>(D) * sizeof(float);
+  generic_dflash_qkv_norm_rope_bf16_kernel<<<grid, threads, smem, stream>>>(
+      q_in, kv_cat, q_norm_w, k_norm_w, inv_freq,
+      q_rope_out, k_rope_out, v_out, Hq, Hkv, D, start_pos, eps, d_pos_opt);
+  return cudaGetLastError();
+}
+
+template <bool REG_CACHE>
+__global__ void generic_dflash_conv_res_norm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ sub_out,
+    const __nv_bfloat16* __restrict__ base_kernel,
+    const __nv_bfloat16* __restrict__ coeff,
+    __nv_bfloat16* __restrict__ x_inout,
+    const __nv_bfloat16* __restrict__ norm_w_opt,
+    __nv_bfloat16* __restrict__ norm_out_opt,
+    int H,
+    int group_size,
+    int num_groups,
+    int proj_out,
+    float eps) {
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const __nv_bfloat16* cm = coeff + static_cast<size_t>(m) * proj_out;
+  const __nv_bfloat16* sub_m = sub_out + static_cast<size_t>(m) * H;
+  const __nv_bfloat16* sub_p = (m > 0) ? (sub_out + static_cast<size_t>(m - 1) * H) : nullptr;
+  __nv_bfloat16* x_m = x_inout + static_cast<size_t>(m) * H;
+  const bool do_norm = (norm_w_opt != nullptr && norm_out_opt != nullptr);
+
+  float vals[REG_CACHE ? 16 : 1];
+  float ss = 0.0f;
+  int idx = 0;
+  for (int c = tid; c < H; c += 256) {
+    const int group = c / group_size;
+    const float bk0 = __bfloat162float(base_kernel[2ULL * H + c]);
+    const float bk1 = __bfloat162float(base_kernel[3ULL * H + c]);
+    const float cm0 = __bfloat162float(cm[2 * num_groups + group]);
+    const float cm1 = __bfloat162float(cm[3 * num_groups + group]);
+    const float x0 = __bfloat162float(sub_m[c]);
+    const float x1 = sub_p ? __bfloat162float(sub_p[c]) : 0.0f;
+    const float cv = __bfloat162float(__float2bfloat16_rn((bk0 + cm0) * x0 + (bk1 + cm1) * x1));
+    const float xn = __bfloat162float(__float2bfloat16_rn(__bfloat162float(x_m[c]) + cv));
+    x_m[c] = __float2bfloat16_rn(xn);
+    if constexpr (REG_CACHE) vals[idx++] = xn;
+    if (do_norm) ss = fmaf(xn, xn, ss);
+  }
+  if (!do_norm) return;
+  const float inv_rms = rsqrtf(block_reduce_sum(ss) / static_cast<float>(H) + eps);
+  __nv_bfloat16* n_m = norm_out_opt + static_cast<size_t>(m) * H;
+  idx = 0;
+  for (int c = tid; c < H; c += 256) {
+    const float xn = REG_CACHE ? vals[idx++] : __bfloat162float(x_m[c]);
+    n_m[c] = __float2bfloat16_rn(xn * inv_rms * __bfloat162float(norm_w_opt[c]));
+  }
+}
+
+cudaError_t generic_dflash_conv_res_norm_bf16(
+    const __nv_bfloat16* sub_out,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* coeff,
+    __nv_bfloat16* x_inout,
+    const __nv_bfloat16* norm_w_opt,
+    __nv_bfloat16* norm_out_opt,
+    int M,
+    int H,
+    int group_size,
+    float eps,
+    cudaStream_t stream) {
+  if (!sub_out || !base_kernel || !coeff || !x_inout ||
+      M <= 0 || H <= 0 || group_size <= 0 || (H % group_size) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  const int num_groups = H / group_size;
+  const int proj_out = 4 * num_groups;
+  if (H <= 4096) {
+    generic_dflash_conv_res_norm_bf16_kernel<true><<<M, 256, 0, stream>>>(
+        sub_out, base_kernel, coeff, x_inout, norm_w_opt, norm_out_opt,
+        H, group_size, num_groups, proj_out, eps);
+  } else {
+    generic_dflash_conv_res_norm_bf16_kernel<false><<<M, 256, 0, stream>>>(
+        sub_out, base_kernel, coeff, x_inout, norm_w_opt, norm_out_opt,
+        H, group_size, num_groups, proj_out, eps);
+  }
+  return cudaGetLastError();
+}
+
 template <int MAX_K>
 __global__ void generic_topk_rows_bf16_kernel(
     const __nv_bfloat16* __restrict__ logits,
@@ -9195,7 +9375,7 @@ __device__ __forceinline__ void sdpa_q4_d256_warp_loop(
     }
 
     float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
-    #pragma unroll
+    #pragma unroll 4
     for (int ks = 0; ks < 16; ++ks) {
       uint32_t b00, b01, b02, b03;
       g_ldm_x4(b00, b01, b02, b03, &sKV[kr0][ks * 16 + kc0]);

@@ -604,6 +604,39 @@ cudaError_t generic_dflash_grouped_conv_apply_bf16(
     int group_size,
     cudaStream_t stream);
 
+// Fused DFlash Q RMSNorm+RoPE, K RMSNorm+RoPE (from concatenated [M, 2*Hkv*D] KV), and V copy.
+cudaError_t generic_dflash_qkv_norm_rope_bf16(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* kv_cat,
+    const __nv_bfloat16* q_norm_w,
+    const __nv_bfloat16* k_norm_w,
+    const float* inv_freq,
+    __nv_bfloat16* q_rope_out,
+    __nv_bfloat16* k_rope_out,
+    __nv_bfloat16* v_out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    float eps,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
+
+// Fused DFlash2 post-conv(side=1) + residual add into x_inout + optional RMSNorm into norm_out_opt.
+cudaError_t generic_dflash_conv_res_norm_bf16(
+    const __nv_bfloat16* sub_out,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* coeff,
+    __nv_bfloat16* x_inout,
+    const __nv_bfloat16* norm_w_opt,
+    __nv_bfloat16* norm_out_opt,
+    int M,
+    int H,
+    int group_size,
+    float eps,
+    cudaStream_t stream);
+
 // Exact single-pass per-row top-K selection over BF16 logits [M, V] (1 <= K <= 32, descending,
 // deterministic lower-index tie-break). Multiplies returned FP32 values by `scale`.
 cudaError_t generic_topk_rows_bf16(

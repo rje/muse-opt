@@ -5888,6 +5888,142 @@ void test_sprint_6r() {
   check_moe_red(3, 8, 2050, true, true, "sprint_6r_moe_red_scalar_shared_gated");
 }
 
+void test_sprint_6s() {
+  std::mt19937 rng(6019);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+  // 1. Fused DFlash QKV norm+RoPE+V-copy vs split_2d + 2x q_norm_rope
+  auto check_df_qkv = [&](int M, int Hq, int Hkv, int D, int start_pos, bool use_dpos, const char* label) {
+    const int q_dim = Hq * D, kv_dim = Hkv * D, half_d = D / 2;
+    std::vector<__nv_bfloat16> hq(size_t(M) * q_dim), hkv(size_t(M) * 2 * kv_dim);
+    std::vector<__nv_bfloat16> hqn(D), hkn(D);
+    std::vector<float> hinv(half_d);
+    for (auto& v : hq) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hkv) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hqn) v = __float2bfloat16_rn(0.5f + dist(rng));
+    for (auto& v : hkn) v = __float2bfloat16_rn(0.5f + dist(rng));
+    for (int j = 0; j < half_d; ++j) hinv[j] = 1.0f / std::pow(10000.0f, float(2 * j) / float(D));
+
+    __nv_bfloat16 *dq, *dkv, *dqn, *dkn, *dk_tmp, *dv_ref, *dq_ref, *dk_ref, *dq_f, *dk_f, *dv_f;
+    float* dinv;
+    int32_t* dpos = nullptr;
+    check_cuda(cudaMalloc(&dq, hq.size() * 2), "6s_q");
+    check_cuda(cudaMalloc(&dkv, hkv.size() * 2), "6s_kv");
+    check_cuda(cudaMalloc(&dqn, hqn.size() * 2), "6s_qn");
+    check_cuda(cudaMalloc(&dkn, hkn.size() * 2), "6s_kn");
+    check_cuda(cudaMalloc(&dinv, hinv.size() * 4), "6s_inv");
+    check_cuda(cudaMalloc(&dk_tmp, size_t(M) * kv_dim * 2), "6s_kt");
+    check_cuda(cudaMalloc(&dv_ref, size_t(M) * kv_dim * 2), "6s_vr");
+    check_cuda(cudaMalloc(&dq_ref, hq.size() * 2), "6s_qr");
+    check_cuda(cudaMalloc(&dk_ref, size_t(M) * kv_dim * 2), "6s_kr");
+    check_cuda(cudaMalloc(&dq_f, hq.size() * 2), "6s_qf");
+    check_cuda(cudaMalloc(&dk_f, size_t(M) * kv_dim * 2), "6s_kf");
+    check_cuda(cudaMalloc(&dv_f, size_t(M) * kv_dim * 2), "6s_vf");
+    check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "6s_cq");
+    check_cuda(cudaMemcpy(dkv, hkv.data(), hkv.size() * 2, cudaMemcpyHostToDevice), "6s_ckv");
+    check_cuda(cudaMemcpy(dqn, hqn.data(), hqn.size() * 2, cudaMemcpyHostToDevice), "6s_cqn");
+    check_cuda(cudaMemcpy(dkn, hkn.data(), hkn.size() * 2, cudaMemcpyHostToDevice), "6s_ckn");
+    check_cuda(cudaMemcpy(dinv, hinv.data(), hinv.size() * 4, cudaMemcpyHostToDevice), "6s_cinv");
+    if (use_dpos) {
+      check_cuda(cudaMalloc(&dpos, 4), "6s_dp");
+      check_cuda(cudaMemcpy(dpos, &start_pos, 4, cudaMemcpyHostToDevice), "6s_cdp");
+    }
+
+    check_cuda(smiddy::cuda::generic_split_2d_bf16(dkv, dk_tmp, dv_ref, M, kv_dim, kv_dim, nullptr), "6s_sp");
+    check_cuda(smiddy::cuda::generic_q_norm_rope_bf16(dq, dqn, dinv, dq_ref, M, Hq, D, start_pos, 1e-6f, nullptr, dpos), "6s_qnr");
+    check_cuda(smiddy::cuda::generic_q_norm_rope_bf16(dk_tmp, dkn, dinv, dk_ref, M, Hkv, D, start_pos, 1e-6f, nullptr, dpos), "6s_knr");
+    check_cuda(smiddy::cuda::generic_dflash_qkv_norm_rope_bf16(
+        dq, dkv, dqn, dkn, dinv, dq_f, dk_f, dv_f, M, Hq, Hkv, D, start_pos, 1e-6f, nullptr, dpos), label);
+    check_cuda(cudaDeviceSynchronize(), "6s_sync");
+
+    auto diff_max = [&](const __nv_bfloat16* a, const __nv_bfloat16* b, size_t n) -> float {
+      std::vector<__nv_bfloat16> ha(n), hb(n);
+      check_cuda(cudaMemcpy(ha.data(), a, n * 2, cudaMemcpyDeviceToHost), "6s_da");
+      check_cuda(cudaMemcpy(hb.data(), b, n * 2, cudaMemcpyDeviceToHost), "6s_db");
+      float mx = 0.0f;
+      for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(__bfloat162float(ha[i]) - __bfloat162float(hb[i])));
+      return mx;
+    };
+    float mq = diff_max(dq_ref, dq_f, hq.size());
+    float mk = diff_max(dk_ref, dk_f, size_t(M) * kv_dim);
+    float mv = diff_max(dv_ref, dv_f, size_t(M) * kv_dim);
+    if (mq > 0.0f || mk > 0.0f || mv > 0.0f) {
+      std::fprintf(stderr, "FAIL %s: mq=%.6f mk=%.6f mv=%.6f\n", label, mq, mk, mv);
+      std::exit(1);
+    }
+    cudaFree(dq); cudaFree(dkv); cudaFree(dqn); cudaFree(dkn); cudaFree(dinv);
+    cudaFree(dk_tmp); cudaFree(dv_ref); cudaFree(dq_ref); cudaFree(dk_ref);
+    cudaFree(dq_f); cudaFree(dk_f); cudaFree(dv_f);
+    if (dpos) cudaFree(dpos);
+    ++g_checks;
+  };
+  check_df_qkv(6, 16, 2, 128, 37, false, "sprint_6s_df_qkv_norm_rope");
+  check_df_qkv(6, 16, 2, 128, 2049, true, "sprint_6s_df_qkv_norm_rope_dpos");
+
+  // 2. Fused DFlash2 conv(side=1) + residual + optional RMSNorm
+  auto check_df_crn = [&](int M, int H, int gs, bool with_norm, const char* label) {
+    const int ng = H / gs, po = 4 * ng;
+    std::vector<__nv_bfloat16> hsub(size_t(M) * H), hbase(4ULL * H), hcoeff(size_t(M) * po);
+    std::vector<__nv_bfloat16> hx(size_t(M) * H), hnw(H);
+    for (auto& v : hsub) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hbase) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hcoeff) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hx) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hnw) v = __float2bfloat16_rn(0.5f + dist(rng));
+
+    __nv_bfloat16 *dsub, *dbase, *dcoeff, *dx_ref, *dx_f, *dtmp, *dnw = nullptr, *dn_ref = nullptr, *dn_f = nullptr;
+    check_cuda(cudaMalloc(&dsub, hsub.size() * 2), "6s_sub");
+    check_cuda(cudaMalloc(&dbase, hbase.size() * 2), "6s_base");
+    check_cuda(cudaMalloc(&dcoeff, hcoeff.size() * 2), "6s_coeff");
+    check_cuda(cudaMalloc(&dx_ref, hx.size() * 2), "6s_xr");
+    check_cuda(cudaMalloc(&dx_f, hx.size() * 2), "6s_xf");
+    check_cuda(cudaMalloc(&dtmp, hx.size() * 2), "6s_tmp");
+    check_cuda(cudaMemcpy(dsub, hsub.data(), hsub.size() * 2, cudaMemcpyHostToDevice), "6s_csub");
+    check_cuda(cudaMemcpy(dbase, hbase.data(), hbase.size() * 2, cudaMemcpyHostToDevice), "6s_cbase");
+    check_cuda(cudaMemcpy(dcoeff, hcoeff.data(), hcoeff.size() * 2, cudaMemcpyHostToDevice), "6s_ccoeff");
+    check_cuda(cudaMemcpy(dx_ref, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "6s_cxr");
+    check_cuda(cudaMemcpy(dx_f, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "6s_cxf");
+    if (with_norm) {
+      check_cuda(cudaMalloc(&dnw, hnw.size() * 2), "6s_nw");
+      check_cuda(cudaMalloc(&dn_ref, hx.size() * 2), "6s_nr");
+      check_cuda(cudaMalloc(&dn_f, hx.size() * 2), "6s_nf");
+      check_cuda(cudaMemcpy(dnw, hnw.data(), hnw.size() * 2, cudaMemcpyHostToDevice), "6s_cnw");
+    }
+
+    check_cuda(smiddy::cuda::generic_dflash_grouped_conv_apply_bf16(
+        dsub, dbase, dcoeff, 1, dtmp, M, H, gs, nullptr), "6s_conv");
+    check_cuda(smiddy::cuda::generic_residual_add_scale_bf16(
+        dx_ref, dtmp, dx_ref, int64_t(M) * H, 1.0f, nullptr, nullptr), "6s_res");
+    if (with_norm) {
+      check_cuda(smiddy::cuda::generic_rmsnorm_bf16(
+          dx_ref, dnw, nullptr, dn_ref, M, H, 1e-6f, nullptr), "6s_rn");
+    }
+    check_cuda(smiddy::cuda::generic_dflash_conv_res_norm_bf16(
+        dsub, dbase, dcoeff, dx_f, dnw, dn_f, M, H, gs, 1e-6f, nullptr), label);
+    check_cuda(cudaDeviceSynchronize(), "6s_csync");
+
+    auto diff_max = [&](const __nv_bfloat16* a, const __nv_bfloat16* b, size_t n) -> float {
+      std::vector<__nv_bfloat16> ha(n), hb(n);
+      check_cuda(cudaMemcpy(ha.data(), a, n * 2, cudaMemcpyDeviceToHost), "6s_cda");
+      check_cuda(cudaMemcpy(hb.data(), b, n * 2, cudaMemcpyDeviceToHost), "6s_cdb");
+      float mx = 0.0f;
+      for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(__bfloat162float(ha[i]) - __bfloat162float(hb[i])));
+      return mx;
+    };
+    float mx = diff_max(dx_ref, dx_f, hx.size());
+    float mn = with_norm ? diff_max(dn_ref, dn_f, hx.size()) : 0.0f;
+    if (mx > 0.008f || mn > 0.008f) {
+      std::fprintf(stderr, "FAIL %s: mx=%.6f mn=%.6f\n", label, mx, mn);
+      std::exit(1);
+    }
+    cudaFree(dsub); cudaFree(dbase); cudaFree(dcoeff); cudaFree(dx_ref); cudaFree(dx_f); cudaFree(dtmp);
+    if (with_norm) { cudaFree(dnw); cudaFree(dn_ref); cudaFree(dn_f); }
+    ++g_checks;
+  };
+  check_df_crn(6, 2048, 16, true, "sprint_6s_df_conv_res_norm");
+  check_df_crn(6, 2048, 16, false, "sprint_6s_df_conv_res_nonorm");
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -5994,6 +6130,8 @@ int main() {
   test_sprint_6q();
   // Sprint 6R: interleaved GDN ab_stride, small-N multi-M BF16, vectorized MoE reduce + fused shared gate-add
   test_sprint_6r();
+  // Sprint 6S: fused DFlash2 qkv_norm_rope and conv_res_norm
+  test_sprint_6s();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }

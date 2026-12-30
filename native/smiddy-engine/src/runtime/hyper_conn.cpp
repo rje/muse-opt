@@ -40,6 +40,14 @@ bool GatedResidual::load(
   if (const char* hq = std::getenv("SMIDDY_HC_QUANT")) {
     if (std::string(hq) == "bf16" || std::string(hq) == "0") want_hc_nvfp4 = false;
   }
+  const bool want_hc_w4a16 =
+      (std::getenv("SMIDDY_HC_W4A16_WEIGHTS") &&
+       std::string(std::getenv("SMIDDY_HC_W4A16_WEIGHTS")) == "1");
+  struct HcW4a4Guard {
+    bool prev_;
+    explicit HcW4a4Guard(bool on) : prev_(get_w4a4_build_mode()) { set_w4a4_build_mode(on); }
+    ~HcW4a4Guard() { set_w4a4_build_mode(prev_); }
+  };
   auto load_hc_proj = [&](const std::string& pfx, int N, int K, LinearProj& dst) -> bool {
     if (want_hc_nvfp4 && (N % 64) == 0 && (K % 64) == 0 &&
         ar.find(pfx + ".weight_scale_2") == nullptr) {
@@ -49,6 +57,7 @@ bool GatedResidual::load(
       const bool is_b = (ti && ti->dtype == "BF16" && ti->nbytes == elems * 2);
       const bool is_f = (ti && ti->dtype == "F32" && ti->nbytes == elems * 4);
       if (raw && (is_b || is_f)) {
+        HcW4a4Guard guard(want_hc_w4a16 ? false : get_w4a4_build_mode());
         return load_quantized_nvfp4_proj_raw(
             raw, is_f, N, K, st, dst, resident_bytes, err_buf, err_cap);
       }

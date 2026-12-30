@@ -1188,6 +1188,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
       (has_drafter && cudaMalloc(&I->d_argmax_batch, RuntimeContext::kMaxVerifyM * 4) != cudaSuccess) ||
       (has_drafter && cudaMalloc(&I->d_verify_pos, sizeof(int32_t)) != cudaSuccess) ||
       (has_drafter && cudaMallocHost(&I->h_verify_pos_pin, sizeof(int32_t)) != cudaSuccess) ||
+      (has_drafter && I->has_stateful_layers &&
+       (cudaStreamCreateWithFlags(&I->aux_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&I->commit_start_ev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&I->commit_done_ev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaMalloc(&I->d_commit_pos, sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&I->h_commit_pos_pin, sizeof(int32_t)) != cudaSuccess)) ||
       cudaMallocHost(&I->h_decode_meta_pin, 2 * sizeof(int32_t)) != cudaSuccess) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating scratch buffers");
     return nullptr;
