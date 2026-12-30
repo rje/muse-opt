@@ -275,7 +275,7 @@ CONFIGS: list[dict[str, Any]] = [
             "--chat-template", f"{MODELS_DIR}/Qwen4-35B-A3B-NVFP4/chat_template.jinja",
             "--model-id", "qwen4-35b-a3b",
         ],
-        "env": {"SMIDDY_KV_DTYPE": "i8"},
+        "env": {"SMIDDY_KV_DTYPE": "i8", "SMIDDY_VRAM_HEADROOM_MB": "256"},
     },
     {
         "id": "basalt_qwen4_35b_default",

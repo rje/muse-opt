@@ -137,27 +137,32 @@ std::unique_ptr<RuntimeContext> build_runtime(
   }
   const uint64_t cm_u64 = RuntimeContext::kChunkM;
   const uint64_t tk_u64 = static_cast<uint64_t>(std::max(1, I->max_top_k));
+  const uint64_t moe_n_assign_u64 = (I->max_E > 0) ? (cm_u64 * tk_u64) : 0ULL;
+  const int moe_ffn_est = (mc.moe_intermediate_size > 0) ? mc.moe_intermediate_size : mc.ffn_dim;
+  const uint64_t moe_gu_elems = (I->max_E > 0) ? (moe_n_assign_u64 * 2ULL * uint64_t(moe_ffn_est)) : 0ULL;
+  const uint64_t moe_mid_elems = (I->max_E > 0) ? (moe_n_assign_u64 * uint64_t(moe_ffn_est)) : 0ULL;
+  const uint64_t moe_out_elems = (I->max_E > 0) ? (moe_n_assign_u64 * uint64_t(mc.hidden_size)) : 0ULL;
   uint64_t exact_scratch_bytes =
       2ULL * (cm_u64 * mc.hidden_size * 4ULL +
               cm_u64 * (I->max_q_dim + 2ULL * I->max_kv_dim) +
               cm_u64 * I->max_q_dim * 3ULL +
               cm_u64 * I->max_kv_dim * 2ULL +
-              std::max(cm_u64, tk_u64) * 2ULL * I->max_ffn +
-              std::max(cm_u64, tk_u64) * I->max_ffn * 2ULL +
+              std::max<uint64_t>(std::max<uint64_t>(cm_u64, tk_u64) * 2ULL * I->max_ffn, moe_gu_elems) +
+              std::max<uint64_t>(std::max<uint64_t>(cm_u64, tk_u64) * I->max_ffn, moe_mid_elems) * 2ULL +
               static_cast<uint64_t>(mc.vocab_size)) +
       static_cast<uint64_t>(mc.vocab_size) * 4ULL +
       (cm_u64 + 1ULL) * 4ULL + 4ULL;
   if (I->max_E > 0) {
     uint64_t n_assign_u64 = cm_u64 * tk_u64;
-    int moe_ffn_est = (mc.moe_intermediate_size > 0) ? mc.moe_intermediate_size : mc.ffn_dim;
     uint64_t exp_packed_est = align256(uint64_t(moe_ffn_est) * mc.hidden_size) +
                               align256(uint64_t(moe_ffn_est) * (mc.hidden_size / 8)) +
                               align256(uint64_t(mc.hidden_size) * (moe_ffn_est / 2)) +
                               align256(uint64_t(mc.hidden_size) * (moe_ffn_est / 16)) + 1024ULL;
     exact_scratch_bytes +=
         cm_u64 * I->max_E * 2ULL +
-        n_assign_u64 * 16ULL +
-        2ULL * (cm_u64 * mc.hidden_size + std::max(cm_u64, tk_u64) * mc.hidden_size) +
+        n_assign_u64 * 20ULL +
+        (n_assign_u64 + uint64_t(I->max_E)) * 12ULL +
+        2ULL * (cm_u64 * mc.hidden_size + std::max<uint64_t>(std::max<uint64_t>(cm_u64, tk_u64) * mc.hidden_size, moe_out_elems)) +
         2ULL * exp_packed_est;
   }
   uint64_t dense_stage_reserve = 0;
@@ -781,9 +786,9 @@ std::unique_ptr<RuntimeContext> build_runtime(
       !alloc_b(I->v_buf, cm * I->max_kv_dim) ||
       !alloc_b(I->attn_out, cm * I->max_q_dim) ||
       !alloc_b(I->o_out, cm * mc.hidden_size) ||
-      !alloc_b(I->gate_buf, std::max<size_t>(cm * 2 * I->max_ffn, tk_sz * 2 * I->max_ffn)) ||
-      !alloc_b(I->up_buf, std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn)) ||
-      !alloc_b(I->mid_buf, std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn)) ||
+      !alloc_b(I->gate_buf, std::max<size_t>(std::max<size_t>(cm * 2 * I->max_ffn, tk_sz * 2 * I->max_ffn), static_cast<size_t>(moe_gu_elems))) ||
+      !alloc_b(I->up_buf, std::max<size_t>(std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn), static_cast<size_t>(moe_mid_elems))) ||
+      !alloc_b(I->mid_buf, std::max<size_t>(std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn), static_cast<size_t>(moe_mid_elems))) ||
       !alloc_b(I->mlp_out, cm * mc.hidden_size) ||
       !alloc_b(I->logits_bf16, mc.vocab_size) ||
       (has_drafter && !alloc_b(I->logits_bf16_batch, static_cast<size_t>(RuntimeContext::kMaxVerifyM) * mc.vocab_size)) ||
@@ -838,19 +843,25 @@ std::unique_ptr<RuntimeContext> build_runtime(
   }
   if (I->max_E > 0) {
     size_t n_assign = cm * static_cast<size_t>(I->max_top_k);
+    I->moe_tile_meta_cap = static_cast<int>(n_assign) + I->max_E;
+    size_t tile_meta_bytes = static_cast<size_t>(I->moe_tile_meta_cap) * 3ULL * sizeof(int32_t);
     I->moe_batch_meta_cap = RuntimeContext::kMaxVerifyM * I->max_top_k;
     size_t meta_bytes = static_cast<size_t>(I->moe_batch_meta_cap) * 4ULL * sizeof(int32_t);
     if (!alloc_b(I->router_logits_bf16, cm * I->max_E) ||
         cudaMalloc(&I->d_topk_ids, n_assign * 4) != cudaSuccess ||
         cudaMalloc(&I->d_topk_weights, n_assign * 4) != cudaSuccess ||
         cudaMalloc(&I->d_exp_row_ids, n_assign * 4) != cudaSuccess ||
+        cudaMalloc(&I->d_exp_slot_ids, n_assign * 4) != cudaSuccess ||
         cudaMalloc(&I->d_exp_weights, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_topk_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_topk_weights_pin, n_assign * 4) != cudaSuccess ||
+        cudaMallocHost(&I->h_exp_slot_ids_pin, n_assign * 4) != cudaSuccess ||
+        cudaMalloc(&I->d_moe_tile_meta, tile_meta_bytes) != cudaSuccess ||
+        cudaMallocHost(&I->h_moe_tile_meta_pin, tile_meta_bytes) != cudaSuccess ||
         cudaMalloc(&I->d_moe_batch_meta, meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_batch_meta_pin, meta_bytes) != cudaSuccess ||
         !alloc_b(I->exp_in_buf, cm * mc.hidden_size) ||
-        !alloc_b(I->exp_out_buf, std::max<size_t>(cm * mc.hidden_size, tk_sz * mc.hidden_size))) {
+        !alloc_b(I->exp_out_buf, std::max<size_t>(std::max<size_t>(cm * mc.hidden_size, tk_sz * mc.hidden_size), static_cast<size_t>(moe_out_elems)))) {
       set_err(err_buf, err_cap, "GenericEngine: OOM allocating MoE scratch buffers");
       return nullptr;
     }

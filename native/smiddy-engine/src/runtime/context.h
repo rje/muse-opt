@@ -145,11 +145,16 @@ struct RuntimeContext {
   int32_t* d_topk_ids = nullptr;
   float* d_topk_weights = nullptr;
   int32_t* d_exp_row_ids = nullptr;
+  int32_t* d_exp_slot_ids = nullptr;
   float* d_exp_weights = nullptr;
   __nv_bfloat16* exp_in_buf = nullptr;
   __nv_bfloat16* exp_out_buf = nullptr;
   int32_t* h_topk_ids_pin = nullptr;
   float* h_topk_weights_pin = nullptr;
+  int32_t* h_exp_slot_ids_pin = nullptr;
+  int moe_tile_meta_cap = 0;   // n_assign_max + max_E (3 int32 per tile)
+  int32_t* d_moe_tile_meta = nullptr;
+  int32_t* h_moe_tile_meta_pin = nullptr;
   int moe_batch_meta_cap = 0;  // max_slots = kMaxVerifyM * max_top_k
   int32_t* d_moe_batch_meta = nullptr;
   int32_t* h_moe_batch_meta_pin = nullptr;
@@ -233,13 +238,16 @@ struct RuntimeContext {
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (h_topk_ids_pin) cudaFreeHost(h_topk_ids_pin);
     if (h_topk_weights_pin) cudaFreeHost(h_topk_weights_pin);
+    if (h_exp_slot_ids_pin) cudaFreeHost(h_exp_slot_ids_pin);
+    if (h_moe_tile_meta_pin) cudaFreeHost(h_moe_tile_meta_pin);
     if (h_moe_batch_meta_pin) cudaFreeHost(h_moe_batch_meta_pin);
+    f(d_moe_tile_meta);
     f(d_moe_batch_meta);
     f(x); f(h); f(qkv_buf); f(q_buf); f(q_rope); f(k_buf); f(v_buf);
     f(attn_out); f(o_out); f(gate_buf); f(up_buf); f(mid_buf); f(mlp_out);
     f(logits_bf16); f(logits_bf16_batch); f(logits_f32); f(d_toks); f(d_argmax); f(d_argmax_batch);
     f(router_logits_bf16); f(d_topk_ids); f(d_topk_weights);
-    f(d_exp_row_ids); f(d_exp_weights); f(exp_in_buf); f(exp_out_buf);
+    f(d_exp_row_ids); f(d_exp_slot_ids); f(d_exp_weights); f(exp_in_buf); f(exp_out_buf);
     if (stream) cudaStreamDestroy(stream);
   }
 };
