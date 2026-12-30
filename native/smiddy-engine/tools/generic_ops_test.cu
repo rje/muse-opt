@@ -769,6 +769,152 @@ void test_ring_slack_rollback() {
   ++g_checks;
 }
 
+void test_sdpa_longctx_ref(
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window,
+    bool ring,
+    bool is_i8,
+    bool use_dpos,
+    float scale,
+    const char* tag) {
+  std::vector<__nv_bfloat16> hq(static_cast<size_t>(M) * Hq * D);
+  std::vector<__nv_bfloat16> hkc(static_cast<size_t>(cache_cap) * Hkv * D);
+  std::vector<__nv_bfloat16> hvc(static_cast<size_t>(cache_cap) * Hkv * D);
+  std::vector<int8_t> hkc_i8(hkc.size()), hvc_i8(hvc.size());
+  std::vector<float> hks(static_cast<size_t>(cache_cap) * Hkv), hvs(static_cast<size_t>(cache_cap) * Hkv);
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(static_cast<int>(i) + 101) * 0.7f);
+  for (int s = 0; s < cache_cap; ++s) {
+    for (int h = 0; h < Hkv; ++h) {
+      float ak = 0.0f, av = 0.0f;
+      size_t base = (static_cast<size_t>(s) * Hkv + h) * D;
+      for (int d = 0; d < D; ++d) {
+        float kv = deterministic_rand(static_cast<int>(base + d) + 303) * 0.6f;
+        float vv = deterministic_rand(static_cast<int>(base + d) + 709) * 0.6f;
+        hkc[base + d] = f2b(kv);
+        hvc[base + d] = f2b(vv);
+        ak = std::fmax(ak, std::fabs(kv));
+        av = std::fmax(av, std::fabs(vv));
+      }
+      float ks = std::fmax(ak / 127.0f, 1e-8f);
+      float vs = std::fmax(av / 127.0f, 1e-8f);
+      hks[static_cast<size_t>(s) * Hkv + h] = ks;
+      hvs[static_cast<size_t>(s) * Hkv + h] = vs;
+      for (int d = 0; d < D; ++d) {
+        hkc_i8[base + d] = static_cast<int8_t>(std::lrintf(std::clamp(b2f(hkc[base + d]) / ks, -127.0f, 127.0f)));
+        hvc_i8[base + d] = static_cast<int8_t>(std::lrintf(std::clamp(b2f(hvc[base + d]) / vs, -127.0f, 127.0f)));
+      }
+    }
+  }
+
+  check_cuda(smiddy::cuda::init_generic_sdpa_scratch(std::max(9, M > 9 ? 9 : M), Hq, D, nullptr), "init_sdpa");
+  __nv_bfloat16 *dq, *dout;
+  int32_t* dpos = nullptr;
+  check_cuda(cudaMalloc(&dq, hq.size() * 2), "sdpa_l dq");
+  check_cuda(cudaMalloc(&dout, hq.size() * 2), "sdpa_l dout");
+  check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "sdpa_l h2d dq");
+  if (use_dpos) {
+    check_cuda(cudaMalloc(&dpos, 4), "sdpa_l dpos");
+    check_cuda(cudaMemcpy(dpos, &start_pos, 4, cudaMemcpyHostToDevice), "sdpa_l h2d dpos");
+  }
+
+  if (is_i8) {
+    int8_t *dk, *dv;
+    float *dks, *dvs;
+    check_cuda(cudaMalloc(&dk, hkc_i8.size()), "sdpa_l dki");
+    check_cuda(cudaMalloc(&dv, hvc_i8.size()), "sdpa_l dvi");
+    check_cuda(cudaMalloc(&dks, hks.size() * 4), "sdpa_l dks");
+    check_cuda(cudaMalloc(&dvs, hvs.size() * 4), "sdpa_l dvs");
+    check_cuda(cudaMemcpy(dk, hkc_i8.data(), hkc_i8.size(), cudaMemcpyHostToDevice), "h2d dki");
+    check_cuda(cudaMemcpy(dv, hvc_i8.data(), hvc_i8.size(), cudaMemcpyHostToDevice), "h2d dvi");
+    check_cuda(cudaMemcpy(dks, hks.data(), hks.size() * 4, cudaMemcpyHostToDevice), "h2d dks");
+    check_cuda(cudaMemcpy(dvs, hvs.data(), hvs.size() * 4, cudaMemcpyHostToDevice), "h2d dvs");
+    check_cuda(smiddy::cuda::generic_sdpa_i8(
+        dq, dk, dv, dks, dvs, dout, M, Hq, Hkv, D, start_pos, cache_cap, window, ring, scale, nullptr, dpos), tag);
+    cudaFree(dk); cudaFree(dv); cudaFree(dks); cudaFree(dvs);
+  } else {
+    __nv_bfloat16 *dk, *dv;
+    check_cuda(cudaMalloc(&dk, hkc.size() * 2), "sdpa_l dk");
+    check_cuda(cudaMalloc(&dv, hvc.size() * 2), "sdpa_l dv");
+    check_cuda(cudaMemcpy(dk, hkc.data(), hkc.size() * 2, cudaMemcpyHostToDevice), "h2d dk");
+    check_cuda(cudaMemcpy(dv, hvc.data(), hvc.size() * 2, cudaMemcpyHostToDevice), "h2d dv");
+    check_cuda(smiddy::cuda::generic_sdpa_bf16(
+        dq, dk, dv, dout, M, Hq, Hkv, D, start_pos, cache_cap, window, ring, scale, nullptr, dpos), tag);
+    cudaFree(dk); cudaFree(dv);
+  }
+
+  std::vector<__nv_bfloat16> ho(hq.size());
+  check_cuda(cudaMemcpy(ho.data(), dout, ho.size() * 2, cudaMemcpyDeviceToHost), "sdpa_l d2h");
+  check_cuda(cudaDeviceSynchronize(), "sdpa_l sync");
+
+  // CPU FP32 reference for sampled heads/rows (all M if M<=9, else every row, sampled heads for speed).
+  float max_err = 0.0f;
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  int h_step = (M > 16 && Hq > 8) ? (Hq / 4) : 1;
+  int gqa = Hq / Hkv;
+  for (int m = 0; m < M; ++m) {
+    int qp = start_pos + m;
+    int ks0 = (window > 0 && qp - window + 1 > 0) ? (qp - window + 1) : 0;
+    int ke0 = ring ? (qp + 1) : std::min(qp + 1, cache_cap);
+    for (int h = 0; h < Hq; h += h_step) {
+      int hkv = h / gqa;
+      std::vector<float> scores(ke0 - ks0);
+      float mx = -1e30f;
+      const size_t qoff = (static_cast<size_t>(m) * Hq + h) * D;
+      for (int p = ks0; p < ke0; ++p) {
+        int slot = ring ? (p % cache_cap) : p;
+        size_t sc_idx = static_cast<size_t>(slot) * Hkv + hkv;
+        float sc = 0.0f;
+        if (is_i8) {
+          float ks = hks[sc_idx];
+          for (int d = 0; d < D; ++d) sc += b2f(hq[qoff + d]) * (static_cast<float>(hkc_i8[sc_idx * D + d]) * ks);
+        } else {
+          for (int d = 0; d < D; ++d) sc += b2f(hq[qoff + d]) * b2f(hkc[sc_idx * D + d]);
+        }
+        sc *= scale;
+        scores[p - ks0] = sc;
+        mx = std::fmax(mx, sc);
+      }
+      double sum = 0.0;
+      std::vector<double> acc(D, 0.0);
+      for (int p = ks0; p < ke0; ++p) {
+        double w = std::exp(static_cast<double>(scores[p - ks0] - mx));
+        sum += w;
+        int slot = ring ? (p % cache_cap) : p;
+        size_t sc_idx = static_cast<size_t>(slot) * Hkv + hkv;
+        if (is_i8) {
+          float vs = hvs[sc_idx];
+          for (int d = 0; d < D; ++d) acc[d] += w * (static_cast<double>(hvc_i8[sc_idx * D + d]) * vs);
+        } else {
+          for (int d = 0; d < D; ++d) acc[d] += w * static_cast<double>(b2f(hvc[sc_idx * D + d]));
+        }
+      }
+      double inv = (sum > 0.0) ? (1.0 / sum) : 0.0;
+      for (int d = 0; d < D; ++d) {
+        float ref = static_cast<float>(acc[d] * inv);
+        float got = b2f(ho[qoff + d]);
+        max_err = std::fmax(max_err, std::fabs(got - ref));
+        dot += double(got) * double(ref);
+        na += double(got) * double(got);
+        nb += double(ref) * double(ref);
+      }
+    }
+  }
+  double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+  float tol = (M >= 16) ? 0.03f : 0.015f;
+  if (max_err > tol || cos_sim < 0.999) {
+    std::fprintf(stderr, "FAIL %s: max_err=%.5f cos=%.6f (tol=%.5f)\n", tag, max_err, cos_sim, tol);
+    std::exit(1);
+  }
+  std::printf("  [OK] %s: max_err=%.5f cos=%.6f\n", tag, max_err, cos_sim);
+  cudaFree(dq); cudaFree(dout); if (dpos) cudaFree(dpos);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -798,6 +944,17 @@ int main() {
   test_int8_kv_vs_bf16(13, 16, 4, 128, 16, false, false, false, 1.0f / std::sqrt(128.0f), "i8_kv_d128_ring_prefill");
   test_int8_kv_vs_bf16(1, 32, 16, 256, 16, false, true, true, 1.0f, "i8_kv_d256_vnorm_ring_dpos");
   test_int8_kv_vs_bf16(9, 32, 4, 512, 0, true, true, false, 1.0f, "i8_kv_d512_keqv_vnorm_prefill");
+  // Sprint 4A: Split-KV FlashDecoding + BF16-MMA FlashAttention Prefill parity
+  test_sdpa_longctx_ref(1, 16, 4, 64, 512, 1024, 0, false, false, false, 1.0f / 8.0f, "splitkv_bf16_d64_m1");
+  test_sdpa_longctx_ref(4, 32, 4, 128, 700, 1024, 0, false, true, false, 1.0f / std::sqrt(128.0f), "splitkv_i8_d128_m4");
+  test_sdpa_longctx_ref(1, 32, 16, 256, 900, 512, 256, true, true, true, 1.0f, "splitkv_i8_d256_ring_dpos");
+  test_sdpa_longctx_ref(1, 32, 4, 512, 950, 1024, 0, false, true, false, 1.0f, "splitkv_i8_d512_m1");
+  test_sdpa_longctx_ref(1, 32, 4, 512, 950, 1024, 0, false, false, true, 1.0f, "splitkv_bf16_d512_dpos");
+  test_sdpa_longctx_ref(64, 16, 4, 64, 128, 256, 0, false, false, false, 1.0f / 8.0f, "mma_bf16_d64_m64");
+  test_sdpa_longctx_ref(77, 32, 4, 128, 200, 512, 0, false, true, false, 1.0f / std::sqrt(128.0f), "mma_i8_d128_m77");
+  test_sdpa_longctx_ref(64, 32, 16, 256, 300, 256, 128, true, true, false, 1.0f, "mma_i8_d256_ring_m64");
+  test_sdpa_longctx_ref(37, 32, 4, 512, 100, 256, 0, false, true, false, 1.0f, "mma_i8_d512_m37");
+  test_sdpa_longctx_ref(37, 32, 4, 512, 100, 256, 0, false, false, false, 1.0f, "mma_bf16_d512_m37");
   test_residual_and_softcap();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;

@@ -3,6 +3,7 @@
 #include "runtime/drafters.h"
 #include "runtime/kv_store.h"
 #include "runtime/weights.h"
+#include "smiddy/generic_ops.h"
 #include "smiddy/marlin_sm120.h"
 
 #include <algorithm>
@@ -59,12 +60,19 @@ std::unique_ptr<RuntimeContext> build_runtime(
 
   // Precompute KV cache & scratch reservation so auto-offload leaves safe VRAM headroom.
   uint64_t total_kv_bytes = 0;
+  int max_head_dim = 64;
   for (int li = 0; li < mc.num_layers; ++li) {
     auto& kv = I->layers[li].seq_mixer.attn.kv;
     kv.configure(mc, li, max_ctx, RuntimeContext::kChunkM, I->use_i8_kv);
     total_kv_bytes += KvLayerCache::estimate_bytes(mc, li, max_ctx, RuntimeContext::kChunkM, I->use_i8_kv);
+    max_head_dim = std::max(max_head_dim, kv.head_dim);
     I->max_q_dim = std::max(I->max_q_dim, mc.num_heads * kv.head_dim);
     I->max_kv_dim = std::max(I->max_kv_dim, kv.kv_heads * kv.head_dim);
+  }
+  if (cuda::init_generic_sdpa_scratch(
+          RuntimeContext::kMaxVerifyM, mc.num_heads, max_head_dim, I->stream) != cudaSuccess) {
+    set_err(err_buf, err_cap, "GenericEngine: Split-KV SDPA scratch init failed");
+    return nullptr;
   }
   I->max_ffn = std::max(mc.ffn_dim, mc.moe_intermediate_size);
   if (mc.num_experts > 0) {
@@ -111,8 +119,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
                       (static_cast<uint64_t>(mc.hidden_size / 2) + static_cast<uint64_t>(mc.hidden_size / 16));
     dense_stage_reserve = 2ULL * est_gu;
   }
+  const uint64_t sdpa_scratch_bytes =
+      static_cast<uint64_t>(RuntimeContext::kMaxVerifyM) * static_cast<uint64_t>(mc.num_heads) * 32ULL *
+      (static_cast<uint64_t>(max_head_dim) * 4ULL + 8ULL);
   const uint64_t base_reserve_bytes =
-      exact_scratch_bytes + dense_stage_reserve + 21ULL * 1024 * 1024 + 64ULL * 1024 * 1024 + headroom_bytes;
+      exact_scratch_bytes + sdpa_scratch_bytes + dense_stage_reserve +
+      21ULL * 1024 * 1024 + 64ULL * 1024 * 1024 + headroom_bytes;
   uint64_t remaining_kv_bytes = total_kv_bytes;
 
   uint64_t resident_bytes = 0;

@@ -180,9 +180,18 @@ cudaError_t generic_qk_norm_rope_kv_write(
     cudaStream_t stream,
     const int32_t* d_pos_opt = nullptr);
 
+// Pre-allocates persistent Split-KV scratch buffers on the current device so
+// subsequent CUDA graph captures never invoke cudaMalloc.
+cudaError_t init_generic_sdpa_scratch(
+    int max_m,
+    int max_hq,
+    int max_head_dim,
+    cudaStream_t stream);
+
 // Online-softmax causal GQA SDPA for runtime D in {64, 128, 256, 512}, arbitrary scale
 // (1.0f for Gemma 4, 1/sqrt(D) for standard/Qwen), and optional sliding window.
-// Works for both M == 1 decode and M > 1 prefill.
+// Uses BF16-MMA FlashAttention for prefill (M >= 16) and GQA-shared Split-KV
+// FlashDecoding for long-context decode (M <= 9).
 cudaError_t generic_sdpa_bf16(
     const __nv_bfloat16* q,
     const __nv_bfloat16* k_cache,
