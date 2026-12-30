@@ -583,6 +583,7 @@ struct GenericEngine::Impl {
     tc.rctx = ctx.get();
     tc.stream = ctx->stream;
     tc.use_i8_kv = ctx->use_i8_kv;
+    tc.kv_mode = ctx->kv_mode;
     tc.d_toks = ctx->d_toks;
     tc.embed_tokens = ctx->embed_tokens;
     tc.h_embed_mmap = ctx->h_embed_mmap;

@@ -47,6 +47,7 @@ struct RuntimeContext {
 
   bool use_geglu = false;
   bool use_i8_kv = false;
+  int kv_mode = 0;  // 0=bf16, 1=i8, 2=q4
   bool dense_async_dma = false;
   bool cpu_offload_gemv = false;
   bool cpu_offload_moe = false;

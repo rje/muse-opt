@@ -171,7 +171,14 @@ cudaError_t AttentionMixer::run(
   }
   if (ce == cudaSuccess) {
     if (use_sparse) {
-      if (kv.use_i8_kv) {
+      if (kv.kv_mode == 2) {
+        ce = cuda::generic_sdpa_sparse_q4(
+            ctx.q_rope, kv.k_cache_q4, kv.v_cache_q4, kv.k_scale_q4, kv.v_scale_q4,
+            ctx.qsa_sel_groups, ctx.attn_out,
+            M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
+            start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
+            scale, ctx.stream, d_pos_opt);
+      } else if (kv.kv_mode == 1) {
         ce = cuda::generic_sdpa_sparse_i8(
             ctx.q_rope, kv.k_cache_i8, kv.v_cache_i8, kv.k_scale, kv.v_scale,
             ctx.qsa_sel_groups, ctx.attn_out,

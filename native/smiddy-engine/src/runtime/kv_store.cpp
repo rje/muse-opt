@@ -7,7 +7,7 @@
 namespace smiddy::runtime {
 
 void KvLayerCache::configure(
-    const ModelConfig& mc, int li, int max_ctx, int chunk_m, bool i8_kv) {
+    const ModelConfig& mc, int li, int max_ctx, int chunk_m, int mode) {
   is_global = mc.is_global_layer(li);
   head_dim = mc.layer_head_dim(li);
   kv_heads = mc.layer_kv_heads(li);
@@ -15,25 +15,49 @@ void KvLayerCache::configure(
   window_size = is_global ? 0 : mc.sliding_window;
   ring_mode = (!is_global && mc.sliding_window > 0 && mc.sliding_window < max_ctx);
   cache_cap = ring_mode ? (mc.sliding_window + chunk_m) : max_ctx;
-  use_i8_kv = i8_kv;
+  kv_mode = mode;
+  use_i8_kv = (mode == 1);
 }
 
 uint64_t KvLayerCache::estimate_bytes(
-    const ModelConfig& mc, int li, int max_ctx, int chunk_m, bool i8_kv) {
+    const ModelConfig& mc, int li, int max_ctx, int chunk_m, int mode) {
   KvLayerCache tmp;
-  tmp.configure(mc, li, max_ctx, chunk_m, i8_kv);
+  tmp.configure(mc, li, max_ctx, chunk_m, mode);
   int kv_dim = tmp.kv_heads * tmp.head_dim;
-  uint64_t kv_plane_b = i8_kv
-      ? (static_cast<uint64_t>(tmp.cache_cap) * kv_dim * sizeof(int8_t) +
-         static_cast<uint64_t>(tmp.cache_cap) * tmp.kv_heads * sizeof(float))
-      : (static_cast<uint64_t>(tmp.cache_cap) * kv_dim * sizeof(__nv_bfloat16));
+  uint64_t kv_plane_b = 0;
+  if (mode == 2) {
+    kv_plane_b = static_cast<uint64_t>(tmp.cache_cap) * static_cast<uint64_t>(kv_dim / 2) +
+                 static_cast<uint64_t>(tmp.cache_cap) * static_cast<uint64_t>(tmp.kv_heads) *
+                     static_cast<uint64_t>(tmp.head_dim / 32) * sizeof(uint16_t);
+  } else if (mode == 1) {
+    kv_plane_b = static_cast<uint64_t>(tmp.cache_cap) * kv_dim * sizeof(int8_t) +
+                 static_cast<uint64_t>(tmp.cache_cap) * tmp.kv_heads * sizeof(float);
+  } else {
+    kv_plane_b = static_cast<uint64_t>(tmp.cache_cap) * kv_dim * sizeof(__nv_bfloat16);
+  }
   return 2ULL * kv_plane_b;
 }
 
 bool KvLayerCache::allocate(
     int li, uint64_t* remaining_kv_bytes, char* err_buf, size_t err_cap) {
   int kv_dim = kv_heads * head_dim;
-  if (use_i8_kv) {
+  if (kv_mode == 2) {
+    size_t kv_q4_b = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim / 2);
+    size_t kv_sc_b = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_heads) *
+                     static_cast<size_t>(head_dim / 32) * sizeof(uint16_t);
+    if (cudaMalloc(&k_cache_q4, kv_q4_b) != cudaSuccess ||
+        cudaMalloc(&v_cache_q4, kv_q4_b) != cudaSuccess ||
+        cudaMalloc(&k_scale_q4, kv_sc_b) != cudaSuccess ||
+        cudaMalloc(&v_scale_q4, kv_sc_b) != cudaSuccess) {
+      free_all();
+      set_err(err_buf, err_cap, "OOM allocating Q4 KV cache for layer " + std::to_string(li));
+      return false;
+    }
+    uint64_t dec = 2ULL * (kv_q4_b + kv_sc_b);
+    if (remaining_kv_bytes) {
+      *remaining_kv_bytes = (*remaining_kv_bytes > dec) ? (*remaining_kv_bytes - dec) : 0ULL;
+    }
+  } else if (kv_mode == 1) {
     size_t kv_i8_b = static_cast<size_t>(cache_cap) * kv_dim * sizeof(int8_t);
     size_t kv_sc_b = static_cast<size_t>(cache_cap) * kv_heads * sizeof(float);
     if (cudaMalloc(&k_cache_i8, kv_i8_b) != cudaSuccess ||
@@ -72,12 +96,17 @@ void KvLayerCache::free_all() {
   f(v_cache_i8);
   f(k_scale);
   f(v_scale);
+  f(k_cache_q4);
+  f(v_cache_q4);
+  f(k_scale_q4);
+  f(v_scale_q4);
 }
 
 KvLayerView KvLayerCache::view() const {
   KvLayerView v;
   v.is_global = is_global;
   v.use_i8_kv = use_i8_kv;
+  v.kv_mode = kv_mode;
   v.ring_mode = ring_mode;
   v.k_eq_v = k_eq_v;
   v.kv_heads = kv_heads;
@@ -90,6 +119,10 @@ KvLayerView KvLayerCache::view() const {
   v.v_cache_i8 = v_cache_i8;
   v.k_scale = k_scale;
   v.v_scale = v_scale;
+  v.k_cache_q4 = k_cache_q4;
+  v.v_cache_q4 = v_cache_q4;
+  v.k_scale_q4 = k_scale_q4;
+  v.v_scale_q4 = v_scale_q4;
   return v;
 }
 
@@ -110,7 +143,16 @@ cudaError_t KvLayerCache::write_and_rope(
     const int32_t* d_pos_opt,
     bool norm_1plus,
     int rotary_dim) const {
-  if (use_i8_kv) {
+  if (kv_mode == 2) {
+    return cuda::generic_qk_norm_rope_kv_write_q4(
+        q_in, k_in, v_in,
+        q_norm, nullptr, k_norm, nullptr, inv_freq,
+        q_rope, k_cache_q4, v_cache_q4, k_scale_q4, v_scale_q4,
+        M, num_heads, kv_heads, head_dim,
+        start_pos, cache_cap, window_size, ring_mode,
+        use_v_norm, k_eq_v, norm_eps, stream, d_pos_opt, norm_1plus, rotary_dim);
+  }
+  if (kv_mode == 1) {
     return cuda::generic_qk_norm_rope_kv_write_i8(
         q_in, k_in, v_in,
         q_norm, nullptr, k_norm, nullptr, inv_freq,
@@ -137,7 +179,14 @@ cudaError_t KvLayerCache::attend(
     float scale,
     cudaStream_t stream,
     const int32_t* d_pos_opt) const {
-  if (use_i8_kv) {
+  if (kv_mode == 2) {
+    return cuda::generic_sdpa_q4(
+        q_rope, k_cache_q4, v_cache_q4, k_scale_q4, v_scale_q4, attn_out,
+        M, num_heads, kv_heads, head_dim,
+        start_pos, cache_cap, window_size, ring_mode,
+        scale, stream, d_pos_opt);
+  }
+  if (kv_mode == 1) {
     return cuda::generic_sdpa_i8(
         q_rope, k_cache_i8, v_cache_i8, k_scale, v_scale, attn_out,
         M, num_heads, kv_heads, head_dim,

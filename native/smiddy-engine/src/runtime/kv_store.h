@@ -7,6 +7,7 @@ namespace smiddy::runtime {
 struct KvLayerCache {
   bool is_global = false;
   bool use_i8_kv = false;
+  int kv_mode = 0;  // 0=bf16, 1=i8, 2=q4
   bool ring_mode = false;
   bool k_eq_v = false;
   int kv_heads = 16;
@@ -20,12 +21,16 @@ struct KvLayerCache {
   int8_t* v_cache_i8 = nullptr;
   float* k_scale = nullptr;
   float* v_scale = nullptr;
+  uint8_t* k_cache_q4 = nullptr;
+  uint8_t* v_cache_q4 = nullptr;
+  uint16_t* k_scale_q4 = nullptr;
+  uint16_t* v_scale_q4 = nullptr;
 
   static uint64_t estimate_bytes(
-      const ModelConfig& mc, int li, int max_ctx, int chunk_m, bool use_i8_kv);
+      const ModelConfig& mc, int li, int max_ctx, int chunk_m, int kv_mode);
 
   void configure(
-      const ModelConfig& mc, int li, int max_ctx, int chunk_m, bool use_i8_kv);
+      const ModelConfig& mc, int li, int max_ctx, int chunk_m, int kv_mode);
 
   bool allocate(int li, uint64_t* remaining_kv_bytes, char* err_buf, size_t err_cap);
   void free_all();

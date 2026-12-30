@@ -29,7 +29,17 @@ std::unique_ptr<RuntimeContext> build_runtime(
   I->mc = mc;
   I->cfg = *cfg;
   I->use_geglu = (mc.hidden_act.find("gelu") != std::string::npos);
-  I->use_i8_kv = (cfg->kv_dtype != 0);
+  if (cfg->kv_dtype == 0) {
+    I->kv_mode = 0;
+  } else {
+    const char* q4_env = std::getenv("SMIDDY_KV_Q4");
+    if (q4_env && std::string(q4_env) == "0") {
+      I->kv_mode = 1;
+    } else {
+      I->kv_mode = 2;
+    }
+  }
+  I->use_i8_kv = (I->kv_mode == 1);
   {
     const char* cpu_env = std::getenv("SMIDDY_CPU_OFFLOAD_GEMV");
     if (cpu_env && std::string(cpu_env) == "0") {
@@ -125,8 +135,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
       continue;
     }
     auto& kv = I->layers[li].seq_mixer.attn.kv;
-    kv.configure(mc, li, max_ctx, I->chunk_m, I->use_i8_kv);
-    total_kv_bytes += KvLayerCache::estimate_bytes(mc, li, max_ctx, I->chunk_m, I->use_i8_kv);
+    kv.configure(mc, li, max_ctx, I->chunk_m, I->kv_mode);
+    total_kv_bytes += KvLayerCache::estimate_bytes(mc, li, max_ctx, I->chunk_m, I->kv_mode);
     max_head_dim = std::max(max_head_dim, kv.head_dim);
     I->max_q_dim = std::max(I->max_q_dim, mc.num_heads * kv.head_dim);
     I->max_kv_dim = std::max(I->max_kv_dim, kv.kv_heads * kv.head_dim);
@@ -1163,7 +1173,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
                "cpu_offload_gemv=%d cpu_offload_moe=%d (threads=%d), decode_graph=%s(%d/%d), "
                "exp_lru_slots=%d (%.0f MiB), draft=%s(K=%d, dtype=%s, vram=%.2fGB)\n",
                mc.model_type.c_str(), mc.num_layers, base_pfx.c_str(), mc.hidden_act.c_str(),
-               I->use_i8_kv ? "i8" : "bf16",
+               I->kv_mode == 2 ? "q4" : (I->kv_mode == 1 ? "i8" : "bf16"),
                I->use_tied_nvfp4_lm_head ? "nvfp4" : (I->use_tied_i8_lm_head ? "i8" : "bf16"),
                static_cast<double>(resident_bytes) / 1e9,
                static_cast<double>(offloaded_bytes) / 1e9,

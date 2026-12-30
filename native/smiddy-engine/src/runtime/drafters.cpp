@@ -403,7 +403,12 @@ class Gemma4MtpDrafter final : public IDrafter {
               q_, AL.q_norm, AL.inv_freq, q_rope_, 1, num_heads_, D, rope_pos, norm_eps_, stream);
         }
         if (ce == cudaSuccess) {
-          if (tctx.use_i8_kv) {
+          if (TL.kv_mode == 2) {
+            ce = cuda::generic_sdpa_q4(
+                q_rope_, TL.k_cache_q4, TL.v_cache_q4, TL.k_scale_q4, TL.v_scale_q4, attn_out_,
+                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
+                attn_scale, stream, nullptr);
+          } else if (TL.kv_mode == 1) {
             ce = cuda::generic_sdpa_i8(
                 q_rope_, TL.k_cache_i8, TL.v_cache_i8, TL.k_scale, TL.v_scale, attn_out_,
                 1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
@@ -486,7 +491,7 @@ class Gemma4MtpDrafter final : public IDrafter {
     A->partial_rotary_factor_ = static_cast<float>(j_get_num(rp_full, "partial_rotary_factor", 0.25));
     int num_al = static_cast<int>(j_get_num(tc, "num_hidden_layers", 4));
     auto ltypes = j_get_str_list(tc, "layer_types");
-    A->draft_k_ = 3;
+    A->draft_k_ = 4;
     if (const char* dk = std::getenv("SMIDDY_DRAFT_K")) {
       int kv = std::atoi(dk);
       if (kv >= 1 && kv <= max_verify_m - 1) A->draft_k_ = kv;

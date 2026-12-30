@@ -2298,6 +2298,252 @@ void test_marlin_moe_grouped_tile_exp_ids() {
   ++g_checks;
 }
 
+void test_sdpa_q4_write_and_attend() {
+  struct Case { int M; int Hq; int Hkv; int D; int start_pos; int cap; int win; bool ring; float scale; const char* tag; };
+  const Case cases[] = {
+      {128, 16, 4, 64, 0, 256, 0, false, 1.0f / 8.0f, "q4_prefill_d64_m128"},
+      {192, 32, 4, 128, 0, 256, 0, false, 1.0f / std::sqrt(128.0f), "q4_prefill_d128_m192"},
+      {128, 32, 4, 256, 64, 256, 128, true, 1.0f / std::sqrt(256.0f), "q4_prefill_d256_ring_m128"},
+      {128, 32, 4, 512, 0, 256, 0, false, 1.0f / std::sqrt(512.0f), "q4_prefill_d512_m128"},
+      {1, 16, 4, 64, 200, 256, 0, false, 1.0f / 8.0f, "q4_splitkv_d64_m1"},
+      {4, 32, 4, 128, 200, 256, 0, false, 1.0f / std::sqrt(128.0f), "q4_splitkv_d128_m4"},
+      {4, 32, 4, 256, 200, 256, 128, true, 1.0f / std::sqrt(256.0f), "q4_splitkv_d256_ring_m4"},
+      {1, 32, 4, 512, 200, 256, 0, false, 1.0f / std::sqrt(512.0f), "q4_splitkv_d512_m1"},
+  };
+  for (const auto& c : cases) {
+    int total_kv = c.start_pos + c.M;
+    size_t kv_dim = static_cast<size_t>(c.Hkv) * c.D;
+    size_t q_dim = static_cast<size_t>(c.Hq) * c.D;
+    std::vector<__nv_bfloat16> hq_all(static_cast<size_t>(total_kv) * q_dim);
+    std::vector<__nv_bfloat16> hk_all(static_cast<size_t>(total_kv) * kv_dim);
+    std::vector<__nv_bfloat16> hv_all(static_cast<size_t>(total_kv) * kv_dim);
+    for (size_t i = 0; i < hq_all.size(); ++i) hq_all[i] = f2b(deterministic_rand(int(i) + c.D * 3) * 0.6f);
+    for (size_t i = 0; i < hk_all.size(); ++i) hk_all[i] = f2b(deterministic_rand(int(i) + 10007 + c.D) * 0.8f);
+    for (size_t i = 0; i < hv_all.size(); ++i) hv_all[i] = f2b(deterministic_rand(int(i) + 20011 + c.D) * 0.8f);
+
+    __nv_bfloat16 *dq, *dk, *dv, *dqr, *dk_bf, *dv_bf, *do_bf, *do_q4;
+    uint8_t *dk_q4, *dv_q4;
+    uint16_t *dks_q4, *dvs_q4;
+    size_t q4_bytes = static_cast<size_t>(c.cap) * kv_dim / 2;
+    size_t sc_bytes = static_cast<size_t>(c.cap) * static_cast<size_t>(c.Hkv) * (c.D / 32) * 2;
+    size_t bf_bytes = static_cast<size_t>(c.cap) * kv_dim * 2;
+    check_cuda(cudaMalloc(&dq, hq_all.size() * 2), "q4_q");
+    check_cuda(cudaMalloc(&dk, hk_all.size() * 2), "q4_k");
+    check_cuda(cudaMalloc(&dv, hv_all.size() * 2), "q4_v");
+    check_cuda(cudaMalloc(&dqr, hq_all.size() * 2), "q4_qr");
+    check_cuda(cudaMalloc(&dk_bf, bf_bytes), "q4_kbf");
+    check_cuda(cudaMalloc(&dv_bf, bf_bytes), "q4_vbf");
+    check_cuda(cudaMalloc(&dk_q4, q4_bytes), "q4_kq4");
+    check_cuda(cudaMalloc(&dv_q4, q4_bytes), "q4_vq4");
+    check_cuda(cudaMalloc(&dks_q4, sc_bytes), "q4_ks");
+    check_cuda(cudaMalloc(&dvs_q4, sc_bytes), "q4_vs");
+    check_cuda(cudaMalloc(&do_bf, static_cast<size_t>(c.M) * q_dim * 2), "q4_obf");
+    check_cuda(cudaMalloc(&do_q4, static_cast<size_t>(c.M) * q_dim * 2), "q4_oq4");
+    check_cuda(cudaMemcpy(dq, hq_all.data(), hq_all.size() * 2, cudaMemcpyHostToDevice), "q4_cq");
+    check_cuda(cudaMemcpy(dk, hk_all.data(), hk_all.size() * 2, cudaMemcpyHostToDevice), "q4_ck");
+    check_cuda(cudaMemcpy(dv, hv_all.data(), hv_all.size() * 2, cudaMemcpyHostToDevice), "q4_cv");
+    check_cuda(smiddy::cuda::init_generic_sdpa_scratch(c.M, c.Hq, c.D, nullptr), "q4_sc_init");
+
+    // Write prefix [0..start_pos) then active [start_pos..total_kv).
+    if (c.start_pos > 0) {
+      check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+          dq, dk, dv, nullptr, nullptr, nullptr, nullptr, nullptr,
+          dqr, dk_bf, dv_bf, c.start_pos, c.Hq, c.Hkv, c.D, 0, c.cap, c.win, c.ring,
+          false, false, 1e-6f, nullptr), "q4_wbf_pre");
+      check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_q4(
+          dq, dk, dv, nullptr, nullptr, nullptr, nullptr, nullptr,
+          dqr, dk_q4, dv_q4, dks_q4, dvs_q4, c.start_pos, c.Hq, c.Hkv, c.D, 0, c.cap, c.win, c.ring,
+          false, false, 1e-6f, nullptr), "q4_wq4_pre");
+    }
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+        dq + static_cast<size_t>(c.start_pos) * q_dim,
+        dk + static_cast<size_t>(c.start_pos) * kv_dim,
+        dv + static_cast<size_t>(c.start_pos) * kv_dim,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        dqr + static_cast<size_t>(c.start_pos) * q_dim,
+        dk_bf, dv_bf, c.M, c.Hq, c.Hkv, c.D, c.start_pos, c.cap, c.win, c.ring,
+        false, false, 1e-6f, nullptr), "q4_wbf");
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_q4(
+        dq + static_cast<size_t>(c.start_pos) * q_dim,
+        dk + static_cast<size_t>(c.start_pos) * kv_dim,
+        dv + static_cast<size_t>(c.start_pos) * kv_dim,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        dqr + static_cast<size_t>(c.start_pos) * q_dim,
+        dk_q4, dv_q4, dks_q4, dvs_q4, c.M, c.Hq, c.Hkv, c.D, c.start_pos, c.cap, c.win, c.ring,
+        false, false, 1e-6f, nullptr), "q4_wq4");
+    check_cuda(smiddy::cuda::generic_sdpa_bf16(
+        dqr + static_cast<size_t>(c.start_pos) * q_dim, dk_bf, dv_bf, do_bf,
+        c.M, c.Hq, c.Hkv, c.D, c.start_pos, c.cap, c.win, c.ring, c.scale, nullptr), "q4_abf");
+    check_cuda(smiddy::cuda::generic_sdpa_q4(
+        dqr + static_cast<size_t>(c.start_pos) * q_dim, dk_q4, dv_q4, dks_q4, dvs_q4, do_q4,
+        c.M, c.Hq, c.Hkv, c.D, c.start_pos, c.cap, c.win, c.ring, c.scale, nullptr), "q4_aq4");
+    check_cuda(cudaDeviceSynchronize(), "q4_sync");
+
+    std::vector<__nv_bfloat16> hbf(static_cast<size_t>(c.M) * q_dim), hq4(hbf.size());
+    check_cuda(cudaMemcpy(hbf.data(), do_bf, hbf.size() * 2, cudaMemcpyDeviceToHost), "q4_rbf");
+    check_cuda(cudaMemcpy(hq4.data(), do_q4, hq4.size() * 2, cudaMemcpyDeviceToHost), "q4_rq4");
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < hbf.size(); ++i) {
+      double a = b2f(hbf[i]), b = b2f(hq4[i]);
+      dot += a * b; na += a * a; nb += b * b;
+    }
+    float cos = static_cast<float>(dot / (std::sqrt(na * nb) + 1e-12));
+    if (!(cos >= 0.995f)) {
+      std::fprintf(stderr, "FAIL %s: cos=%.6f (<0.995)\n", c.tag, cos);
+      std::exit(1);
+    }
+    std::printf("  [OK] %s: cos=%.6f\n", c.tag, cos);
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dqr);
+    cudaFree(dk_bf); cudaFree(dv_bf); cudaFree(dk_q4); cudaFree(dv_q4);
+    cudaFree(dks_q4); cudaFree(dvs_q4); cudaFree(do_bf); cudaFree(do_q4);
+    ++g_checks;
+  }
+}
+
+void test_sdpa_sparse_gqa() {
+  constexpr int Hq = 16;
+  constexpr int Hkv = 2;
+  constexpr int D = 256;
+  constexpr int cap = 128;
+  constexpr int ratio = 4;
+  constexpr int g_budget = 8;  // 32 selected tokens + tail
+  constexpr float scale = 1.0f / 16.0f;
+  const int m_cases[2] = {4, 32};
+
+  for (int M : m_cases) {
+    int start_pos = 80;
+    size_t kv_dim = static_cast<size_t>(Hkv) * D;
+    size_t q_dim = static_cast<size_t>(Hq) * D;
+    std::vector<__nv_bfloat16> hq(static_cast<size_t>(M) * q_dim);
+    std::vector<__nv_bfloat16> hk(static_cast<size_t>(cap) * kv_dim);
+    std::vector<__nv_bfloat16> hv(static_cast<size_t>(cap) * kv_dim);
+    for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(int(i) + 55 + M) * 0.6f);
+    for (size_t i = 0; i < hk.size(); ++i) hk[i] = f2b(deterministic_rand(int(i) + 911 + M) * 0.8f);
+    for (size_t i = 0; i < hv.size(); ++i) hv[i] = f2b(deterministic_rand(int(i) + 1901 + M) * 0.8f);
+
+    std::vector<int32_t> hsel(static_cast<size_t>(M) * g_budget);
+    for (int m = 0; m < M; ++m) {
+      int n_complete = (start_pos + m + 1) / ratio;
+      for (int g = 0; g < g_budget; ++g) {
+        hsel[m * g_budget + g] = (g * 2 + m) % n_complete;
+      }
+    }
+
+    __nv_bfloat16 *dq, *dk_bf, *dv_bf, *do_bf, *do_i8, *do_q4, *dqr_tmp;
+    int8_t *dk_i8, *dv_i8;
+    float *dks_i8, *dvs_i8;
+    uint8_t *dk_q4, *dv_q4;
+    uint16_t *dks_q4, *dvs_q4;
+    int32_t* dsel;
+    size_t bf_bytes = hk.size() * 2;
+    size_t i8_bytes = hk.size();
+    size_t i8_sc_bytes = static_cast<size_t>(cap) * Hkv * 4;
+    size_t q4_bytes = hk.size() / 2;
+    size_t q4_sc_bytes = static_cast<size_t>(cap) * Hkv * (D / 32) * 2;
+    check_cuda(cudaMalloc(&dq, hq.size() * 2), "sp_q");
+    check_cuda(cudaMalloc(&dqr_tmp, static_cast<size_t>(cap) * q_dim * 2), "sp_qrt");
+    check_cuda(cudaMalloc(&dk_bf, bf_bytes), "sp_kbf");
+    check_cuda(cudaMalloc(&dv_bf, bf_bytes), "sp_vbf");
+    check_cuda(cudaMalloc(&dk_i8, i8_bytes), "sp_ki8");
+    check_cuda(cudaMalloc(&dv_i8, i8_bytes), "sp_vi8");
+    check_cuda(cudaMalloc(&dks_i8, i8_sc_bytes), "sp_ksi8");
+    check_cuda(cudaMalloc(&dvs_i8, i8_sc_bytes), "sp_vsi8");
+    check_cuda(cudaMalloc(&dk_q4, q4_bytes), "sp_kq4");
+    check_cuda(cudaMalloc(&dv_q4, q4_bytes), "sp_vq4");
+    check_cuda(cudaMalloc(&dks_q4, q4_sc_bytes), "sp_ksq4");
+    check_cuda(cudaMalloc(&dvs_q4, q4_sc_bytes), "sp_vsq4");
+    check_cuda(cudaMalloc(&dsel, hsel.size() * 4), "sp_sel");
+    check_cuda(cudaMalloc(&do_bf, hq.size() * 2), "sp_obf");
+    check_cuda(cudaMalloc(&do_i8, hq.size() * 2), "sp_oi8");
+    check_cuda(cudaMalloc(&do_q4, hq.size() * 2), "sp_oq4");
+    check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "sp_cq");
+    check_cuda(cudaMemcpy(dk_bf, hk.data(), bf_bytes, cudaMemcpyHostToDevice), "sp_ck");
+    check_cuda(cudaMemcpy(dv_bf, hv.data(), bf_bytes, cudaMemcpyHostToDevice), "sp_cv");
+    check_cuda(cudaMemcpy(dsel, hsel.data(), hsel.size() * 4, cudaMemcpyHostToDevice), "sp_csel");
+    check_cuda(smiddy::cuda::init_generic_sdpa_scratch(M <= 9 ? M : 1, Hq, D, nullptr), "sp_sc_init");
+
+    // Quantize K/V into I8 and Q4 caches using exact production write kernels (no norm/RoPE).
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_i8(
+        dqr_tmp, dk_bf, dv_bf, nullptr, nullptr, nullptr, nullptr, nullptr,
+        dqr_tmp, dk_i8, dv_i8, dks_i8, dvs_i8, cap, 1, Hkv, D, 0, cap, 0, false,
+        false, false, 1e-6f, nullptr), "sp_wi8");
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_q4(
+        dqr_tmp, dk_bf, dv_bf, nullptr, nullptr, nullptr, nullptr, nullptr,
+        dqr_tmp, dk_q4, dv_q4, dks_q4, dvs_q4, cap, 1, Hkv, D, 0, cap, 0, false,
+        false, false, 1e-6f, nullptr), "sp_wq4");
+
+    check_cuda(smiddy::cuda::generic_sdpa_sparse_bf16(
+        dq, dk_bf, dv_bf, dsel, do_bf, M, Hq, Hkv, D, start_pos, cap, ratio, g_budget, scale, nullptr), "sp_rbf");
+    check_cuda(smiddy::cuda::generic_sdpa_sparse_i8(
+        dq, dk_i8, dv_i8, dks_i8, dvs_i8, dsel, do_i8, M, Hq, Hkv, D, start_pos, cap, ratio, g_budget, scale, nullptr), "sp_ri8");
+    check_cuda(smiddy::cuda::generic_sdpa_sparse_q4(
+        dq, dk_q4, dv_q4, dks_q4, dvs_q4, dsel, do_q4, M, Hq, Hkv, D, start_pos, cap, ratio, g_budget, scale, nullptr), "sp_rq4");
+    check_cuda(cudaDeviceSynchronize(), "sp_sync");
+
+    std::vector<__nv_bfloat16> hbf(hq.size()), hi8(hq.size()), hq4(hq.size());
+    check_cuda(cudaMemcpy(hbf.data(), do_bf, hq.size() * 2, cudaMemcpyDeviceToHost), "sp_dbf");
+    check_cuda(cudaMemcpy(hi8.data(), do_i8, hq.size() * 2, cudaMemcpyDeviceToHost), "sp_di8");
+    check_cuda(cudaMemcpy(hq4.data(), do_q4, hq.size() * 2, cudaMemcpyDeviceToHost), "sp_dq4");
+
+    // Scalar FP32 reference for BF16 sparse attention.
+    float max_err_bf = 0.0f;
+    double dot_i8 = 0.0, na = 0.0, nb_i8 = 0.0, dot_q4 = 0.0, nb_q4 = 0.0;
+    for (int m = 0; m < M; ++m) {
+      int q_pos = start_pos + m;
+      int n_comp = (q_pos + 1) / ratio;
+      int tail_start = n_comp * ratio;
+      std::vector<int> pos_list;
+      for (int g = 0; g < g_budget; ++g) {
+        int gid = hsel[m * g_budget + g];
+        if (gid >= 0) for (int r = 0; r < ratio; ++r) { int p = gid * ratio + r; if (p <= q_pos && p < cap) pos_list.push_back(p); }
+      }
+      for (int p = tail_start; p <= q_pos && p < cap; ++p) pos_list.push_back(p);
+      for (int h = 0; h < Hq; ++h) {
+        int hkv = h / (Hq / Hkv);
+        const __nv_bfloat16* qp = &hq[(m * Hq + h) * D];
+        std::vector<double> scores(pos_list.size());
+        double smax = -1e30;
+        for (size_t idx = 0; idx < pos_list.size(); ++idx) {
+          const __nv_bfloat16* kp = &hk[(pos_list[idx] * Hkv + hkv) * D];
+          double d = 0.0;
+          for (int k = 0; k < D; ++k) d += static_cast<double>(b2f(qp[k])) * scale * b2f(kp[k]);
+          scores[idx] = d;
+          if (d > smax) smax = d;
+        }
+        double denom = 0.0;
+        for (size_t idx = 0; idx < pos_list.size(); ++idx) { scores[idx] = std::exp(scores[idx] - smax); denom += scores[idx]; }
+        for (int k = 0; k < D; ++k) {
+          double acc = 0.0;
+          for (size_t idx = 0; idx < pos_list.size(); ++idx) {
+            acc += (scores[idx] / denom) * b2f(hv[(pos_list[idx] * Hkv + hkv) * D + k]);
+          }
+          float ref = static_cast<float>(acc);
+          size_t oi = (m * Hq + h) * D + k;
+          max_err_bf = std::fmax(max_err_bf, std::fabs(b2f(hbf[oi]) - ref));
+          double a = ref, bi = b2f(hi8[oi]), bq = b2f(hq4[oi]);
+          dot_i8 += a * bi; na += a * a; nb_i8 += bi * bi;
+          dot_q4 += a * bq; nb_q4 += bq * bq;
+        }
+      }
+    }
+    float cos_i8 = static_cast<float>(dot_i8 / (std::sqrt(na * nb_i8) + 1e-12));
+    float cos_q4 = static_cast<float>(dot_q4 / (std::sqrt(na * nb_q4) + 1e-12));
+    check_close(M <= 9 ? "sparse_gqa_bf16_splitk" : "sparse_gqa_bf16_direct", max_err_bf, 0.0f, 1.5e-2f);
+    if (!(cos_i8 >= 0.999f && cos_q4 >= 0.995f)) {
+      std::fprintf(stderr, "FAIL sparse_gqa(M=%d): max_err_bf=%.6f cos_i8=%.6f cos_q4=%.6f\n",
+                   M, max_err_bf, cos_i8, cos_q4);
+      std::exit(1);
+    }
+    std::printf("  [OK] sparse_gqa(M=%d): max_err_bf=%.6f cos_i8=%.6f cos_q4=%.6f\n",
+                M, max_err_bf, cos_i8, cos_q4);
+    cudaFree(dq); cudaFree(dqr_tmp); cudaFree(dk_bf); cudaFree(dv_bf);
+    cudaFree(dk_i8); cudaFree(dv_i8); cudaFree(dks_i8); cudaFree(dvs_i8);
+    cudaFree(dk_q4); cudaFree(dv_q4); cudaFree(dks_q4); cudaFree(dvs_q4);
+    cudaFree(dsel); cudaFree(do_bf); cudaFree(do_i8); cudaFree(do_q4);
+    ++g_checks;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2364,6 +2610,9 @@ int main() {
   // Sprint 5C: GPU BF16->NVFP4+s6b quantizer + d_tile_exp_ids remapping
   test_quantize_bf16_to_nvfp4();
   test_marlin_moe_grouped_tile_exp_ids();
+  // Sprint 5D: Q4 KV cache + FlashAttn BQ=128/64 + GQA-shared sparse SDPA
+  test_sdpa_q4_write_and_attend();
+  test_sdpa_sparse_gqa();
   test_residual_and_softcap();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;

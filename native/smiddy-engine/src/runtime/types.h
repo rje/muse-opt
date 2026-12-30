@@ -327,6 +327,7 @@ struct LayerNorms {
 struct KvLayerView {
   bool is_global = false;
   bool use_i8_kv = false;
+  int kv_mode = 0;  // 0=bf16, 1=i8, 2=q4
   bool ring_mode = false;
   bool k_eq_v = false;
   int kv_heads = 0;
@@ -339,6 +340,10 @@ struct KvLayerView {
   const int8_t* v_cache_i8 = nullptr;
   const float* k_scale = nullptr;
   const float* v_scale = nullptr;
+  const uint8_t* k_cache_q4 = nullptr;
+  const uint8_t* v_cache_q4 = nullptr;
+  const uint16_t* k_scale_q4 = nullptr;
+  const uint16_t* v_scale_q4 = nullptr;
 };
 
 struct DensePrefetchState {

@@ -323,6 +323,58 @@ cudaError_t generic_sdpa_i8(
     cudaStream_t stream,
     const int32_t* d_pos_opt = nullptr);
 
+// Symmetric group-32 offset-8 INT4 [-7,+7] KV cache write with FP16 scales (raw uint16_t bits).
+// k_cache/v_cache: [cache_cap, Hkv, D/2] U8; k_scale/v_scale: [cache_cap, Hkv, D/32] U16 (half).
+cudaError_t generic_qk_norm_rope_kv_write_q4(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_bf16,
+    const float* q_norm_f32,
+    const __nv_bfloat16* k_norm_bf16,
+    const float* k_norm_f32,
+    const float* inv_freq,
+    __nv_bfloat16* q_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint16_t* k_scale,
+    uint16_t* v_scale,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    bool apply_v_norm,
+    bool k_eq_v,
+    float eps,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr,
+    bool norm_1plus = false,
+    int rotary_dim = 0);
+
+// Online-softmax causal GQA SDPA reading symmetric group-32 INT4 KV caches.
+cudaError_t generic_sdpa_q4(
+    const __nv_bfloat16* q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint16_t* k_scale,
+    const uint16_t* v_scale,
+    __nv_bfloat16* out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    float scale,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
+
 // Computes dst[i] = (residual[i] + sublayer[i]) * scale (where scale comes from host_scale
 // unless d_scale != nullptr, which supports Gemma 4 per-layer learned layer_scalar).
 cudaError_t generic_residual_add_scale_bf16(
@@ -647,6 +699,27 @@ cudaError_t generic_sdpa_sparse_i8(
     const int8_t* v_cache,
     const float* k_scale,
     const float* v_scale,
+    const int32_t* d_sel_groups,
+    __nv_bfloat16* out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int compress_ratio,
+    int group_budget,
+    float scale,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
+
+// Sparse GQA SDPA attending over selected compressed groups + unfinished tail tokens (Q4 KV).
+cudaError_t generic_sdpa_sparse_q4(
+    const __nv_bfloat16* q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint16_t* k_scale,
+    const uint16_t* v_scale,
     const int32_t* d_sel_groups,
     __nv_bfloat16* out,
     int M,

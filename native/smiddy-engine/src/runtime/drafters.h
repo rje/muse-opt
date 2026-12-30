@@ -15,6 +15,7 @@ struct TargetDraftContext {
   RuntimeContext* rctx = nullptr;
   cudaStream_t stream = nullptr;
   bool use_i8_kv = false;
+  int kv_mode = 0;  // 0=bf16, 1=i8, 2=q4
   int32_t* d_toks = nullptr;
   const __nv_bfloat16* embed_tokens = nullptr;
   const __nv_bfloat16* h_embed_mmap = nullptr;
