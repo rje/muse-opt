@@ -108,11 +108,30 @@ cudaError_t run_hc_mix_in_impl(
       use_fused && gr.use_combine && inj_out_opt != nullptr &&
       !gr.block_inject.offloaded && !gr.block_inject.is_nvfp4 &&
       gr.block_inject.bias == nullptr && gr.block_inject.N <= 8;
+  static const bool hc_dec_w4a4 =
+      (std::getenv("SMIDDY_HC_DECODE_W4A4") && std::string(std::getenv("SMIDDY_HC_DECODE_W4A4")) == "1");
+  auto is_sm120_dev = [](int dev) -> bool {
+    static int cached[16] = {};
+    if (dev < 0 || dev >= 16) return false;
+    if (cached[dev] == 0) {
+      int maj = 0, min = 0;
+      if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+        cached[dev] = (maj * 10 + min == 120) ? 1 : -1;
+      } else {
+        cached[dev] = -1;
+      }
+    }
+    return cached[dev] > 0;
+  };
   const bool down_splitk =
       use_fused && M <= 16 && gr.mix_down.is_nvfp4 && !gr.mix_down.offloaded &&
       gr.mix_down.bias == nullptr && (gr.mix_down.N % 64) == 0 && gr.mix_down.N <= 512 &&
       (gr.mix_down.K % 64) == 0 && gr.mix_down.K >= 2048;
-  const bool down_w4a4 = use_fused && !down_splitk && can_w4a4_linear(ctx, gr.mix_down, M);
+  const bool down_splitk_w4a4 =
+      down_splitk && hc_dec_w4a4 && gr.mix_down.is_w4a4 && is_sm120_dev(ctx.device_id) &&
+      ctx.w4a4_a_fp4 != nullptr && static_cast<size_t>(M) * gr.mix_down.K <= ctx.w4a4_a_cap_elems;
+  const bool down_w4a4 = (use_fused && !down_splitk && can_w4a4_linear(ctx, gr.mix_down, M)) || down_splitk_w4a4;
   auto& sp = subop_prof();
   const bool do_sp = sp.enabled_subops() && !ctx.in_graph_capture;
   cudaError_t ce = cudaSuccess;
@@ -153,7 +172,16 @@ cudaError_t run_hc_mix_in_impl(
   }
   if (ce == cudaSuccess) {
     SubopScope _s(sp.hc_down, ctx.stream, do_sp, ctx.device_id);
-    if (down_splitk) {
+    if (down_splitk_w4a4) {
+      ce = cuda::generic_marlin_w4a4_smalln_splitk_bf16(
+          ctx.w4a4_a_fp4, ctx.w4a4_a_sc,
+          reinterpret_cast<const uint4*>(gr.mix_down.b),
+          reinterpret_cast<const uint4*>(gr.mix_down.s),
+          gr.mix_down.w_pts,
+          ctx.hc_down_buf,
+          M, gr.mix_down.N, gr.mix_down.K,
+          ctx.stream, gr.mix_down.s_base);
+    } else if (down_splitk) {
       ce = cuda::generic_marlin_w4a4b_w4a16_smalln_splitk_bf16(
           ctx.hc_norm_buf,
           reinterpret_cast<const uint4*>(gr.mix_down.b),

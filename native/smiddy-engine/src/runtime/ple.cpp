@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #ifdef __linux__
@@ -16,6 +17,22 @@
 namespace smiddy::runtime {
 
 namespace {
+
+inline uint64_t read_mem_available_bytes() {
+#ifdef __linux__
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  uint64_t kb = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    if (std::sscanf(line, "MemAvailable: %lu kB", &kb) == 1) break;
+  }
+  std::fclose(f);
+  return kb * 1024ULL;
+#else
+  return 0;
+#endif
+}
 
 inline void advise_random_mmap(const void* ptr, size_t bytes) {
 #ifdef __linux__
@@ -148,7 +165,6 @@ bool PleNgramModule::load(
       set_err(err_buf, err_cap, "PLE: unsupported shard dtype " + ti->dtype);
       return false;
     }
-    advise_random_mmap(sv.data, static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL));
     row_cursor += sv.rows;
     shards.push_back(sv);
   }
@@ -179,8 +195,36 @@ bool PleNgramModule::load(
       set_err(err_buf, err_cap, "PLE: unsupported unsharded dtype " + ti->dtype);
       return false;
     }
-    advise_random_mmap(sv.data, static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL));
     shards.push_back(sv);
+  }
+  {
+    uint64_t total_ple_bytes = 0;
+    std::vector<std::pair<const uint8_t*, size_t>> ranges;
+    ranges.reserve(shards.size());
+    for (const auto& sv : shards) {
+      size_t sbytes = static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL);
+      advise_random_mmap(sv.data, sbytes);
+      total_ple_bytes += sbytes;
+      ranges.emplace_back(sv.data, sbytes);
+    }
+    const bool allow_prewarm =
+        !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
+    const uint64_t mem_avail = read_mem_available_bytes();
+    if (allow_prewarm && mem_avail > total_ple_bytes + (16ULL << 30)) {
+      prefault_worker = std::make_unique<PrefaultWorker>();
+      PrefaultWorker* pw = prefault_worker.get();
+      pw->th = std::thread([pw, ranges = std::move(ranges)]() {
+        volatile uint8_t sink = 0;
+        for (const auto& [base, len] : ranges) {
+          size_t pages = 0;
+          for (size_t off = 0; off < len; off += 4096) {
+            if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
+            sink = static_cast<uint8_t>(sink + base[off]);
+            ++pages;
+          }
+        }
+      });
+    }
   }
 
   // GPU projections, norms, conv1d weight, and conv state.
@@ -221,6 +265,7 @@ bool PleNgramModule::load(
 }
 
 void PleNgramModule::free_all() {
+  prefault_worker.reset();
   auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
   key_proj.free_all();
   value_proj.free_all();

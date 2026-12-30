@@ -154,26 +154,22 @@ cudaError_t AttentionMixer::run(
     int ki_dim = qsa.head_dim;
     {
       SubopScope _s(sp.attn_qsa_idx, ctx.stream, do_sp, ctx.device_id);
+      const bool direct_qsa_k = (ctx.in_spec_verify && qsa.verify_k_buf != nullptr);
+      __nv_bfloat16* qsa_k_dst = direct_qsa_k ? qsa.verify_k_buf : ctx.qsa_k_buf;
       ce = run_linear_w4a4_prequant(ctx, qsa.index_qk_proj, ctx.h, ctx.qsa_qk_buf, M, qsa_reuse_h);
       if (ce == cudaSuccess) {
         ce = cuda::generic_split_2d_bf16(
-            ctx.qsa_qk_buf, ctx.qsa_q_buf, ctx.qsa_k_buf, M, qi_dim, ki_dim, ctx.stream);
+            ctx.qsa_qk_buf, ctx.qsa_q_buf, qsa_k_dst, M, qi_dim, ki_dim, ctx.stream);
       }
-      if (ce == cudaSuccess && ctx.in_spec_verify && qsa.idx_k_tail_saved && qsa.verify_k_buf) {
+      if (ce == cudaSuccess && ctx.in_spec_verify && qsa.idx_k_tail_saved) {
         ce = cudaMemcpyAsync(
             qsa.idx_k_tail_saved, qsa.idx_k_tail,
             size_t(qsa.compress_ratio) * qsa.head_dim * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, ctx.stream);
-        if (ce == cudaSuccess) {
-          ce = cudaMemcpyAsync(
-              qsa.verify_k_buf, ctx.qsa_k_buf,
-              size_t(M) * qsa.head_dim * sizeof(__nv_bfloat16),
-              cudaMemcpyDeviceToDevice, ctx.stream);
-        }
       }
       if (ce == cudaSuccess) {
         ce = cuda::generic_qsa_update_keys_bf16(
-            ctx.qsa_k_buf, qsa.k_layernorm, qsa.inv_freq,
+            qsa_k_dst, qsa.k_layernorm, qsa.inv_freq,
             qsa.idx_k_tail, qsa.idx_k_cache,
             M, start_pos, qsa.head_dim, qsa.rotary_dim, qsa.compress_ratio,
             qsa.max_groups, ctx.mc.norm_eps, ctx.stream, d_pos_opt);
@@ -299,36 +295,28 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   auto& sp = subop_prof();
   const bool do_sp = sp.enabled_subops() && !ctx.in_graph_capture;
   cudaError_t ce = cudaSuccess;
+  const bool direct_verify = (ctx.in_spec_verify && verify_qkv && verify_a && verify_b);
+  __nv_bfloat16* qkv_dst = direct_verify ? verify_qkv : ctx.gdn_qkv_buf;
+  __nv_bfloat16* a_dst = direct_verify ? verify_a : ctx.gdn_a_buf;
+  __nv_bfloat16* b_dst = direct_verify ? verify_b : ctx.gdn_b_buf;
   {
     SubopScope _s(sp.gdn_in_proj, ctx.stream, do_sp, ctx.device_id);
     bool gdn_q = can_w4a4_linear(ctx, in_proj_qkv, M) &&
                  can_w4a4_linear(ctx, in_proj_z, M) &&
                  (in_proj_qkv.K == in_proj_z.K);
     ce = gdn_q ? quant_w4a4_input(ctx, ctx.h, M, in_proj_qkv.K) : cudaSuccess;
-    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_qkv, ctx.h, ctx.gdn_qkv_buf, M, gdn_q);
+    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_qkv, ctx.h, qkv_dst, M, gdn_q);
     if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M, gdn_q);
     if (ce == cudaSuccess) {
       if (in_proj_ab.w_bf16 != nullptr && !in_proj_ab.offloaded && ctx.gdn_ab_buf != nullptr) {
         ce = run_linear(ctx, in_proj_ab, ctx.h, ctx.gdn_ab_buf, M);
         if (ce == cudaSuccess) {
           ce = cuda::generic_split_2d_bf16(
-              ctx.gdn_ab_buf, ctx.gdn_a_buf, ctx.gdn_b_buf, M, n_v_heads, n_v_heads, ctx.stream);
+              ctx.gdn_ab_buf, a_dst, b_dst, M, n_v_heads, n_v_heads, ctx.stream);
         }
       } else {
-        ce = run_linear(ctx, in_proj_a, ctx.h, ctx.gdn_a_buf, M);
-        if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, ctx.gdn_b_buf, M);
-      }
-    }
-    if (ce == cudaSuccess && ctx.in_spec_verify && verify_qkv && verify_a && verify_b) {
-      ce = cudaMemcpyAsync(verify_qkv, ctx.gdn_qkv_buf, size_t(M) * qkv_dim * sizeof(__nv_bfloat16),
-                           cudaMemcpyDeviceToDevice, ctx.stream);
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(verify_a, ctx.gdn_a_buf, size_t(M) * n_v_heads * sizeof(__nv_bfloat16),
-                             cudaMemcpyDeviceToDevice, ctx.stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(verify_b, ctx.gdn_b_buf, size_t(M) * n_v_heads * sizeof(__nv_bfloat16),
-                             cudaMemcpyDeviceToDevice, ctx.stream);
+        ce = run_linear(ctx, in_proj_a, ctx.h, a_dst, M);
+        if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, b_dst, M);
       }
     }
   }
@@ -336,13 +324,13 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   if (ce == cudaSuccess) {
     SubopScope _s(sp.gdn_conv1d, ctx.stream, do_sp, ctx.device_id);
     ce = cuda::generic_causal_conv1d_bf16(
-        ctx.gdn_qkv_buf, conv1d_w, conv_state, ctx.gdn_conv_out,
+        qkv_dst, conv1d_w, conv_state, ctx.gdn_conv_out,
         M, qkv_dim, conv_k, /*dilation=*/1, /*apply_silu=*/true, ctx.stream, update_state);
   }
   if (ce == cudaSuccess) {
     SubopScope _s(sp.gdn_delta, ctx.stream, do_sp, ctx.device_id);
     ce = cuda::generic_gated_delta_rule_bf16(
-        ctx.gdn_conv_out, ctx.gdn_a_buf, ctx.gdn_b_buf, A_log, dt_bias,
+        ctx.gdn_conv_out, a_dst, b_dst, A_log, dt_bias,
         S_state, ctx.gdn_y_buf, M, n_k_heads, n_v_heads, dk, dv, ctx.stream,
         ctx.gdn_chunk_scratch, update_state);
   }

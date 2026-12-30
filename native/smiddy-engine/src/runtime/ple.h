@@ -2,8 +2,11 @@
 
 #include "runtime/types.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace smiddy::runtime {
@@ -41,6 +44,15 @@ struct PleNgramModule {
     uint16_t bf16_lut[256] = {};
   };
   std::vector<ShardView> shards;
+  struct PrefaultWorker {
+    std::atomic<bool> stop{false};
+    std::thread th;
+    ~PrefaultWorker() {
+      stop.store(true, std::memory_order_relaxed);
+      if (th.joinable()) th.join();
+    }
+  };
+  std::unique_ptr<PrefaultWorker> prefault_worker;
   float fp8_lut[256] = {};
   std::vector<int32_t> prev_tokens;
   std::vector<int32_t> verify_toks;

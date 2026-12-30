@@ -791,13 +791,27 @@ std::unique_ptr<RuntimeContext> build_runtime(
       int sffn = mc.shared_expert_intermediate_size;
       se.enabled = true;
       se.ffn_dim_override = sffn;
-      if (!load_linear_proj(archive, p + ".mlp.shared_expert.gate_proj", sffn, mc.hidden_size, false, pass_a_res,
-                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-                            I->stream, se.gate_proj, err_buf, err_cap) ||
-          !load_linear_proj(archive, p + ".mlp.shared_expert.up_proj", sffn, mc.hidden_size, false, pass_a_res,
-                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-                            I->stream, se.up_proj, err_buf, err_cap) ||
-          !load_linear_proj(archive, p + ".mlp.shared_expert.down_proj", mc.hidden_size, sffn, false, pass_a_res,
+      int fr = load_fused_linear_proj(
+          archive,
+          {p + ".mlp.shared_expert.gate_proj", p + ".mlp.shared_expert.up_proj"},
+          {sffn, sffn}, mc.hidden_size,
+          /*force_offload=*/false, /*allow_offload=*/false, pass_a_res,
+          &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+          I->stream, se.gate_up_proj, err_buf, err_cap);
+      if (fr < 0) return nullptr;
+      if (fr > 0) {
+        se.has_fused_gate_up = true;
+      } else {
+        if (!load_linear_proj(archive, p + ".mlp.shared_expert.gate_proj", sffn, mc.hidden_size, false, pass_a_res,
+                              &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                              I->stream, se.gate_proj, err_buf, err_cap) ||
+            !load_linear_proj(archive, p + ".mlp.shared_expert.up_proj", sffn, mc.hidden_size, false, pass_a_res,
+                              &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                              I->stream, se.up_proj, err_buf, err_cap)) {
+          return nullptr;
+        }
+      }
+      if (!load_linear_proj(archive, p + ".mlp.shared_expert.down_proj", mc.hidden_size, sffn, false, pass_a_res,
                             &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
                             I->stream, se.down_proj, err_buf, err_cap)) {
         return nullptr;

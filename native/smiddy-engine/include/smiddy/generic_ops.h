@@ -157,6 +157,27 @@ cudaError_t generic_swiglu_concat_bf16(
     int F,
     cudaStream_t stream);
 
+// Fused SwiGLU on concatenated [M, 2*F] BF16 input -> raw ModelOpt NVFP4 (block-16 E4M3 + E2M1).
+// Bit-exact with generic_swiglu_concat_bf16 followed by quant_bf16_to_nvfp4 (rounds through BF16).
+// Requires (F % 16) == 0 and 16B-aligned gate_up.
+cudaError_t generic_swiglu_concat_to_nvfp4(
+    const __nv_bfloat16* gate_up,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int F,
+    cudaStream_t stream);
+
+// Fused GeGLU on concatenated [M, 2*F] BF16 input -> raw ModelOpt NVFP4 (block-16 E4M3 + E2M1).
+// Requires (F % 16) == 0 and 16B-aligned gate_up.
+cudaError_t generic_geglu_concat_to_nvfp4(
+    const __nv_bfloat16* gate_up,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int F,
+    cudaStream_t stream);
+
 // Exact GeGLU on concatenated [M, 2*F] BF16 input (gate=[0..F), up=[F..2*F)) -> [M, F].
 cudaError_t generic_geglu_concat_bf16(
     const __nv_bfloat16* gate_up,
@@ -972,5 +993,41 @@ cudaError_t generic_marlin_w4a4b_w4a16_smalln_splitk_bf16(
     bool is_w4a4,
     cudaStream_t stream,
     int s_base = -1);
+
+// Native sm_120a W4A4 (mxf4nvf4 m16n8k64) Split-K=16 small-M narrow-N GEMM taking prequantized NVFP4 A.
+// Requires cc == 120, M <= 16, N <= 512, (N % 64) == 0, K >= 2048, (K % 64) == 0.
+cudaError_t generic_marlin_w4a4_smalln_splitk_bf16(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sc,
+    const uint4* b_pack,
+    const uint4* s_pack,
+    const float* w_pts,
+    __nv_bfloat16* c_out,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1);
+
+// Fused Split-K=16 gate+up Marlin NVFP4 GEMM + reduce + SwiGLU/GeGLU (loads A once, writes mid_out directly).
+// Supports unfused gate/up with distinct w_pts / s_base. Requires M <= 16, N <= 512, (N % 64) == 0, K >= 2048, (K % 64) == 0.
+cudaError_t generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
+    const __nv_bfloat16* a_bf16,
+    const uint4* g_b_pack,
+    const uint4* g_s_pack,
+    const float* g_w_pts,
+    const uint4* u_b_pack,
+    const uint4* u_s_pack,
+    const float* u_w_pts,
+    __nv_bfloat16* mid_out,
+    int M,
+    int N,
+    int K,
+    bool g_is_w4a4,
+    bool u_is_w4a4,
+    bool use_geglu,
+    cudaStream_t stream,
+    int g_s_base = -1,
+    int u_s_base = -1);
 
 }  // namespace smiddy::cuda
