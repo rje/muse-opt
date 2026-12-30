@@ -7257,6 +7257,61 @@ void test_sprint_6y() {
   cudaFree(dout_ref); cudaFree(dout_fast); cudaFree(dout_base); cudaFree(dscr);
 }
 
+void test_sprint_6z() {
+  std::mt19937 rng(6026);
+  std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+  auto run_case = [&](const char* tag, int M, int V, int K, bool adv_ties) {
+    std::vector<__nv_bfloat16> h_l(static_cast<size_t>(M) * V);
+    for (auto& v : h_l) v = __float2bfloat16_rn(dist(rng));
+    if (adv_ties) {
+      for (int m = 0; m < M; ++m) {
+        __nv_bfloat16* r = h_l.data() + static_cast<size_t>(m) * V;
+        // Force 64 identical max elements + 32 clustered high elements in thread 0's stride.
+        for (int i = 0; i < 64; ++i) r[i * 17 % V] = __float2bfloat16_rn(10.0f);
+        for (int i = 0; i < 32; ++i) {
+          int idx = (i * 256 * 8) % V;
+          r[idx] = __float2bfloat16_rn(9.5f + 0.01f * (i % 5));
+        }
+      }
+    }
+    __nv_bfloat16* dl = nullptr;
+    float *dv0 = nullptr, *dv1 = nullptr;
+    int32_t *di0 = nullptr, *di1 = nullptr;
+    check_cuda(cudaMalloc(&dl, h_l.size() * 2), "6z_l");
+    check_cuda(cudaMalloc(&dv0, static_cast<size_t>(M) * K * 4), "6z_v0");
+    check_cuda(cudaMalloc(&dv1, static_cast<size_t>(M) * K * 4), "6z_v1");
+    check_cuda(cudaMalloc(&di0, static_cast<size_t>(M) * K * 4), "6z_i0");
+    check_cuda(cudaMalloc(&di1, static_cast<size_t>(M) * K * 4), "6z_i1");
+    check_cuda(cudaMemcpy(dl, h_l.data(), h_l.size() * 2, cudaMemcpyHostToDevice), "6z_cl");
+
+    setenv("SMIDDY_TOPK_FAST", "0", 1);
+    check_cuda(smiddy::cuda::generic_topk_rows_bf16(dl, M, V, K, dv0, di0, 1.0f, 0), "6z_k0");
+    setenv("SMIDDY_TOPK_FAST", "1", 1);
+    check_cuda(smiddy::cuda::generic_topk_rows_bf16(dl, M, V, K, dv1, di1, 1.0f, 0), "6z_k1");
+    check_cuda(cudaDeviceSynchronize(), "6z_sync");
+
+    std::vector<float> hv0(static_cast<size_t>(M) * K), hv1(hv0.size());
+    std::vector<int32_t> hi0(hv0.size()), hi1(hv0.size());
+    check_cuda(cudaMemcpy(hv0.data(), dv0, hv0.size() * 4, cudaMemcpyDeviceToHost), "6z_cv0");
+    check_cuda(cudaMemcpy(hv1.data(), dv1, hv1.size() * 4, cudaMemcpyDeviceToHost), "6z_cv1");
+    check_cuda(cudaMemcpy(hi0.data(), di0, hi0.size() * 4, cudaMemcpyDeviceToHost), "6z_ci0");
+    check_cuda(cudaMemcpy(hi1.data(), di1, hi1.size() * 4, cudaMemcpyDeviceToHost), "6z_ci1");
+
+    float max_vd = 0.0f;
+    int id_mismatch = 0;
+    for (size_t i = 0; i < hv0.size(); ++i) {
+      max_vd = std::max(max_vd, std::fabs(hv0[i] - hv1[i]));
+      if (hi0[i] != hi1[i]) ++id_mismatch;
+    }
+    check_close(tag, max_vd, 0.0f, 0.0f);
+    check_close(tag, static_cast<float>(id_mismatch), 0.0f, 0.0f);
+    std::printf("  %s: max_vd=%.6f id_mismatch=%d\n", tag, max_vd, id_mismatch);
+    cudaFree(dl); cudaFree(dv0); cudaFree(dv1); cudaFree(di0); cudaFree(di1);
+  };
+  run_case("sprint_6z_topk_fast_rand_248k", 5, 248320, 16, false);
+  run_case("sprint_6z_topk_fast_adv_ties", 3, 8192, 16, true);
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -7377,6 +7432,8 @@ int main() {
   test_sprint_6x();
   // Sprint 6Y: GDN chunk_state_out cp.async + smem P_chunk parity (full + tail chunks)
   test_sprint_6y();
+  // Sprint 6Z: zero-spill exact top-K stage 1 (random + adversarial overflow/ties)
+  test_sprint_6z();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }

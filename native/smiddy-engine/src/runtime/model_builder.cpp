@@ -1269,8 +1269,11 @@ std::unique_ptr<RuntimeContext> build_runtime(
     q4_ok = q4_ok && alloc_b(I->ple_emb_buf, cm * pdim);
   }
   if (has_shared_exp) {
+    size_t s_ffn_cap = static_cast<size_t>(std::max(1, std::min(I->max_ffn, 4096)));
+    I->shared_gate_tmp_elems = static_cast<size_t>(RuntimeContext::kMaxVerifyM) * 2ULL * s_ffn_cap;
     q4_ok = q4_ok && alloc_b(I->shared_mlp_out, cm * mc.hidden_size) &&
-            alloc_b(I->shared_gate_buf, cm);
+            alloc_b(I->shared_gate_buf, cm) &&
+            alloc_b(I->shared_gate_tmp, I->shared_gate_tmp_elems);
   }
   if (has_qsa) {
     I->qsa_budget = mc.indexer_budget;
@@ -1355,8 +1358,21 @@ std::unique_ptr<RuntimeContext> build_runtime(
           cuda::init_generic_smalln_scratch(I->device_id, I->stream);
           const size_t max_va = std::max<size_t>(128ULL, static_cast<size_t>(I->max_top_k) * RuntimeContext::kMaxVerifyM);
           I->verify_pack_ints = max_va * 6ULL;
-          return cudaMallocHost(&I->h_verify_pack_pin, I->verify_pack_ints * sizeof(int32_t)) == cudaSuccess &&
-                 cudaMalloc(&I->d_verify_pack, I->verify_pack_ints * sizeof(int32_t)) == cudaSuccess;
+          bool ok_vp = cudaHostAlloc(
+              &I->h_verify_pack_pin,
+              static_cast<size_t>(RuntimeContext::kVerifyPackSlots) * I->verify_pack_ints * sizeof(int32_t),
+              cudaHostAllocMapped) == cudaSuccess &&
+              cudaMalloc(&I->d_verify_pack, I->verify_pack_ints * sizeof(int32_t)) == cudaSuccess;
+          if (ok_vp) {
+            void* pvp = nullptr;
+            if (cudaHostGetDevicePointer(&pvp, I->h_verify_pack_pin, 0) == cudaSuccess) {
+              I->d_verify_pack_host = static_cast<int32_t*>(pvp);
+            } else {
+              I->d_verify_pack_host = nullptr;
+              cudaGetLastError();
+            }
+          }
+          return ok_vp;
         }() == false ||
         !alloc_b(I->exp_in_buf, cm * mc.hidden_size) ||
         !alloc_b(I->exp_out_buf, std::max<size_t>(std::max<size_t>(cm * mc.hidden_size, tk_sz * mc.hidden_size), static_cast<size_t>(moe_out_elems)))) {

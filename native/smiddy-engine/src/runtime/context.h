@@ -295,6 +295,9 @@ struct RuntimeContext {
   int32_t* h_wp_exp_off_pin = nullptr;
   int32_t* h_verify_pack_pin = nullptr;
   int32_t* d_verify_pack = nullptr;
+  int32_t* d_verify_pack_host = nullptr;  // Device alias for mapped h_verify_pack_pin (do not cudaFree)
+  int verify_pack_slot = 0;
+  static constexpr int kVerifyPackSlots = 64;
   size_t verify_pack_ints = 0;
 
   int max_q_dim = 0;
@@ -326,6 +329,8 @@ struct RuntimeContext {
   __nv_bfloat16* ple_gv_buf = nullptr;
   __nv_bfloat16* shared_mlp_out = nullptr;
   __nv_bfloat16* shared_gate_buf = nullptr;
+  __nv_bfloat16* shared_gate_tmp = nullptr;
+  size_t shared_gate_tmp_elems = 0;
   __nv_bfloat16* qsa_qk_buf = nullptr;
   __nv_bfloat16* qsa_q_buf = nullptr;
   __nv_bfloat16* qsa_k_buf = nullptr;
@@ -430,9 +435,11 @@ struct RuntimeContext {
     if (h_wp_exp_cnt_pin) cudaFreeHost(h_wp_exp_cnt_pin);
     if (h_wp_exp_off_pin) cudaFreeHost(h_wp_exp_off_pin);
     if (h_verify_pack_pin) cudaFreeHost(h_verify_pack_pin);
+    d_verify_pack_host = nullptr;
     f(d_wp_exp_cnt);
     f(d_wp_exp_off);
     f(d_verify_pack);
+    f(shared_gate_tmp);
     f(d_red_meta);
     f(d_moe_tile_meta);
     f(d_moe_tile_exp_ids);

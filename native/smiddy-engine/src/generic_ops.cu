@@ -7577,6 +7577,176 @@ __global__ void generic_topk_rows_stage1_bf16_kernel(
   }
 }
 
+// Zero-spill exact top-K stage 1: keeps only top-2 + overflow max per thread (5 regs, 0B local mem).
+// Falls back cleanly via __syncthreads_or to exact multi-pass scan if any thread's #3+ could tie/beat kth.
+__global__ void generic_topk_rows_stage1_bf16_fast_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    int V,
+    int K,
+    float* __restrict__ part_vals,
+    int32_t* __restrict__ part_ids) {
+  const int b = blockIdx.x;
+  const int m = blockIdx.y;
+  const int tid = threadIdx.x;
+  const __nv_bfloat16* row = logits + static_cast<size_t>(m) * V;
+  const int chunk = ((V + 31) / 32 + 7) & ~7;
+  const int start = b * chunk;
+  const int end = min(V, start + chunk);
+
+  float v0 = -INFINITY, v1 = -INFINITY, v_rem = -INFINITY;
+  int32_t i0 = 0x7fffffff, i1 = 0x7fffffff;
+  auto ins = [&](float v, int32_t idx) {
+    if (v > v0 || (v == v0 && idx < i0)) {
+      v_rem = fmaxf(v_rem, v1);
+      v1 = v0; i1 = i0;
+      v0 = v; i0 = idx;
+    } else if (v > v1 || (v == v1 && idx < i1)) {
+      v_rem = fmaxf(v_rem, v1);
+      v1 = v; i1 = idx;
+    } else {
+      v_rem = fmaxf(v_rem, v);
+    }
+  };
+
+  const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0;
+  const int aligned_end = aligned16 ? (end & ~7) : start;
+  if (start < end) {
+    if (aligned16) {
+      for (int idx = start + tid * 8; idx < aligned_end; idx += 256 * 8) {
+        uint4 u = *reinterpret_cast<const uint4*>(row + idx);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float2 f2 = __bfloat1622float2(b2[j]);
+          ins(f2.x, idx + 2 * j + 0);
+          ins(f2.y, idx + 2 * j + 1);
+        }
+      }
+    }
+    for (int idx = aligned_end + tid; idx < end; idx += 256) {
+      ins(__bfloat162float(row[idx]), idx);
+    }
+  }
+
+  __shared__ float s_val[256];
+  __shared__ int32_t s_id[256];
+  __shared__ int32_t s_src[256];
+  __shared__ float w_val[8];
+  __shared__ int32_t w_id[8];
+  __shared__ int32_t w_src[8];
+  __shared__ int32_t win_tid;
+  __shared__ float s_kth_v;
+  __shared__ int32_t s_pi;
+
+  int cur = 0;
+  s_val[tid] = v0;
+  s_id[tid] = i0;
+  s_src[tid] = tid;
+  __syncthreads();
+
+  const size_t out_off = (static_cast<size_t>(m) * 32 + b) * K;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  for (int r = 0; r < K; ++r) {
+    float bv = s_val[tid];
+    int32_t bi = s_id[tid];
+    int32_t bs = s_src[tid];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+      int32_t os = __shfl_down_sync(0xffffffffu, bs, off);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov; bi = oi; bs = os;
+      }
+    }
+    if (lane == 0) { w_val[wid] = bv; w_id[wid] = bi; w_src[wid] = bs; }
+    __syncthreads();
+    if (tid == 0) {
+      float gv = w_val[0];
+      int32_t gi = w_id[0];
+      int32_t gs = w_src[0];
+      #pragma unroll
+      for (int w = 1; w < 8; ++w) {
+        if (w_val[w] > gv || (w_val[w] == gv && w_id[w] < gi)) {
+          gv = w_val[w]; gi = w_id[w]; gs = w_src[w];
+        }
+      }
+      part_vals[out_off + r] = gv;
+      part_ids[out_off + r] = gi;
+      win_tid = gs;
+      if (r == K - 1) s_kth_v = gv;
+    }
+    __syncthreads();
+    if (tid == win_tid) {
+      ++cur;
+      if (cur == 1) { s_val[tid] = v1; s_id[tid] = i1; }
+      else { s_val[tid] = -INFINITY; s_id[tid] = 0x7fffffff; }
+    }
+    __syncthreads();
+  }
+
+  const bool ovf = (v_rem > -INFINITY) && (v_rem >= s_kth_v);
+  if (__syncthreads_or(ovf)) {
+    if (tid == 0) { s_kth_v = INFINITY; s_pi = -1; }
+    __syncthreads();
+    for (int r = 0; r < K; ++r) {
+      const float pv = s_kth_v;
+      const int32_t pi = s_pi;
+      float bv = -INFINITY;
+      int32_t bi = 0x7fffffff;
+      auto consider = [&](float v, int32_t idx) {
+        if ((v < pv || (v == pv && idx > pi)) &&
+            (v > bv || (v == bv && idx < bi))) {
+          bv = v; bi = idx;
+        }
+      };
+      if (start < end) {
+        if (aligned16) {
+          for (int idx = start + tid * 8; idx < aligned_end; idx += 256 * 8) {
+            uint4 u = *reinterpret_cast<const uint4*>(row + idx);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              float2 f2 = __bfloat1622float2(b2[j]);
+              consider(f2.x, idx + 2 * j + 0);
+              consider(f2.y, idx + 2 * j + 1);
+            }
+          }
+        }
+        for (int idx = aligned_end + tid; idx < end; idx += 256) {
+          consider(__bfloat162float(row[idx]), idx);
+        }
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+          bv = ov; bi = oi;
+        }
+      }
+      if (lane == 0) { w_val[wid] = bv; w_id[wid] = bi; }
+      __syncthreads();
+      if (tid == 0) {
+        float gv = w_val[0];
+        int32_t gi = w_id[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+          if (w_val[w] > gv || (w_val[w] == gv && w_id[w] < gi)) {
+            gv = w_val[w]; gi = w_id[w];
+          }
+        }
+        part_vals[out_off + r] = gv;
+        part_ids[out_off + r] = gi;
+        s_kth_v = gv;
+        s_pi = gi;
+      }
+      __syncthreads();
+    }
+  }
+}
+
 __global__ void generic_topk_rows_stage2_kernel(
     const float* __restrict__ part_vals,
     const int32_t* __restrict__ part_ids,
@@ -7684,7 +7854,12 @@ cudaError_t generic_topk_rows_bf16(
     }
   }
   if (M <= 16 && V >= 4096 && g_topk_val[dev] != nullptr && g_topk_idx[dev] != nullptr) {
-    if (K <= 16) {
+    const char* tf = std::getenv("SMIDDY_TOPK_FAST");
+    const bool topk_fast = !(tf && tf[0] == '0' && tf[1] == '\0');
+    if (topk_fast) {
+      generic_topk_rows_stage1_bf16_fast_kernel<<<dim3(32, M), 256, 0, stream>>>(
+          logits, V, K, g_topk_val[dev], g_topk_idx[dev]);
+    } else if (K <= 16) {
       generic_topk_rows_stage1_bf16_kernel<16><<<dim3(32, M), 256, 0, stream>>>(
           logits, V, K, g_topk_val[dev], g_topk_idx[dev]);
     } else {

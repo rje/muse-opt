@@ -1485,13 +1485,15 @@ class DFlashDrafter final : public IDrafter {
 
  private:
   cudaError_t run_dflash_proj(
-      const AsstProj& p, const __nv_bfloat16* in, __nv_bfloat16* out, int M, cudaStream_t st) const {
+      const AsstProj& p, const __nv_bfloat16* in, __nv_bfloat16* out, int M, cudaStream_t st,
+      bool input_is_quantized = false) const {
     if (use_w4a4_ && p.is_nvfp4 && p.nvfp4.is_w4a4 &&
         w4a4_a_fp4_ != nullptr && w4a4_a_sc_ != nullptr &&
         static_cast<size_t>(M) * p.K <= w4a4_a_cap_elems_ &&
         (p.K % 64) == 0 && (p.N % 64) == 0) {
-      cudaError_t ce = cuda::quant_bf16_to_nvfp4(
-          in, nullptr, w4a4_a_fp4_, w4a4_a_sc_, M, p.K, st);
+      cudaError_t ce = input_is_quantized
+          ? cudaSuccess
+          : cuda::quant_bf16_to_nvfp4(in, nullptr, w4a4_a_fp4_, w4a4_a_sc_, M, p.K, st);
       if (ce != cudaSuccess) return ce;
       if (M >= 1 && M <= 16 && p.N <= 512 && p.K >= 2048) {
         ce = cuda::generic_marlin_w4a4_smalln_splitk_bf16(
@@ -1637,8 +1639,20 @@ class DFlashDrafter final : public IDrafter {
         mlp_in = conv_tmp_;
       }
       if (ce == cudaSuccess) ce = run_dflash_proj(L.gate_up_proj, mlp_in, gate_up_, blk, stream);
-      if (ce == cudaSuccess) ce = cuda::generic_swiglu_concat_bf16(gate_up_, mid_, blk, F, stream);
-      if (ce == cudaSuccess) ce = run_dflash_proj(L.down_proj, mid_, mlp_out_, blk, stream);
+      const bool fuse_dflash_swiglu_q =
+          use_w4a4_ && L.down_proj.is_nvfp4 && L.down_proj.nvfp4.is_w4a4 &&
+          w4a4_a_fp4_ != nullptr && w4a4_a_sc_ != nullptr &&
+          static_cast<size_t>(blk) * F <= w4a4_a_cap_elems_ &&
+          (F % 64) == 0 && (L.down_proj.N % 128) == 0;
+      if (ce == cudaSuccess) {
+        if (fuse_dflash_swiglu_q) {
+          ce = cuda::generic_swiglu_concat_to_nvfp4(gate_up_, w4a4_a_fp4_, w4a4_a_sc_, blk, F, stream);
+          if (ce == cudaSuccess) ce = run_dflash_proj(L.down_proj, mid_, mlp_out_, blk, stream, /*input_is_quantized=*/true);
+        } else {
+          ce = cuda::generic_swiglu_concat_bf16(gate_up_, mid_, blk, F, stream);
+          if (ce == cudaSuccess) ce = run_dflash_proj(L.down_proj, mid_, mlp_out_, blk, stream);
+        }
+      }
       if (ce == cudaSuccess && L.has_conv) {
         const __nv_bfloat16* next_ln = (li + 1 < layers_.size()) ? layers_[li + 1].input_ln : nullptr;
         ce = cuda::generic_dflash_conv_res_norm_bf16(
