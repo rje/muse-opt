@@ -867,11 +867,26 @@ struct GenericEngine::Impl {
         C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
         !cross_qsa_boundary && C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr &&
         C.d_exp_to_slot != nullptr && C.d_miss_log != nullptr && C.d_miss_log_cnt != nullptr;
-    const bool can_layer_graph =
+    const bool sparse_regime = (C.qsa_budget > 0 && start_pos >= C.qsa_budget);
+    bool can_layer_graph =
         !can_gpu_moe_graph &&
         C.use_layer_pre_moe_graph && C.expert_pool_mode && !prof_layers_v && !runtime::subop_prof().enabled_subops() &&
         C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
         !cross_qsa_boundary && C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr;
+    static const bool defer_tail_graph =
+        !(std::getenv("SMIDDY_DEFER_TAIL_GRAPH") &&
+          std::string(std::getenv("SMIDDY_DEFER_TAIL_GRAPH")) == "0");
+    if (can_layer_graph && !C.use_full_decode_graph && defer_tail_graph) {
+      const int primary_m = (C.drafter && C.drafter->draft_k() > 0) ? (C.drafter->draft_k() + 1) : 0;
+      const int sr_idx = sparse_regime ? 1 : 0;
+      const auto& gvec_chk = sparse_regime ? C.layer_pre_moe_graph_sparse[M] : C.layer_pre_moe_graph[M];
+      const bool gvec_ready = (static_cast<int>(gvec_chk.size()) == C.mc.num_layers && gvec_chk[0] != nullptr);
+      if (!gvec_ready && M != primary_m) {
+        if (++C.layer_graph_seen[sr_idx][M] < 2) {
+          can_layer_graph = false;
+        }
+      }
+    }
     const bool can_graph =
         C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
         !cross_qsa_boundary &&
@@ -926,7 +941,6 @@ struct GenericEngine::Impl {
       return ce;
     }
 
-    const bool sparse_regime = (C.qsa_budget > 0 && start_pos >= C.qsa_budget);
     if (can_gpu_moe_graph && !C.use_full_decode_graph) {
       cudaGraphExec_t& slot = sparse_regime ? C.verify_graph_sparse[M] : C.verify_graph[M];
       if (!slot) {

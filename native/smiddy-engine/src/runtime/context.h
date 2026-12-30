@@ -100,6 +100,7 @@ struct RuntimeContext {
   cudaGraphExec_t commit_graph[kMaxVerifyM + 1] = {};
   std::vector<cudaGraphExec_t> layer_pre_moe_graph[kMaxVerifyM + 1];
   std::vector<cudaGraphExec_t> layer_pre_moe_graph_sparse[kMaxVerifyM + 1];
+  int layer_graph_seen[2][kMaxVerifyM + 1] = {};
   bool verify_warmed_up[kMaxVerifyM + 1] = {};
   int qsa_budget = 0;
   int moe_max_sub_rows = 4096;
