@@ -1394,6 +1394,45 @@ cudaError_t run_linear(
   return ce;
 }
 
+bool can_w4a4_linear(
+    const RuntimeContext& ctx,
+    const LinearProj& proj,
+    int M) {
+  return proj.is_nvfp4 && !proj.offloaded && proj.is_w4a4 &&
+         ctx.w4a4_a_fp4 != nullptr &&
+         static_cast<size_t>(M) * proj.K <= ctx.w4a4_a_cap_elems;
+}
+
+cudaError_t quant_w4a4_input(
+    RuntimeContext& ctx,
+    const __nv_bfloat16* in,
+    int M,
+    int K) {
+  return cuda::quant_bf16_to_nvfp4(
+      in, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, K, ctx.stream);
+}
+
+cudaError_t run_linear_w4a4_prequant(
+    RuntimeContext& ctx,
+    const LinearProj& proj,
+    const __nv_bfloat16* in,
+    __nv_bfloat16* out,
+    int M,
+    bool input_is_quantized) {
+  if (input_is_quantized && can_w4a4_linear(ctx, proj, M)) {
+    cudaError_t ce = cuda::marlin_w4a4_linear(
+        ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
+        reinterpret_cast<const uint4*>(proj.b),
+        reinterpret_cast<const uint4*>(proj.s),
+        proj.w_pts, false, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
+    if (ce == cudaSuccess && proj.bias != nullptr) {
+      ce = cuda::generic_add_bias_bf16(out, proj.bias, M, proj.N, ctx.stream);
+    }
+    return ce;
+  }
+  return run_linear(ctx, proj, in, out, M);
+}
+
 cudaError_t prefetch_dense_nvfp4(RuntimeContext& ctx, const LinearProj& p, int slot) {
   cudaError_t ce = cudaStreamWaitEvent(ctx.dma_stream, ctx.dma_done_ev[slot], 0);
   if (ce == cudaSuccess) {

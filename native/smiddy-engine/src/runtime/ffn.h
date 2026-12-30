@@ -27,6 +27,7 @@ struct DenseMlp {
       __nv_bfloat16* out_override = nullptr) const;
 };
 
+struct DenseMlp;
 struct RoutedMoeMlp {
   MoEBlock moe;
 
@@ -38,7 +39,10 @@ struct RoutedMoeMlp {
   cudaError_t run(
       RuntimeContext& ctx,
       int li,
-      int M) const;
+      int M,
+      const DenseMlp* shared_overlap = nullptr,
+      const LinearProj* shared_gate_overlap = nullptr,
+      bool* shared_ran_out = nullptr) const;
 };
 
 struct ChannelMixer {

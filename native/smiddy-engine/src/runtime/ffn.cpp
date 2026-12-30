@@ -153,8 +153,12 @@ cudaError_t DenseMlp::run(
           : cuda::generic_swiglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, M, ctx.mc.ffn_dim, ctx.stream);
     }
   } else {
-    ce = run_linear(ctx, gate_proj, ctx.h, ctx.gate_buf, M);
-    if (ce == cudaSuccess) ce = run_linear(ctx, up_proj, ctx.h, ctx.up_buf, M);
+    bool gu_q = can_w4a4_linear(ctx, gate_proj, M) &&
+                can_w4a4_linear(ctx, up_proj, M) &&
+                (gate_proj.K == up_proj.K);
+    if (gu_q) ce = quant_w4a4_input(ctx, ctx.h, M, gate_proj.K);
+    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, gate_proj, ctx.h, ctx.gate_buf, M, gu_q);
+    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, up_proj, ctx.h, ctx.up_buf, M, gu_q);
     if (ce == cudaSuccess) {
       ce = ctx.use_geglu
           ? cuda::generic_geglu_bf16(ctx.gate_buf, ctx.up_buf, ctx.mid_buf, M, ffn_d, ctx.stream)
@@ -169,7 +173,24 @@ void RoutedMoeMlp::free_all() {
   moe.free_all();
 }
 
-cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
+cudaError_t RoutedMoeMlp::run(
+    RuntimeContext& ctx,
+    int li,
+    int M,
+    const DenseMlp* shared_overlap,
+    const LinearProj* shared_gate_overlap,
+    bool* shared_ran_out) const {
+  if (shared_ran_out) *shared_ran_out = false;
+  auto run_shared_now = [&]() -> cudaError_t {
+    if (!shared_overlap || (shared_ran_out && *shared_ran_out)) return cudaSuccess;
+    DensePrefetchState no_pf;
+    cudaError_t se = shared_overlap->run(ctx, M, no_pf, nullptr, ctx.shared_mlp_out);
+    if (se == cudaSuccess && shared_gate_overlap && shared_gate_overlap->N > 0) {
+      se = run_linear(ctx, *shared_gate_overlap, ctx.h, ctx.shared_gate_buf, M);
+    }
+    if (se == cudaSuccess && shared_ran_out) *shared_ran_out = true;
+    return se;
+  };
   int E = moe.E;
   int tk = moe.top_k;
   int n_assign = M * tk;
@@ -830,7 +851,8 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
             }
           }
           if (n_miss > 0 && ce == cudaSuccess) {
-            ce = cudaStreamWaitEvent(ctx.stream, ctx.exp_dma_ev[n_umiss - 1], 0);
+            ce = run_shared_now();
+            if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ctx.stream, ctx.exp_dma_ev[n_umiss - 1], 0);
             if (ce == cudaSuccess) {
               ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
                   ctx.h,
@@ -916,7 +938,8 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
           }
         }
         if (n_miss > 0 && ce == cudaSuccess) {
-          ce = cudaStreamWaitEvent(ctx.stream, ctx.exp_dma_ev[n_umiss - 1], 0);
+          ce = run_shared_now();
+          if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ctx.stream, ctx.exp_dma_ev[n_umiss - 1], 0);
           if (ce == cudaSuccess) {
             ce = cuda::marlin_w4a16_moe_decode(
                 ctx.h,
@@ -1110,37 +1133,49 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
       const int base_e = li * moe.E;
       struct ResAssign { int32_t cs; int32_t e; int32_t m; float w; };
       struct ColdAssign { int32_t e; int32_t m; float w; };
-      std::vector<ResAssign> res_a;
-      std::vector<ColdAssign> cold_a;
-      res_a.reserve(n_assign);
-      cold_a.reserve(n_assign);
-      std::vector<uint8_t> hit_seen(moe.E, 0);
+      // O(N + E) counting sort: groups by expert with ascending m, zero std::sort.
+      std::vector<int32_t> exp_slot_map(moe.E, -1);
+      std::vector<int32_t> exp_cnt(moe.E, 0);
+      for (int e = 0; e < moe.E; ++e) {
+        int cs = ctx.exp_to_slot[base_e + e];
+        if (cs >= 0 && cs < ctx.lru_cap) exp_slot_map[e] = cs;
+      }
+      for (int idx = 0; idx < n_assign; ++idx) {
+        ++exp_cnt[ctx.h_topk_ids_pin[idx]];
+      }
+      std::vector<int32_t> exp_off(moe.E, 0);
+      int n_res = 0;
+      int n_cold = 0;
+      for (int e = 0; e < moe.E; ++e) {
+        if (exp_cnt[e] == 0) continue;
+        int cs = exp_slot_map[e];
+        if (cs >= 0) {
+          ctx.slot_last_use[cs] = ++ctx.lru_clock;
+          ctx.lru_touch(cs);
+          exp_off[e] = n_res;
+          n_res += exp_cnt[e];
+        } else {
+          exp_off[e] = n_cold;
+          n_cold += exp_cnt[e];
+        }
+      }
+      ctx.lru_hits += static_cast<uint64_t>(n_res);
+      ctx.lru_misses += static_cast<uint64_t>(n_cold);
+      std::vector<ResAssign> res_a(n_res);
+      std::vector<ColdAssign> cold_a(n_cold);
       for (int m = 0; m < M; ++m) {
         for (int k = 0; k < tk; ++k) {
           int idx = m * tk + k;
           int e = ctx.h_topk_ids_pin[idx];
           float w = ctx.h_topk_weights_pin[idx];
-          int cs = ctx.exp_to_slot[base_e + e];
-          if (cs >= 0 && cs < ctx.lru_cap) {
-            if (!hit_seen[e]) {
-              hit_seen[e] = 1;
-              ctx.slot_last_use[cs] = ++ctx.lru_clock;
-              ctx.lru_touch(cs);
-            }
-            res_a.push_back({cs, e, m, w});
-            ++ctx.lru_hits;
+          int cs = exp_slot_map[e];
+          if (cs >= 0) {
+            res_a[exp_off[e]++] = {cs, e, m, w};
           } else {
-            cold_a.push_back({e, m, w});
-            ++ctx.lru_misses;
+            cold_a[exp_off[e]++] = {e, m, w};
           }
         }
       }
-      std::sort(res_a.begin(), res_a.end(), [](const ResAssign& a, const ResAssign& b) {
-        return (a.cs != b.cs) ? (a.cs < b.cs) : (a.m < b.m);
-      });
-      std::sort(cold_a.begin(), cold_a.end(), [](const ColdAssign& a, const ColdAssign& b) {
-        return (a.e != b.e) ? (a.e < b.e) : (a.m < b.m);
-      });
 
       const int slab_B = std::max(1, std::min(moe.E, ctx.prefill_slab_slots / 2));
       const int max_sub_rows = std::max<int>(ctx.chunk_m, RuntimeContext::kMoeGroupedSubM * tk);
@@ -1169,8 +1204,6 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
 
       int total_tiles = 0;
       int total_red_groups = 0;
-      const int n_res = static_cast<int>(res_a.size());
-      const int n_cold = static_cast<int>(cold_a.size());
 
       // Pack resident batches into [0, n_res).
       int rb = 0;
@@ -1970,16 +2003,25 @@ cudaError_t ChannelMixer::run(
     DensePrefetchState& pf,
     const LinearProj* next_layer_pf) const {
   if (moe.enabled()) {
-    cudaError_t ce = moe.run(ctx, li, M);
+    const bool overlap_shared = shared_expert.enabled && moe.moe.offloaded &&
+                                M >= 2 && M <= RuntimeContext::kMaxVerifyM;
+    bool shared_ran = false;
+    cudaError_t ce = moe.run(
+        ctx, li, M,
+        overlap_shared ? &shared_expert : nullptr,
+        (overlap_shared && shared_expert_gate.N > 0) ? &shared_expert_gate : nullptr,
+        overlap_shared ? &shared_ran : nullptr);
     if (ce == cudaSuccess && shared_expert.enabled) {
-      DensePrefetchState no_pf;
-      ce = shared_expert.run(ctx, M, no_pf, nullptr, ctx.shared_mlp_out);
-      if (ce == cudaSuccess && shared_expert_gate.N > 0) {
-        ce = run_linear(ctx, shared_expert_gate, ctx.h, ctx.shared_gate_buf, M);
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_sigmoid_scalar_gate_add_bf16(
-              ctx.shared_mlp_out, ctx.shared_gate_buf, ctx.mlp_out, M, ctx.mc.hidden_size, ctx.stream);
+      if (!shared_ran) {
+        DensePrefetchState no_pf;
+        ce = shared_expert.run(ctx, M, no_pf, nullptr, ctx.shared_mlp_out);
+        if (ce == cudaSuccess && shared_expert_gate.N > 0) {
+          ce = run_linear(ctx, shared_expert_gate, ctx.h, ctx.shared_gate_buf, M);
         }
+      }
+      if (ce == cudaSuccess && shared_expert_gate.N > 0) {
+        ce = cuda::generic_sigmoid_scalar_gate_add_bf16(
+            ctx.shared_mlp_out, ctx.shared_gate_buf, ctx.mlp_out, M, ctx.mc.hidden_size, ctx.stream);
       } else if (ce == cudaSuccess) {
         ce = cuda::generic_residual_add_scale_bf16(
             ctx.mlp_out, ctx.shared_mlp_out, ctx.mlp_out,

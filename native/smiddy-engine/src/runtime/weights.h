@@ -130,6 +130,25 @@ cudaError_t run_linear(
     __nv_bfloat16* out,
     int M);
 
+bool can_w4a4_linear(
+    const RuntimeContext& ctx,
+    const LinearProj& proj,
+    int M);
+
+cudaError_t quant_w4a4_input(
+    RuntimeContext& ctx,
+    const __nv_bfloat16* in,
+    int M,
+    int K);
+
+cudaError_t run_linear_w4a4_prequant(
+    RuntimeContext& ctx,
+    const LinearProj& proj,
+    const __nv_bfloat16* in,
+    __nv_bfloat16* out,
+    int M,
+    bool input_is_quantized);
+
 cudaError_t run_expert_proj(
     RuntimeContext& ctx,
     const MoEBlock& moe,

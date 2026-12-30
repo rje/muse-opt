@@ -87,13 +87,22 @@ cudaError_t AttentionMixer::run(
   const __nv_bfloat16* k_in_ptr = ctx.k_buf;
   const __nv_bfloat16* v_in_ptr = kv.k_eq_v ? nullptr : ctx.v_buf;
   if (has_output_gate) {
-    ce = run_linear(ctx, q_proj, ctx.h, ctx.q_gate_buf, M);
+    bool h_quant = can_w4a4_linear(ctx, q_proj, M) &&
+                   (q_proj.K == k_proj.K) &&
+                   (kv.k_eq_v || q_proj.K == v_proj.K);
+    if (h_quant) ce = quant_w4a4_input(ctx, ctx.h, M, q_proj.K);
+    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, q_proj, ctx.h, ctx.q_gate_buf, M, h_quant);
     if (ce == cudaSuccess) {
       ce = cuda::generic_split_q_gate_bf16(
           ctx.q_gate_buf, ctx.q_buf, ctx.q_gate_out, M, ctx.mc.num_heads, kv.head_dim, ctx.stream);
     }
-    if (ce == cudaSuccess) ce = run_linear(ctx, k_proj, ctx.h, ctx.k_buf, M);
-    if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear(ctx, v_proj, ctx.h, ctx.v_buf, M);
+    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, k_proj, ctx.h, ctx.k_buf, M, h_quant);
+    if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear_w4a4_prequant(ctx, v_proj, ctx.h, ctx.v_buf, M, h_quant);
+    if (ce == cudaSuccess && qsa.enabled && can_w4a4_linear(ctx, qsa.index_qk_proj, M) &&
+        h_quant && qsa.index_qk_proj.K == q_proj.K) {
+      // ctx.w4a4_a_fp4/sc are untouched by split_q_gate and write_and_rope.
+      // Signal below by reusing prequantized input.
+    }
   } else if (has_fused_qkv) {
     int kv_dim = kv.kv_heads * kv.head_dim;
     ce = run_linear(ctx, qkv_proj, ctx.h, ctx.qkv_buf, M);
@@ -108,10 +117,18 @@ cudaError_t AttentionMixer::run(
       }
     }
   } else {
-    ce = run_linear(ctx, q_proj, ctx.h, ctx.q_buf, M);
-    if (ce == cudaSuccess) ce = run_linear(ctx, k_proj, ctx.h, ctx.k_buf, M);
-    if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear(ctx, v_proj, ctx.h, ctx.v_buf, M);
+    bool h_quant = can_w4a4_linear(ctx, q_proj, M) &&
+                   (q_proj.K == k_proj.K) &&
+                   (kv.k_eq_v || q_proj.K == v_proj.K);
+    if (h_quant) ce = quant_w4a4_input(ctx, ctx.h, M, q_proj.K);
+    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, q_proj, ctx.h, ctx.q_buf, M, h_quant);
+    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, k_proj, ctx.h, ctx.k_buf, M, h_quant);
+    if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear_w4a4_prequant(ctx, v_proj, ctx.h, ctx.v_buf, M, h_quant);
   }
+  const bool qsa_reuse_h =
+      qsa.enabled && !has_fused_qkv && can_w4a4_linear(ctx, q_proj, M) &&
+      can_w4a4_linear(ctx, qsa.index_qk_proj, M) && qsa.index_qk_proj.K == q_proj.K &&
+      q_proj.K == k_proj.K && (kv.k_eq_v || q_proj.K == v_proj.K);
   if (ce == cudaSuccess) {
     ce = kv.write_and_rope(
         q_in_ptr, k_in_ptr, v_in_ptr,
@@ -124,7 +141,7 @@ cudaError_t AttentionMixer::run(
   if (ce == cudaSuccess && qsa.enabled) {
     int qi_dim = qsa.n_q_heads * qsa.head_dim;
     int ki_dim = qsa.head_dim;
-    ce = run_linear(ctx, qsa.index_qk_proj, ctx.h, ctx.qsa_qk_buf, M);
+    ce = run_linear_w4a4_prequant(ctx, qsa.index_qk_proj, ctx.h, ctx.qsa_qk_buf, M, qsa_reuse_h);
     if (ce == cudaSuccess) {
       size_t row_bytes = size_t(qi_dim + ki_dim) * sizeof(__nv_bfloat16);
       ce = cudaMemcpy2DAsync(
@@ -250,8 +267,12 @@ bool GatedDeltaNetMixer::has_offloaded_dense_weights() const {
 cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   int qkv_dim = 2 * n_k_heads * dk + n_v_heads * dv;
   int val_dim = n_v_heads * dv;
-  cudaError_t ce = run_linear(ctx, in_proj_qkv, ctx.h, ctx.gdn_qkv_buf, M);
-  if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M);
+  bool gdn_q = can_w4a4_linear(ctx, in_proj_qkv, M) &&
+               can_w4a4_linear(ctx, in_proj_z, M) &&
+               (in_proj_qkv.K == in_proj_z.K);
+  cudaError_t ce = gdn_q ? quant_w4a4_input(ctx, ctx.h, M, in_proj_qkv.K) : cudaSuccess;
+  if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_qkv, ctx.h, ctx.gdn_qkv_buf, M, gdn_q);
+  if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M, gdn_q);
   if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_a, ctx.h, ctx.gdn_a_buf, M);
   if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, ctx.gdn_b_buf, M);
   if (ce == cudaSuccess && ctx.in_spec_verify && verify_qkv && verify_a && verify_b) {

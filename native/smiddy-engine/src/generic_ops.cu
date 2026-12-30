@@ -3085,10 +3085,12 @@ cudaError_t generic_bf16_linear(
     cudaStream_t stream) {
   if (M <= 0 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
   bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0;
+  if (N <= 32 && M <= 32 && (K & 7) == 0 && aligned16) {
+    generic_bf16_smalln_decode_kernel<<<M * N, 256, 0, stream>>>(x, w, y, N, K);
+    return cudaGetLastError();
+  }
   if (N <= 16 && (K & 7) == 0 && aligned16) {
-    if (M <= 32) {
-      generic_bf16_smalln_decode_kernel<<<M * N, 256, 0, stream>>>(x, w, y, N, K);
-    } else if (N <= 4) {
+    if (N <= 4) {
       generic_bf16_smalln_prefill_kernel<4><<<M, 256, 0, stream>>>(x, w, y, N, K);
     } else {
       generic_bf16_smalln_prefill_kernel<16><<<M, 256, 0, stream>>>(x, w, y, N, K);

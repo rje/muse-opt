@@ -2560,6 +2560,7 @@ int main() {
   test_bf16_linear_case(1, 1, 2048, "bf16_smalln_dec_m1_n1");
   test_bf16_linear_case(4, 4, 8192, "bf16_smalln_dec_m4_n4");
   test_bf16_linear_case(6, 4, 8192, "bf16_smalln_dec_m6_n4");
+  test_bf16_linear_case(4, 32, 2048, "bf16_smalln_dec_m4_n32");
   test_bf16_linear_case(128, 1, 2048, "bf16_smalln_pref_m128_n1");
   test_bf16_linear_case(128, 4, 8192, "bf16_smalln_pref_m128_n4");
   test_bf16_linear_case(1024, 4, 8192, "bf16_smalln_pref_m1024_n4");
