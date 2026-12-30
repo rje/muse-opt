@@ -36,13 +36,18 @@ struct RoutedMoeMlp {
   bool has_offloaded_weights() const { return moe.offloaded; }
   bool has_sync_moe() const { return moe.enabled && !moe.is_nvfp4; }
 
+  cudaError_t run_router_d2h(
+      RuntimeContext& ctx,
+      int M) const;
+
   cudaError_t run(
       RuntimeContext& ctx,
       int li,
       int M,
       const DenseMlp* shared_overlap = nullptr,
       const LinearProj* shared_gate_overlap = nullptr,
-      bool* shared_ran_out = nullptr) const;
+      bool* shared_ran_out = nullptr,
+      bool skip_router_d2h = false) const;
 };
 
 struct ChannelMixer {
@@ -62,7 +67,8 @@ struct ChannelMixer {
       int li,
       int M,
       DensePrefetchState& pf,
-      const LinearProj* next_layer_pf) const;
+      const LinearProj* next_layer_pf,
+      bool skip_router_d2h = false) const;
 };
 
 }  // namespace smiddy::runtime

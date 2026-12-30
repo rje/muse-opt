@@ -95,12 +95,15 @@ struct RuntimeContext {
   cudaGraphExec_t verify_graph_sparse[kMaxVerifyM + 1] = {};
   cudaGraphExec_t verify_prefix_graph[kMaxVerifyM + 1] = {};
   cudaGraphExec_t verify_prefix_graph_sparse[kMaxVerifyM + 1] = {};
+  std::vector<cudaGraphExec_t> layer_pre_moe_graph[kMaxVerifyM + 1];
+  std::vector<cudaGraphExec_t> layer_pre_moe_graph_sparse[kMaxVerifyM + 1];
   bool verify_warmed_up[kMaxVerifyM + 1] = {};
   int qsa_budget = 0;
   int first_offload_layer = 0;
   bool use_full_decode_graph = false;
   bool use_prefix_decode_graph = false;
   bool use_verify_graph = true;
+  bool use_layer_pre_moe_graph = false;
   bool decode_warmed_up = false;
   int32_t* h_decode_meta_pin = nullptr;  // [tok_id, pos]
   int32_t* h_verify_pos_pin = nullptr;   // [start_pos]
@@ -285,6 +288,10 @@ struct RuntimeContext {
       if (verify_graph_sparse[i]) { cudaGraphExecDestroy(verify_graph_sparse[i]); verify_graph_sparse[i] = nullptr; }
       if (verify_prefix_graph[i]) { cudaGraphExecDestroy(verify_prefix_graph[i]); verify_prefix_graph[i] = nullptr; }
       if (verify_prefix_graph_sparse[i]) { cudaGraphExecDestroy(verify_prefix_graph_sparse[i]); verify_prefix_graph_sparse[i] = nullptr; }
+      for (auto& g : layer_pre_moe_graph[i]) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } }
+      layer_pre_moe_graph[i].clear();
+      for (auto& g : layer_pre_moe_graph_sparse[i]) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } }
+      layer_pre_moe_graph_sparse[i].clear();
     }
     if (lru_hits + lru_misses > 0) {
       std::fprintf(stderr, "[smiddy] MoE LRU cache stats: hits=%llu misses=%llu (hit_rate=%.1f%%, slots=%d, lru=%d, slab=%d, pool=%d)\n",

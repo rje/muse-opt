@@ -1030,7 +1030,7 @@ class DFlashDrafter final : public IDrafter {
     D->chunk_m_ = chunk_m;
     D->draft_k_ = D->sample_from_anchor_ ? D->block_size_ : (D->block_size_ - 1);
     if (mc.num_experts >= 32) {
-      const int moe_k_cap = D->is_dflash2_ ? 3 : 2;
+      const int moe_k_cap = D->is_dflash2_ ? 5 : 2;
       if (D->draft_k_ > moe_k_cap) D->draft_k_ = moe_k_cap;
     }
     if (const char* dk = std::getenv("SMIDDY_DRAFT_K")) {

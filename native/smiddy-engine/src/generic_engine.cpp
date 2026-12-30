@@ -570,10 +570,16 @@ struct GenericEngine::Impl {
     auto& C = first();
     const bool cross_qsa_boundary =
         (C.qsa_budget > 0 && start_pos < C.qsa_budget && start_pos + M > C.qsa_budget);
+    static const bool prof_layers_v =
+        (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
+    const bool can_layer_graph =
+        C.use_layer_pre_moe_graph && C.expert_pool_mode && !prof_layers_v &&
+        C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
+        !cross_qsa_boundary && C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr;
     const bool can_graph =
         C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
         !cross_qsa_boundary &&
-        (C.use_full_decode_graph || C.use_prefix_decode_graph) &&
+        (C.use_full_decode_graph || C.use_prefix_decode_graph || can_layer_graph) &&
         C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr;
     if (!can_graph || !C.verify_warmed_up[M]) {
       cudaError_t ce = forward_verify_eager(host_toks, M, start_pos, h_preds_out);
@@ -599,6 +605,119 @@ struct GenericEngine::Impl {
     }
 
     const bool sparse_regime = (C.qsa_budget > 0 && start_pos >= C.qsa_budget);
+    if (can_layer_graph && !C.use_full_decode_graph) {
+      auto& gvec = sparse_regime ? C.layer_pre_moe_graph_sparse[M] : C.layer_pre_moe_graph[M];
+      if (static_cast<int>(gvec.size()) != C.mc.num_layers) {
+        gvec.assign(C.mc.num_layers, nullptr);
+      }
+      const int H = C.mc.hidden_size;
+      const bool tap_active = (C.drafter && C.drafter->needs_layer_taps());
+      runtime::DensePrefetchState no_pf;
+      for (int li = 0; li < C.mc.num_layers && ce == cudaSuccess; ++li) {
+        const auto& L = C.layers[li];
+        const bool is_off_moe = L.ffn.moe.enabled() && L.ffn.moe.moe.offloaded;
+        if (!gvec[li]) {
+          cudaGraph_t g = nullptr;
+          C.in_graph_capture = true;
+          cudaError_t cap = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
+          if (cap == cudaSuccess && li == 0) {
+            cap = run_embed_if_gpu(C, M);
+            if (cap == cudaSuccess && C.hc_active) {
+              cap = cuda::generic_hc_init_bf16(C.x, C.x_hc, M, C.mc.hc_count, C.mc.hidden_size, C.stream);
+            }
+            if (cap == cudaSuccess && !C.hc_active && tap_active) {
+              cap = emit_tap(0, C, 0, C.x, M, start_pos, H);
+            }
+          }
+          if (cap == cudaSuccess && li > 0) {
+            const auto& Lp = C.layers[li - 1];
+            if (C.hc_active) {
+              cap = Lp.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+            } else {
+              if (Lp.norms.post_ffn_ln != nullptr) {
+                cap = cuda::generic_rmsnorm_bf16(C.mlp_out, Lp.norms.post_ffn_ln, nullptr, C.mlp_out, M, H, C.mc.norm_eps, C.stream);
+              }
+              if (cap == cudaSuccess) {
+                cap = cuda::generic_residual_add_scale_bf16(
+                    C.x, C.mlp_out, C.x, int64_t(M) * H, 1.0f, Lp.norms.layer_scalar, C.stream);
+              }
+              if (cap == cudaSuccess && tap_active) {
+                cap = emit_tap(0, C, li, C.x, M, start_pos, H);
+              }
+            }
+          }
+          if (cap == cudaSuccess) {
+            if (C.hc_active) {
+              if (L.ple.enabled) {
+                cap = const_cast<runtime::PleNgramModule&>(L.ple).run_gpu(C, M, C.x_hc);
+              }
+              if (cap == cudaSuccess) cap = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+              if (cap == cudaSuccess && tap_active) cap = emit_tap(0, C, li, C.h, M, start_pos, H);
+              if (cap == cudaSuccess) cap = L.seq_mixer.run(C, M, start_pos, C.d_verify_pos);
+              if (cap == cudaSuccess) cap = L.attn_hc.inject(C, C.x_hc, C.o_out, C.hc_inj_buf, M);
+              if (cap == cudaSuccess) cap = L.mlp_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+            } else {
+              cap = cuda::generic_rmsnorm_bf16(C.x, L.norms.input_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
+              if (cap == cudaSuccess) cap = L.seq_mixer.run(C, M, start_pos, C.d_verify_pos);
+              if (cap == cudaSuccess && L.norms.post_attn_ln != nullptr) {
+                cap = cuda::generic_rmsnorm_bf16(C.o_out, L.norms.post_attn_ln, nullptr, C.o_out, M, H, C.mc.norm_eps, C.stream);
+              }
+              if (cap == cudaSuccess) {
+                cap = cuda::generic_residual_add_scale_bf16(C.x, C.o_out, C.x, int64_t(M) * H, 1.0f, nullptr, C.stream);
+              }
+              if (cap == cudaSuccess) {
+                cap = cuda::generic_rmsnorm_bf16(C.x, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
+              }
+            }
+          }
+          if (cap == cudaSuccess && is_off_moe) {
+            cap = L.ffn.moe.run_router_d2h(C, M);
+          }
+          cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
+          C.in_graph_capture = false;
+          if (cap == cudaSuccess) cap = ec;
+          if (cap == cudaSuccess && g != nullptr) {
+            cap = cudaGraphInstantiate(&gvec[li], g, nullptr, nullptr, 0);
+            cudaGraphDestroy(g);
+          } else if (g != nullptr) {
+            cudaGraphDestroy(g);
+          }
+          if (cap != cudaSuccess || !gvec[li]) {
+            std::fprintf(stderr, "[smiddy] warn: layer pre-MoE CUDA graph capture failed (li=%d M=%d: %s); falling back to eager\n",
+                         li, M, cudaGetErrorString(cap));
+            cudaGetLastError();
+            gvec[li] = nullptr;
+            C.use_layer_pre_moe_graph = false;
+            C.in_spec_verify = false;
+            return forward_verify_eager(host_toks, M, start_pos, h_preds_out);
+          }
+        }
+        ce = cudaGraphLaunch(gvec[li], C.stream);
+        if (ce == cudaSuccess) {
+          ce = L.ffn.run(C, li, M, no_pf, nullptr, /*skip_router_d2h=*/is_off_moe);
+        }
+      }
+      if (ce == cudaSuccess && C.mc.num_layers > 0) {
+        const auto& Ll = C.layers[C.mc.num_layers - 1];
+        if (C.hc_active) {
+          ce = Ll.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+        } else {
+          if (Ll.norms.post_ffn_ln != nullptr) {
+            ce = cuda::generic_rmsnorm_bf16(C.mlp_out, Ll.norms.post_ffn_ln, nullptr, C.mlp_out, M, H, C.mc.norm_eps, C.stream);
+          }
+          if (ce == cudaSuccess) {
+            ce = cuda::generic_residual_add_scale_bf16(
+                C.x, C.mlp_out, C.x, int64_t(M) * H, 1.0f, Ll.norms.layer_scalar, C.stream);
+          }
+          if (ce == cudaSuccess && tap_active) {
+            ce = emit_tap(0, C, C.mc.num_layers, C.x, M, start_pos, H);
+          }
+        }
+      }
+      C.in_spec_verify = false;
+      if (ce == cudaSuccess) ce = run_head_batch(M, start_pos, h_preds_out);
+      return ce;
+    }
     if (C.use_full_decode_graph) {
       cudaGraphExec_t& slot = sparse_regime ? C.verify_graph_sparse[M] : C.verify_graph[M];
       if (!slot) {

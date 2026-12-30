@@ -1177,6 +1177,9 @@ std::unique_ptr<RuntimeContext> build_runtime(
 
   I->use_verify_graph =
       !(std::getenv("SMIDDY_NO_VERIFY_GRAPH") && std::string(std::getenv("SMIDDY_NO_VERIFY_GRAPH")) == "1");
+  I->use_layer_pre_moe_graph =
+      I->use_verify_graph && I->expert_pool_mode &&
+      !(std::getenv("SMIDDY_NO_LAYER_GRAPH") && std::string(std::getenv("SMIDDY_NO_LAYER_GRAPH")) == "1");
   // Optional Hot-Expert LRU GPU cache for offloaded fused NVFP4 MoE layers.
   if (offloaded_moe_layers > 0 && max_exp_packed_stride > 0 && I->dma_stream != nullptr) {
     size_t free_now = 0, total_now = 0;

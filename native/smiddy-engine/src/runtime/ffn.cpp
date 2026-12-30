@@ -173,13 +173,33 @@ void RoutedMoeMlp::free_all() {
   moe.free_all();
 }
 
+cudaError_t RoutedMoeMlp::run_router_d2h(RuntimeContext& ctx, int M) const {
+  int E = moe.E;
+  int tk = moe.top_k;
+  int n_assign = M * tk;
+  cudaError_t ce = cuda::generic_bf16_linear(
+      ctx.h, moe.router_w, ctx.router_logits_bf16, M, E, ctx.mc.hidden_size, ctx.stream);
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_moe_router_topk_bf16(
+        ctx.router_logits_bf16, ctx.d_topk_ids, ctx.d_topk_weights, M, E, tk, ctx.mc.norm_topk_prob, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cudaMemcpyAsync(ctx.h_topk_ids_pin, ctx.d_topk_ids, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cudaMemcpyAsync(ctx.h_topk_weights_pin, ctx.d_topk_weights, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+  }
+  return ce;
+}
+
 cudaError_t RoutedMoeMlp::run(
     RuntimeContext& ctx,
     int li,
     int M,
     const DenseMlp* shared_overlap,
     const LinearProj* shared_gate_overlap,
-    bool* shared_ran_out) const {
+    bool* shared_ran_out,
+    bool skip_router_d2h) const {
   if (shared_ran_out) *shared_ran_out = false;
   auto run_shared_now = [&]() -> cudaError_t {
     if (!shared_overlap || (shared_ran_out && *shared_ran_out)) return cudaSuccess;
@@ -194,11 +214,14 @@ cudaError_t RoutedMoeMlp::run(
   int E = moe.E;
   int tk = moe.top_k;
   int n_assign = M * tk;
-  cudaError_t ce = cuda::generic_bf16_linear(
-      ctx.h, moe.router_w, ctx.router_logits_bf16, M, E, ctx.mc.hidden_size, ctx.stream);
-  if (ce == cudaSuccess) {
-    ce = cuda::generic_moe_router_topk_bf16(
-        ctx.router_logits_bf16, ctx.d_topk_ids, ctx.d_topk_weights, M, E, tk, ctx.mc.norm_topk_prob, ctx.stream);
+  cudaError_t ce = cudaSuccess;
+  if (!skip_router_d2h) {
+    ce = cuda::generic_bf16_linear(
+        ctx.h, moe.router_w, ctx.router_logits_bf16, M, E, ctx.mc.hidden_size, ctx.stream);
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_moe_router_topk_bf16(
+          ctx.router_logits_bf16, ctx.d_topk_ids, ctx.d_topk_weights, M, E, tk, ctx.mc.norm_topk_prob, ctx.stream);
+    }
   }
   const int n_slots = M * tk;
   if (M >= 1 && M <= RuntimeContext::kMaxVerifyM && n_slots <= ctx.chunk_m &&
@@ -293,11 +316,13 @@ cudaError_t RoutedMoeMlp::run(
     return ce;
   }
 
-  if (ce == cudaSuccess) {
-    ce = cudaMemcpyAsync(ctx.h_topk_ids_pin, ctx.d_topk_ids, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
-  }
-  if (ce == cudaSuccess) {
-    ce = cudaMemcpyAsync(ctx.h_topk_weights_pin, ctx.d_topk_weights, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+  if (!skip_router_d2h) {
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(ctx.h_topk_ids_pin, ctx.d_topk_ids, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+    }
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(ctx.h_topk_weights_pin, ctx.d_topk_weights, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+    }
   }
   if (M == 1 && ce == cudaSuccess) {
     ce = cudaStreamSynchronize(ctx.stream);
@@ -2001,7 +2026,8 @@ cudaError_t ChannelMixer::run(
     int li,
     int M,
     DensePrefetchState& pf,
-    const LinearProj* next_layer_pf) const {
+    const LinearProj* next_layer_pf,
+    bool skip_router_d2h) const {
   if (moe.enabled()) {
     const bool overlap_shared = shared_expert.enabled && moe.moe.offloaded &&
                                 M >= 2 && M <= RuntimeContext::kMaxVerifyM;
@@ -2010,7 +2036,8 @@ cudaError_t ChannelMixer::run(
         ctx, li, M,
         overlap_shared ? &shared_expert : nullptr,
         (overlap_shared && shared_expert_gate.N > 0) ? &shared_expert_gate : nullptr,
-        overlap_shared ? &shared_ran : nullptr);
+        overlap_shared ? &shared_ran : nullptr,
+        skip_router_d2h);
     if (ce == cudaSuccess && shared_expert.enabled) {
       if (!shared_ran) {
         DensePrefetchState no_pf;
