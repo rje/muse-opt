@@ -1,6 +1,7 @@
 #include "smiddy/smiddy_engine_c.h"
 
 #include "smiddy/dflash_sm120.h"
+#include "smiddy/generic_engine.h"
 #include "smiddy/marlin_sm120.h"
 #include "smiddy/ops_sm120.h"
 #include "smiddy/weight_archive.h"
@@ -691,7 +692,8 @@ static float* load_norm_f32_any(
     int count,
     cudaStream_t st,
     char* err_buf,
-    size_t err_cap) {
+    size_t err_cap,
+    bool add_one = false) {
   const smiddy::TensorInfo* ti = ar.find(primary);
   if (!ti && !fallback.empty()) ti = ar.find(fallback);
   if (!ti) {
@@ -709,6 +711,7 @@ static float* load_norm_f32_any(
     set_err(err_buf, err_cap, "OOM allocating norm tensor: " + ti->name);
     return nullptr;
   }
+  const float bias = add_one ? 1.0f : 0.0f;
   if (ti->dtype == "BF16") {
     if (ti->nbytes != static_cast<size_t>(count) * 2) {
       cudaFree(d);
@@ -717,7 +720,7 @@ static float* load_norm_f32_any(
     }
     std::vector<float> tmp(static_cast<size_t>(count));
     const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(raw);
-    for (int i = 0; i < count; ++i) tmp[i] = __bfloat162float(bp[i]);
+    for (int i = 0; i < count; ++i) tmp[i] = __bfloat162float(bp[i]) + bias;
     if (cudaMemcpyAsync(d, tmp.data(), out_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess) {
       cudaFree(d);
@@ -730,6 +733,18 @@ static float* load_norm_f32_any(
     cudaFree(d);
     set_err(err_buf, err_cap, "unexpected F32 norm size for " + ti->name);
     return nullptr;
+  }
+  if (add_one) {
+    std::vector<float> tmp(static_cast<size_t>(count));
+    std::memcpy(tmp.data(), raw, out_bytes);
+    for (int i = 0; i < count; ++i) tmp[i] += 1.0f;
+    if (cudaMemcpyAsync(d, tmp.data(), out_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      cudaFree(d);
+      set_err(err_buf, err_cap, "CUDA copy failed for shifted F32 norm " + ti->name);
+      return nullptr;
+    }
+    return d;
   }
   if (cudaMemcpyAsync(d, raw, out_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
     cudaFree(d);
@@ -1736,6 +1751,7 @@ struct SmiddyEngine {
     const __nv_bfloat16* dev = nullptr;
   };
   smiddy::cuda::VisionEncoder vision;
+  smiddy::GenericEngine* generic = nullptr;
   // Pinned host staging
   cudaEvent_t h_in_ev = nullptr;
   bool h_in_pending = false;
@@ -1754,6 +1770,7 @@ struct SmiddyEngine {
   int32_t* h_win_nodes = nullptr;
 
   ~SmiddyEngine() {
+    if (generic) { delete generic; generic = nullptr; return; }
     if (stages.size() > 1) {
       for (size_t s = 1; s < stages.size(); ++s) {
         stages[s].free_secondary_resources(layers);
@@ -3166,6 +3183,12 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     delete E; return nullptr;
   }
   const auto& mc = E->mc;
+  if (mc.model_type == "gemma4_text" || mc.model_type == "gemma4") {
+    E->generic = smiddy::GenericEngine::create(
+        std::move(E->archive), mc, &E->cfg, err_buf, err_cap);
+    if (!E->generic) { delete E; return nullptr; }
+    return E;
+  }
   if (mc.hidden_size != 6656 || mc.ffn_dim != 19968 || mc.num_heads != 32 ||
       mc.num_kv_heads != 2 || mc.head_dim != 128) {
     set_err(err_buf, err_cap,
@@ -3689,10 +3712,11 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
       L.gu_offloaded = offload_gu_mask[i];
       L.cache_cap = L.is_global ? (cfg->max_ctx + 32) : ring_cap;
       if (hf_mo_layer) {
-        L.qkv_norm = load_norm_f32_any(E->archive, hf_p + ".input_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
-        L.mlp_norm = load_norm_f32_any(E->archive, hf_p + ".pre_feedforward_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
-        L.post_attn_norm = load_norm_f32_any(E->archive, hf_p + ".post_attention_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
-        L.post_ffn_norm = load_norm_f32_any(E->archive, hf_p + ".post_feedforward_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap);
+        // MuseGlimmerTextCenteredRMSNorm stores (w - 1.0); shift by +1.0 to match pre-shifted ops_sm120 kernels.
+        L.qkv_norm = load_norm_f32_any(E->archive, hf_p + ".input_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap, /*add_one=*/true);
+        L.mlp_norm = load_norm_f32_any(E->archive, hf_p + ".pre_feedforward_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap, /*add_one=*/true);
+        L.post_attn_norm = load_norm_f32_any(E->archive, hf_p + ".post_attention_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap, /*add_one=*/true);
+        L.post_ffn_norm = load_norm_f32_any(E->archive, hf_p + ".post_feedforward_layernorm.weight", "", mc.hidden_size, st.stream, err_buf, err_cap, /*add_one=*/true);
         if (!L.qkv_norm || !L.mlp_norm || !L.post_attn_norm || !L.post_ffn_norm) { if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail(); }
         if (!L.is_global) {
           int half_d = mc.head_dim / 2;
@@ -3739,7 +3763,7 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     if (s + 1 < E->stages.size()) {
       std::string next_p = "layers." + std::to_string(st.layer_end);
       std::string next_hf = "model.language_model.layers." + std::to_string(st.layer_end);
-      st.boundary_next_qkv_norm = load_norm_f32_any(E->archive, next_p + ".self_attn.qkv_proj_norm.weight", next_hf + ".input_layernorm.weight", mc.hidden_size, st.stream, err_buf, err_cap);
+      st.boundary_next_qkv_norm = load_norm_f32_any(E->archive, next_p + ".self_attn.qkv_proj_norm.weight", next_hf + ".input_layernorm.weight", mc.hidden_size, st.stream, err_buf, err_cap, /*add_one=*/(E->archive.find(next_p + ".self_attn.qkv_proj_norm.weight") == nullptr));
       if (!st.boundary_next_qkv_norm) {
         if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts);
         return fail();
@@ -4988,6 +5012,11 @@ SMIDDY_API int32_t smiddy_engine_generate_sampled(
     SmiddyStats* out_stats,
     char* err_buf,
     size_t err_cap) {
+  if (E && E->generic) {
+    return E->generic->generate(
+        prompt_ids, n_prompt, max_new_tokens, stop_eos, sample_opt,
+        on_token, user_data, out_stats, err_buf, err_cap);
+  }
   return generate_core(
       E, prompt_ids, n_prompt, max_new_tokens, stop_eos, sample_opt, nullptr,
       on_token, user_data, out_stats, err_buf, err_cap);

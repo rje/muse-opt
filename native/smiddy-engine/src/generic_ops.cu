@@ -397,6 +397,48 @@ __global__ void generic_logit_softcap_f32_kernel(
   }
 }
 
+__global__ void generic_bf16_to_f32_kernel(
+    const __nv_bfloat16* __restrict__ in,
+    float* __restrict__ out,
+    int64_t numel) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < numel) {
+    out[idx] = __bfloat162float(in[idx]);
+  }
+}
+
+__global__ void generic_argmax_f32_kernel(
+    const float* __restrict__ logits,
+    int V,
+    int32_t* __restrict__ out_id) {
+  __shared__ float s_val[256];
+  __shared__ int32_t s_idx[256];
+  float best_v = -INFINITY;
+  int32_t best_i = 0;
+  for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    float v = logits[i];
+    if (v > best_v) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  s_val[threadIdx.x] = best_v;
+  s_idx[threadIdx.x] = best_i;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      if (s_val[threadIdx.x + stride] > s_val[threadIdx.x] ||
+          (s_val[threadIdx.x + stride] == s_val[threadIdx.x] &&
+           s_idx[threadIdx.x + stride] < s_idx[threadIdx.x])) {
+        s_val[threadIdx.x] = s_val[threadIdx.x + stride];
+        s_idx[threadIdx.x] = s_idx[threadIdx.x + stride];
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) *out_id = s_idx[0];
+}
+
 // Zero-dependency row-major BF16 linear kernels (no libcublas shared-lib dependency!):
 //   y[M, N] = x[M, K] @ w[N, K]^T   (FP32 accumulation)
 // Decode path (M <= 4): one warp per output row, coalesced BF16x2 reads along K.
@@ -642,6 +684,28 @@ cudaError_t generic_logit_softcap_f32(
   int blocks = static_cast<int>((numel + threads - 1) / threads);
   generic_logit_softcap_f32_kernel<<<blocks, threads, 0, stream>>>(
       logits, numel, softcap, 1.0f / softcap);
+  return cudaGetLastError();
+}
+
+cudaError_t generic_bf16_to_f32(
+    const __nv_bfloat16* in,
+    float* out,
+    int64_t numel,
+    cudaStream_t stream) {
+  if (numel <= 0) return cudaErrorInvalidValue;
+  int threads = 256;
+  int blocks = static_cast<int>((numel + threads - 1) / threads);
+  generic_bf16_to_f32_kernel<<<blocks, threads, 0, stream>>>(in, out, numel);
+  return cudaGetLastError();
+}
+
+cudaError_t generic_argmax_f32(
+    const float* logits,
+    int vocab_size,
+    int32_t* out_id,
+    cudaStream_t stream) {
+  if (vocab_size <= 0) return cudaErrorInvalidValue;
+  generic_argmax_f32_kernel<<<1, 256, 0, stream>>>(logits, vocab_size, out_id);
   return cudaGetLastError();
 }
 

@@ -137,4 +137,18 @@ cudaError_t generic_logit_softcap_f32(
     float softcap,
     cudaStream_t stream);
 
+// Converts BF16 vector [numel] to FP32 vector [numel].
+cudaError_t generic_bf16_to_f32(
+    const __nv_bfloat16* in,
+    float* out,
+    int64_t numel,
+    cudaStream_t stream);
+
+// Single-row argmax over FP32 logits [vocab_size] -> device int32 *out_id (lowest index on tie).
+cudaError_t generic_argmax_f32(
+    const float* logits,
+    int vocab_size,
+    int32_t* out_id,
+    cudaStream_t stream);
+
 }  // namespace smiddy::cuda
