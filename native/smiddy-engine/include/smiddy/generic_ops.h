@@ -1013,7 +1013,8 @@ cudaError_t generic_hc_norm_quant_inject_bf16(
     int H,
     int inject_n,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* inv_rms_out_opt = nullptr);
 
 // Fused previous-sublayer HC inject (in-place on x_hc) + Group RMSNorm(1+w) +
 // optional NVFP4 activation quant + optional small-N block_inject.
@@ -1033,7 +1034,8 @@ cudaError_t generic_hc_inject_norm_quant_bf16(
     int H,
     int inject_n,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* inv_rms_out_opt = nullptr);
 
 // Fused SiLU(x / div_val) -> NVFP4 activation quant (block-16 ue4m3 scale, e2m1 codes).
 cudaError_t generic_hc_silu_div_to_nvfp4(
@@ -1082,7 +1084,9 @@ cudaError_t generic_hc_mix_up_reduce_nvfp4_bf16(
     int K,
     bool is_w4a4,
     cudaStream_t stream,
-    int s_base = -1);
+    int s_base = -1,
+    const __nv_bfloat16* hc_norm_w_opt = nullptr,
+    const float* hc_inv_rms_opt = nullptr);
 
 // Pre-allocate small-M Split-K scratch (safe for CUDA graph capture).
 cudaError_t init_generic_smalln_scratch(int device_id, cudaStream_t stream);

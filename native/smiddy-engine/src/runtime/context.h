@@ -305,6 +305,7 @@ struct RuntimeContext {
   float* gdn_chunk_scratch = nullptr;
   __nv_bfloat16* x_hc = nullptr;
   __nv_bfloat16* hc_norm_buf = nullptr;
+  float* hc_inv_rms = nullptr;
   __nv_bfloat16* hc_down_buf = nullptr;
   __nv_bfloat16* hc_up_buf = nullptr;
   __nv_bfloat16* hc_inj_buf = nullptr;
@@ -398,7 +399,7 @@ struct RuntimeContext {
     final_hc.free_all();
     for (auto& L : layers) L.free_all();
     f(mixer_scratch); f(gdn_chunk_scratch);
-    f(x_hc); f(hc_norm_buf); f(hc_down_buf); f(hc_up_buf); f(hc_inj_buf);
+    f(x_hc); f(hc_norm_buf); f(hc_inv_rms); f(hc_down_buf); f(hc_up_buf); f(hc_inj_buf);
     f(ple_emb_buf);
     f(shared_mlp_out); f(shared_gate_buf);
     f(qsa_qk_buf); f(qsa_q_buf); f(qsa_k_buf); f(qsa_scores_buf); f(qsa_sel_groups);

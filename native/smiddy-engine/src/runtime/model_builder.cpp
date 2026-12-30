@@ -1258,9 +1258,11 @@ std::unique_ptr<RuntimeContext> build_runtime(
       }
     }
     q4_ok = q4_ok && alloc_b(I->x_hc, cm * hcH) && alloc_b(I->hc_norm_buf, cm * hcH) &&
+            (cudaMalloc(&I->hc_inv_rms, cm * static_cast<size_t>(mc.hc_count) * sizeof(float)) == cudaSuccess) &&
             alloc_b(I->hc_down_buf, cm * std::max(1, mc.hc_lowrank)) &&
             (all_hc_fused_up || alloc_b(I->hc_up_buf, cm * hcH)) &&
             alloc_b(I->hc_inj_buf, cm * mc.hc_count);
+    if (q4_ok) resident_bytes += cm * static_cast<size_t>(mc.hc_count) * sizeof(float);
   }
   if (has_ple) {
     size_t pdim = size_t(mc.ple_embed_dim > 0 ? mc.ple_embed_dim : mc.hidden_size);
