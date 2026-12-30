@@ -777,6 +777,35 @@ cudaError_t generic_moe_segmented_add_bf16(
     int H,
     cudaStream_t stream);
 
+// Sprint 6M: Zero-atomic GPU Warm Pool expert counting, inverse scatter & range gather-add.
+cudaError_t generic_wp_count_experts(
+    const int32_t* d_topk_ids,
+    int32_t* d_exp_cnt,
+    int n_assign,
+    int E,
+    cudaStream_t stream);
+
+cudaError_t generic_wp_scatter_assigns_inv(
+    const int32_t* d_topk_ids,
+    int32_t* d_exp_off,
+    int32_t* d_exp_row_ids,
+    int32_t* d_tok_slots,
+    int n_assign,
+    int tk,
+    cudaStream_t stream);
+
+cudaError_t generic_moe_range_gather_add_bf16(
+    const __nv_bfloat16* exp_out,
+    const int32_t* d_tok_slots,
+    const float* d_topk_weights,
+    __nv_bfloat16* mlp_out,
+    int M,
+    int tk,
+    int H,
+    int b_begin,
+    int batch_n,
+    cudaStream_t stream);
+
 // Fused grouped resident NVFP4 MoE projection (M_MAX=16 or 32 tiles, 1 launch for all experts).
 // Each tile z in [0, n_tiles) reads {e, pos_start, row_count} from d_tile_meta[z*3..+2].
 // If d_in_rows != nullptr, input rows are gathered via d_in_rows[pos_start + r].

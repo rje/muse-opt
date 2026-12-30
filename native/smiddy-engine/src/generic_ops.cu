@@ -8651,16 +8651,18 @@ static cudaError_t dispatch_sdpa_sparse(
   if constexpr (KV_MODE == 2) {
     static const bool use_pipe =
         !(std::getenv("SMIDDY_SDPA_PIPE") && std::string(std::getenv("SMIDDY_SDPA_PIPE")) == "0");
-    if (use_pipe && D == 256 && M >= 16 && gqa <= 8 && d_pos_opt == nullptr) {
+    if (D == 256 && M >= 16 && gqa <= 8 && d_pos_opt == nullptr) {
       dim3 g(Hkv, M);
-      generic_sdpa_sparse_q4_d256_pipe_kernel<<<g, 128, 0, stream>>>(
-          q,
-          reinterpret_cast<const uint8_t*>(k_cache_v),
-          reinterpret_cast<const uint8_t*>(v_cache_v),
-          reinterpret_cast<const uint16_t*>(k_scale_v),
-          reinterpret_cast<const uint16_t*>(v_scale_v),
-          d_sel_groups, out, Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale);
-      return cudaGetLastError();
+      if (use_pipe) {
+        generic_sdpa_sparse_q4_d256_pipe_kernel<<<g, 128, 0, stream>>>(
+            q,
+            reinterpret_cast<const uint8_t*>(k_cache_v),
+            reinterpret_cast<const uint8_t*>(v_cache_v),
+            reinterpret_cast<const uint16_t*>(k_scale_v),
+            reinterpret_cast<const uint16_t*>(v_scale_v),
+            d_sel_groups, out, Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale);
+        return cudaGetLastError();
+      }
     }
   }
   if (M >= 16 && gqa <= 16 && d_pos_opt == nullptr) {
@@ -9032,6 +9034,174 @@ cudaError_t generic_moe_segmented_add_bf16(
     generic_moe_segmented_add_bf16_scalar_kernel<<<n_groups, threads, 0, stream>>>(
         src_exp_out, d_red_meta, d_red_src, d_red_w, dst_mlp_out, H);
   }
+  return cudaGetLastError();
+}
+
+// ==================== Sprint 6M: Zero-Atomic GPU Warm Pool Pack ====================
+__global__ void generic_wp_count_experts_smem_kernel(
+    const int32_t* __restrict__ d_topk_ids,
+    int32_t* __restrict__ d_exp_cnt,
+    int n_assign,
+    int E) {
+  __shared__ int32_t s_cnt[1024];
+  for (int i = threadIdx.x; i < E; i += blockDim.x) s_cnt[i] = 0;
+  __syncthreads();
+  int stride = gridDim.x * blockDim.x;
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n_assign; idx += stride) {
+    int e = d_topk_ids[idx];
+    if (e >= 0 && e < E) atomicAdd(&s_cnt[e], 1);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < E; i += blockDim.x) {
+    int c = s_cnt[i];
+    if (c > 0) atomicAdd(&d_exp_cnt[i], c);
+  }
+}
+
+__global__ void generic_wp_count_experts_global_kernel(
+    const int32_t* __restrict__ d_topk_ids,
+    int32_t* __restrict__ d_exp_cnt,
+    int n_assign,
+    int E) {
+  int stride = gridDim.x * blockDim.x;
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n_assign; idx += stride) {
+    int e = d_topk_ids[idx];
+    if (e >= 0 && e < E) atomicAdd(&d_exp_cnt[e], 1);
+  }
+}
+
+cudaError_t generic_wp_count_experts(
+    const int32_t* d_topk_ids,
+    int32_t* d_exp_cnt,
+    int n_assign,
+    int E,
+    cudaStream_t stream) {
+  if (!d_topk_ids || !d_exp_cnt || n_assign < 0 || E <= 0) return cudaErrorInvalidValue;
+  cudaError_t ce = cudaMemsetAsync(d_exp_cnt, 0, static_cast<size_t>(E) * sizeof(int32_t), stream);
+  if (ce != cudaSuccess || n_assign == 0) return ce;
+  int blocks = std::min(256, (n_assign + 255) / 256);
+  if (E <= 1024) {
+    generic_wp_count_experts_smem_kernel<<<blocks, 256, 0, stream>>>(d_topk_ids, d_exp_cnt, n_assign, E);
+  } else {
+    generic_wp_count_experts_global_kernel<<<blocks, 256, 0, stream>>>(d_topk_ids, d_exp_cnt, n_assign, E);
+  }
+  return cudaGetLastError();
+}
+
+__global__ void generic_wp_scatter_assigns_inv_kernel(
+    const int32_t* __restrict__ d_topk_ids,
+    int32_t* __restrict__ d_exp_off,
+    int32_t* __restrict__ d_exp_row_ids,
+    int32_t* __restrict__ d_tok_slots,
+    int n_assign,
+    int tk) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n_assign) return;
+  int e = d_topk_ids[idx];
+  int m = idx / tk;
+  int pos = atomicAdd(&d_exp_off[e], 1);
+  d_exp_row_ids[pos] = m;
+  d_tok_slots[idx] = pos;
+}
+
+cudaError_t generic_wp_scatter_assigns_inv(
+    const int32_t* d_topk_ids,
+    int32_t* d_exp_off,
+    int32_t* d_exp_row_ids,
+    int32_t* d_tok_slots,
+    int n_assign,
+    int tk,
+    cudaStream_t stream) {
+  if (n_assign == 0) return cudaSuccess;
+  if (!d_topk_ids || !d_exp_off || !d_exp_row_ids || !d_tok_slots || n_assign < 0 || tk <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  int blocks = (n_assign + 255) / 256;
+  generic_wp_scatter_assigns_inv_kernel<<<blocks, 256, 0, stream>>>(
+      d_topk_ids, d_exp_off, d_exp_row_ids, d_tok_slots, n_assign, tk);
+  return cudaGetLastError();
+}
+
+__global__ void __launch_bounds__(256)
+generic_moe_range_gather_add_bf16_kernel(
+    const uint4* __restrict__ exp_out,
+    const int32_t* __restrict__ d_tok_slots,
+    const float* __restrict__ d_topk_weights,
+    uint4* __restrict__ mlp_out,
+    int tk,
+    int H8,
+    int b_begin,
+    int b_end) {
+  __shared__ int32_t s_rel[16];
+  __shared__ float s_w[16];
+  __shared__ int s_cnt;
+
+  const int m = blockIdx.x;
+  if (threadIdx.x == 0) {
+    const int32_t* ts = d_tok_slots + static_cast<size_t>(m) * tk;
+    const float* tw = d_topk_weights + static_cast<size_t>(m) * tk;
+    int c = 0;
+    for (int k = 0; k < tk; ++k) {
+      int pos = ts[k];
+      if (pos >= b_begin && pos < b_end) {
+        s_rel[c] = pos - b_begin;
+        s_w[c] = tw[k];
+        ++c;
+      }
+    }
+    s_cnt = c;
+  }
+  __syncthreads();
+
+  const int cnt = s_cnt;
+  if (cnt == 0) return;
+
+  uint4* d_row = mlp_out + static_cast<size_t>(m) * H8;
+  for (int h8 = threadIdx.x; h8 < H8; h8 += 256) {
+    uint4 du = d_row[h8];
+    const __nv_bfloat162* d2 = reinterpret_cast<const __nv_bfloat162*>(&du);
+    float2 acc[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) acc[p] = __bfloat1622float2(d2[p]);
+    for (int j = 0; j < cnt; ++j) {
+      uint4 su = exp_out[static_cast<size_t>(s_rel[j]) * H8 + h8];
+      float w = s_w[j];
+      const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&su);
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        float2 sf = __bfloat1622float2(s2[p]);
+        acc[p].x = fmaf(w, sf.x, acc[p].x);
+        acc[p].y = fmaf(w, sf.y, acc[p].y);
+      }
+    }
+    __nv_bfloat162 o2[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) o2[p] = __float22bfloat162_rn(acc[p]);
+    d_row[h8] = *reinterpret_cast<const uint4*>(o2);
+  }
+}
+
+cudaError_t generic_moe_range_gather_add_bf16(
+    const __nv_bfloat16* exp_out,
+    const int32_t* d_tok_slots,
+    const float* d_topk_weights,
+    __nv_bfloat16* mlp_out,
+    int M,
+    int tk,
+    int H,
+    int b_begin,
+    int batch_n,
+    cudaStream_t stream) {
+  if (M == 0 || batch_n == 0) return cudaSuccess;
+  if (!exp_out || !d_tok_slots || !d_topk_weights || !mlp_out ||
+      M < 0 || tk <= 0 || tk > 16 || H <= 0 || (H & 7) != 0 || batch_n < 0) {
+    return cudaErrorInvalidValue;
+  }
+  generic_moe_range_gather_add_bf16_kernel<<<M, 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(exp_out),
+      d_tok_slots, d_topk_weights,
+      reinterpret_cast<uint4*>(mlp_out),
+      tk, H >> 3, b_begin, b_begin + batch_n);
   return cudaGetLastError();
 }
 

@@ -1245,6 +1245,10 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMallocHost(&I->h_moe_tile_exp_ids_pin, static_cast<size_t>(I->moe_tile_meta_cap) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&I->d_moe_batch_meta, meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_batch_meta_pin, meta_bytes) != cudaSuccess ||
+        cudaMalloc(&I->d_wp_exp_cnt, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&I->h_wp_exp_cnt_pin, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&I->d_wp_exp_off, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&I->h_wp_exp_off_pin, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
         !alloc_b(I->exp_in_buf, cm * mc.hidden_size) ||
         !alloc_b(I->exp_out_buf, std::max<size_t>(std::max<size_t>(cm * mc.hidden_size, tk_sz * mc.hidden_size), static_cast<size_t>(moe_out_elems)))) {
       set_err(err_buf, err_cap, "GenericEngine: OOM allocating MoE scratch buffers");

@@ -4974,6 +4974,98 @@ void test_sprint_6l() {
   }
 }
 
+void test_sprint_6m() {
+  std::mt19937 rng(613026);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  auto to_bf16 = [](float v) { return __float2bfloat16_rn(v); };
+  auto to_f32 = [](__nv_bfloat16 v) { return __bfloat162float(v); };
+
+  // 1) Zero-atomic GPU Warm Pool count + inverse scatter + range gather-add across 3 sub-batches
+  {
+    constexpr int M = 256, E = 64, TK = 8, H = 256;
+    constexpr int N_ASSIGN = M * TK;
+    std::uniform_int_distribution<int> edist(0, E - 1);
+    std::vector<int32_t> h_ids(N_ASSIGN), ref_cnt(E, 0), h_off(E, 0);
+    std::vector<float> h_w(N_ASSIGN);
+    for (int i = 0; i < N_ASSIGN; ++i) {
+      h_ids[i] = edist(rng);
+      h_w[i] = 0.05f + 0.2f * std::fabs(dist(rng));
+      ++ref_cnt[h_ids[i]];
+    }
+    int cur = 0;
+    for (int e = 0; e < E; ++e) { h_off[e] = cur; cur += ref_cnt[e]; }
+    std::vector<__nv_bfloat16> h_exp_out(size_t(N_ASSIGN) * H);
+    for (auto& v : h_exp_out) v = to_bf16(dist(rng));
+
+    int32_t *d_ids = nullptr, *d_cnt = nullptr, *d_off = nullptr, *d_rows = nullptr, *d_tok_slots = nullptr;
+    float* d_w = nullptr;
+    __nv_bfloat16 *d_exp = nullptr, *d_out = nullptr;
+    check_cuda(cudaMalloc(&d_ids, N_ASSIGN * 4), "wp6m_1");
+    check_cuda(cudaMalloc(&d_cnt, E * 4), "wp6m_2");
+    check_cuda(cudaMalloc(&d_off, E * 4), "wp6m_3");
+    check_cuda(cudaMalloc(&d_rows, N_ASSIGN * 4), "wp6m_4");
+    check_cuda(cudaMalloc(&d_tok_slots, N_ASSIGN * 4), "wp6m_5");
+    check_cuda(cudaMalloc(&d_w, N_ASSIGN * 4), "wp6m_6");
+    check_cuda(cudaMalloc(&d_exp, h_exp_out.size() * 2), "wp6m_7");
+    check_cuda(cudaMalloc(&d_out, size_t(M) * H * 2), "wp6m_8");
+    check_cuda(cudaMemcpy(d_ids, h_ids.data(), N_ASSIGN * 4, cudaMemcpyHostToDevice), "wp6m_c1");
+    check_cuda(cudaMemcpy(d_off, h_off.data(), E * 4, cudaMemcpyHostToDevice), "wp6m_c2");
+    check_cuda(cudaMemcpy(d_w, h_w.data(), N_ASSIGN * 4, cudaMemcpyHostToDevice), "wp6m_c3");
+    check_cuda(cudaMemcpy(d_exp, h_exp_out.data(), h_exp_out.size() * 2, cudaMemcpyHostToDevice), "wp6m_c4");
+    check_cuda(cudaMemset(d_out, 0, size_t(M) * H * 2), "wp6m_z");
+
+    check_cuda(smiddy::cuda::generic_wp_count_experts(d_ids, d_cnt, N_ASSIGN, E, 0), "wp6m_cnt");
+    std::vector<int32_t> got_cnt(E);
+    check_cuda(cudaMemcpy(got_cnt.data(), d_cnt, E * 4, cudaMemcpyDeviceToHost), "wp6m_rcnt");
+    for (int e = 0; e < E; ++e) {
+      if (got_cnt[e] != ref_cnt[e]) { std::fprintf(stderr, "FAIL wp6m cnt e=%d\n", e); std::exit(1); }
+    }
+    check_cuda(smiddy::cuda::generic_wp_scatter_assigns_inv(d_ids, d_off, d_rows, d_tok_slots, N_ASSIGN, TK, 0), "wp6m_scat");
+    // 3 sub-batches covering [0, N_ASSIGN) including an empty sub-batch
+    const int sb_b[4] = {0, 700, 700, 1500};
+    const int sb_n[4] = {700, 0, 800, N_ASSIGN - 1500};
+    for (int s = 0; s < 4; ++s) {
+      check_cuda(smiddy::cuda::generic_moe_range_gather_add_bf16(
+          d_exp + size_t(sb_b[s]) * H, d_tok_slots, d_w, d_out, M, TK, H, sb_b[s], sb_n[s], 0), "wp6m_ga");
+    }
+    std::vector<int32_t> got_rows(N_ASSIGN), got_ts(N_ASSIGN);
+    std::vector<__nv_bfloat16> got_out(size_t(M) * H);
+    check_cuda(cudaMemcpy(got_rows.data(), d_rows, N_ASSIGN * 4, cudaMemcpyDeviceToHost), "wp6m_rr");
+    check_cuda(cudaMemcpy(got_ts.data(), d_tok_slots, N_ASSIGN * 4, cudaMemcpyDeviceToHost), "wp6m_rts");
+    check_cuda(cudaMemcpy(got_out.data(), d_out, size_t(M) * H * 2, cudaMemcpyDeviceToHost), "wp6m_ro");
+
+    std::vector<__nv_bfloat16> ref_out(size_t(M) * H, to_bf16(0.0f));
+    for (int s = 0; s < 4; ++s) {
+      if (sb_n[s] == 0) continue;
+      for (int m = 0; m < M; ++m) {
+        std::vector<std::pair<int, float>> hits;
+        for (int k = 0; k < TK; ++k) {
+          int pos = got_ts[m * TK + k];
+          if (pos >= sb_b[s] && pos < sb_b[s] + sb_n[s]) hits.push_back({pos, h_w[m * TK + k]});
+        }
+        if (hits.empty()) continue;
+        for (int h = 0; h < H; ++h) {
+          float acc = to_f32(ref_out[size_t(m) * H + h]);
+          for (auto [pos, w] : hits) acc += w * to_f32(h_exp_out[size_t(pos) * H + h]);
+          ref_out[size_t(m) * H + h] = to_bf16(acc);
+        }
+      }
+    }
+    float max_err = 0.0f;
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+      max_err = std::max(max_err, std::fabs(to_f32(got_out[i]) - to_f32(ref_out[i])));
+    }
+    if (max_err > 3e-3f) {
+      std::fprintf(stderr, "FAIL wp6m_range_gather_add max_err=%.6f\n", max_err);
+      std::exit(1);
+    }
+    std::printf("  [OK] wp_count_scatter_inv_gather_add(M=256,E=64,tk=8,H=256): max_err=%.6f\n", max_err);
+    cudaFree(d_ids); cudaFree(d_cnt); cudaFree(d_off); cudaFree(d_rows);
+    cudaFree(d_tok_slots); cudaFree(d_w); cudaFree(d_exp); cudaFree(d_out);
+    ++g_checks;
+  }
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -5070,6 +5162,8 @@ int main() {
   test_sprint_6k();
   // Sprint 6L: 1-warp Q4 D=256 sparse SDPA decode MMA, commit CUDA graph, small-M HC norm
   test_sprint_6l();
+  // Sprint 6M: zero-atomic GPU Warm Pool pack (count + inverse scatter + range gather-add)
+  test_sprint_6m();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }
