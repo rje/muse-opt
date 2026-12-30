@@ -1114,8 +1114,42 @@ cudaError_t generic_marlin_w4a4_smalln_splitk_bf16(
     cudaStream_t stream,
     int s_base = -1);
 
-// Fused Split-K=16 gate+up Marlin NVFP4 GEMM + reduce + SwiGLU/GeGLU (loads A once, writes mid_out directly).
-// Supports unfused gate/up with distinct w_pts / s_base. Requires M <= 16, N <= 512, (N % 64) == 0, K >= 2048, (K % 64) == 0.
+// Native sm_120a zero-SplitK, zero-lock W4A4 decode GEMM (M <= 16, N % 64 == 0, K % 64 == 0).
+cudaError_t generic_marlin_w4a4_decode_nosplit_bf16(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sc,
+    const uint4* b_pack,
+    const uint4* s_pack,
+    const float* w_pts,
+    __nv_bfloat16* c_out,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1);
+
+// Native sm_120a dual-output zero-SplitK W4A4 decode GEMM sharing one prequantized input A.
+cudaError_t generic_marlin_w4a4_decode_dual_bf16(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sc,
+    const uint4* b1_pack,
+    const uint4* s1_pack,
+    const float* w1_pts,
+    __nv_bfloat16* c1_out,
+    int N1,
+    int s1_base,
+    const uint4* b2_pack,
+    const uint4* s2_pack,
+    const float* w2_pts,
+    __nv_bfloat16* c2_out,
+    int N2,
+    int s2_base,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+// Fused Split-K=16 gate+up Marlin NVFP4 GEMM + reduce + SwiGLU/GeGLU (loads A once, writes mid_out directly,
+// or fused NVFP4 out_fp4/out_sc when provided). Requires M <= 16, N <= 512, (N % 64) == 0, K >= 2048, (K % 64) == 0.
 cudaError_t generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
     const __nv_bfloat16* a_bf16,
     const uint4* g_b_pack,
@@ -1133,7 +1167,9 @@ cudaError_t generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
     bool use_geglu,
     cudaStream_t stream,
     int g_s_base = -1,
-    int u_s_base = -1);
+    int u_s_base = -1,
+    uint8_t* out_fp4 = nullptr,
+    uint8_t* out_sc = nullptr);
 
 // Sprint 6P: Zero-sync GPU MoE verify packer (groups n_assign <= 128 on device).
 // Writes cache slot >= 0 for VRAM hits or (-1 - e) for mapped-host misses in d_tile_meta[t*3+0],

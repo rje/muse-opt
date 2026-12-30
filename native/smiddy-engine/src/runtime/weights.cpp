@@ -1352,6 +1352,33 @@ cudaError_t run_expert_proj(
   return cuda::generic_bf16_linear(in, w_ptr, out, M, N, K, ctx.stream);
 }
 
+namespace {
+inline bool w4a4_nosplit_sm120_dev(int dev) {
+  static int cached[16] = {};
+  if (dev < 0 || dev >= 16) return false;
+  if (cached[dev] == 0) {
+    int maj = 0, min = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+      cached[dev] = (maj * 10 + min == 120) ? 1 : -1;
+    } else {
+      cached[dev] = -1;
+    }
+  }
+  return cached[dev] > 0;
+}
+
+inline bool use_w4a4_decode_nosplit(const RuntimeContext& ctx, const LinearProj& proj, int M) {
+  static const bool enabled =
+      (std::getenv("SMIDDY_W4A4_DECODE_NOSPLIT") &&
+       std::string(std::getenv("SMIDDY_W4A4_DECODE_NOSPLIT")) == "1");
+  return enabled && !proj.offloaded && M >= 1 && M <= 16 &&
+         proj.N >= 1024 && proj.N <= 16384 &&
+         (proj.N % 64) == 0 && (proj.K % 64) == 0 &&
+         w4a4_nosplit_sm120_dev(ctx.device_id);
+}
+}  // namespace
+
 cudaError_t run_linear(
     RuntimeContext& ctx,
     const LinearProj& proj,
@@ -1421,11 +1448,19 @@ cudaError_t run_linear(
       ce = cuda::quant_bf16_to_nvfp4(
           in, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, proj.K, ctx.stream);
       if (ce == cudaSuccess) {
-        ce = cuda::marlin_w4a4_linear(
-            ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
-            reinterpret_cast<const uint4*>(b_ptr),
-            reinterpret_cast<const uint4*>(s_ptr),
-            proj.w_pts, false, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
+        if (use_w4a4_decode_nosplit(ctx, proj, M)) {
+          ce = cuda::generic_marlin_w4a4_decode_nosplit_bf16(
+              ctx.w4a4_a_fp4, ctx.w4a4_a_sc,
+              reinterpret_cast<const uint4*>(b_ptr),
+              reinterpret_cast<const uint4*>(s_ptr),
+              proj.w_pts, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
+        } else {
+          ce = cuda::marlin_w4a4_linear(
+              ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
+              reinterpret_cast<const uint4*>(b_ptr),
+              reinterpret_cast<const uint4*>(s_ptr),
+              proj.w_pts, false, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
+        }
       }
     } else {
       ce = cuda::marlin_w4a16_linear(
@@ -1497,11 +1532,17 @@ cudaError_t run_linear_w4a4_prequant(
     return ce;
   }
   if (input_is_quantized && can_w4a4_linear(ctx, proj, M)) {
-    cudaError_t ce = cuda::marlin_w4a4_linear(
-        ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
-        reinterpret_cast<const uint4*>(proj.b),
-        reinterpret_cast<const uint4*>(proj.s),
-        proj.w_pts, false, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
+    cudaError_t ce = use_w4a4_decode_nosplit(ctx, proj, M)
+        ? cuda::generic_marlin_w4a4_decode_nosplit_bf16(
+              ctx.w4a4_a_fp4, ctx.w4a4_a_sc,
+              reinterpret_cast<const uint4*>(proj.b),
+              reinterpret_cast<const uint4*>(proj.s),
+              proj.w_pts, out, M, proj.N, proj.K, ctx.stream, proj.s_base)
+        : cuda::marlin_w4a4_linear(
+              ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
+              reinterpret_cast<const uint4*>(proj.b),
+              reinterpret_cast<const uint4*>(proj.s),
+              proj.w_pts, false, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
     if (ce == cudaSuccess && proj.bias != nullptr) {
       ce = cuda::generic_add_bias_bf16(out, proj.bias, M, proj.N, ctx.stream);
     }

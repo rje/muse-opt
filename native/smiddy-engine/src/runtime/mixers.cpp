@@ -360,8 +360,33 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
                  can_w4a4_linear(ctx, in_proj_z, M) &&
                  (in_proj_qkv.K == in_proj_z.K);
     ce = gdn_q ? quant_w4a4_input(ctx, ctx.h, M, in_proj_qkv.K) : cudaSuccess;
-    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_qkv, ctx.h, qkv_dst, M, gdn_q);
-    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M, gdn_q);
+    static const bool use_gdn_dual =
+        !(std::getenv("SMIDDY_GDN_DUAL_INPROJ") &&
+          std::string(std::getenv("SMIDDY_GDN_DUAL_INPROJ")) == "0");
+    bool did_dual = false;
+    if (ce == cudaSuccess && gdn_q && use_gdn_dual && M >= 1 && M <= 16 &&
+        in_proj_qkv.bias == nullptr && in_proj_z.bias == nullptr &&
+        (in_proj_qkv.N % 64) == 0 && (in_proj_z.N % 64) == 0 &&
+        (in_proj_qkv.K % 64) == 0) {
+      cudaError_t de = cuda::generic_marlin_w4a4_decode_dual_bf16(
+          ctx.w4a4_a_fp4, ctx.w4a4_a_sc,
+          reinterpret_cast<const uint4*>(in_proj_qkv.b),
+          reinterpret_cast<const uint4*>(in_proj_qkv.s),
+          in_proj_qkv.w_pts, qkv_dst, in_proj_qkv.N, in_proj_qkv.s_base,
+          reinterpret_cast<const uint4*>(in_proj_z.b),
+          reinterpret_cast<const uint4*>(in_proj_z.s),
+          in_proj_z.w_pts, ctx.gdn_z_buf, in_proj_z.N, in_proj_z.s_base,
+          M, in_proj_qkv.K, ctx.stream);
+      if (de == cudaSuccess) {
+        did_dual = true;
+      } else if (de != cudaErrorNotSupported) {
+        ce = de;
+      }
+    }
+    if (!did_dual) {
+      if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_qkv, ctx.h, qkv_dst, M, gdn_q);
+      if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M, gdn_q);
+    }
     if (ce == cudaSuccess) {
       if (in_proj_ab.w_bf16 != nullptr && !in_proj_ab.offloaded && ctx.gdn_ab_buf != nullptr) {
         __nv_bfloat16* ab_dst = (direct_verify && verify_ab_interleaved) ? verify_a : ctx.gdn_ab_buf;
