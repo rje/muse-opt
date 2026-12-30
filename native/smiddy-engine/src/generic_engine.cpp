@@ -305,7 +305,7 @@ struct GenericEngine::Impl {
     const int H = C.mc.hidden_size;
     auto& Lc = last();
     const bool tap_active =
-        ((!C.in_graph_capture || C.in_spec_verify || C.in_gpu_moe_verify) && Lc.drafter && Lc.drafter->needs_layer_taps() &&
+        (Lc.drafter && Lc.drafter->needs_layer_taps() &&
          (!is_multi_gpu() || C.is_last_stage || !C.in_graph_capture));
     static const bool prof_layers =
         (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
@@ -570,8 +570,7 @@ struct GenericEngine::Impl {
         ? C.final_hc.mix_in(C, C.x_hc, C.h, nullptr, M)
         : cuda::generic_rmsnorm_bf16(
               C.x, C.final_norm, nullptr, C.h, M, C.mc.hidden_size, C.mc.norm_eps, C.stream);
-    if (ce == cudaSuccess && C.hc_active && (!C.in_graph_capture || C.in_spec_verify || C.in_gpu_moe_verify) &&
-        C.drafter && C.drafter->needs_layer_taps()) {
+    if (ce == cudaSuccess && C.hc_active && C.drafter && C.drafter->needs_layer_taps()) {
       ce = C.drafter->on_layer_output(
           C.mc.num_layers, C.h, M, start_pos, C.mc.hidden_size, C.stream);
     }
