@@ -414,6 +414,14 @@ cudaError_t generic_argmax_bf16(
     int32_t* out_id,
     cudaStream_t stream);
 
+// Batched multi-block vectorized argmax over BF16 logits [M, vocab_size] -> out_ids [M] (lowest index on tie).
+cudaError_t generic_argmax_rows_bf16(
+    const __nv_bfloat16* logits,
+    int M,
+    int vocab_size,
+    int32_t* out_ids,
+    cudaStream_t stream);
+
 // MoE router softmax + exact top-k selection (supports E <= 1024, deterministic lower-id tie-break).
 // router_logits: [M, E] BF16 -> topk_ids: [M, top_k] I32, topk_weights: [M, top_k] F32.
 cudaError_t generic_moe_router_topk_bf16(

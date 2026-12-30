@@ -176,6 +176,38 @@ void test_argmax_bf16() {
   cudaFree(d_in);
   cudaFree(d_out);
   ++g_checks;
+
+  // Sprint 6G: batched multi-block vectorized argmax_rows_bf16 (M=6, V=248320, intentional ties).
+  {
+    constexpr int BM = 6, BV = 248320;
+    std::vector<__nv_bfloat16> hb(size_t(BM) * BV);
+    std::vector<int32_t> refs(BM, 0);
+    for (int m = 0; m < BM; ++m) {
+      int tie_a = 1234 + m * 3901;
+      int tie_b = 180000 + m * 5003;
+      for (int v = 0; v < BV; ++v) hb[size_t(m) * BV + v] = f2b(deterministic_rand(m * 13 + v) * 2.0f);
+      hb[size_t(m) * BV + tie_a] = f2b(9.5f);
+      hb[size_t(m) * BV + tie_b] = f2b(9.5f);
+      refs[m] = tie_a;
+    }
+    __nv_bfloat16* d_b = nullptr;
+    int32_t* d_o = nullptr;
+    check_cuda(cudaMalloc(&d_b, hb.size() * 2), "am_rows_in");
+    check_cuda(cudaMalloc(&d_o, BM * 4), "am_rows_out");
+    check_cuda(cudaMemcpy(d_b, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice), "am_rows_h2d");
+    check_cuda(smiddy::cuda::generic_argmax_rows_bf16(d_b, BM, BV, d_o, nullptr), "am_rows_run");
+    std::vector<int32_t> got_v(BM, -1);
+    check_cuda(cudaMemcpy(got_v.data(), d_o, BM * 4, cudaMemcpyDeviceToHost), "am_rows_d2h");
+    for (int m = 0; m < BM; ++m) {
+      if (got_v[m] != refs[m]) {
+        std::fprintf(stderr, "FAIL argmax_rows_bf16 m=%d: got=%d ref=%d\n", m, got_v[m], refs[m]);
+        std::exit(1);
+      }
+    }
+    std::printf("  [OK] argmax_rows_bf16(M=%d, V=%d): exact match + deterministic ties\n", BM, BV);
+    cudaFree(d_b); cudaFree(d_o);
+    ++g_checks;
+  }
 }
 
 void test_d_pos_opt() {
@@ -1367,6 +1399,72 @@ void test_qsa_sparse_sdpa_i8() {
 
   check_cuda(smiddy::cuda::generic_qsa_update_keys_bf16(dki, dkn, dinv, dtail, dkcache, START_POS, 0, DIDX, ROT, RATIO, MAX_G, 1e-6f, nullptr), "qsa_upd0");
   check_cuda(smiddy::cuda::generic_qsa_update_keys_bf16(dki + START_POS * DIDX, dkn, dinv, dtail, dkcache, M, START_POS, DIDX, ROT, RATIO, MAX_G, 1e-6f, nullptr), "qsa_upd1");
+  // Sprint 6G: verify parallel generic_qsa_update_keys_bf16 (M=256, unaligned start_pos=5) vs sequential ref.
+  {
+    constexpr int PM = 256, PSTART = 5, PD = 128, PROT = 64, PRATIO = 4, PMAXG = 128;
+    std::vector<__nv_bfloat16> hk_p(size_t(PM) * PD), hk_n(PD), ht_in(size_t(PRATIO) * PD);
+    std::vector<float> hi_f(PROT / 2);
+    for (size_t i = 0; i < hk_p.size(); ++i) hk_p[i] = f2b(deterministic_rand(int(i) + 7) * 0.7f);
+    for (int d = 0; d < PD; ++d) hk_n[d] = f2b(deterministic_rand(d + 53) * 0.2f);
+    for (size_t i = 0; i < ht_in.size(); ++i) ht_in[i] = f2b(deterministic_rand(int(i) + 99) * 0.5f);
+    for (int j = 0; j < PROT / 2; ++j) hi_f[j] = 1.0f / std::pow(10000.0f, float(2 * j) / float(PROT));
+    // CPU sequential reference matching exact tail flush + RMSNorm + RoPE.
+    std::vector<__nv_bfloat16> ref_tail = ht_in;
+    std::vector<__nv_bfloat16> ref_cache(size_t(PMAXG) * PD, f2b(0.0f));
+    for (int m = 0; m < PM; ++m) {
+      int pos = PSTART + m;
+      int slot = pos % PRATIO;
+      for (int d = 0; d < PD; ++d) ref_tail[size_t(slot) * PD + d] = hk_p[size_t(m) * PD + d];
+      if (slot == PRATIO - 1) {
+        int g = pos / PRATIO;
+        int g0 = g * PRATIO;
+        std::vector<float> mv(PD, 0.0f);
+        float sq = 0.0f;
+        for (int d = 0; d < PD; ++d) {
+          float acc = 0.0f;
+          for (int r = 0; r < PRATIO; ++r) acc += b2f(ref_tail[size_t(r) * PD + d]);
+          mv[d] = acc * (1.0f / float(PRATIO));
+          sq += mv[d] * mv[d];
+        }
+        float inv_rms = 1.0f / std::sqrt(sq / float(PD) + 1e-6f);
+        for (int d = 0; d < PD; ++d) mv[d] *= inv_rms * (1.0f + b2f(hk_n[d]));
+        for (int j = 0; j < PROT / 2; ++j) {
+          float ang = float(g0) * hi_f[j];
+          float c = std::cos(ang), s = std::sin(ang);
+          ref_cache[size_t(g) * PD + j] = f2b(mv[j] * c - mv[j + PROT / 2] * s);
+          ref_cache[size_t(g) * PD + j + PROT / 2] = f2b(mv[j + PROT / 2] * c + mv[j] * s);
+        }
+        for (int d = PROT; d < PD; ++d) ref_cache[size_t(g) * PD + d] = f2b(mv[d]);
+      }
+    }
+    __nv_bfloat16 *dp_k, *dp_n, *dp_t, *dp_c;
+    float* dp_i;
+    check_cuda(cudaMalloc(&dp_k, hk_p.size() * 2), "qp_k");
+    check_cuda(cudaMalloc(&dp_n, hk_n.size() * 2), "qp_n");
+    check_cuda(cudaMalloc(&dp_t, ht_in.size() * 2), "qp_t");
+    check_cuda(cudaMalloc(&dp_c, ref_cache.size() * 2), "qp_c");
+    check_cuda(cudaMalloc(&dp_i, hi_f.size() * 4), "qp_i");
+    check_cuda(cudaMemcpy(dp_k, hk_p.data(), hk_p.size() * 2, cudaMemcpyHostToDevice), "qp_ck");
+    check_cuda(cudaMemcpy(dp_n, hk_n.data(), hk_n.size() * 2, cudaMemcpyHostToDevice), "qp_cn");
+    check_cuda(cudaMemcpy(dp_t, ht_in.data(), ht_in.size() * 2, cudaMemcpyHostToDevice), "qp_ct");
+    check_cuda(cudaMemset(dp_c, 0, ref_cache.size() * 2), "qp_zc");
+    check_cuda(cudaMemcpy(dp_i, hi_f.data(), hi_f.size() * 4, cudaMemcpyHostToDevice), "qp_ci");
+    check_cuda(smiddy::cuda::generic_qsa_update_keys_bf16(
+        dp_k, dp_n, dp_i, dp_t, dp_c, PM, PSTART, PD, PROT, PRATIO, PMAXG, 1e-6f, nullptr), "qp_run");
+    std::vector<__nv_bfloat16> got_c(ref_cache.size()), got_t(ref_tail.size());
+    check_cuda(cudaMemcpy(got_c.data(), dp_c, got_c.size() * 2, cudaMemcpyDeviceToHost), "qp_rc");
+    check_cuda(cudaMemcpy(got_t.data(), dp_t, got_t.size() * 2, cudaMemcpyDeviceToHost), "qp_rt");
+    float max_ce = 0.0f, max_te = 0.0f;
+    for (size_t i = 0; i < got_c.size(); ++i) max_ce = std::fmax(max_ce, std::fabs(b2f(got_c[i]) - b2f(ref_cache[i])));
+    for (size_t i = 0; i < got_t.size(); ++i) max_te = std::fmax(max_te, std::fabs(b2f(got_t[i]) - b2f(ref_tail[i])));
+    if (max_ce > 1e-2f || max_te > 0.0f) {
+      std::fprintf(stderr, "FAIL qsa_update_keys_parallel: max_cache_err=%.6f max_tail_err=%.6f\n", max_ce, max_te);
+      std::exit(1);
+    }
+    std::printf("  [OK] qsa_update_keys_parallel(M=%d,start=%d): max_cache_err=%.6f max_tail_err=%.6f\n", PM, PSTART, max_ce, max_te);
+    cudaFree(dp_k); cudaFree(dp_n); cudaFree(dp_t); cudaFree(dp_c); cudaFree(dp_i);
+    ++g_checks;
+  }
   check_cuda(smiddy::cuda::generic_qsa_score_and_topk_bf16(dqi, dqn, dkcache, dinv, dscores, dsel, M, START_POS, NQH, DIDX, ROT, RATIO, GB, MAX_G, 1e-6f, nullptr), "qsa_sel");
   check_cuda(smiddy::cuda::generic_sdpa_sparse_i8(dq, dkc, dvc, dks, dvs, dsel, dout, M, HQ, HKV, D, START_POS, CAP, RATIO, GB, scale, nullptr), "qsa_sdpa");
 
@@ -1797,6 +1895,48 @@ void test_topk_rows_bf16() {
 
   const float scale = 1.25f;
   check_cuda(smiddy::cuda::generic_topk_rows_bf16(dlog, M, V, K, dvals, dids, scale, 0), "tk_run");
+  // Sprint 6G: 2-stage multi-block vectorized topk_rows_bf16 (M=5, V=248320, K=16, ties).
+  {
+    constexpr int BM = 5, BV = 248320, BK = 16;
+    std::vector<__nv_bfloat16> hl(size_t(BM) * BV);
+    for (int m = 0; m < BM; ++m) {
+      for (int v = 0; v < BV; ++v) hl[size_t(m) * BV + v] = f2b(deterministic_rand(m * 101 + v * 17) * 3.0f);
+      for (int t = 0; t < 20; ++t) hl[size_t(m) * BV + 777 + t * 11903 + m * 19] = f2b(8.0f);
+    }
+    __nv_bfloat16* dl2 = nullptr;
+    float* dv2 = nullptr;
+    int32_t* di2 = nullptr;
+    check_cuda(cudaMalloc(&dl2, hl.size() * 2), "tk2_l");
+    check_cuda(cudaMalloc(&dv2, size_t(BM) * BK * 4), "tk2_v");
+    check_cuda(cudaMalloc(&di2, size_t(BM) * BK * 4), "tk2_i");
+    check_cuda(cudaMemcpy(dl2, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice), "tk2_cl");
+    check_cuda(smiddy::cuda::generic_topk_rows_bf16(dl2, BM, BV, BK, dv2, di2, scale, 0), "tk2_run");
+    std::vector<float> hv2(BM * BK);
+    std::vector<int32_t> hi2(BM * BK);
+    check_cuda(cudaMemcpy(hv2.data(), dv2, hv2.size() * 4, cudaMemcpyDeviceToHost), "tk2_rv");
+    check_cuda(cudaMemcpy(hi2.data(), di2, hi2.size() * 4, cudaMemcpyDeviceToHost), "tk2_ri");
+    for (int m = 0; m < BM; ++m) {
+      std::vector<int32_t> ord(BV);
+      for (int v = 0; v < BV; ++v) ord[v] = v;
+      std::partial_sort(ord.begin(), ord.begin() + BK, ord.end(), [&](int a, int b) {
+        float va = b2f(hl[size_t(m) * BV + a]);
+        float vb = b2f(hl[size_t(m) * BV + b]);
+        return (va != vb) ? (va > vb) : (a < b);
+      });
+      for (int r = 0; r < BK; ++r) {
+        int32_t rid = ord[r];
+        float rv = b2f(hl[size_t(m) * BV + rid]) * scale;
+        if (hi2[m * BK + r] != rid || std::fabs(hv2[m * BK + r] - rv) > 1e-6f) {
+          std::fprintf(stderr, "FAIL topk_rows_2stage m=%d r=%d: got=(%d,%.6f) ref=(%d,%.6f)\n",
+                       m, r, hi2[m * BK + r], hv2[m * BK + r], rid, rv);
+          std::exit(1);
+        }
+      }
+    }
+    std::printf("  [OK] topk_rows_2stage(M=%d, V=%d, K=%d): exact match + deterministic ties\n", BM, BV, BK);
+    cudaFree(dl2); cudaFree(dv2); cudaFree(di2);
+    ++g_checks;
+  }
   check_cuda(cudaDeviceSynchronize(), "tk_sync");
   std::vector<float> hvals(M * K);
   std::vector<int32_t> hids(M * K);

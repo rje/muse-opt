@@ -15,8 +15,27 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace smiddy::runtime {
+
+namespace {
+inline void advise_embed_random(const void* ptr, size_t bytes) {
+#ifdef __linux__
+  if (!ptr || bytes == 0) return;
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg <= 0) return;
+  uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  uintptr_t aligned = addr & ~(static_cast<uintptr_t>(pg) - 1ULL);
+  madvise(reinterpret_cast<void*>(aligned), (addr - aligned) + bytes, MADV_RANDOM);
+#else
+  (void)ptr; (void)bytes;
+#endif
+}
+}  // namespace
 
 std::unique_ptr<RuntimeContext> build_runtime(
     const WeightArchive& archive,
@@ -302,8 +321,10 @@ std::unique_ptr<RuntimeContext> build_runtime(
     size_t elems = size_t(mc.vocab_size) * mc.hidden_size;
     if (eti->dtype == "BF16" && eti->nbytes == elems * 2) {
       I->h_embed_mmap = reinterpret_cast<const __nv_bfloat16*>(archive.data_ptr(*eti));
+      advise_embed_random(I->h_embed_mmap, elems * 2);
     } else if (eti->dtype == "F32" && eti->nbytes == elems * 4) {
       I->h_embed_mmap_f32 = reinterpret_cast<const float*>(archive.data_ptr(*eti));
+      advise_embed_random(I->h_embed_mmap_f32, elems * 4);
     } else {
       set_err(err_buf, err_cap, "unexpected dtype/size for untied embed_tokens: " + embed_name);
       return nullptr;
@@ -322,8 +343,13 @@ std::unique_ptr<RuntimeContext> build_runtime(
     const size_t elems = size_t(mc.vocab_size) * mc.hidden_size;
     const bool is_bf16 = (eti && eti->dtype == "BF16" && eti->nbytes == elems * 2);
     const bool is_f32 = (eti && eti->dtype == "F32" && eti->nbytes == elems * 4);
-    if (raw_ptr && is_bf16) I->h_embed_mmap = reinterpret_cast<const __nv_bfloat16*>(raw_ptr);
-    else if (raw_ptr && is_f32) I->h_embed_mmap_f32 = reinterpret_cast<const float*>(raw_ptr);
+    if (raw_ptr && is_bf16) {
+      I->h_embed_mmap = reinterpret_cast<const __nv_bfloat16*>(raw_ptr);
+      advise_embed_random(I->h_embed_mmap, elems * 2);
+    } else if (raw_ptr && is_f32) {
+      I->h_embed_mmap_f32 = reinterpret_cast<const float*>(raw_ptr);
+      advise_embed_random(I->h_embed_mmap_f32, elems * 4);
+    }
 
     std::string lm_mode = "auto";
     if (const char* le = std::getenv("SMIDDY_TIED_LM_HEAD_DTYPE")) {
@@ -1254,7 +1280,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (slots >= 16 && slots >= static_cast<size_t>(I->max_top_k)) {
         size_t cache_bytes = slots * static_cast<size_t>(max_exp_packed_stride);
         if (cudaMalloc(&I->d_exp_cache, cache_bytes) == cudaSuccess &&
-            cudaEventCreateWithFlags(&I->cache_evict_ev, cudaEventDisableTiming) == cudaSuccess) {
+            cudaEventCreateWithFlags(&I->cache_evict_ev, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&I->router_done_ev, cudaEventDisableTiming) == cudaSuccess) {
           const int ev_count = I->max_top_k * (has_drafter ? RuntimeContext::kMaxVerifyM : 1);
           I->exp_dma_ev.assign(ev_count, nullptr);
           bool ev_ok = true;

@@ -160,7 +160,22 @@ struct RuntimeContext {
   uint64_t lru_hits = 0;
   uint64_t lru_misses = 0;
   cudaEvent_t cache_evict_ev = nullptr;
+  cudaEvent_t router_done_ev = nullptr;
   std::vector<cudaEvent_t> exp_dma_ev;
+
+  // Pre-allocated Warm Pool Prefill CPU scratch (zero heap allocs per layer).
+  struct WpResAssign { int32_t cs; int32_t e; int32_t m; float w; };
+  struct WpColdAssign { int32_t e; int32_t m; float w; };
+  std::vector<int32_t> wp_exp_slot_map;
+  std::vector<int32_t> wp_exp_pf_pos;
+  std::vector<int32_t> wp_exp_cnt;
+  std::vector<int32_t> wp_exp_off;
+  std::vector<int32_t> wp_bucket_head;
+  std::vector<int32_t> wp_bucket_next;
+  std::vector<int32_t> wp_touched_m;
+  std::vector<WpResAssign> wp_res_a;
+  std::vector<WpColdAssign> wp_pf_a;
+  std::vector<WpColdAssign> wp_cold_a;
 
   void lru_init(int cap) {
     lru_cap = cap;
@@ -316,6 +331,7 @@ struct RuntimeContext {
     f(w4a4_mid_fp4);
     f(w4a4_mid_sc);
     if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
+    if (router_done_ev) { cudaEventDestroy(router_done_ev); router_done_ev = nullptr; }
     for (auto ev : exp_dma_ev) { if (ev) cudaEventDestroy(ev); }
     exp_dma_ev.clear();
     if (h_embed_pin) { cudaFreeHost(h_embed_pin); h_embed_pin = nullptr; }

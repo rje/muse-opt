@@ -8,10 +8,28 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace smiddy::runtime {
 
 namespace {
+
+inline void advise_random_mmap(const void* ptr, size_t bytes) {
+#ifdef __linux__
+  if (!ptr || bytes == 0) return;
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg <= 0) return;
+  uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  uintptr_t aligned = addr & ~(static_cast<uintptr_t>(pg) - 1ULL);
+  size_t len = (addr - aligned) + bytes;
+  madvise(reinterpret_cast<void*>(aligned), len, MADV_RANDOM);
+#else
+  (void)ptr; (void)bytes;
+#endif
+}
 
 void init_fp8_e4m3_lut(float lut[256]) {
   for (int b = 0; b < 256; ++b) {
@@ -120,6 +138,9 @@ bool PleNgramModule::load(
       } else {
         sv.scale = 1.0f;
       }
+      for (int b = 0; b < 256; ++b) {
+        sv.bf16_lut[b] = __bfloat16_as_ushort(__float2bfloat16_rn(fp8_lut[b] * sv.scale));
+      }
     } else if (ti->dtype == "BF16") {
       sv.is_fp8 = false;
       sv.scale = 1.0f;
@@ -127,6 +148,7 @@ bool PleNgramModule::load(
       set_err(err_buf, err_cap, "PLE: unsupported shard dtype " + ti->dtype);
       return false;
     }
+    advise_random_mmap(sv.data, static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL));
     row_cursor += sv.rows;
     shards.push_back(sv);
   }
@@ -148,12 +170,16 @@ bool PleNgramModule::load(
       if (sti && ar.data_ptr(*sti) && sti->dtype == "F32" && sti->nbytes == 4) {
         std::memcpy(&sv.scale, ar.data_ptr(*sti), 4);
       }
+      for (int b = 0; b < 256; ++b) {
+        sv.bf16_lut[b] = __bfloat16_as_ushort(__float2bfloat16_rn(fp8_lut[b] * sv.scale));
+      }
     } else if (ti->dtype == "BF16") {
       sv.is_fp8 = false;
     } else {
       set_err(err_buf, err_cap, "PLE: unsupported unsharded dtype " + ti->dtype);
       return false;
     }
+    advise_random_mmap(sv.data, static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL));
     shards.push_back(sv);
   }
 
@@ -231,12 +257,22 @@ cudaError_t PleNgramModule::prepare_host(
 
   // Build token history = [prev_tokens; host_toks] and compute exact hashed n-gram gather on host.
   const int hist_len = context_len + M;
-  std::vector<int32_t> hist(hist_len);
+  int32_t hist_stack[32];
+  int seg_stack[32];
+  std::vector<int32_t> hist_vec;
+  std::vector<int> seg_vec;
+  int32_t* hist = hist_stack;
+  int* seg_start = seg_stack;
+  if (hist_len > 32) {
+    hist_vec.resize(hist_len);
+    seg_vec.resize(hist_len);
+    hist = hist_vec.data();
+    seg_start = seg_vec.data();
+  }
   for (int i = 0; i < context_len; ++i) hist[i] = prev_tokens[i];
   for (int m = 0; m < M; ++m) hist[context_len + m] = host_toks[m];
 
   // Track last EOS position before each index (matching _shift_right_ignore_eos).
-  std::vector<int> seg_start(hist_len, 0);
   int last_eos = -1;
   for (int i = 0; i < hist_len; ++i) {
     seg_start[i] = last_eos + 1;
@@ -279,10 +315,9 @@ cudaError_t PleNgramModule::prepare_host(
           __nv_bfloat16* hd_dst = row_dst + static_cast<size_t>(hi) * head_dim;
           if (sv->is_fp8) {
             const uint8_t* src = sv->data + static_cast<size_t>(lrow) * head_dim;
-            const float sc = sv->scale;
-            for (int d = 0; d < head_dim; ++d) {
-              hd_dst[d] = __float2bfloat16_rn(fp8_lut[src[d]] * sc);
-            }
+            uint16_t* hd16 = reinterpret_cast<uint16_t*>(hd_dst);
+            const uint16_t* lut = sv->bf16_lut;
+            for (int d = 0; d < head_dim; ++d) hd16[d] = lut[src[d]];
           } else {
             const __nv_bfloat16* src =
                 reinterpret_cast<const __nv_bfloat16*>(sv->data) + static_cast<size_t>(lrow) * head_dim;

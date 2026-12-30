@@ -2,6 +2,7 @@
 
 #include "runtime/context.h"
 #include "runtime/model_builder.h"
+#include "runtime/subop_prof.h"
 #include "runtime/weights.h"
 #include "smiddy/generic_ops.h"
 
@@ -203,6 +204,8 @@ struct GenericEngine::Impl {
          (!is_multi_gpu() || C.is_last_stage || !C.in_graph_capture));
     static const bool prof_layers =
         (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
+    const bool do_sp_layers = runtime::subop_prof().enabled_subops() && !C.in_graph_capture;
+    if (do_sp_layers) runtime::subop_prof().reset_layer_accum();
     const bool do_prof = prof_layers && !C.in_graph_capture;
     cudaEvent_t p_ev0 = nullptr, p_ev1 = nullptr;
     float p_ple = 0.0f, p_hc = 0.0f, p_gdn = 0.0f, p_attn = 0.0f;
@@ -364,6 +367,11 @@ struct GenericEngine::Impl {
       C.prefill_pf_layer = -1;
       C.prefill_pf_slot = -1;
     }
+    if (do_sp_layers) {
+      static int sp_dec_cnt = 0;
+      const bool emit = (M >= 64) || (M <= 9 && ((++sp_dec_cnt % 16) == 1));
+      if (emit) runtime::subop_prof().print_layer_accum(C.device_id, M, start_pos);
+    }
     if (do_prof) {
       cudaEventDestroy(p_ev0);
       cudaEventDestroy(p_ev1);
@@ -445,6 +453,14 @@ struct GenericEngine::Impl {
 
   cudaError_t run_head_batch_gpu(int M, int start_pos) {
     auto& C = last();
+    auto& sp = runtime::subop_prof();
+    const bool do_step_ev = sp.enabled_step() && !C.in_graph_capture;
+    cudaEvent_t eh0 = nullptr, eh1 = nullptr, eh2 = nullptr, eh3 = nullptr;
+    if (do_step_ev) {
+      cudaEventCreate(&eh0); cudaEventCreate(&eh1);
+      cudaEventCreate(&eh2); cudaEventCreate(&eh3);
+      cudaEventRecord(eh0, C.stream);
+    }
     cudaError_t ce = C.hc_active
         ? C.final_hc.mix_in(C, C.x_hc, C.h, nullptr, M)
         : cuda::generic_rmsnorm_bf16(
@@ -454,6 +470,7 @@ struct GenericEngine::Impl {
       ce = C.drafter->on_layer_output(
           C.mc.num_layers, C.h, M, start_pos, C.mc.hidden_size, C.stream);
     }
+    if (do_step_ev) cudaEventRecord(eh1, C.stream);
     if (ce == cudaSuccess) {
       if (C.has_untied_head) {
         ce = run_linear(C, C.lm_head_proj, C.h, C.logits_bf16_batch, M);
@@ -467,10 +484,23 @@ struct GenericEngine::Impl {
             C.mc.vocab_size, C.mc.hidden_size, C.stream);
       }
     }
-    for (int m = 0; m < M && ce == cudaSuccess; ++m) {
-      ce = cuda::generic_argmax_bf16(
-          C.logits_bf16_batch + static_cast<size_t>(m) * C.mc.vocab_size,
-          C.mc.vocab_size, C.d_argmax_batch + m, C.stream);
+    if (do_step_ev) cudaEventRecord(eh2, C.stream);
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_argmax_rows_bf16(
+          C.logits_bf16_batch, M, C.mc.vocab_size, C.d_argmax_batch, C.stream);
+    }
+    if (do_step_ev) {
+      cudaEventRecord(eh3, C.stream);
+      cudaEventSynchronize(eh3);
+      float fhc = 0.0f, flm = 0.0f, fam = 0.0f;
+      cudaEventElapsedTime(&fhc, eh0, eh1);
+      cudaEventElapsedTime(&flm, eh1, eh2);
+      cudaEventElapsedTime(&fam, eh2, eh3);
+      sp.step_final_hc_ms += fhc;
+      sp.step_lm_head_ms += flm;
+      sp.step_argmax_sync_ms += fam;
+      cudaEventDestroy(eh0); cudaEventDestroy(eh1);
+      cudaEventDestroy(eh2); cudaEventDestroy(eh3);
     }
     return ce;
   }
@@ -503,6 +533,10 @@ struct GenericEngine::Impl {
 
   cudaError_t forward_verify_eager(const int32_t* host_toks, int M, int start_pos, int32_t* h_preds_out) {
     auto& F = first();
+    auto& sp = runtime::subop_prof();
+    const bool do_step = sp.enabled_step();
+    std::chrono::steady_clock::time_point t0, t1, t2;
+    if (do_step) t0 = std::chrono::steady_clock::now();
     cudaSetDevice(F.device_id);
     cudaError_t ce = cudaSuccess;
     if (F.embed_tokens != nullptr) {
@@ -514,7 +548,15 @@ struct GenericEngine::Impl {
     if (ce != cudaSuccess) return ce;
     for (auto& S : stages) S->in_spec_verify = S->has_stateful_layers;
     ce = prepare_ple_host(host_toks, M);
+    if (do_step) {
+      t1 = std::chrono::steady_clock::now();
+      sp.step_embed_ple_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
     if (ce == cudaSuccess) ce = run_all_stages(M, start_pos, /*spec_verify=*/true);
+    if (do_step) {
+      t2 = std::chrono::steady_clock::now();
+      sp.step_layers_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    }
     for (auto& S : stages) S->in_spec_verify = false;
     if (ce != cudaSuccess) return ce;
     return run_head_batch(M, start_pos, h_preds_out);
@@ -616,7 +658,7 @@ struct GenericEngine::Impl {
     static const bool prof_layers_v =
         (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
     const bool can_layer_graph =
-        C.use_layer_pre_moe_graph && C.expert_pool_mode && !prof_layers_v &&
+        C.use_layer_pre_moe_graph && C.expert_pool_mode && !prof_layers_v && !runtime::subop_prof().enabled_subops() &&
         C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
         !cross_qsa_boundary && C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr;
     const bool can_graph =
@@ -630,6 +672,10 @@ struct GenericEngine::Impl {
       return ce;
     }
 
+    auto& sp_step = runtime::subop_prof();
+    const bool do_step = sp_step.enabled_step();
+    std::chrono::steady_clock::time_point _st0, _st1;
+    if (do_step) _st0 = std::chrono::steady_clock::now();
     *C.h_verify_pos_pin = start_pos;
     cudaError_t ce = cudaMemcpyAsync(C.d_verify_pos, C.h_verify_pos_pin, sizeof(int32_t),
                                      cudaMemcpyHostToDevice, C.stream);
@@ -642,6 +688,10 @@ struct GenericEngine::Impl {
     }
     C.in_spec_verify = C.has_stateful_layers;
     if (ce == cudaSuccess) ce = prepare_ple_host(host_toks, M);
+    if (do_step) {
+      _st1 = std::chrono::steady_clock::now();
+      sp_step.step_embed_ple_ms += std::chrono::duration<double, std::milli>(_st1 - _st0).count();
+    }
     if (ce != cudaSuccess) {
       C.in_spec_verify = false;
       return ce;
@@ -767,6 +817,9 @@ struct GenericEngine::Impl {
         }
       }
       C.in_spec_verify = false;
+      if (do_step) {
+        sp_step.step_layers_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _st1).count();
+      }
       if (ce == cudaSuccess) ce = run_head_batch(M, start_pos, h_preds_out);
       return ce;
     }
@@ -1187,7 +1240,8 @@ int32_t GenericEngine::generate(
       S->layers[li].seq_mixer.reset_state(S->stream);
     }
   }
-  const bool want_spec = (C.drafter && C.drafter->enabled() && !is_sampling && max_new_tokens > 1);
+    const bool want_spec = (C.drafter && C.drafter->enabled() && !is_sampling && max_new_tokens > 1);
+  if (runtime::subop_prof().enabled_step()) runtime::subop_prof().reset_step_accum();
   if (want_spec) {
     cudaSetDevice(C.device_id);
     C.drafter->on_generate_begin(n_prompt, C.stream);
@@ -1291,7 +1345,16 @@ int32_t GenericEngine::generate(
       while (n_acc < k_step && v_preds[n_acc] == draft_toks[n_acc]) ++n_acc;
       total_accepted += (n_acc + 1);
       const int commit_start = pos;
+      auto tc0 = std::chrono::steady_clock::now();
       ce = I->commit_spec_state(n_acc + 1, commit_start);
+      auto tc1 = std::chrono::steady_clock::now();
+      if (runtime::subop_prof().enabled_step()) {
+        auto& sp_s = runtime::subop_prof();
+        sp_s.step_cnt += 1;
+        sp_s.step_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+        sp_s.step_verify_total_ms += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
+        sp_s.step_commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+      }
       if (ce != cudaSuccess) {
         set_err(err_buf, err_cap, std::string("GenericEngine state commit error: ") + cudaGetErrorString(ce));
         cudaSetDevice(F.device_id);
@@ -1350,6 +1413,9 @@ int32_t GenericEngine::generate(
   }
   cudaSetDevice(F.device_id);
   auto t2 = std::chrono::steady_clock::now();
+  if (runtime::subop_prof().enabled_step()) {
+    runtime::subop_prof().print_step_accum(n_prompt);
+  }
   if (out_stats) {
     std::memset(out_stats, 0, sizeof(*out_stats));
     out_stats->prompt_tokens = n_prompt;

@@ -1336,10 +1336,8 @@ class DFlashDrafter final : public IDrafter {
         ce = run_asst_proj(sel_hidden_proj_, h_, sel_h_proj_, n_pred, stream);
       }
     } else {
-      for (int i = 0; i < n_pred && ce == cudaSuccess; ++i) {
-        ce = cuda::generic_argmax_bf16(
-            logits_ + static_cast<size_t>(i) * lm_vocab_size_, lm_vocab_size_, d_argmax_batch_ + i, stream);
-      }
+      ce = cuda::generic_argmax_rows_bf16(
+          logits_, n_pred, lm_vocab_size_, d_argmax_batch_, stream);
     }
     return ce;
   }

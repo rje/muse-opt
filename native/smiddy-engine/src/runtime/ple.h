@@ -38,6 +38,7 @@ struct PleNgramModule {
     float scale = 1.0f;
     int64_t rows = 0;
     int64_t row_start = 0;
+    uint16_t bf16_lut[256] = {};
   };
   std::vector<ShardView> shards;
   float fp8_lut[256] = {};
