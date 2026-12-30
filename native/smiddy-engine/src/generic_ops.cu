@@ -5502,6 +5502,211 @@ __device__ __forceinline__ uint32_t qsa_score_to_key(float v) {
   return (v > 0.0f && isfinite(v)) ? __float_as_uint(v) : 0u;
 }
 
+// Per-device BF16 scratch for normalized+RoPE'd QSA queries (64 KB for Qwen4 kQsaBatch=64).
+struct QsaQScratch {
+  __nv_bfloat16* buf = nullptr;
+  size_t cap_elems = 0;
+};
+static QsaQScratch g_qsa_q_scratch[kSdpaMaxDevices];
+
+static __nv_bfloat16* ensure_qsa_q_scratch(size_t need_elems) {
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (dev < 0 || dev >= kSdpaMaxDevices) return nullptr;
+  auto& st = g_qsa_q_scratch[dev];
+  if (st.buf && st.cap_elems >= need_elems) return st.buf;
+  if (st.buf) cudaFree(st.buf);
+  st.buf = nullptr;
+  st.cap_elems = 0;
+  if (cudaMalloc(&st.buf, need_elems * sizeof(__nv_bfloat16)) != cudaSuccess) {
+    st.buf = nullptr;
+    return nullptr;
+  }
+  st.cap_elems = need_elems;
+  return st.buf;
+}
+
+// Pre-normalize + RoPE QSA query heads into BF16 [M, n_q_heads, D_idx].
+__global__ void generic_qsa_prep_q_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const float* __restrict__ inv_freq,
+    __nv_bfloat16* __restrict__ q_out,
+    int start_pos,
+    int n_q_heads,
+    int D_idx,
+    int rotary_dim,
+    float eps) {
+  int m = blockIdx.x;
+  int h = blockIdx.y;
+  int q_pos = start_pos + m;
+  const __nv_bfloat16* qh = q_idx + (static_cast<size_t>(m) * n_q_heads + h) * D_idx;
+  __nv_bfloat16* oh = q_out + (static_cast<size_t>(m) * n_q_heads + h) * D_idx;
+  extern __shared__ float s_q[];
+  float sq = 0.0f;
+  for (int d = threadIdx.x; d < D_idx; d += blockDim.x) {
+    float v = __bfloat162float(qh[d]);
+    s_q[d] = v;
+    sq += v * v;
+  }
+  float inv_rms = rsqrtf(block_reduce_sum(sq) / static_cast<float>(D_idx) + eps);
+  for (int d = threadIdx.x; d < D_idx; d += blockDim.x) {
+    float w = (q_norm_w != nullptr) ? (1.0f + __bfloat162float(q_norm_w[d])) : 1.0f;
+    s_q[d] = s_q[d] * inv_rms * w;
+  }
+  __syncthreads();
+  int eff_rot = (rotary_dim > 0 && rotary_dim < D_idx) ? rotary_dim : D_idx;
+  int half_r = eff_rot >> 1;
+  for (int j = threadIdx.x; j < half_r; j += blockDim.x) {
+    float x0 = s_q[j];
+    float x1 = s_q[j + half_r];
+    float c = 1.0f, s = 0.0f;
+    if (inv_freq != nullptr) {
+      float ang = static_cast<float>(q_pos) * inv_freq[j];
+      c = cosf(ang);
+      s = sinf(ang);
+    }
+    oh[j] = __float2bfloat16_rn(x0 * c - x1 * s);
+    oh[j + half_r] = __float2bfloat16_rn(x1 * c + x0 * s);
+  }
+  for (int d = eff_rot + threadIdx.x; d < D_idx; d += blockDim.x) {
+    oh[d] = __float2bfloat16_rn(s_q[d]);
+  }
+}
+
+// BF16-MMA tiled QSA scorer: D_idx=128, n_q_heads=4, 4 warps (1 warp per Q-head),
+// M_tile=16 query rows sharing each [TILE_G=32, 128] idx_k_cache tile.
+// Cuts L2/DRAM traffic 16x and replaces scalar FP32 FMAs with Tensor Core m16n8k16 MMA.
+__global__ void generic_qsa_score_mma_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q_prep,
+    const __nv_bfloat16* __restrict__ idx_k_cache,
+    float* __restrict__ d_scores,
+    int M,
+    int start_pos,
+    int compress_ratio,
+    int group_budget,
+    int max_groups,
+    int g_per_cta) {
+  constexpr int D_IDX = 128;
+  constexpr int N_H = 4;
+  constexpr int TILE_G = 32;
+  constexpr int D_STEPS = D_IDX / 16;   // 8
+  constexpr int N_TILES = TILE_G / 8;   // 4
+
+  int m_base = blockIdx.y * 16;
+  int g_cta_base = blockIdx.x * g_per_cta;
+  int m_last = min(M - 1, m_base + 15);
+  int max_nc = min(max_groups, (start_pos + m_last + 1) / compress_ratio);
+  if (max_nc <= group_budget || g_cta_base >= max_nc) return;
+  int g_cta_end = min(max_nc, g_cta_base + g_per_cta);
+
+  __shared__ __align__(16) __nv_bfloat16 sK[TILE_G][D_IDX + 8];
+  __shared__ float sH[N_H][16][TILE_G];
+
+  int h = threadIdx.x >> 5;  // warp == Q-head (0..3)
+  int lane = threadIdx.x & 31;
+  int group = lane >> 2;
+  int tid = lane & 3;
+  int rn = lane & 7;
+  int tile_id = lane >> 3;
+
+  int r0 = group;
+  int r1 = group + 8;
+  int m0 = m_base + r0;
+  int m1 = m_base + r1;
+  bool valid0 = (m0 < M);
+  bool valid1 = (m1 < M);
+  int nc0 = valid0 ? min(max_groups, (start_pos + m0 + 1) / compress_ratio) : 0;
+  int nc1 = valid1 ? min(max_groups, (start_pos + m1 + 1) / compress_ratio) : 0;
+  bool need0 = (nc0 > group_budget);
+  bool need1 = (nc1 > group_budget);
+
+  // Load this warp's [16, 128] Q slice into MMA A registers (reused across all g tiles).
+  auto ld_q2 = [&](bool valid, int m, int col) -> uint32_t {
+    if (!valid) return 0u;
+    return *reinterpret_cast<const uint32_t*>(
+        q_prep + (static_cast<size_t>(m) * N_H + h) * D_IDX + col);
+  };
+  uint32_t a_reg[D_STEPS][4];
+  #pragma unroll
+  for (int ks = 0; ks < D_STEPS; ++ks) {
+    int col = ks * 16 + tid * 2;
+    a_reg[ks][0] = ld_q2(valid0 && need0, m0, col);
+    a_reg[ks][1] = ld_q2(valid1 && need1, m1, col);
+    a_reg[ks][2] = ld_q2(valid0 && need0, m0, col + 8);
+    a_reg[ks][3] = ld_q2(valid1 && need1, m1, col + 8);
+  }
+
+  int kr0 = (tile_id >> 1) * 8 + rn;
+  int kc0 = (tile_id & 1) * 8;
+  const float inv_sqrt_d = rsqrtf(static_cast<float>(D_IDX));
+  constexpr int VEC8_PER_ROW = D_IDX / 8;       // 16
+  constexpr int TOTAL_VEC8 = TILE_G * VEC8_PER_ROW;  // 512
+
+  for (int g_base = g_cta_base; g_base < g_cta_end; g_base += TILE_G) {
+    int tile_len = min(TILE_G, g_cta_end - g_base);
+    // Cooperative uint4 load of [TILE_G, 128] idx_k_cache into sK.
+    for (int idx = threadIdx.x; idx < TOTAL_VEC8; idx += 128) {
+      int tg = idx / VEC8_PER_ROW;
+      int d0 = (idx % VEC8_PER_ROW) * 8;
+      if (tg < tile_len) {
+        *reinterpret_cast<uint4*>(&sK[tg][d0]) =
+            *reinterpret_cast<const uint4*>(
+                idx_k_cache + static_cast<size_t>(g_base + tg) * D_IDX + d0);
+      } else {
+        *reinterpret_cast<uint4*>(&sK[tg][d0]) = make_uint4(0, 0, 0, 0);
+      }
+    }
+    __syncthreads();
+
+    float acc[N_TILES][4];
+    #pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    }
+    #pragma unroll
+    for (int ks = 0; ks < D_STEPS; ++ks) {
+      int kcol = ks * 16 + kc0;
+      uint32_t b00, b01, b02, b03, b10, b11, b12, b13;
+      g_ldm_x4(b00, b01, b02, b03, &sK[kr0][kcol]);
+      g_ldm_x4(b10, b11, b12, b13, &sK[16 + kr0][kcol]);
+      uint32_t a0 = a_reg[ks][0], a1 = a_reg[ks][1], a2 = a_reg[ks][2], a3 = a_reg[ks][3];
+      g_mma_bf16_m16n8k16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b00, b01);
+      g_mma_bf16_m16n8k16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b02, b03);
+      g_mma_bf16_m16n8k16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, a2, a3, b10, b11);
+      g_mma_bf16_m16n8k16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, a2, a3, b12, b13);
+    }
+
+    #pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+      int col = nt * 8 + tid * 2;
+      sH[h][r0][col + 0] = fmaxf(acc[nt][0], 0.0f);
+      sH[h][r0][col + 1] = fmaxf(acc[nt][1], 0.0f);
+      sH[h][r1][col + 0] = fmaxf(acc[nt][2], 0.0f);
+      sH[h][r1][col + 1] = fmaxf(acc[nt][3], 0.0f);
+    }
+    __syncthreads();
+
+    // All 128 threads sum the 4 heads across 16*32=512 (r, g) entries (4 entries/thread).
+    for (int idx = threadIdx.x; idx < 16 * TILE_G; idx += 128) {
+      int r = idx / TILE_G;
+      int tg = idx - r * TILE_G;
+      if (tg < tile_len) {
+        int m = m_base + r;
+        int g = g_base + tg;
+        if (m < M) {
+          int nc = min(max_groups, (start_pos + m + 1) / compress_ratio);
+          if (nc > group_budget && g < nc) {
+            float sum = sH[0][r][tg] + sH[1][r][tg] + sH[2][r][tg] + sH[3][r][tg];
+            d_scores[static_cast<size_t>(m) * max_groups + g] = sum * inv_sqrt_d;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 // Exact 3-stage non-negative IEEE-754 float radix select (11 / 11 / 9 bits -> 32-bit exact).
 __global__ void generic_qsa_radix_topk_kernel(
     const float* __restrict__ d_scores,
@@ -5681,14 +5886,33 @@ cudaError_t generic_qsa_score_and_topk_bf16(
   }
   int threads = 256;
   int est_groups = d_pos_opt ? max_groups : std::min(max_groups, (start_pos + M) / compress_ratio);
-  int n_splits = (M <= 8)
-      ? std::min(64, std::max(1, (est_groups + 255) / 256))
-      : std::min(64, std::max(1, std::min((est_groups + 255) / 256, (256 + M - 1) / M)));
-  int per_split = std::max(1, (est_groups + n_splits - 1) / n_splits);
-  size_t smem = static_cast<size_t>(n_q_heads) * D_idx * sizeof(float);
-  generic_qsa_score_bf16_kernel<<<dim3(M, n_splits), threads, smem, stream>>>(
-      q_idx, q_norm_w, idx_k_cache, inv_freq, d_scores,
-      start_pos, n_q_heads, D_idx, rotary_dim, compress_ratio, group_budget, max_groups, per_split, eps, d_pos_opt);
+  static const bool qsa_scalar_only =
+      (std::getenv("SMIDDY_QSA_SCALAR") && std::string(std::getenv("SMIDDY_QSA_SCALAR")) == "1");
+  __nv_bfloat16* q_prep = nullptr;
+  if (!qsa_scalar_only && d_pos_opt == nullptr && M >= 16 && D_idx == 128 &&
+      n_q_heads == 4 && est_groups > group_budget) {
+    q_prep = ensure_qsa_q_scratch(static_cast<size_t>(M) * n_q_heads * D_idx);
+  }
+  if (q_prep != nullptr) {
+    size_t prep_smem = static_cast<size_t>(D_idx) * sizeof(float);
+    generic_qsa_prep_q_bf16_kernel<<<dim3(M, n_q_heads), 128, prep_smem, stream>>>(
+        q_idx, q_norm_w, inv_freq, q_prep, start_pos, n_q_heads, D_idx, rotary_dim, eps);
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) return ce;
+    int g_per_cta = (est_groups >= 4096) ? 128 : ((est_groups >= 1024) ? 64 : 32);
+    dim3 grid((est_groups + g_per_cta - 1) / g_per_cta, (M + 15) / 16);
+    generic_qsa_score_mma_bf16_kernel<<<grid, 128, 0, stream>>>(
+        q_prep, idx_k_cache, d_scores, M, start_pos, compress_ratio, group_budget, max_groups, g_per_cta);
+  } else {
+    int n_splits = (M <= 8)
+        ? std::min(64, std::max(1, (est_groups + 255) / 256))
+        : std::min(64, std::max(1, std::min((est_groups + 255) / 256, (256 + M - 1) / M)));
+    int per_split = std::max(1, (est_groups + n_splits - 1) / n_splits);
+    size_t smem = static_cast<size_t>(n_q_heads) * D_idx * sizeof(float);
+    generic_qsa_score_bf16_kernel<<<dim3(M, n_splits), threads, smem, stream>>>(
+        q_idx, q_norm_w, idx_k_cache, inv_freq, d_scores,
+        start_pos, n_q_heads, D_idx, rotary_dim, compress_ratio, group_budget, max_groups, per_split, eps, d_pos_opt);
+  }
   cudaError_t ce = cudaGetLastError();
   if (ce != cudaSuccess) return ce;
   generic_qsa_radix_topk_kernel<<<M, threads, 0, stream>>>(
