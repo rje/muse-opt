@@ -641,7 +641,21 @@ cudaError_t generic_sdpa_sparse_i8(
     cudaStream_t stream,
     const int32_t* d_pos_opt = nullptr);
 
-// Fused grouped resident NVFP4 MoE projection (M_MAX=16 tiles, 1 launch for all experts).
+// Deterministic segmented weighted accumulation for grouped MoE prefill:
+// Each group g reads {dst_m, src_off, cnt} from d_red_meta[g*3..+2] and adds
+// sum_{j=0..cnt-1} d_red_w[src_off + j] * src_exp_out[d_red_src[src_off + j]]
+// into dst_mlp_out[dst_m] in FP32 (zero atomics).
+cudaError_t generic_moe_segmented_add_bf16(
+    const __nv_bfloat16* src_exp_out,
+    const int32_t* d_red_meta,
+    const int32_t* d_red_src,
+    const float* d_red_w,
+    __nv_bfloat16* dst_mlp_out,
+    int n_groups,
+    int H,
+    cudaStream_t stream);
+
+// Fused grouped resident NVFP4 MoE projection (M_MAX=16 or 32 tiles, 1 launch for all experts).
 // Each tile z in [0, n_tiles) reads {e, pos_start, row_count} from d_tile_meta[z*3..+2].
 // If d_in_rows != nullptr, input rows are gathered via d_in_rows[pos_start + r].
 // If d_out_rows != nullptr, output rows are scattered directly to d_out_rows[pos_start + r].
@@ -661,6 +675,7 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     int N,
     int K,
     cudaStream_t stream,
-    int s_base = -1);
+    int s_base = -1,
+    int tile_m = 16);
 
 }  // namespace smiddy::cuda

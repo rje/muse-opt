@@ -119,7 +119,8 @@ cudaError_t run_prefetched_nvfp4(
     const LinearProj& p,
     int slot,
     const __nv_bfloat16* in,
-    __nv_bfloat16* out);
+    __nv_bfloat16* out,
+    int M);
 
 int32_t sample_logits_host(
     std::vector<float>& logits,

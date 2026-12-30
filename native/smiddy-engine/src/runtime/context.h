@@ -167,6 +167,9 @@ struct RuntimeContext {
   float* h_topk_weights_pin = nullptr;
   int32_t* h_exp_row_ids_pin = nullptr;
   int32_t* h_exp_slot_ids_pin = nullptr;
+  float* h_exp_weights_pin = nullptr;
+  int32_t* d_red_meta = nullptr;
+  int32_t* h_red_meta_pin = nullptr;
   int moe_tile_meta_cap = 0;   // n_assign_max + max_E (3 int32 per tile)
   int32_t* d_moe_tile_meta = nullptr;
   int32_t* h_moe_tile_meta_pin = nullptr;
@@ -266,8 +269,11 @@ struct RuntimeContext {
     if (h_topk_weights_pin) cudaFreeHost(h_topk_weights_pin);
     if (h_exp_row_ids_pin) cudaFreeHost(h_exp_row_ids_pin);
     if (h_exp_slot_ids_pin) cudaFreeHost(h_exp_slot_ids_pin);
+    if (h_exp_weights_pin) cudaFreeHost(h_exp_weights_pin);
+    if (h_red_meta_pin) cudaFreeHost(h_red_meta_pin);
     if (h_moe_tile_meta_pin) cudaFreeHost(h_moe_tile_meta_pin);
     if (h_moe_batch_meta_pin) cudaFreeHost(h_moe_batch_meta_pin);
+    f(d_red_meta);
     f(d_moe_tile_meta);
     f(d_moe_batch_meta);
     f(x); f(h); f(qkv_buf); f(q_buf); f(q_rope); f(k_buf); f(v_buf);

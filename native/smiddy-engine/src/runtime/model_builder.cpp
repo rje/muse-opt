@@ -41,7 +41,6 @@ std::unique_ptr<RuntimeContext> build_runtime(
     }
   }
   I->dense_async_dma =
-      !I->cpu_offload_gemv &&
       !(std::getenv("SMIDDY_DENSE_ASYNC_DMA") && std::string(std::getenv("SMIDDY_DENSE_ASYNC_DMA")) == "0");
 
   if (cudaStreamCreate(&I->stream) != cudaSuccess ||
@@ -66,8 +65,24 @@ std::unique_ptr<RuntimeContext> build_runtime(
           ? "model.language_model"
           : "model";
 
+  size_t init_free = 0, init_total = 0;
+  uint64_t headroom_bytes = 512ULL * 1024 * 1024;
+  if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess && init_total > 0) {
+    headroom_bytes = std::clamp<uint64_t>(init_total / 24ULL, 384ULL * 1024 * 1024, 512ULL * 1024 * 1024);
+  }
+  if (const char* hr_env = std::getenv("SMIDDY_VRAM_HEADROOM_MB")) {
+    long mb = std::atol(hr_env);
+    if (mb > 0) headroom_bytes = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+  }
+
   int max_ctx = std::max(64, cfg->max_ctx);
-  I->chunk_m = (mc.num_experts > 0 && mc.hidden_size <= 2048) ? 1024 : RuntimeContext::kDefaultChunkM;
+  if (mc.num_experts > 0 && mc.hidden_size <= 2048) {
+    I->chunk_m = (init_total >= 20ULL * 1024 * 1024 * 1024) ? 2048 : 1024;
+  } else if (mc.num_experts == 0 && mc.hidden_size <= 5376) {
+    I->chunk_m = (init_total >= 20ULL * 1024 * 1024 * 1024) ? 512 : RuntimeContext::kDefaultChunkM;
+  } else {
+    I->chunk_m = RuntimeContext::kDefaultChunkM;
+  }
   if (const char* ce_env = std::getenv("SMIDDY_PREFILL_CHUNK_M")) {
     int cmv = std::atoi(ce_env);
     if (cmv >= 64) I->chunk_m = std::clamp(cmv, 64, 4096);
@@ -142,15 +157,6 @@ std::unique_ptr<RuntimeContext> build_runtime(
     I->max_E = mc.num_experts;
     I->max_top_k = std::max(1, mc.num_experts_per_tok);
   }
-  size_t init_free = 0, init_total = 0;
-  uint64_t headroom_bytes = 512ULL * 1024 * 1024;
-  if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess && init_total > 0) {
-    headroom_bytes = std::clamp<uint64_t>(init_total / 24ULL, 384ULL * 1024 * 1024, 512ULL * 1024 * 1024);
-  }
-  if (const char* hr_env = std::getenv("SMIDDY_VRAM_HEADROOM_MB")) {
-    long mb = std::atol(hr_env);
-    if (mb > 0) headroom_bytes = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
-  }
   const uint64_t cm_u64 = static_cast<uint64_t>(I->chunk_m);
   const uint64_t tk_u64 = static_cast<uint64_t>(std::max(1, I->max_top_k));
   const uint64_t moe_sub_assign_u64 =
@@ -178,6 +184,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     exact_scratch_bytes +=
         cm_u64 * I->max_E * 2ULL +
         n_assign_u64 * 24ULL +
+        n_assign_u64 * 12ULL +
         (n_assign_u64 + uint64_t((I->chunk_m + RuntimeContext::kMoeGroupedSubM - 1) / RuntimeContext::kMoeGroupedSubM) * uint64_t(I->max_E)) * 12ULL +
         2ULL * (cm_u64 * mc.hidden_size + std::max<uint64_t>(std::max<uint64_t>(cm_u64, tk_u64) * mc.hidden_size, moe_out_elems)) +
         2ULL * exp_packed_est;
@@ -186,7 +193,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   if (I->max_E == 0 && I->dense_async_dma) {
     uint64_t est_gu = 2ULL * static_cast<uint64_t>(mc.ffn_dim) *
                       (static_cast<uint64_t>(mc.hidden_size / 2) + static_cast<uint64_t>(mc.hidden_size / 16));
-    dense_stage_reserve = 2ULL * est_gu;
+    dense_stage_reserve = 1ULL * est_gu;
   }
   const uint64_t sdpa_scratch_bytes =
       static_cast<uint64_t>(RuntimeContext::kMaxVerifyM) * static_cast<uint64_t>(mc.num_heads) * 32ULL *
@@ -875,6 +882,13 @@ std::unique_ptr<RuntimeContext> build_runtime(
     return cudaMalloc(&p, elems * sizeof(__nv_bfloat16)) == cudaSuccess;
   };
   const bool need_qkv_buf = (fused_qkv_layers > 0);
+  bool need_up_buf = false;
+  for (int li = 0; li < mc.num_layers && !need_up_buf; ++li) {
+    const auto& ffn = I->layers[li].ffn;
+    if (ffn.dense.enabled && !ffn.dense.has_fused_gate_up) need_up_buf = true;
+    if (ffn.shared_expert.enabled && !ffn.shared_expert.has_fused_gate_up) need_up_buf = true;
+    if (ffn.moe.enabled() && !ffn.moe.moe.fused_gate_up) need_up_buf = true;
+  }
   if (!alloc_b(I->x, cm * mc.hidden_size) ||
       !alloc_b(I->h, cm * mc.hidden_size) ||
       (need_qkv_buf && !alloc_b(I->qkv_buf, cm * (I->max_q_dim + 2 * I->max_kv_dim))) ||
@@ -885,7 +899,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
       !alloc_b(I->attn_out, cm * I->max_q_dim) ||
       !alloc_b(I->o_out, cm * mc.hidden_size) ||
       !alloc_b(I->gate_buf, std::max<size_t>(std::max<size_t>(cm * 2 * I->max_ffn, tk_sz * 2 * I->max_ffn), static_cast<size_t>(moe_gu_elems))) ||
-      !alloc_b(I->up_buf, std::max<size_t>(std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn), static_cast<size_t>(moe_mid_elems))) ||
+      (need_up_buf && !alloc_b(I->up_buf, std::max<size_t>(std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn), static_cast<size_t>(moe_mid_elems)))) ||
       !alloc_b(I->mid_buf, std::max<size_t>(std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn), static_cast<size_t>(moe_mid_elems))) ||
       !alloc_b(I->mlp_out, cm * mc.hidden_size) ||
       !alloc_b(I->logits_bf16, mc.vocab_size) ||
@@ -979,6 +993,9 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMallocHost(&I->h_topk_weights_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_row_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_slot_ids_pin, n_assign * 4) != cudaSuccess ||
+        cudaMallocHost(&I->h_exp_weights_pin, n_assign * 4) != cudaSuccess ||
+        cudaMalloc(&I->d_red_meta, n_assign * 3 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&I->h_red_meta_pin, n_assign * 3 * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&I->d_moe_tile_meta, tile_meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_tile_meta_pin, tile_meta_bytes) != cudaSuccess ||
         cudaMalloc(&I->d_moe_batch_meta, meta_bytes) != cudaSuccess ||
@@ -1123,7 +1140,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   cudaStreamSynchronize(I->stream);
   std::fprintf(stderr,
                "[smiddy] GenericEngine loaded model_type=%s (%dL, prefix=%s, act=%s, kv_dtype=%s, tied_lm_head=%s): "
-               "resident=%.2f GB, offloaded=%.2f GB, kv=%.2f GB, headroom=%.0f MiB, "
+               "resident=%.2f GB, offloaded=%.2f GB, kv=%.2f GB, headroom=%.0f MiB, chunk_m=%d, "
                "fused_qkv=%d, fused_dense_gu=%d, fused_moe_gu=%d, moe_res=%d, moe_off=%d, "
                "s6b_lin=%d, s6b_moe_gu=%d, s6b_moe_dn=%d, embed_mmap=%d, dense_async_dma=%d, "
                "cpu_offload_gemv=%d cpu_offload_moe=%d (threads=%d), decode_graph=%s(%d/%d), "
@@ -1135,6 +1152,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
                static_cast<double>(offloaded_bytes) / 1e9,
                static_cast<double>(total_kv_bytes) / 1e9,
                static_cast<double>(headroom_bytes) / (1024.0 * 1024.0),
+               I->chunk_m,
                fused_qkv_layers, fused_dense_gu_layers, fused_moe_gu_layers,
                resident_moe_layers, offloaded_moe_layers,
                s6b_lin, s6b_moe_gu, s6b_moe_dn,

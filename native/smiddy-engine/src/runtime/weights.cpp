@@ -1174,20 +1174,21 @@ cudaError_t run_prefetched_nvfp4(
     const LinearProj& p,
     int slot,
     const __nv_bfloat16* in,
-    __nv_bfloat16* out) {
+    __nv_bfloat16* out,
+    int M) {
   cudaError_t ce = cudaStreamWaitEvent(ctx.stream, ctx.dma_ready_ev[slot], 0);
   if (ce == cudaSuccess) {
     ce = cuda::marlin_w4a16_linear(
         in,
         reinterpret_cast<const uint4*>(ctx.d_lin_b[slot]),
         reinterpret_cast<const uint4*>(ctx.d_lin_s[slot]),
-        p.w_pts, false, out, 1, p.N, p.K, ctx.stream, p.s_base);
+        p.w_pts, false, out, M, p.N, p.K, ctx.stream, p.s_base);
   }
   if (ce == cudaSuccess) {
     ce = cudaEventRecord(ctx.dma_done_ev[slot], ctx.stream);
   }
   if (ce == cudaSuccess && p.bias != nullptr) {
-    ce = cuda::generic_add_bias_bf16(out, p.bias, 1, p.N, ctx.stream);
+    ce = cuda::generic_add_bias_bf16(out, p.bias, M, p.N, ctx.stream);
   }
   return ce;
 }

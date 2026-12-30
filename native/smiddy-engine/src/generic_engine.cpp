@@ -81,14 +81,20 @@ struct GenericEngine::Impl {
       ce = cuda::generic_hc_init_bf16(C.x, C.x_hc, M, C.mc.hc_count, C.mc.hidden_size, C.stream);
       if (ce != cudaSuccess) return ce;
     }
+    const bool use_cpu_decode_gemv =
+        (M >= 1 && M <= RuntimeContext::kMaxVerifyM && !C.in_graph_capture &&
+         C.cpu_offload_gemv && C.cpu_pool != nullptr);
     DensePrefetchState pf;
     pf.enabled =
-        (M == 1 && C.dense_async_dma && C.d_lin_b[1] != nullptr && C.d_lin_s[1] != nullptr &&
+        (!use_cpu_decode_gemv && C.dense_async_dma &&
+         C.d_lin_b[1] != nullptr && C.d_lin_s[1] != nullptr &&
          C.dma_stream != nullptr && d_pos_opt == nullptr);
     if (pf.enabled) {
       int first_pf_li = li_begin;
-      while (first_pf_li < li_end && !C.layers[first_pf_li].ffn.moe.enabled() &&
-             C.layers[first_pf_li].ffn.first_offloaded_dense_nvfp4() == nullptr) {
+      while (first_pf_li < li_end &&
+             (C.layers[first_pf_li].ffn.moe.enabled() ||
+              !C.layers[first_pf_li].ffn.dense.has_fused_gate_up ||
+              C.layers[first_pf_li].ffn.first_offloaded_dense_nvfp4() == nullptr)) {
         ++first_pf_li;
       }
       const LinearProj* p0 =
@@ -103,30 +109,84 @@ struct GenericEngine::Impl {
 
     const int H = C.mc.hidden_size;
     const bool tap_active = ((!C.in_graph_capture || C.in_spec_verify) && C.drafter && C.drafter->needs_layer_taps());
+    static const bool prof_layers =
+        (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
+    const bool do_prof = prof_layers && !C.in_graph_capture;
+    cudaEvent_t p_ev0 = nullptr, p_ev1 = nullptr;
+    float p_ple = 0.0f, p_hc = 0.0f, p_gdn = 0.0f, p_attn = 0.0f;
+    float p_moe_res = 0.0f, p_moe_off = 0.0f, p_dense_res = 0.0f, p_dense_off = 0.0f, p_norm = 0.0f;
+    if (do_prof) {
+      cudaEventCreate(&p_ev0);
+      cudaEventCreate(&p_ev1);
+    }
+    auto prof_begin = [&]() { if (do_prof) cudaEventRecord(p_ev0, C.stream); };
+    auto prof_end = [&](float& acc) {
+      if (do_prof) {
+        cudaEventRecord(p_ev1, C.stream);
+        cudaEventSynchronize(p_ev1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, p_ev0, p_ev1);
+        acc += ms;
+      }
+    };
     if (tap_active && li_begin == 0 && !C.hc_active) {
       ce = C.drafter->on_layer_output(0, C.x, M, start_pos, H, C.stream);
-      if (ce != cudaSuccess) return ce;
+      if (ce != cudaSuccess) {
+        if (do_prof) { cudaEventDestroy(p_ev0); cudaEventDestroy(p_ev1); }
+        return ce;
+      }
     }
     for (int li = li_begin; li < li_end; ++li) {
       const auto& L = C.layers[li];
       if (C.hc_active) {
         if (L.ple.enabled) {
+          prof_begin();
           ce = const_cast<runtime::PleNgramModule&>(L.ple).run_gpu(C, M, C.x_hc);
+          prof_end(p_ple);
         }
-        if (ce == cudaSuccess) ce = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+        if (ce == cudaSuccess) {
+          prof_begin();
+          ce = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+          prof_end(p_hc);
+        }
         if (ce == cudaSuccess && tap_active) {
           // Matches SGLang Qwen4ExpLayerExtensionMixin::_prepare_attn_stage:
           // target_layer_ids [19,23,27,31,35] maps to tap_id [20,24,28,32,36] (mixed [M, H]).
           ce = C.drafter->on_layer_output(li, C.h, M, start_pos, H, C.stream);
         }
-        if (ce == cudaSuccess) ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
-        if (ce == cudaSuccess) ce = L.attn_hc.inject(C, C.x_hc, C.o_out, C.hc_inj_buf, M);
-        if (ce == cudaSuccess) ce = L.mlp_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
-        if (ce == cudaSuccess) ce = L.ffn.run(C, li, M, pf, nullptr);
-        if (ce == cudaSuccess) ce = L.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+        if (ce == cudaSuccess) {
+          prof_begin();
+          ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
+          prof_end(L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet ? p_gdn : p_attn);
+        }
+        if (ce == cudaSuccess) {
+          prof_begin();
+          ce = L.attn_hc.inject(C, C.x_hc, C.o_out, C.hc_inj_buf, M);
+          if (ce == cudaSuccess) ce = L.mlp_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+          prof_end(p_hc);
+        }
+        if (ce == cudaSuccess) {
+          prof_begin();
+          ce = L.ffn.run(C, li, M, pf, nullptr);
+          prof_end(L.ffn.moe.enabled()
+                       ? (L.ffn.moe.moe.offloaded ? p_moe_off : p_moe_res)
+                       : (L.ffn.has_offloaded_dense_weights() ? p_dense_off : p_dense_res));
+        }
+        if (ce == cudaSuccess) {
+          prof_begin();
+          ce = L.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+          prof_end(p_hc);
+        }
       } else {
+        prof_begin();
         ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.input_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
-        if (ce == cudaSuccess) ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
+        prof_end(p_norm);
+        if (ce == cudaSuccess) {
+          prof_begin();
+          ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
+          prof_end(L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet ? p_gdn : p_attn);
+        }
+        prof_begin();
         if (ce == cudaSuccess && L.norms.post_attn_ln != nullptr) {
           ce = cuda::generic_rmsnorm_bf16(C.o_out, L.norms.post_attn_ln, nullptr, C.o_out, M, H, C.mc.norm_eps, C.stream);
         }
@@ -136,17 +196,24 @@ struct GenericEngine::Impl {
         if (ce == cudaSuccess) {
           ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
         }
+        prof_end(p_norm);
         if (ce == cudaSuccess) {
           const LinearProj* next_pf = nullptr;
           if (pf.enabled && !L.ffn.moe.enabled() && L.ffn.dense.has_fused_gate_up) {
             for (int nj = li + 1; nj < li_end; ++nj) {
               if (C.layers[nj].ffn.moe.enabled()) break;
+              if (!C.layers[nj].ffn.dense.has_fused_gate_up) continue;
               next_pf = C.layers[nj].ffn.first_offloaded_dense_nvfp4();
               if (next_pf != nullptr) break;
             }
           }
+          prof_begin();
           ce = L.ffn.run(C, li, M, pf, next_pf);
+          prof_end(L.ffn.moe.enabled()
+                       ? (L.ffn.moe.moe.offloaded ? p_moe_off : p_moe_res)
+                       : (L.ffn.has_offloaded_dense_weights() ? p_dense_off : p_dense_res));
         }
+        prof_begin();
         if (ce == cudaSuccess && L.norms.post_ffn_ln != nullptr) {
           ce = cuda::generic_rmsnorm_bf16(C.mlp_out, L.norms.post_ffn_ln, nullptr, C.mlp_out, M, H, C.mc.norm_eps, C.stream);
         }
@@ -154,11 +221,29 @@ struct GenericEngine::Impl {
           ce = cuda::generic_residual_add_scale_bf16(
               C.x, C.mlp_out, C.x, int64_t(M) * H, 1.0f, L.norms.layer_scalar, C.stream);
         }
+        prof_end(p_norm);
       }
       if (ce == cudaSuccess && tap_active && !C.hc_active) {
         ce = C.drafter->on_layer_output(li + 1, C.x, M, start_pos, H, C.stream);
       }
-      if (ce != cudaSuccess) return ce;
+      if (ce != cudaSuccess) {
+        if (do_prof) { cudaEventDestroy(p_ev0); cudaEventDestroy(p_ev1); }
+        return ce;
+      }
+    }
+    if (do_prof) {
+      cudaEventDestroy(p_ev0);
+      cudaEventDestroy(p_ev1);
+      static int prof_dec_cnt = 0;
+      const bool emit = (M >= 64) || (M <= 9 && ((++prof_dec_cnt % 16) == 1));
+      if (emit) {
+        float total = p_ple + p_hc + p_gdn + p_attn + p_moe_res + p_moe_off + p_dense_res + p_dense_off + p_norm;
+        std::fprintf(stderr,
+                     "[prof] M=%d start_pos=%d total=%.2fms | ple=%.2f hc=%.2f gdn=%.2f attn=%.2f "
+                     "moe_res=%.2f moe_off=%.2f dense_res=%.2f dense_off=%.2f norm=%.2f\n",
+                     M, start_pos, total, p_ple, p_hc, p_gdn, p_attn,
+                     p_moe_res, p_moe_off, p_dense_res, p_dense_off, p_norm);
+      }
     }
     return cudaSuccess;
   }

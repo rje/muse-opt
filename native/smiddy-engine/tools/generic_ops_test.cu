@@ -1545,6 +1545,8 @@ void test_marlin_moe_grouped_prefill() {
   std::vector<uint8_t> h_raw_b(b_bytes), h_raw_s(s_raw_bytes);
 
   auto run_mode = [&](int s_base, const char* tag) {
+    bool prev_f16acc = smiddy::cuda::get_marlin_prefill_f16acc_enabled();
+    smiddy::cuda::set_marlin_prefill_f16acc_enabled(false);
     size_t s_bytes = (s_base >= 0) ? s_6b_bytes : s_raw_bytes;
     std::vector<uint8_t> hB_all(size_t(E) * b_bytes), hS_all(size_t(E) * s_bytes);
     std::vector<float> hwpts(E);
@@ -1638,6 +1640,7 @@ void test_marlin_moe_grouped_prefill() {
     std::printf("  [OK] %s: max_err=%.6f\n", tag, max_err);
     cudaFree(dA); cudaFree(dA_tmp); cudaFree(dC_grp); cudaFree(dC_ref);
     cudaFree(dB_all); cudaFree(dS_all); cudaFree(dw); cudaFree(d_meta); cudaFree(d_in); cudaFree(d_out);
+    smiddy::cuda::set_marlin_prefill_f16acc_enabled(prev_f16acc);
     ++g_checks;
   };
   run_mode(-1, "marlin_moe_grouped_8b");
@@ -1908,6 +1911,220 @@ void test_stateful_rollback_parity() {
   ++g_checks;
 }
 
+void test_marlin_moe_grouped_tile32_and_f16acc() {
+  constexpr int E = 8;
+  constexpr int N = 128;
+  constexpr int K = 128;
+  const int tile_sizes[4] = {7, 16, 23, 32};
+  const int tile_exps[4] = {0, 2, 5, 7};
+  int total_rows = 7 + 16 + 23 + 32;
+  int n_in_rows = total_rows + 5;
+
+  std::vector<__nv_bfloat16> hA(n_in_rows * K);
+  for (int i = 0; i < (int)hA.size(); ++i) hA[i] = f2b(deterministic_rand(i + 809) * 0.5f);
+
+  std::vector<int32_t> h_in_rows(total_rows), h_out_rows(total_rows), h_meta;
+  int pos = 0;
+  for (int gi = 0; gi < 4; ++gi) {
+    int e = tile_exps[gi], cnt = tile_sizes[gi];
+    for (int r = 0; r < cnt; ++r) {
+      h_in_rows[pos + r] = ((pos + r) * 7 + 3) % n_in_rows;
+      h_out_rows[pos + r] = total_rows - 1 - (pos + r);
+    }
+    h_meta.push_back(e);
+    h_meta.push_back(pos);
+    h_meta.push_back(cnt);
+    pos += cnt;
+  }
+  int n_tiles = static_cast<int>(h_meta.size()) / 3;
+
+  const size_t b_bytes = size_t(N) * (K / 2);
+  const size_t s_raw_bytes = size_t(N) * (K / 16);
+  const size_t s_6b_bytes = (s_raw_bytes / 4) * 3;
+  std::vector<uint8_t> h_raw_b(b_bytes), h_raw_s(s_raw_bytes);
+
+  auto run_mode = [&](int s_base, bool f16acc, const char* tag) {
+    bool prev_f16acc = smiddy::cuda::get_marlin_prefill_f16acc_enabled();
+    smiddy::cuda::set_marlin_prefill_f16acc_enabled(f16acc);
+    size_t s_bytes = (s_base >= 0) ? s_6b_bytes : s_raw_bytes;
+    std::vector<uint8_t> hB_all(size_t(E) * b_bytes), hS_all(size_t(E) * s_bytes);
+    std::vector<float> hwpts(E);
+    uint8_t *d_rb, *d_rs, *d_pb, *d_ps_raw, *d_ps;
+    check_cuda(cudaMalloc(&d_rb, b_bytes), "mt32_rb");
+    check_cuda(cudaMalloc(&d_rs, s_raw_bytes), "mt32_rs");
+    check_cuda(cudaMalloc(&d_pb, b_bytes), "mt32_pb");
+    check_cuda(cudaMalloc(&d_ps_raw, s_raw_bytes), "mt32_psr");
+    check_cuda(cudaMalloc(&d_ps, s_bytes), "mt32_ps");
+    for (int e = 0; e < E; ++e) {
+      for (size_t i = 0; i < b_bytes; ++i) {
+        h_raw_b[i] = static_cast<uint8_t>((static_cast<uint32_t>(e * 131 + i * 17) ^ 0x5Au) & 0xFFu);
+      }
+      for (size_t i = 0; i < s_raw_bytes; ++i) {
+        int sv = (s_base >= 0) ? (s_base + static_cast<int>((e * 7 + i * 13) % 60))
+                               : static_cast<int>(16 + (e * 11 + i * 29) % 80);
+        h_raw_s[i] = static_cast<uint8_t>(sv);
+      }
+      hwpts[e] = 0.02f + 0.005f * e;
+      check_cuda(cudaMemcpy(d_rb, h_raw_b.data(), b_bytes, cudaMemcpyHostToDevice), "mt32_crb");
+      check_cuda(cudaMemcpy(d_rs, h_raw_s.data(), s_raw_bytes, cudaMemcpyHostToDevice), "mt32_crs");
+      check_cuda(smiddy::cuda::marlin_repack_nvfp4(
+          d_rb, d_rs, d_pb, d_ps_raw, N, K, smiddy::cuda::MarlinMode::W4A16, false, 0), "mt32_repack");
+      if (s_base >= 0) {
+        check_cuda(smiddy::cuda::marlin_pack_s6b_device(d_ps_raw, s_raw_bytes, d_ps, s_base, false, 0), "mt32_s6b");
+      } else {
+        check_cuda(cudaMemcpy(d_ps, d_ps_raw, s_raw_bytes, cudaMemcpyDeviceToDevice), "mt32_s8b");
+      }
+      check_cuda(cudaMemcpy(hB_all.data() + size_t(e) * b_bytes, d_pb, b_bytes, cudaMemcpyDeviceToHost), "mt32_cpb");
+      check_cuda(cudaMemcpy(hS_all.data() + size_t(e) * s_bytes, d_ps, s_bytes, cudaMemcpyDeviceToHost), "mt32_cps");
+    }
+    cudaFree(d_rb); cudaFree(d_rs); cudaFree(d_pb); cudaFree(d_ps_raw); cudaFree(d_ps);
+
+    __nv_bfloat16 *dA, *dC_grp, *dC_ref, *dA_tmp;
+    uint8_t *dB_all, *dS_all;
+    float *dw;
+    int32_t *d_meta, *d_in, *d_out;
+    check_cuda(cudaMalloc(&dA, hA.size() * 2), "mt32_dA");
+    check_cuda(cudaMalloc(&dA_tmp, size_t(total_rows) * K * 2), "mt32_dAt");
+    check_cuda(cudaMalloc(&dC_grp, size_t(total_rows) * N * 2), "mt32_dCg");
+    check_cuda(cudaMalloc(&dC_ref, size_t(total_rows) * N * 2), "mt32_dCr");
+    check_cuda(cudaMalloc(&dB_all, hB_all.size()), "mt32_dBa");
+    check_cuda(cudaMalloc(&dS_all, hS_all.size()), "mt32_dSa");
+    check_cuda(cudaMalloc(&dw, hwpts.size() * 4), "mt32_dw");
+    check_cuda(cudaMalloc(&d_meta, h_meta.size() * 4), "mt32_dm");
+    check_cuda(cudaMalloc(&d_in, h_in_rows.size() * 4), "mt32_di");
+    check_cuda(cudaMalloc(&d_out, h_out_rows.size() * 4), "mt32_do");
+    check_cuda(cudaMemcpy(dA, hA.data(), hA.size() * 2, cudaMemcpyHostToDevice), "mt32_hA");
+    check_cuda(cudaMemcpy(dB_all, hB_all.data(), hB_all.size(), cudaMemcpyHostToDevice), "mt32_hB");
+    check_cuda(cudaMemcpy(dS_all, hS_all.data(), hS_all.size(), cudaMemcpyHostToDevice), "mt32_hS");
+    check_cuda(cudaMemcpy(dw, hwpts.data(), hwpts.size() * 4, cudaMemcpyHostToDevice), "mt32_hw");
+    check_cuda(cudaMemcpy(d_meta, h_meta.data(), h_meta.size() * 4, cudaMemcpyHostToDevice), "mt32_hm");
+    check_cuda(cudaMemcpy(d_in, h_in_rows.data(), h_in_rows.size() * 4, cudaMemcpyHostToDevice), "mt32_hi");
+    check_cuda(cudaMemcpy(d_out, h_out_rows.data(), h_out_rows.size() * 4, cudaMemcpyHostToDevice), "mt32_ho");
+
+    check_cuda(smiddy::cuda::generic_marlin_w4a16_moe_grouped_bf16(
+        dA, reinterpret_cast<const uint4*>(dB_all), reinterpret_cast<const uint4*>(dS_all),
+        dw, d_meta, n_tiles, b_bytes / 16, s_bytes / 16,
+        d_in, d_out, dC_grp, N, K, 0, s_base, 32), "mt32_run");
+    smiddy::cuda::set_marlin_prefill_f16acc_enabled(false);
+    int p0 = 0;
+    for (int gi = 0; gi < 4; ++gi) {
+      int e = tile_exps[gi], cnt = tile_sizes[gi];
+      std::vector<__nv_bfloat16> hsub(size_t(cnt) * K);
+      for (int r = 0; r < cnt; ++r) {
+        std::copy_n(hA.data() + size_t(h_in_rows[p0 + r]) * K, K, hsub.data() + size_t(r) * K);
+      }
+      check_cuda(cudaMemcpy(dA_tmp, hsub.data(), hsub.size() * 2, cudaMemcpyHostToDevice), "mt32_sub");
+      check_cuda(smiddy::cuda::marlin_w4a16_linear(
+          dA_tmp,
+          reinterpret_cast<const uint4*>(dB_all + size_t(e) * b_bytes),
+          reinterpret_cast<const uint4*>(dS_all + size_t(e) * s_bytes),
+          dw + e, false, dC_ref + size_t(p0) * N, cnt, N, K, 0, s_base), "mt32_ref");
+      p0 += cnt;
+    }
+    check_cuda(cudaDeviceSynchronize(), "mt32_sync");
+
+    std::vector<__nv_bfloat16> hCg(size_t(total_rows) * N), hCr(size_t(total_rows) * N);
+    check_cuda(cudaMemcpy(hCg.data(), dC_grp, hCg.size() * 2, cudaMemcpyDeviceToHost), "mt32_rcg");
+    check_cuda(cudaMemcpy(hCr.data(), dC_ref, hCr.size() * 2, cudaMemcpyDeviceToHost), "mt32_rcr");
+    float max_err = 0.0f;
+    float max_abs_ref = 0.0f;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int r = 0; r < total_rows; ++r) {
+      int dst_r = h_out_rows[r];
+      for (int n = 0; n < N; ++n) {
+        float a = b2f(hCg[dst_r * N + n]);
+        float b = b2f(hCr[r * N + n]);
+        max_err = std::fmax(max_err, std::fabs(a - b));
+        max_abs_ref = std::fmax(max_abs_ref, std::fabs(b));
+        dot += double(a) * double(b);
+        na += double(a) * double(a);
+        nb += double(b) * double(b);
+      }
+    }
+    double cos = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+    float rel = (max_abs_ref > 0.0f) ? (max_err / max_abs_ref) : max_err;
+    if (f16acc) {
+      if (cos < 0.9999 || rel > 0.01f) {
+        std::fprintf(stderr, "FAIL %s: max_err=%.6f rel=%.6f cos=%.6f\n", tag, max_err, rel, cos);
+        std::exit(1);
+      }
+    } else {
+      check_close(tag, max_err, 0.0f, 1e-4f);
+    }
+    std::printf("  [OK] %s: max_err=%.6f max_rel=%.6f cos=%.6f\n", tag, max_err, rel, cos);
+    cudaFree(dA); cudaFree(dA_tmp); cudaFree(dC_grp); cudaFree(dC_ref);
+    cudaFree(dB_all); cudaFree(dS_all); cudaFree(dw); cudaFree(d_meta); cudaFree(d_in); cudaFree(d_out);
+    smiddy::cuda::set_marlin_prefill_f16acc_enabled(prev_f16acc);
+    ++g_checks;
+  };
+  run_mode(-1, false, "marlin_moe_grouped_t32_8b_fp32acc");
+  run_mode(-1, true,  "marlin_moe_grouped_t32_8b_f16acc");
+  run_mode(20, false, "marlin_moe_grouped_t32_s6b_fp32acc");
+  run_mode(20, true,  "marlin_moe_grouped_t32_s6b_f16acc");
+}
+
+void test_moe_segmented_add_bf16() {
+  constexpr int M = 9;
+  constexpr int N_SRC = 17;
+  constexpr int H = 256;
+  std::vector<__nv_bfloat16> h_src(N_SRC * H), h_dst(M * H), h_ref(M * H);
+  for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = f2b(deterministic_rand(int(i) + 19) * 0.7f);
+  for (size_t i = 0; i < h_dst.size(); ++i) {
+    h_dst[i] = f2b(deterministic_rand(int(i) + 211) * 0.4f);
+    h_ref[i] = h_dst[i];
+  }
+  std::vector<int32_t> h_meta = {
+      1, 0, 3,
+      4, 3, 1,
+      7, 4, 4,
+      0, 8, 2
+  };
+  std::vector<int32_t> h_idx = {15, 2, 7, 11, 0, 4, 9, 13, 3, 16};
+  std::vector<float> h_w = {0.25f, 0.5f, 0.1f, 0.8f, 0.2f, 0.3f, 0.4f, 0.15f, 0.6f, 0.35f};
+
+  int n_groups = static_cast<int>(h_meta.size()) / 3;
+  for (int g = 0; g < n_groups; ++g) {
+    int dm = h_meta[g * 3 + 0];
+    int off = h_meta[g * 3 + 1];
+    int cnt = h_meta[g * 3 + 2];
+    for (int i = 0; i < H; ++i) {
+      float acc = b2f(h_ref[dm * H + i]);
+      for (int j = 0; j < cnt; ++j) {
+        acc = std::fmaf(h_w[off + j], b2f(h_src[h_idx[off + j] * H + i]), acc);
+      }
+      h_ref[dm * H + i] = f2b(acc);
+    }
+  }
+
+  __nv_bfloat16 *d_src, *d_dst;
+  int32_t *d_meta, *d_idx;
+  float *d_w;
+  check_cuda(cudaMalloc(&d_src, h_src.size() * 2), "sadd_src");
+  check_cuda(cudaMalloc(&d_dst, h_dst.size() * 2), "sadd_dst");
+  check_cuda(cudaMalloc(&d_meta, h_meta.size() * 4), "sadd_meta");
+  check_cuda(cudaMalloc(&d_idx, h_idx.size() * 4), "sadd_idx");
+  check_cuda(cudaMalloc(&d_w, h_w.size() * 4), "sadd_w");
+  check_cuda(cudaMemcpy(d_src, h_src.data(), h_src.size() * 2, cudaMemcpyHostToDevice), "sadd_csrc");
+  check_cuda(cudaMemcpy(d_dst, h_dst.data(), h_dst.size() * 2, cudaMemcpyHostToDevice), "sadd_cdst");
+  check_cuda(cudaMemcpy(d_meta, h_meta.data(), h_meta.size() * 4, cudaMemcpyHostToDevice), "sadd_cmeta");
+  check_cuda(cudaMemcpy(d_idx, h_idx.data(), h_idx.size() * 4, cudaMemcpyHostToDevice), "sadd_cidx");
+  check_cuda(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice), "sadd_cw");
+
+  check_cuda(smiddy::cuda::generic_moe_segmented_add_bf16(
+      d_src, d_meta, d_idx, d_w, d_dst, n_groups, H, 0), "sadd_run");
+  check_cuda(cudaDeviceSynchronize(), "sadd_sync");
+  check_cuda(cudaMemcpy(h_dst.data(), d_dst, h_dst.size() * 2, cudaMemcpyDeviceToHost), "sadd_rdst");
+
+  float max_err = 0.0f;
+  for (size_t i = 0; i < h_dst.size(); ++i) {
+    max_err = std::fmax(max_err, std::fabs(b2f(h_dst[i]) - b2f(h_ref[i])));
+  }
+  check_close("moe_segmented_add_bf16", max_err, 0.0f, 1e-4f);
+  std::printf("  [OK] moe_segmented_add_bf16: max_err=%.6f\n", max_err);
+  cudaFree(d_src); cudaFree(d_dst); cudaFree(d_meta); cudaFree(d_idx); cudaFree(d_w);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -1968,6 +2185,9 @@ int main() {
   test_dflash2_grouped_conv();
   test_topk_rows_bf16();
   test_stateful_rollback_parity();
+  // Sprint 5B: tile_m=32 + f16acc grouped MoE + deterministic segmented add
+  test_marlin_moe_grouped_tile32_and_f16acc();
+  test_moe_segmented_add_bf16();
   test_residual_and_softcap();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
