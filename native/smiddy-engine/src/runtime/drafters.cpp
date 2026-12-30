@@ -832,32 +832,89 @@ class DFlashDrafter final : public IDrafter {
     for (int i = 1; i < blk_cap; ++i) blk_toks[i] = mask_tid;
 
     cudaError_t ce = cudaSuccess;
+    const __nv_bfloat16* mmap_src = h_embed_mmap_ ? h_embed_mmap_ : tctx.h_embed_mmap;
+    const bool use_fast_mask_emb =
+        (mmap_src != nullptr || tctx.h_embed_mmap_f32 != nullptr) &&
+        !(std::getenv("SMIDDY_DFLASH_MASK_CACHE") &&
+          std::string(std::getenv("SMIDDY_DFLASH_MASK_CACHE")) == "0");
+    if (use_fast_mask_emb && blk > 1 && !mask_emb_ready_ && !draft_warmed_up_) {
+      if (!d_mask_emb_) {
+        if (cudaMalloc(&d_mask_emb_, static_cast<size_t>(block_size_) * H * sizeof(__nv_bfloat16)) != cudaSuccess) {
+          cudaGetLastError();
+          d_mask_emb_ = nullptr;
+        }
+      }
+      if (d_mask_emb_) {
+        const size_t mb = static_cast<size_t>(H) * sizeof(__nv_bfloat16);
+        if (mmap_src != nullptr) {
+          for (int i = 1; i < block_size_; ++i) {
+            std::memcpy(h_embed_pin_ + static_cast<size_t>(i) * H,
+                        mmap_src + static_cast<size_t>(mask_tid) * H, mb);
+          }
+        } else {
+          const float* src = tctx.h_embed_mmap_f32 + static_cast<size_t>(mask_tid) * H;
+          __nv_bfloat16* dst1 = h_embed_pin_ + H;
+          for (int j = 0; j < H; ++j) dst1[j] = __float2bfloat16_rn(src[j]);
+          for (int i = 2; i < block_size_; ++i) {
+            std::memcpy(h_embed_pin_ + static_cast<size_t>(i) * H, dst1, mb);
+          }
+        }
+        if (cudaMemcpyAsync(d_mask_emb_ + H, h_embed_pin_ + H,
+                            static_cast<size_t>(block_size_ - 1) * mb,
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess) {
+          mask_emb_ready_ = true;
+        } else {
+          cudaGetLastError();
+        }
+      }
+    }
     if (h_embed_mmap_ != nullptr) {
-      for (int i = 0; i < blk; ++i) {
-        std::memcpy(
-            h_embed_pin_ + static_cast<size_t>(i) * H,
-            h_embed_mmap_ + static_cast<size_t>(blk_toks[i]) * H,
-            static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+      if (mask_emb_ready_) {
+        std::memcpy(h_embed_pin_, h_embed_mmap_ + static_cast<size_t>(blk_toks[0]) * H,
+                    static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+        ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(H) * sizeof(__nv_bfloat16),
+                             cudaMemcpyHostToDevice, stream);
+      } else {
+        for (int i = 0; i < blk; ++i) {
+          std::memcpy(
+              h_embed_pin_ + static_cast<size_t>(i) * H,
+              h_embed_mmap_ + static_cast<size_t>(blk_toks[i]) * H,
+              static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+        }
+        ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(blk) * H * sizeof(__nv_bfloat16),
+                             cudaMemcpyHostToDevice, stream);
       }
-      ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(blk) * H * sizeof(__nv_bfloat16),
-                           cudaMemcpyHostToDevice, stream);
     } else if (tctx.h_embed_mmap != nullptr) {
-      for (int i = 0; i < blk; ++i) {
-        std::memcpy(
-            h_embed_pin_ + static_cast<size_t>(i) * H,
-            tctx.h_embed_mmap + static_cast<size_t>(blk_toks[i]) * H,
-            static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+      if (mask_emb_ready_) {
+        std::memcpy(h_embed_pin_, tctx.h_embed_mmap + static_cast<size_t>(blk_toks[0]) * H,
+                    static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+        ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(H) * sizeof(__nv_bfloat16),
+                             cudaMemcpyHostToDevice, stream);
+      } else {
+        for (int i = 0; i < blk; ++i) {
+          std::memcpy(
+              h_embed_pin_ + static_cast<size_t>(i) * H,
+              tctx.h_embed_mmap + static_cast<size_t>(blk_toks[i]) * H,
+              static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+        }
+        ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(blk) * H * sizeof(__nv_bfloat16),
+                             cudaMemcpyHostToDevice, stream);
       }
-      ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(blk) * H * sizeof(__nv_bfloat16),
-                           cudaMemcpyHostToDevice, stream);
     } else if (tctx.h_embed_mmap_f32 != nullptr) {
-      for (int i = 0; i < blk; ++i) {
-        const float* src = tctx.h_embed_mmap_f32 + static_cast<size_t>(blk_toks[i]) * H;
-        __nv_bfloat16* dst = h_embed_pin_ + static_cast<size_t>(i) * H;
-        for (int j = 0; j < H; ++j) dst[j] = __float2bfloat16_rn(src[j]);
+      if (mask_emb_ready_) {
+        const float* src = tctx.h_embed_mmap_f32 + static_cast<size_t>(blk_toks[0]) * H;
+        for (int j = 0; j < H; ++j) h_embed_pin_[j] = __float2bfloat16_rn(src[j]);
+        ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(H) * sizeof(__nv_bfloat16),
+                             cudaMemcpyHostToDevice, stream);
+      } else {
+        for (int i = 0; i < blk; ++i) {
+          const float* src = tctx.h_embed_mmap_f32 + static_cast<size_t>(blk_toks[i]) * H;
+          __nv_bfloat16* dst = h_embed_pin_ + static_cast<size_t>(i) * H;
+          for (int j = 0; j < H; ++j) dst[j] = __float2bfloat16_rn(src[j]);
+        }
+        ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(blk) * H * sizeof(__nv_bfloat16),
+                             cudaMemcpyHostToDevice, stream);
       }
-      ce = cudaMemcpyAsync(x_, h_embed_pin_, static_cast<size_t>(blk) * H * sizeof(__nv_bfloat16),
-                           cudaMemcpyHostToDevice, stream);
     } else if (tctx.embed_tokens != nullptr) {
       ce = cudaMemcpyAsync(tctx.d_toks, blk_toks, static_cast<size_t>(blk) * 4, cudaMemcpyHostToDevice, stream);
       if (ce == cudaSuccess) {
@@ -915,19 +972,6 @@ class DFlashDrafter final : public IDrafter {
     if (has_selector_) {
       const int K = selector_top_k_;
       const int R = selector_rank_;
-      ce = cudaMemcpyAsync(h_topk_vals_pin_, d_topk_vals_,
-                           static_cast<size_t>(n_pred) * K * sizeof(float),
-                           cudaMemcpyDeviceToHost, stream);
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(h_topk_ids_pin_, d_topk_ids_,
-                             static_cast<size_t>(n_pred) * K * sizeof(int32_t),
-                             cudaMemcpyDeviceToHost, stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(h_sel_h_proj_pin_, sel_h_proj_,
-                             static_cast<size_t>(n_pred) * R * sizeof(__nv_bfloat16),
-                             cudaMemcpyDeviceToHost, stream);
-      }
       if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
       if (ce != cudaSuccess) return ce;
 
@@ -1414,6 +1458,12 @@ class DFlashDrafter final : public IDrafter {
     const int F = ffn_size_;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
     cudaError_t ce = cudaSuccess;
+    if (blk > 1 && mask_emb_ready_ && d_mask_emb_ != nullptr) {
+      ce = cudaMemcpyAsync(
+          x_ + H, d_mask_emb_ + H,
+          static_cast<size_t>(blk - 1) * H * sizeof(__nv_bfloat16),
+          cudaMemcpyDeviceToDevice, stream);
+    }
     for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
       const auto& L = layers_[li];
       const bool prev_fused_ln = (li > 0 && layers_[li - 1].has_conv);
@@ -1502,13 +1552,30 @@ class DFlashDrafter final : public IDrafter {
           : run_asst_proj(lm_head_, h_, logits_, n_pred, stream);
     }
     if (has_selector_) {
+      const int K = selector_top_k_;
+      const int R = selector_rank_;
       if (ce == cudaSuccess) {
         ce = cuda::generic_topk_rows_bf16(
-            logits_, n_pred, lm_vocab_size_, selector_top_k_,
+            logits_, n_pred, lm_vocab_size_, K,
             d_topk_vals_, d_topk_ids_, output_multiplier_, stream);
       }
       if (ce == cudaSuccess) {
         ce = run_asst_proj(sel_hidden_proj_, h_, sel_h_proj_, n_pred, stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(h_topk_vals_pin_, d_topk_vals_,
+                             static_cast<size_t>(n_pred) * K * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(h_topk_ids_pin_, d_topk_ids_,
+                             static_cast<size_t>(n_pred) * K * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(h_sel_h_proj_pin_, sel_h_proj_,
+                             static_cast<size_t>(n_pred) * R * sizeof(__nv_bfloat16),
+                             cudaMemcpyDeviceToHost, stream);
       }
     } else {
       ce = cuda::generic_argmax_rows_bf16(
@@ -1571,6 +1638,8 @@ class DFlashDrafter final : public IDrafter {
     if (h_ingest_pos_pin_) { cudaFreeHost(h_ingest_pos_pin_); h_ingest_pos_pin_ = nullptr; }
     f(d_kv_len_);
     if (h_kv_len_pin_) { cudaFreeHost(h_kv_len_pin_); h_kv_len_pin_ = nullptr; }
+    f(d_mask_emb_);
+    mask_emb_ready_ = false;
     fc_.free_all();
     lm_head_.free_all();
     sel_hidden_proj_.free_all();
@@ -1611,6 +1680,8 @@ class DFlashDrafter final : public IDrafter {
   int32_t* h_ingest_pos_pin_ = nullptr;
   int32_t* d_kv_len_ = nullptr;
   int32_t* h_kv_len_pin_ = nullptr;
+  __nv_bfloat16* d_mask_emb_ = nullptr;
+  bool mask_emb_ready_ = false;
   bool use_draft_vocab_ = false;
   bool use_target_lm_head_ = false;
   bool has_selector_ = false;

@@ -3073,6 +3073,68 @@ __global__ void generic_argmax_bf16_kernel(
   if (threadIdx.x == 0) *out_id = s_idx[0];
 }
 
+inline bool g_generic_pdl_enabled() {
+  static int cached = -1;
+  if (cached < 0) {
+    bool on = (std::getenv("SMIDDY_GENERIC_PDL") &&
+               std::string(std::getenv("SMIDDY_GENERIC_PDL")) == "1");
+    if (on) {
+      int dev = 0, maj = 0, min = 0;
+      if (cudaGetDevice(&dev) != cudaSuccess ||
+          cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+          cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+          (maj * 10 + min) != 120) {
+        on = false;
+      }
+    }
+    cached = on ? 1 : 0;
+  }
+  return cached == 1;
+}
+
+__device__ __forceinline__ void g_pdl_wait() {
+#if defined(SMIDDY_ENABLE_PDL) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void g_pdl_trigger() {
+#if defined(SMIDDY_ENABLE_PDL) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+template <typename KernelFn, typename... Args>
+inline cudaError_t launch_generic_pdl(
+    KernelFn fn, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
+#if defined(SMIDDY_ENABLE_PDL)
+  if (g_generic_pdl_enabled()) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, fn, args...);
+  }
+#endif
+  fn<<<grid, block, smem, stream>>>(args...);
+  return cudaGetLastError();
+}
+
+static cudaError_t launch_bf16_router_mma_splitk(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* y,
+    int M, int N, int K,
+    cudaStream_t stream,
+    const __nv_bfloat16* extra_w,
+    __nv_bfloat16* extra_y);
+
 __global__ void generic_moe_router_topk_warp_bf16_kernel(
     const __nv_bfloat16* __restrict__ router_logits,
     int32_t* __restrict__ topk_ids,
@@ -3080,7 +3142,9 @@ __global__ void generic_moe_router_topk_warp_bf16_kernel(
     int M,
     int E,
     int top_k,
-    bool norm_topk_prob) {
+    bool norm_topk_prob,
+    int32_t* __restrict__ host_topk_ids = nullptr,
+    float* __restrict__ host_topk_weights = nullptr) {
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int m = blockIdx.x * 4 + wid;
@@ -3164,10 +3228,16 @@ __global__ void generic_moe_router_topk_warp_bf16_kernel(
   if (lane == 0) {
     int32_t* out_id = topk_ids + static_cast<size_t>(m) * top_k;
     float* out_w = topk_weights + static_cast<size_t>(m) * top_k;
+    int32_t* hout_id = host_topk_ids ? (host_topk_ids + static_cast<size_t>(m) * top_k) : nullptr;
+    float* hout_w = host_topk_weights ? (host_topk_weights + static_cast<size_t>(m) * top_k) : nullptr;
     float inv_k = (norm_topk_prob && k_sum > 0.0f) ? (1.0f / k_sum) : 1.0f;
     for (int k = 0; k < top_k; ++k) {
-      out_id[k] = p_ids[k];
-      out_w[k] = p_ws[k] * inv_k;
+      int32_t id = p_ids[k];
+      float ww = p_ws[k] * inv_k;
+      out_id[k] = id;
+      out_w[k] = ww;
+      if (hout_id) hout_id[k] = id;
+      if (hout_w) hout_w[k] = ww;
     }
   }
 }
@@ -3178,7 +3248,9 @@ __global__ void generic_moe_router_topk_bf16_kernel(
     float* __restrict__ topk_weights,
     int E,
     int top_k,
-    bool norm_topk_prob) {
+    bool norm_topk_prob,
+    int32_t* __restrict__ host_topk_ids = nullptr,
+    float* __restrict__ host_topk_weights = nullptr) {
   int m = blockIdx.x;
   const __nv_bfloat16* row = router_logits + static_cast<size_t>(m) * E;
   __shared__ float s_probs[1024];
@@ -3284,6 +3356,8 @@ __global__ void generic_moe_router_topk_bf16_kernel(
         float picked_w = (wv >= 0.0f) ? wv : 0.0f;
         out_id[k] = picked;
         out_w[k] = picked_w;
+        if (host_topk_ids) host_topk_ids[static_cast<size_t>(m) * top_k + k] = picked;
+        if (host_topk_weights && !norm_topk_prob) host_topk_weights[static_cast<size_t>(m) * top_k + k] = picked_w;
         k_sum += picked_w;
         s_best_e = picked;
         if (!reg_fast) s_probs[picked] = -1.0f;
@@ -3296,9 +3370,15 @@ __global__ void generic_moe_router_topk_bf16_kernel(
   }
   if (threadIdx.x == 0 && norm_topk_prob && k_sum > 0.0f) {
     float inv_k = 1.0f / k_sum;
+    float* hout_w = host_topk_weights ? (host_topk_weights + static_cast<size_t>(m) * top_k) : nullptr;
     for (int k = 0; k < top_k; ++k) {
-      out_w[k] *= inv_k;
+      float ww = out_w[k] * inv_k;
+      out_w[k] = ww;
+      if (hout_w) hout_w[k] = ww;
     }
+  } else if (threadIdx.x == 0 && norm_topk_prob && host_topk_weights) {
+    float* hout_w = host_topk_weights + static_cast<size_t>(m) * top_k;
+    for (int k = 0; k < top_k; ++k) hout_w[k] = out_w[k];
   }
 }
 
@@ -3985,6 +4065,16 @@ cudaError_t generic_bf16_linear(
   const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0;
   const bool extra_al16 = !fuse_extra || ((reinterpret_cast<uintptr_t>(extra_w) & 15u) == 0);
   if (M >= 2 && M <= 9 && N > 64 && (K & 7) == 0 && aligned16 && extra_al16) {
+    static const bool use_router_mma =
+        !(std::getenv("SMIDDY_ROUTER_MMA") &&
+          std::string(std::getenv("SMIDDY_ROUTER_MMA")) == "0");
+    if (use_router_mma && N >= 128 && N <= 512 && (N & 15) == 0 &&
+        K >= 1024 && (K & 63) == 0) {
+      cudaError_t me = launch_bf16_router_mma_splitk(
+          x, w, y, M, N, K, stream, fuse_extra ? extra_w : nullptr, fuse_extra ? extra_y : nullptr);
+      if (me == cudaSuccess) return cudaSuccess;
+      if (me != cudaErrorNotSupported) return me;
+    }
     const int warps = (N <= 512) ? 2 : 4;
     const int total_n = fuse_extra ? (N + 1) : N;
     const int blocks = (total_n + warps - 1) / warps;
@@ -5270,17 +5360,21 @@ cudaError_t generic_moe_router_topk_bf16(
     int E,
     int top_k,
     bool norm_topk_prob,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int32_t* host_topk_ids,
+    float* host_topk_weights) {
   if (M <= 0 || E <= 0 || E > 1024 || top_k <= 0 || top_k > E) return cudaErrorInvalidValue;
   if (E <= 256 && (E & 31) == 0 && top_k <= 16 &&
       (reinterpret_cast<uintptr_t>(router_logits) & 15u) == 0) {
     int blocks = (M + 3) >> 2;
     generic_moe_router_topk_warp_bf16_kernel<<<blocks, 128, 0, stream>>>(
-        router_logits, topk_ids, topk_weights, M, E, top_k, norm_topk_prob);
+        router_logits, topk_ids, topk_weights, M, E, top_k, norm_topk_prob,
+        host_topk_ids, host_topk_weights);
     return cudaGetLastError();
   }
   generic_moe_router_topk_bf16_kernel<<<M, 256, 0, stream>>>(
-      router_logits, topk_ids, topk_weights, E, top_k, norm_topk_prob);
+      router_logits, topk_ids, topk_weights, E, top_k, norm_topk_prob,
+      host_topk_ids, host_topk_weights);
   return cudaGetLastError();
 }
 
@@ -12035,6 +12129,7 @@ generic_hc_norm_inject_smallm_bf16_kernel(
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int h0 = threadIdx.x * 16;  // 128 threads * 16 = 2048
+  g_pdl_wait();
   __nv_bfloat16* x_row = x_hc + static_cast<size_t>(m) * hcH + static_cast<size_t>(c) * H;
   const __nv_bfloat16* w_grp = norm_w + static_cast<size_t>(c) * H;
   __nv_bfloat16* o_row = norm_out + static_cast<size_t>(m) * hcH + static_cast<size_t>(c) * H;
@@ -12171,6 +12266,7 @@ generic_hc_norm_inject_smallm_bf16_kernel(
       if (threadIdx.x == 0) inj_cnt[m] = 0;
     }
   }
+  g_pdl_trigger();
 }
 
 static cudaError_t launch_hc_norm_quant_inject_impl(
@@ -12210,7 +12306,9 @@ static cudaError_t launch_hc_norm_quant_inject_impl(
     if (!do_inj || (g_hc_inj_part[dev] != nullptr && g_hc_inj_cnt[dev] != nullptr)) {
       dim3 grid(M, 4);
       auto launch_sm = [&]<bool PREV, bool INJ, int IN, bool Q>() {
-        generic_hc_norm_inject_smallm_bf16_kernel<PREV, INJ, IN, Q><<<grid, 128, 0, stream>>>(
+        launch_generic_pdl(
+            generic_hc_norm_inject_smallm_bf16_kernel<PREV, INJ, IN, Q>,
+            grid, dim3(128), 0, stream,
             x_hc, PREV ? prev_sub_out : nullptr, PREV ? prev_inj_logits : nullptr,
             norm_w, INJ ? inject_w_opt : nullptr, norm_out, INJ ? inject_out_opt : nullptr,
             INJ ? g_hc_inj_part[dev] : nullptr, INJ ? g_hc_inj_cnt[dev] : nullptr,
@@ -13154,6 +13252,7 @@ generic_hc_mix_up_reduce_decode_w4a16_kernel(
   __half* sA_all = reinterpret_cast<__half*>(sRed + 1024);        // k_tiles * 16 * 64 half
 
   // Step A: cooperatively load hc_down[0..M-1, 0..K-1], apply silu(x * 0.25) -> BF16 -> clamped FP16.
+  g_pdl_wait();
   for (int kt = 0; kt < k_tiles; ++kt) {
     __half* dstA = sA_all + kt * 1024;
     int k0 = kt * 64;
@@ -13303,6 +13402,7 @@ generic_hc_mix_up_reduce_decode_w4a16_kernel(
     *reinterpret_cast<__nv_bfloat162*>(out_h + static_cast<size_t>(r) * H + h_tile * 16 + p2) =
         __float22bfloat162_rn(make_float2(s0 * 0.25f, s1 * 0.25f));
   }
+  g_pdl_trigger();
 }
 
 cudaError_t generic_hc_mix_up_reduce_nvfp4_bf16(
@@ -13367,7 +13467,9 @@ cudaError_t generic_hc_mix_up_reduce_nvfp4_bf16(
                     1024ULL * sizeof(float) +
                     static_cast<size_t>(k_tiles) * 1024ULL * sizeof(__half);
       dim3 grid(H / 16, 1);
-      generic_hc_mix_up_reduce_decode_w4a16_kernel<S6B, W4A4><<<grid, 128, smem, stream>>>(
+      launch_generic_pdl(
+          generic_hc_mix_up_reduce_decode_w4a16_kernel<S6B, W4A4>,
+          grid, dim3(128), smem, stream,
           hc_down, b_pack, s_pack, w_pts, hc_norm, out_h, M, H, K, s_base4);
     };
     if (use_s6b) {
@@ -13417,9 +13519,9 @@ cudaError_t init_generic_smalln_scratch(int device_id, cudaStream_t stream) {
         2ULL * static_cast<size_t>(kSmallNSplitK) * kSmallNMaxM * kSmallNMaxN * sizeof(float));
   }
   if (ce == cudaSuccess && g_smalln_cnt[device_id] == nullptr) {
-    ce = cudaMalloc(&g_smalln_cnt[device_id], 16ULL * sizeof(int32_t));
+    ce = cudaMalloc(&g_smalln_cnt[device_id], 64ULL * sizeof(int32_t));
     if (ce == cudaSuccess) {
-      ce = cudaMemset(g_smalln_cnt[device_id], 0, 16ULL * sizeof(int32_t));
+      ce = cudaMemset(g_smalln_cnt[device_id], 0, 64ULL * sizeof(int32_t));
     }
   }
   if (ce == cudaSuccess && g_argmax_val[device_id] == nullptr) {
@@ -13705,8 +13807,188 @@ cudaError_t generic_marlin_w4a4b_w4a16_smalln_splitk_bf16(
   return cudaGetLastError();
 }
 
-template <bool S_6B>
-__global__ void __launch_bounds__(128)
+template <int SPLIT_K = 8>
+__global__ void __launch_bounds__(64)
+generic_bf16_router_mma_splitk_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    float* __restrict__ part_out,
+    int32_t* __restrict__ tile_cnt,
+    int M,
+    int N,
+    int K,
+    const __nv_bfloat16* __restrict__ extra_w,
+    __nv_bfloat16* __restrict__ extra_y) {
+  constexpr int BN = 16;
+  constexpr int BK = 32;
+  const int tile_idx = blockIdx.x;
+  const int sk = blockIdx.y;
+  const int n_tiles = N >> 4;
+  const int k_chunks = K >> 5;
+  const int kt_begin = (k_chunks * sk) / SPLIT_K;
+  const int kt_end = (k_chunks * (sk + 1)) / SPLIT_K;
+  g_pdl_wait();
+
+  // Optional fused extra_w [1, K] row handled by tile_idx == n_tiles.
+  if (tile_idx == n_tiles) {
+    float* part_extra = part_out + static_cast<size_t>(SPLIT_K) * 16ULL * 512ULL;
+    const int k8 = K >> 3;
+    const int k_b8 = kt_begin << 2;
+    const int k_e8 = kt_end << 2;
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    const uint4* ew8 = reinterpret_cast<const uint4*>(extra_w);
+    float acc[9] = {};
+    for (int k = k_b8 + threadIdx.x; k < k_e8; k += 64) {
+      uint4 wv = ew8[k];
+      #pragma unroll
+      for (int m = 0; m < 9; ++m) {
+        if (m < M) acc[m] += dot8_bf16_u4(x8[static_cast<size_t>(m) * k8 + k], wv);
+      }
+    }
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __shared__ float s_ext[9][2];
+    #pragma unroll
+    for (int m = 0; m < 9; ++m) {
+      if (m < M) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) s_ext[m][wid] = v;
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x < M) {
+      part_extra[static_cast<size_t>(sk) * 16ULL + threadIdx.x] =
+          s_ext[threadIdx.x][0] + s_ext[threadIdx.x][1];
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ int s_last_e;
+    if (threadIdx.x == 0) {
+      int done = atomicAdd(&tile_cnt[tile_idx], 1) + 1;
+      s_last_e = (done == SPLIT_K) ? 1 : 0;
+      if (s_last_e) tile_cnt[tile_idx] = 0;
+    }
+    __syncthreads();
+    if (s_last_e && threadIdx.x < M) {
+      float sum = 0.0f;
+      #pragma unroll
+      for (int si = 0; si < SPLIT_K; ++si) {
+        sum += g_ldcg_f32(&part_extra[static_cast<size_t>(si) * 16ULL + threadIdx.x]);
+      }
+      extra_y[threadIdx.x] = __float2bfloat16_rn(sum);
+    }
+    g_pdl_trigger();
+    return;
+  }
+
+  __shared__ alignas(16) __nv_bfloat16 sA[16][BK];
+  __shared__ alignas(16) __nv_bfloat16 sB[BN][BK];
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int group = lane >> 2;
+  const int tid = lane & 3;
+  const int n_base = tile_idx * BN;
+  const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+  float acc[4] = {};
+  for (int kt = kt_begin; kt < kt_end; ++kt) {
+    const int k0 = kt * BK;
+    const int r = threadIdx.x >> 2;      // 0..15
+    const int c8 = (threadIdx.x & 3) << 3;
+    *reinterpret_cast<uint4*>(&sA[r][c8]) =
+        (r < M) ? *reinterpret_cast<const uint4*>(x + static_cast<size_t>(r) * K + k0 + c8) : zero4;
+    *reinterpret_cast<uint4*>(&sB[r][c8]) =
+        *reinterpret_cast<const uint4*>(w + static_cast<size_t>(n_base + r) * K + k0 + c8);
+    __syncthreads();
+
+    #pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int kc = ks * 16 + tid * 2;
+      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[group][kc]);
+      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[group + 8][kc]);
+      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[group][kc + 8]);
+      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[group + 8][kc + 8]);
+      const int rn = wid * 8 + group;
+      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[rn][kc]);
+      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[rn][kc + 8]);
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+          "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+          : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+    __syncthreads();
+  }
+
+  float* dst = part_out + static_cast<size_t>(sk) * M * N;
+  const int r0 = group;
+  const int r1 = group + 8;
+  const int col = n_base + wid * 8 + tid * 2;
+  if (r0 < M) *reinterpret_cast<float2*>(dst + static_cast<size_t>(r0) * N + col) = make_float2(acc[0], acc[1]);
+  if (r1 < M) *reinterpret_cast<float2*>(dst + static_cast<size_t>(r1) * N + col) = make_float2(acc[2], acc[3]);
+
+  __threadfence();
+  __syncthreads();
+  __shared__ int s_is_last;
+  if (threadIdx.x == 0) {
+    int done = atomicAdd(&tile_cnt[tile_idx], 1) + 1;
+    s_is_last = (done == SPLIT_K) ? 1 : 0;
+    if (s_is_last) tile_cnt[tile_idx] = 0;
+  }
+  __syncthreads();
+  if (s_is_last) {
+    const int total_p = M * 8;
+    const size_t stride2 = static_cast<size_t>(M * N) >> 1;
+    for (int idx = threadIdx.x; idx < total_p; idx += 64) {
+      int rm = idx >> 3;
+      int c2 = (idx & 7) << 1;
+      int off2 = (static_cast<size_t>(rm) * N + n_base + c2) >> 1;
+      float s0 = 0.0f, s1 = 0.0f;
+      const float2* p2 = reinterpret_cast<const float2*>(part_out) + off2;
+      #pragma unroll
+      for (int si = 0; si < SPLIT_K; ++si) {
+        float2 v = g_ldcg_f32x2(p2 + static_cast<size_t>(si) * stride2);
+        s0 += v.x;
+        s1 += v.y;
+      }
+      reinterpret_cast<__nv_bfloat162*>(y)[off2] = __float22bfloat162_rn(make_float2(s0, s1));
+    }
+  }
+  g_pdl_trigger();
+}
+
+namespace {
+static cudaError_t launch_bf16_router_mma_splitk(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* y,
+    int M, int N, int K,
+    cudaStream_t stream,
+    const __nv_bfloat16* extra_w,
+    __nv_bfloat16* extra_y) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return cudaErrorNotSupported;
+  if (!g_smalln_part[dev] || !g_smalln_cnt[dev]) {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+      init_generic_smalln_scratch(dev, stream);
+    }
+  }
+  if (!g_smalln_part[dev] || !g_smalln_cnt[dev]) return cudaErrorNotSupported;
+  const bool fuse_extra = (extra_w != nullptr && extra_y != nullptr);
+  const int n_tiles = (N >> 4) + (fuse_extra ? 1 : 0);
+  return launch_generic_pdl(
+      generic_bf16_router_mma_splitk_kernel<8>,
+      dim3(n_tiles, 8), dim3(64), 0, stream,
+      x, w, y, g_smalln_part[dev], g_smalln_cnt[dev] + 16, M, N, K, extra_w, extra_y);
+}
+}  // namespace
+
+template <bool S_6B, int BN_WARPS = 4>
+__global__ void __launch_bounds__(BN_WARPS * 32)
 generic_marlin_w4a4_smalln_splitk_kernel(
     const uint8_t* __restrict__ a_fp4,
     const uint8_t* __restrict__ a_sc,
@@ -13721,7 +14003,8 @@ generic_marlin_w4a4_smalln_splitk_kernel(
     int K,
     uint32_t s_base4) {
   constexpr int STAGES = 2;
-  constexpr int BN_WARPS = 4;
+  constexpr int THREADS = BN_WARPS * 32;
+  constexpr int TILE_N = BN_WARPS * 16;
   constexpr int SV_PER_CHUNK = S_6B ? 3 : 4;
   constexpr int A_VEC_STG = 32;   // 16 rows * 2 uint4s (64 FP4 elements/row)
   constexpr int AS_VEC_STG = 4;   // 16 rows * 4 bytes = 64 bytes
@@ -13747,6 +14030,7 @@ generic_marlin_w4a4_smalln_splitk_kernel(
   const int tid = lane & 3;
   const uint4* a_fp4_u4 = reinterpret_cast<const uint4*>(a_fp4);
   const uint32_t* a_sc_u32 = reinterpret_cast<const uint32_t*>(a_sc);
+  g_pdl_wait();
 
   auto issue_stage = [&](int kt, int st) {
     if (kt >= kt_end) return;
@@ -13775,6 +14059,7 @@ generic_marlin_w4a4_smalln_splitk_kernel(
   };
 
   float acc[2][4] = {};
+  g_pdl_wait();
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   const int rn = lane & 7, ti = lane >> 3;
 #endif
@@ -13795,7 +14080,7 @@ generic_marlin_w4a4_smalln_splitk_kernel(
       const uint32_t* cS = reinterpret_cast<const uint32_t*>(sS + cur_s * S_VEC_STG);
       if constexpr (S_6B) {
         #pragma unroll
-        for (int idx = threadIdx.x; idx < BN_WARPS * 16; idx += 128) {
+        for (int idx = threadIdx.x; idx < BN_WARPS * 16; idx += THREADS) {
           sS_u32[idx] = g_load_s6_word(cS + (idx >> 2) * 3, idx & 3, s_base4);
         }
         __syncthreads();
@@ -13837,7 +14122,7 @@ generic_marlin_w4a4_smalln_splitk_kernel(
   int r0 = group, r1 = group + 8;
   #pragma unroll
   for (int nt = 0; nt < 2; ++nt) {
-    int col = n_tile_idx * 64 + warp_id * 16 + nt * 8 + tid * 2;
+    int col = n_tile_idx * TILE_N + warp_id * 16 + nt * 8 + tid * 2;
     if (r0 < M) *reinterpret_cast<float2*>(dst_base + r0 * N + col) = make_float2(acc[nt][0], acc[nt][1]);
     if (r1 < M) *reinterpret_cast<float2*>(dst_base + r1 * N + col) = make_float2(acc[nt][2], acc[nt][3]);
   }
@@ -13851,13 +14136,15 @@ generic_marlin_w4a4_smalln_splitk_kernel(
   }
   __syncthreads();
   if (s_is_last) {
+    constexpr int HALF_TN = TILE_N >> 1;
+    constexpr int HALF_TN_SHIFT = (BN_WARPS == 2) ? 4 : 5;
     const float g_sc = w_pts ? w_pts[0] : 1.0f;
-    const int total_p = M * 32;
-    const int col_base = n_tile_idx * 64;
+    const int total_p = M * HALF_TN;
+    const int col_base = n_tile_idx * TILE_N;
     const size_t stride2 = static_cast<size_t>(M * N) >> 1;
-    for (int idx = threadIdx.x; idx < total_p; idx += 128) {
-      int r = idx >> 5;
-      int c2 = (idx & 31) << 1;
+    for (int idx = threadIdx.x; idx < total_p; idx += THREADS) {
+      int r = idx >> HALF_TN_SHIFT;
+      int c2 = (idx & (HALF_TN - 1)) << 1;
       int off2 = (r * N + col_base + c2) >> 1;
       float s0 = 0.0f, s1 = 0.0f;
       const float2* p2 = reinterpret_cast<const float2*>(part_out) + off2;
@@ -13871,6 +14158,7 @@ generic_marlin_w4a4_smalln_splitk_kernel(
           __float22bfloat162_rn(make_float2(s0 * g_sc, s1 * g_sc));
     }
   }
+  g_pdl_trigger();
 }
 
 cudaError_t generic_marlin_w4a4_smalln_splitk_bf16(
@@ -13900,17 +14188,21 @@ cudaError_t generic_marlin_w4a4_smalln_splitk_bf16(
   }
   const bool use_s6b = (s_base >= 0);
   const uint32_t s_base4 = use_s6b ? (static_cast<uint32_t>(s_base & 0xFF) * 0x01010101u) : 0u;
-  auto launch = [&]<bool S6B>() {
-    constexpr size_t sv = S6B ? 12ULL : 16ULL;
-    size_t smem = 2ULL * (32ULL + 4ULL + 128ULL + sv) * sizeof(uint4);
-    generic_marlin_w4a4_smalln_splitk_kernel<S6B>
-        <<<dim3(N / 64, kSmallNSplitK), 128, smem, stream>>>(
-            a_fp4, a_sc, b_pack, s_pack, g_smalln_part[dev], w_pts, c_out,
-            g_smalln_cnt[dev], M, N, K, s_base4);
+  auto launch = [&]<bool S6B, int BNW>() {
+    constexpr size_t sv = static_cast<size_t>(BNW) * (S6B ? 3ULL : 4ULL);
+    size_t smem = 2ULL * (32ULL + 4ULL + static_cast<size_t>(BNW) * 32ULL + sv) * sizeof(uint4);
+    return launch_generic_pdl(
+        generic_marlin_w4a4_smalln_splitk_kernel<S6B, BNW>,
+        dim3(N / (BNW * 16), kSmallNSplitK), dim3(BNW * 32), smem, stream,
+        a_fp4, a_sc, b_pack, s_pack, g_smalln_part[dev], w_pts, c_out,
+        g_smalln_cnt[dev], M, N, K, s_base4);
   };
-  if (use_s6b) launch.template operator()<true>();
-  else launch.template operator()<false>();
-  return cudaGetLastError();
+  if (N <= 256) {
+    if (use_s6b) return launch.template operator()<true, 2>();
+    return launch.template operator()<false, 2>();
+  }
+  if (use_s6b) return launch.template operator()<true, 4>();
+  return launch.template operator()<false, 4>();
 }
 
 template <bool S_6B, int BN_WARPS, int STAGES = 4>
@@ -13976,6 +14268,7 @@ __device__ __forceinline__ void w4a4_decode_nosplit_body(
   };
 
   float acc[2][4] = {};
+  g_pdl_wait();
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   const int rn = lane & 7, ti = lane >> 3;
 #endif
@@ -14049,6 +14342,7 @@ __device__ __forceinline__ void w4a4_decode_nosplit_body(
           __float22bfloat162_rn(make_float2(acc[nt][2] * g_sc, acc[nt][3] * g_sc));
     }
   }
+  g_pdl_trigger();
 }
 
 template <bool S_6B, int BN_WARPS, int STAGES = 4>
@@ -14124,18 +14418,17 @@ cudaError_t generic_marlin_w4a4_decode_nosplit_bf16(
   auto launch = [&]<bool S6B, int BNW>() {
     constexpr size_t sv = static_cast<size_t>(BNW) * (S6B ? 3ULL : 4ULL);
     size_t smem = STAGES * (32ULL + 4ULL + static_cast<size_t>(BNW) * 32ULL + sv) * sizeof(uint4);
-    generic_marlin_w4a4_decode_nosplit_kernel<S6B, BNW, STAGES>
-        <<<dim3(N / (BNW * 16)), BNW * 32, smem, stream>>>(
-            a_fp4, a_sc, b_pack, s_pack, w_pts, c_out, M, N, K, s_base4);
+    return launch_generic_pdl(
+        generic_marlin_w4a4_decode_nosplit_kernel<S6B, BNW, STAGES>,
+        dim3(N / (BNW * 16)), dim3(BNW * 32), smem, stream,
+        a_fp4, a_sc, b_pack, s_pack, w_pts, c_out, M, N, K, s_base4);
   };
   if (N <= 4096) {
-    if (use_s6b) launch.template operator()<true, 2>();
-    else launch.template operator()<false, 2>();
-  } else {
-    if (use_s6b) launch.template operator()<true, 4>();
-    else launch.template operator()<false, 4>();
+    if (use_s6b) return launch.template operator()<true, 2>();
+    return launch.template operator()<false, 2>();
   }
-  return cudaGetLastError();
+  if (use_s6b) return launch.template operator()<true, 4>();
+  return launch.template operator()<false, 4>();
 }
 
 cudaError_t generic_marlin_w4a4_decode_dual_bf16(
@@ -14170,16 +14463,93 @@ cudaError_t generic_marlin_w4a4_decode_dual_bf16(
   auto launch = [&]<bool S1, bool S2>() {
     constexpr size_t sv = (S1 && S2) ? 12ULL : 16ULL;
     size_t smem = STAGES * (32ULL + 4ULL + 128ULL + sv) * sizeof(uint4);
-    generic_marlin_w4a4_decode_dual_kernel<S1, S2, STAGES>
-        <<<dim3((N1 + N2) / 64), 128, smem, stream>>>(
-            a_fp4, a_sc, b1_pack, s1_pack, w1_pts, c1_out, N1, s1_b4,
-            b2_pack, s2_pack, w2_pts, c2_out, N2, s2_b4, M, K);
+    return launch_generic_pdl(
+        generic_marlin_w4a4_decode_dual_kernel<S1, S2, STAGES>,
+        dim3((N1 + N2) / 64), dim3(128), smem, stream,
+        a_fp4, a_sc, b1_pack, s1_pack, w1_pts, c1_out, N1, s1_b4,
+        b2_pack, s2_pack, w2_pts, c2_out, N2, s2_b4, M, K);
   };
-  if (s1_6b && s2_6b) launch.template operator()<true, true>();
-  else if (s1_6b) launch.template operator()<true, false>();
-  else if (s2_6b) launch.template operator()<false, true>();
-  else launch.template operator()<false, false>();
-  return cudaGetLastError();
+  if (s1_6b && s2_6b) return launch.template operator()<true, true>();
+  if (s1_6b) return launch.template operator()<true, false>();
+  if (s2_6b) return launch.template operator()<false, true>();
+  return launch.template operator()<false, false>();
+}
+
+struct MultiProjArgs {
+  W4A4MultiProjDesc p[4];
+  int tile_end[4];
+  uint32_t s_base4[4];
+  int n_projs;
+};
+
+template <int STAGES = 4>
+__global__ void __launch_bounds__(128)
+generic_marlin_w4a4_decode_multi_kernel(
+    const uint8_t* __restrict__ a_fp4,
+    const uint8_t* __restrict__ a_sc,
+    MultiProjArgs args,
+    int M,
+    int K) {
+  extern __shared__ uint4 smem[];
+  __shared__ uint32_t sS_u32[64];
+  int pi = 0;
+  int tile_start = 0;
+  while (pi < args.n_projs - 1 && static_cast<int>(blockIdx.x) >= args.tile_end[pi]) {
+    tile_start = args.tile_end[pi];
+    ++pi;
+  }
+  const int local_tile = static_cast<int>(blockIdx.x) - tile_start;
+  const W4A4MultiProjDesc& d = args.p[pi];
+  if (d.s_base >= 0) {
+    w4a4_decode_nosplit_body<true, 4, STAGES>(
+        a_fp4, a_sc, d.b_pack, d.s_pack, d.w_pts, d.c_out,
+        M, d.N, K, args.s_base4[pi], local_tile, smem, sS_u32);
+  } else {
+    w4a4_decode_nosplit_body<false, 4, STAGES>(
+        a_fp4, a_sc, d.b_pack, d.s_pack, d.w_pts, d.c_out,
+        M, d.N, K, 0u, local_tile, smem, sS_u32);
+  }
+}
+
+cudaError_t generic_marlin_w4a4_decode_multi_bf16(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sc,
+    const W4A4MultiProjDesc* projs,
+    int n_projs,
+    int M,
+    int K,
+    cudaStream_t stream) {
+  if (!g_is_sm120_device()) return cudaErrorNotSupported;
+  if (!a_fp4 || !a_sc || !projs || n_projs < 1 || n_projs > 4 ||
+      M <= 0 || M > 16 || K <= 0 || (K % 64) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  MultiProjArgs args{};
+  args.n_projs = n_projs;
+  int total_tiles = 0;
+  bool all_s6b = true;
+  for (int i = 0; i < n_projs; ++i) {
+    const auto& d = projs[i];
+    if (!d.b_pack || !d.s_pack || !d.c_out || d.N <= 0 || (d.N % 64) != 0) {
+      return cudaErrorInvalidValue;
+    }
+    args.p[i] = d;
+    total_tiles += (d.N >> 6);
+    args.tile_end[i] = total_tiles;
+    if (d.s_base >= 0) {
+      args.s_base4[i] = static_cast<uint32_t>(d.s_base & 0xFF) * 0x01010101u;
+    } else {
+      args.s_base4[i] = 0u;
+      all_s6b = false;
+    }
+  }
+  constexpr int STAGES = 4;
+  const size_t sv = all_s6b ? 12ULL : 16ULL;
+  const size_t smem = STAGES * (32ULL + 4ULL + 128ULL + sv) * sizeof(uint4);
+  return launch_generic_pdl(
+      generic_marlin_w4a4_decode_multi_kernel<STAGES>,
+      dim3(total_tiles), dim3(128), smem, stream,
+      a_fp4, a_sc, args, M, K);
 }
 
 template <bool G_S6B, bool G_W4A4, bool U_S6B, bool U_W4A4>

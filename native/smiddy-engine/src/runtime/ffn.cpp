@@ -235,6 +235,13 @@ inline bool moe_verify_f16acc_enabled() {
        std::string(std::getenv("SMIDDY_MOE_VERIFY_F16ACC")) == "1");
   return on;
 }
+
+inline bool router_zero_copy_enabled() {
+  static const bool on =
+      !(std::getenv("SMIDDY_ROUTER_ZERO_COPY") &&
+        std::string(std::getenv("SMIDDY_ROUTER_ZERO_COPY")) == "0");
+  return on;
+}
 }  // namespace
 
 cudaError_t RoutedMoeMlp::run_router_d2h(
@@ -245,6 +252,9 @@ cudaError_t RoutedMoeMlp::run_router_d2h(
   int tk = moe.top_k;
   int n_assign = M * tk;
   const bool fuse_sg = can_fuse_router_sgate(ctx, shared_gate_opt, M);
+  const bool use_zc =
+      router_zero_copy_enabled() && M <= 16 &&
+      ctx.d_topk_ids_host != nullptr && ctx.d_topk_weights_host != nullptr;
   cudaError_t ce = cuda::generic_bf16_linear(
       ctx.h, moe.router_w, ctx.router_logits_bf16, M, E, ctx.mc.hidden_size, ctx.stream,
       fuse_sg ? shared_gate_opt->w_bf16 : nullptr,
@@ -252,13 +262,17 @@ cudaError_t RoutedMoeMlp::run_router_d2h(
   if (ce == cudaSuccess) {
     ce = cuda::generic_moe_router_topk_bf16(
         ctx.router_logits_bf16, ctx.d_topk_ids, ctx.d_topk_weights,
-        M, E, tk, ctx.mc.norm_topk_prob, ctx.stream);
+        M, E, tk, ctx.mc.norm_topk_prob, ctx.stream,
+        use_zc ? ctx.d_topk_ids_host : nullptr,
+        use_zc ? ctx.d_topk_weights_host : nullptr);
   }
-  if (ce == cudaSuccess) {
-    ce = cudaMemcpyAsync(ctx.h_topk_ids_pin, ctx.d_topk_ids, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
-  }
-  if (ce == cudaSuccess) {
-    ce = cudaMemcpyAsync(ctx.h_topk_weights_pin, ctx.d_topk_weights, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+  if (!use_zc) {
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(ctx.h_topk_ids_pin, ctx.d_topk_ids, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+    }
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(ctx.h_topk_weights_pin, ctx.d_topk_weights, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+    }
   }
   return ce;
 }
@@ -370,6 +384,9 @@ cudaError_t RoutedMoeMlp::run(
     const bool fuse_sg =
         shared_gate_done_inout != nullptr && !(*shared_gate_done_inout) &&
         can_fuse_router_sgate(ctx, shared_gate_overlap, M);
+    const bool use_zc =
+        router_zero_copy_enabled() && M <= 16 &&
+        ctx.d_topk_ids_host != nullptr && ctx.d_topk_weights_host != nullptr;
     ce = cuda::generic_bf16_linear(
         ctx.h, moe.router_w, ctx.router_logits_bf16, M, E, ctx.mc.hidden_size, ctx.stream,
         fuse_sg ? shared_gate_overlap->w_bf16 : nullptr,
@@ -378,7 +395,9 @@ cudaError_t RoutedMoeMlp::run(
     if (ce == cudaSuccess) {
       ce = cuda::generic_moe_router_topk_bf16(
           ctx.router_logits_bf16, ctx.d_topk_ids, ctx.d_topk_weights,
-          M, E, tk, ctx.mc.norm_topk_prob, ctx.stream);
+          M, E, tk, ctx.mc.norm_topk_prob, ctx.stream,
+          use_zc ? ctx.d_topk_ids_host : nullptr,
+          use_zc ? ctx.d_topk_weights_host : nullptr);
     }
   }
   const int n_slots = M * tk;
@@ -626,11 +645,16 @@ cudaError_t RoutedMoeMlp::run(
                              size_t(E) * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream);
       }
     } else {
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(ctx.h_topk_ids_pin, ctx.d_topk_ids, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(ctx.h_topk_weights_pin, ctx.d_topk_weights, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+      const bool use_zc =
+          router_zero_copy_enabled() && M <= 16 &&
+          ctx.d_topk_ids_host != nullptr && ctx.d_topk_weights_host != nullptr;
+      if (!use_zc) {
+        if (ce == cudaSuccess) {
+          ce = cudaMemcpyAsync(ctx.h_topk_ids_pin, ctx.d_topk_ids, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cudaMemcpyAsync(ctx.h_topk_weights_pin, ctx.d_topk_weights, size_t(n_assign) * 4, cudaMemcpyDeviceToHost, ctx.stream);
+        }
       }
     }
   }

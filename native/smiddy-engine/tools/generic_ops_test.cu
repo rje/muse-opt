@@ -6447,6 +6447,240 @@ void test_sprint_6u() {
   }
 }
 
+void test_sprint_6v() {
+  std::mt19937 rng(6022);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  auto rand_bf16 = [&](size_t n) {
+    std::vector<__nv_bfloat16> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = __float2bfloat16_rn(dist(rng));
+    return v;
+  };
+  auto make_w4a4 = [](int N, int K, float pts_val, int seed, bool use_s6b,
+                      uint8_t** db_out, uint8_t** ds_out, float** dpts_out, int* sb_out) {
+    size_t qb = static_cast<size_t>(N) * (K / 2);
+    size_t sb = static_cast<size_t>(N) * (K / 16);
+    std::vector<uint8_t> hq(qb), hs(sb);
+    for (size_t i = 0; i < qb; ++i) {
+      int a = (static_cast<int>(i * 3 + seed) % 15) + 1;
+      int b = (static_cast<int>(i * 7 + seed * 3) % 15) + 1;
+      hq[i] = static_cast<uint8_t>((a & 0xF) | ((b & 0xF) << 4));
+    }
+    for (size_t i = 0; i < sb; ++i) hs[i] = static_cast<uint8_t>(56 + (static_cast<int>(i * 5 + seed) % 40));
+    int s_base = -1;
+    if (use_s6b) {
+      smiddy::cuda::marlin_can_pack_s6b_raw(hs.data(), sb, &s_base, false);
+      if (s_base > 192) s_base = 192;
+    }
+    size_t s_store = (s_base >= 0) ? ((sb / 4) * 3) : sb;
+    uint8_t *dq = nullptr, *dsr = nullptr, *db = nullptr, *ds_rep = nullptr, *ds_s6 = nullptr;
+    float* dpts = nullptr;
+    check_cuda(cudaMalloc(&dq, qb), "6v_q");
+    check_cuda(cudaMalloc(&dsr, sb), "6v_sr");
+    check_cuda(cudaMalloc(&db, qb), "6v_b");
+    check_cuda(cudaMalloc(&ds_rep, sb), "6v_dsr");
+    if (s_base >= 0) check_cuda(cudaMalloc(&ds_s6, s_store), "6v_ds6");
+    check_cuda(cudaMalloc(&dpts, 4), "6v_pts");
+    check_cuda(cudaMemcpy(dq, hq.data(), qb, cudaMemcpyHostToDevice), "6v_cq");
+    check_cuda(cudaMemcpy(dsr, hs.data(), sb, cudaMemcpyHostToDevice), "6v_csr");
+    check_cuda(cudaMemcpy(dpts, &pts_val, 4, cudaMemcpyHostToDevice), "6v_cpts");
+    check_cuda(smiddy::cuda::marlin_repack_nvfp4(
+        dq, dsr, db, ds_rep, N, K, smiddy::cuda::MarlinMode::W4A4, false, 0), "6v_rep");
+    if (s_base >= 0) {
+      check_cuda(smiddy::cuda::marlin_pack_s6b_device(ds_rep, sb, ds_s6, s_base, false, 0), "6v_ps6");
+      cudaFree(ds_rep);
+      *ds_out = ds_s6;
+    } else {
+      *ds_out = ds_rep;
+    }
+    cudaFree(dq); cudaFree(dsr);
+    *db_out = db; *dpts_out = dpts; *sb_out = s_base;
+  };
+  auto check_bf16_cos = [](const __nv_bfloat16* dref, const __nv_bfloat16* dgot, size_t n,
+                           double min_cos, float max_abs_tol, const char* label) {
+    std::vector<__nv_bfloat16> hr(n), hg(n);
+    check_cuda(cudaMemcpy(hr.data(), dref, n * 2, cudaMemcpyDeviceToHost), "6v_rr");
+    check_cuda(cudaMemcpy(hg.data(), dgot, n * 2, cudaMemcpyDeviceToHost), "6v_rg");
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    float mx = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+      float vr = __bfloat162float(hr[i]), vg = __bfloat162float(hg[i]);
+      mx = std::max(mx, std::fabs(vg - vr));
+      dot += double(vg) * double(vr); n0 += double(vg) * double(vg); n1 += double(vr) * double(vr);
+    }
+    double cs = dot / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+    if (!(cs >= min_cos && mx <= max_abs_tol)) {
+      std::fprintf(stderr, "FAIL %s: cos=%.6f max_err=%.6f\n", label, cs, mx);
+      std::exit(1);
+    }
+    std::printf("  [OK] %s: cos=%.6f max_err=%.6f\n", label, cs, mx);
+    ++g_checks;
+  };
+
+  // 1. Zero-copy mapped-host router topk (M=6, E=256, tk=8)
+  {
+    constexpr int M = 6, E = 256, TK = 8;
+    auto hl = rand_bf16(static_cast<size_t>(M) * E);
+    __nv_bfloat16* dl = nullptr;
+    int32_t *did = nullptr, *did_r = nullptr, *hid = nullptr, *did_h = nullptr;
+    float *dw = nullptr, *dw_r = nullptr, *hw = nullptr, *dw_h = nullptr;
+    check_cuda(cudaMalloc(&dl, hl.size() * 2), "6v_tl");
+    check_cuda(cudaMalloc(&did, static_cast<size_t>(M) * TK * 4), "6v_tid");
+    check_cuda(cudaMalloc(&did_r, static_cast<size_t>(M) * TK * 4), "6v_tidr");
+    check_cuda(cudaMalloc(&dw, static_cast<size_t>(M) * TK * 4), "6v_tw");
+    check_cuda(cudaMalloc(&dw_r, static_cast<size_t>(M) * TK * 4), "6v_twr");
+    check_cuda(cudaHostAlloc(&hid, static_cast<size_t>(M) * TK * 4, cudaHostAllocMapped), "6v_hid");
+    check_cuda(cudaHostAlloc(&hw, static_cast<size_t>(M) * TK * 4, cudaHostAllocMapped), "6v_hw");
+    check_cuda(cudaHostGetDevicePointer(&did_h, hid, 0), "6v_dp1");
+    check_cuda(cudaHostGetDevicePointer(&dw_h, hw, 0), "6v_dp2");
+    check_cuda(cudaMemcpy(dl, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice), "6v_ctl");
+    check_cuda(smiddy::cuda::generic_moe_router_topk_bf16(dl, did_r, dw_r, M, E, TK, true, 0), "6v_tk_r");
+    check_cuda(smiddy::cuda::generic_moe_router_topk_bf16(dl, did, dw, M, E, TK, true, 0, did_h, dw_h), "6v_tk_z");
+    check_cuda(cudaDeviceSynchronize(), "6v_tk_sync");
+    std::vector<int32_t> hr_i(static_cast<size_t>(M) * TK), hd_i(static_cast<size_t>(M) * TK);
+    std::vector<float> hr_w(static_cast<size_t>(M) * TK), hd_w(static_cast<size_t>(M) * TK);
+    check_cuda(cudaMemcpy(hr_i.data(), did_r, hr_i.size() * 4, cudaMemcpyDeviceToHost), "6v_cp1");
+    check_cuda(cudaMemcpy(hd_i.data(), did, hd_i.size() * 4, cudaMemcpyDeviceToHost), "6v_cp2");
+    check_cuda(cudaMemcpy(hr_w.data(), dw_r, hr_w.size() * 4, cudaMemcpyDeviceToHost), "6v_cp3");
+    check_cuda(cudaMemcpy(hd_w.data(), dw, hd_w.size() * 4, cudaMemcpyDeviceToHost), "6v_cp4");
+    if (std::memcmp(hr_i.data(), hd_i.data(), hr_i.size() * 4) != 0 ||
+        std::memcmp(hr_i.data(), hid, hr_i.size() * 4) != 0 ||
+        std::memcmp(hr_w.data(), hd_w.data(), hr_w.size() * 4) != 0 ||
+        std::memcmp(hr_w.data(), hw, hr_w.size() * 4) != 0) {
+      std::fprintf(stderr, "FAIL sprint_6v_router_topk_zerocopy\n");
+      std::exit(1);
+    }
+    std::printf("  [OK] sprint_6v_router_topk_zerocopy(M=6,E=256,tk=8): bit-exact\n");
+    ++g_checks;
+    cudaFree(dl); cudaFree(did); cudaFree(did_r); cudaFree(dw); cudaFree(dw_r);
+    cudaFreeHost(hid); cudaFreeHost(hw);
+  }
+
+  // 2. BF16-MMA Split-K router GEMV (M=6, N=256, K=2048, with & without extra_w/extra_y)
+  for (int with_extra = 0; with_extra < 2; ++with_extra) {
+    constexpr int M = 6, N = 256, K = 2048;
+    auto hx = rand_bf16(static_cast<size_t>(M) * K);
+    auto hw = rand_bf16(static_cast<size_t>(N) * K);
+    auto hew = rand_bf16(static_cast<size_t>(K));
+    __nv_bfloat16 *dx = nullptr, *dw = nullptr, *dew = nullptr, *dy = nullptr, *dey = nullptr;
+    check_cuda(cudaMalloc(&dx, hx.size() * 2), "6v_rx");
+    check_cuda(cudaMalloc(&dw, hw.size() * 2), "6v_rw");
+    check_cuda(cudaMalloc(&dew, hew.size() * 2), "6v_rew");
+    check_cuda(cudaMalloc(&dy, static_cast<size_t>(M) * N * 2), "6v_ry");
+    check_cuda(cudaMalloc(&dey, static_cast<size_t>(M) * 2), "6v_rey");
+    check_cuda(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "6v_rcx");
+    check_cuda(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice), "6v_rcw");
+    check_cuda(cudaMemcpy(dew, hew.data(), hew.size() * 2, cudaMemcpyHostToDevice), "6v_rcew");
+    check_cuda(smiddy::cuda::generic_bf16_linear(
+        dx, dw, dy, M, N, K, 0,
+        with_extra ? dew : nullptr,
+        with_extra ? dey : nullptr), "6v_rmma");
+    check_cuda(cudaDeviceSynchronize(), "6v_rsync");
+    std::vector<__nv_bfloat16> hy(static_cast<size_t>(M) * N);
+    std::vector<__nv_bfloat16> hey(static_cast<size_t>(M));
+    check_cuda(cudaMemcpy(hy.data(), dy, hy.size() * 2, cudaMemcpyDeviceToHost), "6v_rcy");
+    if (with_extra) check_cuda(cudaMemcpy(hey.data(), dey, hey.size() * 2, cudaMemcpyDeviceToHost), "6v_rcey");
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    float mx = 0.0f;
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+          acc += __bfloat162float(hx[static_cast<size_t>(m) * K + k]) *
+                 __bfloat162float(hw[static_cast<size_t>(n) * K + k]);
+        }
+        float vg = __bfloat162float(hy[static_cast<size_t>(m) * N + n]);
+        mx = std::max(mx, std::fabs(vg - acc));
+        dot += double(vg) * double(acc); n0 += double(vg) * double(vg); n1 += double(acc) * double(acc);
+      }
+      if (with_extra) {
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+          acc += __bfloat162float(hx[static_cast<size_t>(m) * K + k]) *
+                 __bfloat162float(hew[static_cast<size_t>(k)]);
+        }
+        float vg = __bfloat162float(hey[m]);
+        mx = std::max(mx, std::fabs(vg - acc));
+      }
+    }
+    double cs = dot / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+    if (!(cs >= 0.99999 && mx <= 0.1f)) {
+      std::fprintf(stderr, "FAIL sprint_6v_router_mma extra=%d: cos=%.6f mx=%.6f\n", with_extra, cs, mx);
+      std::exit(1);
+    }
+    std::printf("  [OK] sprint_6v_router_mma(extra=%d): cos=%.6f max_err=%.6f\n", with_extra, cs, mx);
+    ++g_checks;
+    cudaFree(dx); cudaFree(dw); cudaFree(dew); cudaFree(dy); cudaFree(dey);
+  }
+
+  cudaDeviceProp prop{};
+  cudaGetDeviceProperties(&prop, 0);
+  if (prop.major * 10 + prop.minor == 120) {
+    // 3. Multi-output W4A4 decode (4 projs: 8192, 512, 512, 640, mixed s6b/8b)
+    {
+      constexpr int M = 6, K = 2048;
+      const int Ns[4] = {8192, 512, 512, 640};
+      const bool s6s[4] = {true, false, true, false};
+      auto ha = rand_bf16(static_cast<size_t>(M) * K);
+      __nv_bfloat16 *da = nullptr, *dref[4] = {}, *dgot[4] = {};
+      uint8_t *dafp = nullptr, *dasc = nullptr, *wb[4] = {}, *ws[4] = {};
+      float* wp[4] = {};
+      int sb[4] = {-1, -1, -1, -1};
+      check_cuda(cudaMalloc(&da, ha.size() * 2), "6v_ma");
+      check_cuda(cudaMalloc(&dafp, static_cast<size_t>(M) * (K / 2)), "6v_maf");
+      check_cuda(cudaMalloc(&dasc, static_cast<size_t>(M) * (K / 16)), "6v_mas");
+      check_cuda(cudaMemcpy(da, ha.data(), ha.size() * 2, cudaMemcpyHostToDevice), "6v_mca");
+      check_cuda(smiddy::cuda::quant_bf16_to_nvfp4(da, nullptr, dafp, dasc, M, K, 0), "6v_mq");
+      smiddy::cuda::W4A4MultiProjDesc ds[4];
+      for (int i = 0; i < 4; ++i) {
+        make_w4a4(Ns[i], K, 0.002f + 0.0005f * i, 71 + i * 11, s6s[i], &wb[i], &ws[i], &wp[i], &sb[i]);
+        check_cuda(cudaMalloc(&dref[i], static_cast<size_t>(M) * Ns[i] * 2), "6v_mr");
+        check_cuda(cudaMalloc(&dgot[i], static_cast<size_t>(M) * Ns[i] * 2), "6v_mg");
+        check_cuda(smiddy::cuda::marlin_w4a4_linear(
+            dafp, dasc, nullptr, reinterpret_cast<const uint4*>(wb[i]), reinterpret_cast<const uint4*>(ws[i]),
+            wp[i], false, dref[i], M, Ns[i], K, 0, sb[i]), "6v_mref");
+        ds[i] = {reinterpret_cast<const uint4*>(wb[i]), reinterpret_cast<const uint4*>(ws[i]),
+                 wp[i], dgot[i], Ns[i], sb[i]};
+      }
+      check_cuda(smiddy::cuda::generic_marlin_w4a4_decode_multi_bf16(dafp, dasc, ds, 4, M, K, 0), "6v_mgot");
+      for (int i = 0; i < 4; ++i) {
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "sprint_6v_multi_p%d_N%d_%s", i, Ns[i], s6s[i] ? "s6b" : "8b");
+        check_bf16_cos(dref[i], dgot[i], static_cast<size_t>(M) * Ns[i], 0.999999, 1e-2f, lbl);
+        cudaFree(dref[i]); cudaFree(dgot[i]); cudaFree(wb[i]); cudaFree(ws[i]); cudaFree(wp[i]);
+      }
+      cudaFree(da); cudaFree(dafp); cudaFree(dasc);
+    }
+
+    // 4. 128-CTA BN_WARPS=2 W4A4 smalln_splitk (M=6, N=256, K=8192, 8b & s6b)
+    for (int s6 = 0; s6 < 2; ++s6) {
+      constexpr int M = 6, N = 256, K = 8192;
+      auto ha = rand_bf16(static_cast<size_t>(M) * K);
+      __nv_bfloat16 *da = nullptr, *dref = nullptr, *dgot = nullptr;
+      uint8_t *dafp = nullptr, *dasc = nullptr, *wb = nullptr, *ws = nullptr;
+      float* wp = nullptr;
+      int sb = -1;
+      make_w4a4(N, K, 0.001f, 91 + s6 * 7, s6 != 0, &wb, &ws, &wp, &sb);
+      check_cuda(cudaMalloc(&da, ha.size() * 2), "6v_sa");
+      check_cuda(cudaMalloc(&dafp, static_cast<size_t>(M) * (K / 2)), "6v_saf");
+      check_cuda(cudaMalloc(&dasc, static_cast<size_t>(M) * (K / 16)), "6v_sas");
+      check_cuda(cudaMalloc(&dref, static_cast<size_t>(M) * N * 2), "6v_sr");
+      check_cuda(cudaMalloc(&dgot, static_cast<size_t>(M) * N * 2), "6v_sg");
+      check_cuda(cudaMemcpy(da, ha.data(), ha.size() * 2, cudaMemcpyHostToDevice), "6v_sca");
+      check_cuda(smiddy::cuda::quant_bf16_to_nvfp4(da, nullptr, dafp, dasc, M, K, 0), "6v_sq");
+      check_cuda(smiddy::cuda::marlin_w4a4_linear(
+          dafp, dasc, nullptr, reinterpret_cast<const uint4*>(wb), reinterpret_cast<const uint4*>(ws),
+          wp, false, dref, M, N, K, 0, sb), "6v_sref");
+      check_cuda(smiddy::cuda::generic_marlin_w4a4_smalln_splitk_bf16(
+          dafp, dasc, reinterpret_cast<const uint4*>(wb), reinterpret_cast<const uint4*>(ws),
+          wp, dgot, M, N, K, 0, sb), "6v_sgot");
+      check_bf16_cos(dref, dgot, static_cast<size_t>(M) * N, 0.999999, 1e-2f,
+                     s6 ? "sprint_6v_smalln_bnw2_s6b" : "sprint_6v_smalln_bnw2_8b");
+      cudaFree(da); cudaFree(dafp); cudaFree(dasc); cudaFree(dref); cudaFree(dgot);
+      cudaFree(wb); cudaFree(ws); cudaFree(wp);
+    }
+  }
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -6559,6 +6793,8 @@ int main() {
   test_sprint_6t();
   // Sprint 6U: zero-SplitK/dual W4A4 decode, fused shared_expert NVFP4 output, W4A4 HC decode
   test_sprint_6u();
+  // Sprint 6V: zero-copy topk, BF16-MMA router, multi-proj W4A4 decode, 128-CTA W4A4 HC down
+  test_sprint_6v();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }

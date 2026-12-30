@@ -273,6 +273,8 @@ struct RuntimeContext {
   __nv_bfloat16* exp_out_buf = nullptr;
   int32_t* h_topk_ids_pin = nullptr;
   float* h_topk_weights_pin = nullptr;
+  int32_t* d_topk_ids_host = nullptr;      // Device alias for mapped h_topk_ids_pin (do not cudaFree)
+  float* d_topk_weights_host = nullptr;    // Device alias for mapped h_topk_weights_pin (do not cudaFree)
   int32_t* h_exp_row_ids_pin = nullptr;
   int32_t* h_exp_slot_ids_pin = nullptr;
   float* h_exp_weights_pin = nullptr;

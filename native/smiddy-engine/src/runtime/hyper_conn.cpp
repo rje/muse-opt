@@ -123,6 +123,9 @@ cudaError_t run_hc_mix_in_impl(
       gr.block_inject.bias == nullptr && gr.block_inject.N <= 8;
   static const bool hc_dec_w4a4 =
       (std::getenv("SMIDDY_HC_DECODE_W4A4") && std::string(std::getenv("SMIDDY_HC_DECODE_W4A4")) == "1");
+  static const bool hc_down_w4a4 =
+      hc_dec_w4a4 ||
+      !(std::getenv("SMIDDY_HC_DOWN_W4A4") && std::string(std::getenv("SMIDDY_HC_DOWN_W4A4")) == "0");
   auto is_sm120_dev = [](int dev) -> bool {
     static int cached[16] = {};
     if (dev < 0 || dev >= 16) return false;
@@ -142,7 +145,7 @@ cudaError_t run_hc_mix_in_impl(
       gr.mix_down.bias == nullptr && (gr.mix_down.N % 64) == 0 && gr.mix_down.N <= 512 &&
       (gr.mix_down.K % 64) == 0 && gr.mix_down.K >= 2048;
   const bool down_splitk_w4a4 =
-      down_splitk && hc_dec_w4a4 && gr.mix_down.is_w4a4 && is_sm120_dev(ctx.device_id) &&
+      down_splitk && hc_down_w4a4 && gr.mix_down.is_w4a4 && is_sm120_dev(ctx.device_id) &&
       ctx.w4a4_a_fp4 != nullptr && static_cast<size_t>(M) * gr.mix_down.K <= ctx.w4a4_a_cap_elems;
   const bool down_w4a4 = (use_fused && !down_splitk && can_w4a4_linear(ctx, gr.mix_down, M)) || down_splitk_w4a4;
   auto& sp = subop_prof();

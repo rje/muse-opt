@@ -1321,8 +1321,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMalloc(&I->d_exp_row_ids, n_assign * 4) != cudaSuccess ||
         cudaMalloc(&I->d_exp_slot_ids, n_assign * 4) != cudaSuccess ||
         cudaMalloc(&I->d_exp_weights, n_assign * 4) != cudaSuccess ||
-        cudaMallocHost(&I->h_topk_ids_pin, n_assign * 4) != cudaSuccess ||
-        cudaMallocHost(&I->h_topk_weights_pin, n_assign * 4) != cudaSuccess ||
+        cudaHostAlloc(&I->h_topk_ids_pin, n_assign * 4, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc(&I->h_topk_weights_pin, n_assign * 4, cudaHostAllocMapped) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_row_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_slot_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_weights_pin, n_assign * 4) != cudaSuccess ||
@@ -1339,6 +1339,18 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMalloc(&I->d_wp_exp_off, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
         cudaMallocHost(&I->h_wp_exp_off_pin, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
         [&]() {
+          void* pid = nullptr;
+          void* pw = nullptr;
+          if (cudaHostGetDevicePointer(&pid, I->h_topk_ids_pin, 0) == cudaSuccess &&
+              cudaHostGetDevicePointer(&pw, I->h_topk_weights_pin, 0) == cudaSuccess) {
+            I->d_topk_ids_host = static_cast<int32_t*>(pid);
+            I->d_topk_weights_host = static_cast<float*>(pw);
+          } else {
+            I->d_topk_ids_host = nullptr;
+            I->d_topk_weights_host = nullptr;
+            cudaGetLastError();
+          }
+          cuda::init_generic_smalln_scratch(I->device_id, I->stream);
           const size_t max_va = std::max<size_t>(128ULL, static_cast<size_t>(I->max_top_k) * RuntimeContext::kMaxVerifyM);
           I->verify_pack_ints = max_va * 6ULL;
           return cudaMallocHost(&I->h_verify_pack_pin, I->verify_pack_ints * sizeof(int32_t)) == cudaSuccess &&

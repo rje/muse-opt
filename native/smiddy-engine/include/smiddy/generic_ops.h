@@ -454,6 +454,7 @@ cudaError_t generic_argmax_rows_bf16(
 
 // MoE router softmax + exact top-k selection (supports E <= 1024, deterministic lower-id tie-break).
 // router_logits: [M, E] BF16 -> topk_ids: [M, top_k] I32, topk_weights: [M, top_k] F32.
+// Optional host_topk_ids / host_topk_weights are mapped-host device aliases for zero-copy D2H.
 cudaError_t generic_moe_router_topk_bf16(
     const __nv_bfloat16* router_logits,
     int32_t* topk_ids,
@@ -462,7 +463,9 @@ cudaError_t generic_moe_router_topk_bf16(
     int E,
     int top_k,
     bool norm_topk_prob,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t* host_topk_ids = nullptr,
+    float* host_topk_weights = nullptr);
 
 // Gather rows dst[r, :] = src[row_ids[r], :] for r in [0, n_rows).
 cudaError_t generic_gather_rows_bf16(
@@ -1144,6 +1147,25 @@ cudaError_t generic_marlin_w4a4_decode_dual_bf16(
     __nv_bfloat16* c2_out,
     int N2,
     int s2_base,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+struct W4A4MultiProjDesc {
+  const uint4* b_pack;
+  const uint4* s_pack;
+  const float* w_pts;
+  __nv_bfloat16* c_out;
+  int N;
+  int s_base;
+};
+
+// Native sm_120a multi-output (1..4) zero-SplitK W4A4 decode GEMM sharing one prequantized input A.
+cudaError_t generic_marlin_w4a4_decode_multi_bf16(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sc,
+    const W4A4MultiProjDesc* projs,
+    int n_projs,
     int M,
     int K,
     cudaStream_t stream);
