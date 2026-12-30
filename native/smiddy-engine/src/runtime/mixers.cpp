@@ -244,6 +244,7 @@ void GatedDeltaNetMixer::free_all() {
   in_proj_z.free_all();
   in_proj_a.free_all();
   in_proj_b.free_all();
+  in_proj_ab.free_all();
   out_proj.free_all();
   f(conv1d_w);
   f(norm_w);
@@ -268,7 +269,7 @@ void GatedDeltaNetMixer::reset_state(cudaStream_t st) {
 
 bool GatedDeltaNetMixer::has_offloaded_weights() const {
   return in_proj_qkv.offloaded || in_proj_z.offloaded || in_proj_a.offloaded ||
-         in_proj_b.offloaded || out_proj.offloaded;
+         in_proj_b.offloaded || in_proj_ab.offloaded || out_proj.offloaded;
 }
 
 bool GatedDeltaNetMixer::has_offloaded_dense_weights() const {
@@ -284,8 +285,18 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   cudaError_t ce = gdn_q ? quant_w4a4_input(ctx, ctx.h, M, in_proj_qkv.K) : cudaSuccess;
   if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_qkv, ctx.h, ctx.gdn_qkv_buf, M, gdn_q);
   if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M, gdn_q);
-  if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_a, ctx.h, ctx.gdn_a_buf, M);
-  if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, ctx.gdn_b_buf, M);
+  if (ce == cudaSuccess) {
+    if (in_proj_ab.w_bf16 != nullptr && !in_proj_ab.offloaded && ctx.gdn_ab_buf != nullptr) {
+      ce = run_linear(ctx, in_proj_ab, ctx.h, ctx.gdn_ab_buf, M);
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_split_2d_bf16(
+            ctx.gdn_ab_buf, ctx.gdn_a_buf, ctx.gdn_b_buf, M, n_v_heads, n_v_heads, ctx.stream);
+      }
+    } else {
+      ce = run_linear(ctx, in_proj_a, ctx.h, ctx.gdn_a_buf, M);
+      if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, ctx.gdn_b_buf, M);
+    }
+  }
   if (ce == cudaSuccess && ctx.in_spec_verify && verify_qkv && verify_a && verify_b) {
     ce = cudaMemcpyAsync(verify_qkv, ctx.gdn_qkv_buf, size_t(M) * qkv_dim * sizeof(__nv_bfloat16),
                          cudaMemcpyDeviceToDevice, ctx.stream);

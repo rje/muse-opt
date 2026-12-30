@@ -775,7 +775,7 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
 
 // Native sm_120a W4A4 (mxf4nvf4 m16n8k64) grouped MoE projection.
 // Requires cc == 120 (returns cudaErrorNotSupported on earlier arches),
-// (N % 64) == 0, (K % 64) == 0, tile_m in {16, 32}.
+// (N % 64) == 0, (K % 64) == 0, tile_m in {16, 32, 64} ((N % 128) == 0 for tile_m == 64).
 cudaError_t generic_marlin_w4a4_moe_grouped_nvfp4(
     const uint8_t* a_fp4,
     const uint8_t* a_sc,
@@ -901,6 +901,26 @@ cudaError_t generic_hc_norm_quant_inject_bf16(
     float eps,
     cudaStream_t stream);
 
+// Fused previous-sublayer HC inject (in-place on x_hc) + Group RMSNorm(1+w) +
+// optional NVFP4 activation quant + optional small-N block_inject.
+// Safe to alias prev_inj_logits == inject_out_opt (prev_inj_logits is read before barrier).
+cudaError_t generic_hc_inject_norm_quant_bf16(
+    __nv_bfloat16* x_hc,
+    const __nv_bfloat16* prev_sub_out,
+    const __nv_bfloat16* prev_inj_logits,
+    const __nv_bfloat16* norm_w,
+    const __nv_bfloat16* inject_w_opt,
+    __nv_bfloat16* norm_out,
+    uint8_t* out_fp4_opt,
+    uint8_t* out_sc_opt,
+    __nv_bfloat16* inject_out_opt,
+    int M,
+    int hc_count,
+    int H,
+    int inject_n,
+    float eps,
+    cudaStream_t stream);
+
 // Fused SiLU(x / div_val) -> NVFP4 activation quant (block-16 ue4m3 scale, e2m1 codes).
 cudaError_t generic_hc_silu_div_to_nvfp4(
     const __nv_bfloat16* x,
@@ -910,5 +930,39 @@ cudaError_t generic_hc_silu_div_to_nvfp4(
     int K,
     float div_val,
     cudaStream_t stream);
+
+// Fused HC SiLU(hc_down / 4) -> mix_up (Marlin NVFP4 W4A16/W4A4-layout) -> mean_c(sigmoid(up) * hc_norm).
+// Requires hc_count == 4, (H % 64) == 0, (K % 64) == 0, K <= 512.
+cudaError_t generic_hc_mix_up_reduce_nvfp4_bf16(
+    const __nv_bfloat16* hc_down,
+    const uint4* b_pack,
+    const uint4* s_pack,
+    const float* w_pts,
+    const __nv_bfloat16* hc_norm,
+    __nv_bfloat16* out_h,
+    int M,
+    int H,
+    int K,
+    bool is_w4a4,
+    cudaStream_t stream,
+    int s_base = -1);
+
+// Pre-allocate small-M Split-K scratch (safe for CUDA graph capture).
+cudaError_t init_generic_smalln_scratch(int device_id, cudaStream_t stream);
+
+// Small-M (M <= 16), narrow-N (N <= 512, N % 64 == 0), deep-K (K >= 2048, K % 64 == 0)
+// Split-K=16 BF16-MMA Marlin NVFP4 GEMM supporting both W4A16 and W4A4 weight layouts.
+cudaError_t generic_marlin_w4a4b_w4a16_smalln_splitk_bf16(
+    const __nv_bfloat16* a_bf16,
+    const uint4* b_pack,
+    const uint4* s_pack,
+    const float* w_pts,
+    __nv_bfloat16* c_out,
+    int M,
+    int N,
+    int K,
+    bool is_w4a4,
+    cudaStream_t stream,
+    int s_base = -1);
 
 }  // namespace smiddy::cuda

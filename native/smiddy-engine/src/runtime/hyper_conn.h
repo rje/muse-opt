@@ -51,6 +51,15 @@ struct GatedResidual {
       __nv_bfloat16* inj_out_opt,
       int M) const;
 
+  cudaError_t inject_and_mix_in(
+      RuntimeContext& ctx,
+      __nv_bfloat16* x_hc,
+      const __nv_bfloat16* prev_sub_out,
+      const __nv_bfloat16* prev_inj_logits,
+      __nv_bfloat16* out_h,
+      __nv_bfloat16* inj_out_opt,
+      int M) const;
+
   cudaError_t inject(
       RuntimeContext& ctx,
       __nv_bfloat16* x_hc,

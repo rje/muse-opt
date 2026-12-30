@@ -28,6 +28,11 @@ struct DenseMlp {
 };
 
 struct DenseMlp;
+cudaError_t start_prefill_cold_prefetch(
+    RuntimeContext& ctx,
+    int li,
+    int slot);
+
 struct RoutedMoeMlp {
   MoEBlock moe;
 
@@ -47,7 +52,8 @@ struct RoutedMoeMlp {
       const DenseMlp* shared_overlap = nullptr,
       const LinearProj* shared_gate_overlap = nullptr,
       bool* shared_ran_out = nullptr,
-      bool skip_router_d2h = false) const;
+      bool skip_router_d2h = false,
+      int next_prefill_li = -1) const;
 };
 
 struct ChannelMixer {
@@ -68,7 +74,8 @@ struct ChannelMixer {
       int M,
       DensePrefetchState& pf,
       const LinearProj* next_layer_pf,
-      bool skip_router_d2h = false) const;
+      bool skip_router_d2h = false,
+      int next_prefill_li = -1) const;
 };
 
 }  // namespace smiddy::runtime

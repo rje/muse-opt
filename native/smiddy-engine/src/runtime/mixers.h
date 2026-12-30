@@ -76,6 +76,7 @@ struct GatedDeltaNetMixer {
   LinearProj in_proj_z;
   LinearProj in_proj_a;
   LinearProj in_proj_b;
+  LinearProj in_proj_ab;
   LinearProj out_proj;
   __nv_bfloat16* conv1d_w = nullptr;   // [qkv_dim, conv_k]
   __nv_bfloat16* norm_w = nullptr;     // [dv] (plain w, NOT 1+w)

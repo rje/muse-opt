@@ -66,7 +66,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
       !(std::getenv("SMIDDY_DENSE_ASYNC_DMA") && std::string(std::getenv("SMIDDY_DENSE_ASYNC_DMA")) == "0");
 
   if (cudaStreamCreate(&I->stream) != cudaSuccess ||
-      cuda::init_marlin_scratch(opt.device_id, I->stream) != cudaSuccess) {
+      cuda::init_marlin_scratch(opt.device_id, I->stream) != cudaSuccess ||
+      cuda::init_generic_smalln_scratch(opt.device_id, I->stream) != cudaSuccess) {
     set_err(err_buf, err_cap, "GenericEngine: CUDA stream / Marlin scratch init failed");
     return nullptr;
   }
@@ -241,7 +242,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   const uint64_t gdn_bytes = has_gdn
       ? (align256(cm_u64 * max_gdn_qkv * 2ULL) * 2ULL +
          align256(cm_u64 * max_gdn_val * 2ULL) * 2ULL +
-         align256(cm_u64 * max_gdn_nv * 2ULL) * 2ULL)
+         align256(cm_u64 * max_gdn_nv * 2ULL) * 3ULL)
       : 0ULL;
   const uint64_t ple_work_bytes = has_ple
       ? (align256(cm_u64 * uint64_t(mc.hc_count) * mc.hidden_size * 2ULL) * 3ULL +
@@ -546,6 +547,40 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (gdn.in_proj_qkv.is_nvfp4 && gdn.in_proj_qkv.s_base >= 0) ++s6b_lin;
       if (gdn.in_proj_z.is_nvfp4 && gdn.in_proj_z.s_base >= 0) ++s6b_lin;
       if (gdn.out_proj.is_nvfp4 && gdn.out_proj.s_base >= 0) ++s6b_lin;
+
+      // Fuse resident BF16 in_proj_a + in_proj_b -> [2*n_v_heads, H] (exact BN=64 tile for MMA GEMM).
+      if (!gdn.in_proj_a.offloaded && !gdn.in_proj_b.offloaded &&
+          !gdn.in_proj_a.is_nvfp4 && !gdn.in_proj_b.is_nvfp4 &&
+          gdn.in_proj_a.w_bf16 != nullptr && gdn.in_proj_b.w_bf16 != nullptr &&
+          gdn.in_proj_a.bias == nullptr && gdn.in_proj_b.bias == nullptr &&
+          gdn.in_proj_a.N == gdn.n_v_heads && gdn.in_proj_b.N == gdn.n_v_heads &&
+          gdn.in_proj_a.K == mc.hidden_size && gdn.in_proj_b.K == mc.hidden_size) {
+        size_t ab_elems = size_t(gdn.n_v_heads) * mc.hidden_size;
+        __nv_bfloat16* d_ab = nullptr;
+        if (cudaMalloc(&d_ab, 2ULL * ab_elems * sizeof(__nv_bfloat16)) == cudaSuccess) {
+          cudaError_t ce_a = cudaMemcpyAsync(
+              d_ab, gdn.in_proj_a.w_bf16, ab_elems * sizeof(__nv_bfloat16),
+              cudaMemcpyDeviceToDevice, I->stream);
+          cudaError_t ce_b = (ce_a == cudaSuccess)
+              ? cudaMemcpyAsync(
+                    d_ab + ab_elems, gdn.in_proj_b.w_bf16, ab_elems * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, I->stream)
+              : ce_a;
+          if (ce_b == cudaSuccess) {
+            gdn.in_proj_ab.w_bf16 = d_ab;
+            gdn.in_proj_ab.N = 2 * gdn.n_v_heads;
+            gdn.in_proj_ab.K = mc.hidden_size;
+            gdn.in_proj_ab.bf16_bytes = 2ULL * ab_elems * sizeof(__nv_bfloat16);
+            gdn.in_proj_ab.offloaded = false;
+            gdn.in_proj_ab.is_nvfp4 = false;
+            resident_bytes += gdn.in_proj_ab.bf16_bytes;
+          } else {
+            cudaFree(d_ab);
+          }
+        } else {
+          cudaGetLastError();
+        }
+      }
 
       gdn.conv1d_w = load_bf16_tensor(archive, lp + ".conv1d.weight", size_t(qkv_d) * gdn.conv_k, I->stream, err_buf, err_cap);
       gdn.norm_w = load_bf16_tensor(archive, lp + ".norm.weight", gdn.dv, I->stream, err_buf, err_cap);
@@ -1034,6 +1069,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
         I->gdn_y_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_val);
         I->gdn_a_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_nv);
         I->gdn_b_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_nv);
+        I->gdn_ab_buf = bump_bf16(I->mixer_scratch, off, cm * 2ULL * max_gdn_nv);
       }
       if (has_ple) {
         size_t off = 0;
@@ -1050,9 +1086,24 @@ std::unique_ptr<RuntimeContext> build_runtime(
   }
   if (I->hc_active) {
     size_t hcH = size_t(mc.hc_count) * mc.hidden_size;
+    bool all_hc_fused_up =
+        (mc.hc_count == 4) && ((mc.hidden_size % 64) == 0) && (mc.hidden_size <= 4096) &&
+        ((mc.hc_lowrank % 64) == 0) && (mc.hc_lowrank > 0) && (mc.hc_lowrank <= 512);
+    auto check_hc = [](const GatedResidual& gr) {
+      return !gr.enabled || (gr.mix_up.is_nvfp4 && !gr.mix_up.offloaded && gr.mix_up.bias == nullptr);
+    };
+    if (all_hc_fused_up) {
+      if (I->is_last_stage && !check_hc(I->final_hc)) all_hc_fused_up = false;
+      for (int li = I->li_begin; li < I->li_end && all_hc_fused_up; ++li) {
+        if (!check_hc(I->layers[li].attn_hc) || !check_hc(I->layers[li].mlp_hc)) {
+          all_hc_fused_up = false;
+        }
+      }
+    }
     q4_ok = q4_ok && alloc_b(I->x_hc, cm * hcH) && alloc_b(I->hc_norm_buf, cm * hcH) &&
             alloc_b(I->hc_down_buf, cm * std::max(1, mc.hc_lowrank)) &&
-            alloc_b(I->hc_up_buf, cm * hcH) && alloc_b(I->hc_inj_buf, cm * mc.hc_count);
+            (all_hc_fused_up || alloc_b(I->hc_up_buf, cm * hcH)) &&
+            alloc_b(I->hc_inj_buf, cm * mc.hc_count);
   }
   if (has_ple) {
     size_t pdim = size_t(mc.ple_embed_dim > 0 ? mc.ple_embed_dim : mc.hidden_size);
@@ -1218,11 +1269,20 @@ std::unique_ptr<RuntimeContext> build_runtime(
             I->exp_cache_slots = static_cast<int>(slots);
             int slab_slots = 0;
             if (I->expert_pool_mode && slots >= 256) {
-              const int slab_min = (I->max_E >= 64) ? 64 : std::max(1, I->max_E / 2);
-              slab_slots = std::min<int>(2 * slab_min, static_cast<int>(slots / 8));
-              if (slab_slots < 2) slab_slots = 0;
+              int est_cold_per_layer = std::max(
+                  1, I->max_E - static_cast<int>(slots / std::max(1, offloaded_moe_layers)));
+              int max_slab_b = std::min<int>(I->max_E, static_cast<int>(slots / 10));
+              int min_slab_b = std::min<int>(32, max_slab_b);
+              int slab_b = std::clamp(est_cold_per_layer + 4, min_slab_b, max_slab_b);
+              if (const char* sb_env = std::getenv("SMIDDY_MOE_SLAB_B")) {
+                int v = std::atoi(sb_env);
+                if (v > 0) slab_b = std::clamp(v, 1, std::min<int>(I->max_E, static_cast<int>(slots / 4)));
+              }
+              slab_slots = 2 * slab_b;
+              if (slab_slots < 2 || slab_slots >= static_cast<int>(slots)) slab_slots = 0;
             }
             I->prefill_slab_slots = slab_slots;
+            I->prefill_pf_eid_to_pos.assign(I->max_E, -1);
             const int lru_cap = static_cast<int>(slots) - slab_slots;
             I->exp_to_slot.assign(static_cast<size_t>(mc.num_layers) * I->max_E, -1);
             I->slot_layer.assign(slots, -1);

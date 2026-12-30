@@ -228,17 +228,46 @@ struct GenericEngine::Impl {
         return ce;
       }
     }
+    const bool do_prefill_pf =
+        (M >= 512 && C.expert_pool_mode && !C.in_graph_capture &&
+         C.prefill_slab_slots >= 2 && C.dma_stream != nullptr);
+    if (do_prefill_pf) {
+      ce = cudaEventRecord(C.dma_done_ev[0], C.stream);
+      if (ce == cudaSuccess) ce = cudaEventRecord(C.dma_done_ev[1], C.stream);
+      if (ce == cudaSuccess) ce = runtime::start_prefill_cold_prefetch(C, li_begin, 0);
+      if (ce != cudaSuccess) {
+        C.prefill_pf_active = false;
+        C.prefill_pf_layer = -1;
+        C.prefill_pf_slot = -1;
+        if (do_prof) { cudaEventDestroy(p_ev0); cudaEventDestroy(p_ev1); }
+        return ce;
+      }
+    }
+    bool pending_mlp_inject = false;
     for (int li = li_begin; li < li_end; ++li) {
       const auto& L = C.layers[li];
       if (C.hc_active) {
         if (L.ple.enabled) {
-          prof_begin();
-          ce = const_cast<runtime::PleNgramModule&>(L.ple).run_gpu(C, M, C.x_hc);
-          prof_end(p_ple);
+          if (pending_mlp_inject) {
+            prof_begin();
+            ce = C.layers[li - 1].mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+            prof_end(p_hc);
+            pending_mlp_inject = false;
+          }
+          if (ce == cudaSuccess) {
+            prof_begin();
+            ce = const_cast<runtime::PleNgramModule&>(L.ple).run_gpu(C, M, C.x_hc);
+            prof_end(p_ple);
+          }
         }
         if (ce == cudaSuccess) {
           prof_begin();
-          ce = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+          if (pending_mlp_inject) {
+            ce = L.attn_hc.inject_and_mix_in(C, C.x_hc, C.mlp_out, C.hc_inj_buf, C.h, C.hc_inj_buf, M);
+            pending_mlp_inject = false;
+          } else {
+            ce = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+          }
           prof_end(p_hc);
         }
         if (ce == cudaSuccess && tap_active) {
@@ -251,21 +280,25 @@ struct GenericEngine::Impl {
         }
         if (ce == cudaSuccess) {
           prof_begin();
-          ce = L.attn_hc.inject(C, C.x_hc, C.o_out, C.hc_inj_buf, M);
-          if (ce == cudaSuccess) ce = L.mlp_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+          ce = L.mlp_hc.inject_and_mix_in(C, C.x_hc, C.o_out, C.hc_inj_buf, C.h, C.hc_inj_buf, M);
           prof_end(p_hc);
         }
         if (ce == cudaSuccess) {
           prof_begin();
-          ce = L.ffn.run(C, li, M, pf, nullptr);
+          int next_pf_li = (do_prefill_pf && li + 1 < li_end) ? (li + 1) : -1;
+          ce = L.ffn.run(C, li, M, pf, nullptr, false, next_pf_li);
           prof_end(L.ffn.moe.enabled()
                        ? (L.ffn.moe.moe.offloaded ? p_moe_off : p_moe_res)
                        : (L.ffn.has_offloaded_dense_weights() ? p_dense_off : p_dense_res));
         }
         if (ce == cudaSuccess) {
-          prof_begin();
-          ce = L.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
-          prof_end(p_hc);
+          if (li + 1 < li_end && !C.layers[li + 1].ple.enabled) {
+            pending_mlp_inject = true;
+          } else {
+            prof_begin();
+            ce = L.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+            prof_end(p_hc);
+          }
         }
       } else {
         prof_begin();
@@ -317,9 +350,19 @@ struct GenericEngine::Impl {
         ce = emit_tap(stage_idx, C, li + 1, C.x, M, start_pos, H);
       }
       if (ce != cudaSuccess) {
+        if (do_prefill_pf) {
+          C.prefill_pf_active = false;
+          C.prefill_pf_layer = -1;
+          C.prefill_pf_slot = -1;
+        }
         if (do_prof) { cudaEventDestroy(p_ev0); cudaEventDestroy(p_ev1); }
         return ce;
       }
+    }
+    if (do_prefill_pf) {
+      C.prefill_pf_active = false;
+      C.prefill_pf_layer = -1;
+      C.prefill_pf_slot = -1;
     }
     if (do_prof) {
       cudaEventDestroy(p_ev0);
@@ -632,7 +675,9 @@ struct GenericEngine::Impl {
           if (cap == cudaSuccess && li > 0) {
             const auto& Lp = C.layers[li - 1];
             if (C.hc_active) {
-              cap = Lp.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+              if (L.ple.enabled) {
+                cap = Lp.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+              }
             } else {
               if (Lp.norms.post_ffn_ln != nullptr) {
                 cap = cuda::generic_rmsnorm_bf16(C.mlp_out, Lp.norms.post_ffn_ln, nullptr, C.mlp_out, M, H, C.mc.norm_eps, C.stream);
@@ -651,11 +696,18 @@ struct GenericEngine::Impl {
               if (L.ple.enabled) {
                 cap = const_cast<runtime::PleNgramModule&>(L.ple).run_gpu(C, M, C.x_hc);
               }
-              if (cap == cudaSuccess) cap = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+              if (cap == cudaSuccess) {
+                if (li > 0 && !L.ple.enabled) {
+                  cap = L.attn_hc.inject_and_mix_in(C, C.x_hc, C.mlp_out, C.hc_inj_buf, C.h, C.hc_inj_buf, M);
+                } else {
+                  cap = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+                }
+              }
               if (cap == cudaSuccess && tap_active) cap = emit_tap(0, C, li, C.h, M, start_pos, H);
               if (cap == cudaSuccess) cap = L.seq_mixer.run(C, M, start_pos, C.d_verify_pos);
-              if (cap == cudaSuccess) cap = L.attn_hc.inject(C, C.x_hc, C.o_out, C.hc_inj_buf, M);
-              if (cap == cudaSuccess) cap = L.mlp_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+              if (cap == cudaSuccess) {
+                cap = L.mlp_hc.inject_and_mix_in(C, C.x_hc, C.o_out, C.hc_inj_buf, C.h, C.hc_inj_buf, M);
+              }
             } else {
               cap = cuda::generic_rmsnorm_bf16(C.x, L.norms.input_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
               if (cap == cudaSuccess) cap = L.seq_mixer.run(C, M, start_pos, C.d_verify_pos);

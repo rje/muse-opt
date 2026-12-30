@@ -135,6 +135,11 @@ struct RuntimeContext {
 
   // Hot-Expert LRU GPU cache for offloaded fused NVFP4 MoE layers.
   bool expert_pool_mode = false;
+  bool prefill_pf_active = false;
+  int prefill_pf_layer = -1;
+  int prefill_pf_slot = -1;
+  std::vector<int32_t> prefill_pf_eids;
+  std::vector<int32_t> prefill_pf_eid_to_pos;
   uint8_t* d_exp_cache = nullptr;
   size_t exp_cache_stride = 0;
   int exp_cache_slots = 0;
@@ -264,6 +269,7 @@ struct RuntimeContext {
   __nv_bfloat16* gdn_z_buf = nullptr;
   __nv_bfloat16* gdn_a_buf = nullptr;
   __nv_bfloat16* gdn_b_buf = nullptr;
+  __nv_bfloat16* gdn_ab_buf = nullptr;
   __nv_bfloat16* gdn_y_buf = nullptr;
   __nv_bfloat16* ple_emb_buf = nullptr;
   __nv_bfloat16* ple_k_buf = nullptr;
