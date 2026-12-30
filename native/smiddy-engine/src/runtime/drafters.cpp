@@ -1,0 +1,500 @@
+#include "runtime/drafters.h"
+
+#include "runtime/context.h"
+#include "runtime/weights.h"
+#include "smiddy/generic_ops.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace smiddy::runtime {
+
+KvLayerView TargetDraftContext::kv_layer(int li) const {
+  return (*layers)[li].seq_mixer.attn.kv.view();
+}
+
+namespace {
+
+struct AsstProj {
+  bool is_i8 = false;
+  int N = 0;
+  int K = 0;
+  __nv_bfloat16* w_bf16 = nullptr;
+  int8_t* w_i8 = nullptr;
+  float* scale_i8 = nullptr;
+
+  void free_all() {
+    if (w_bf16) cudaFree(w_bf16);
+    if (w_i8) cudaFree(w_i8);
+    if (scale_i8) cudaFree(scale_i8);
+    w_bf16 = nullptr;
+    w_i8 = nullptr;
+    scale_i8 = nullptr;
+  }
+};
+
+struct AsstLayer {
+  bool is_global = false;
+  int head_dim = 256;
+  int src_kv_layer = -1;
+  __nv_bfloat16* input_ln = nullptr;
+  __nv_bfloat16* q_norm = nullptr;
+  __nv_bfloat16* post_attn_ln = nullptr;
+  __nv_bfloat16* pre_ffn_ln = nullptr;
+  __nv_bfloat16* post_ffn_ln = nullptr;
+  float layer_scalar = 1.0f;
+  float* inv_freq = nullptr;
+  AsstProj q_proj;
+  AsstProj o_proj;
+  AsstProj gate_proj;
+  AsstProj up_proj;
+  AsstProj down_proj;
+
+  void free_all() {
+    auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    f(input_ln); f(q_norm); f(post_attn_ln); f(pre_ffn_ln); f(post_ffn_ln); f(inv_freq);
+    q_proj.free_all(); o_proj.free_all(); gate_proj.free_all(); up_proj.free_all(); down_proj.free_all();
+  }
+};
+
+bool load_asst_proj(
+    const WeightArchive& ar,
+    const std::string& name,
+    int N,
+    int K,
+    bool use_i8,
+    cudaStream_t st,
+    AsstProj& out,
+    uint64_t* vram_bytes,
+    char* err_buf,
+    size_t err_cap) {
+  out.N = N;
+  out.K = K;
+  const TensorInfo* ti = ar.find(name);
+  const uint8_t* raw = ti ? ar.data_ptr(*ti) : nullptr;
+  const size_t elems = static_cast<size_t>(N) * K;
+  const bool is_bf16 = (ti && ti->dtype == "BF16" && ti->nbytes == elems * 2);
+  const bool is_f32 = (ti && ti->dtype == "F32" && ti->nbytes == elems * 4);
+  if (!raw || (!is_bf16 && !is_f32)) {
+    set_err(err_buf, err_cap, "Gemma4Assistant: missing/bad tensor " + name);
+    return false;
+  }
+  if (use_i8 && (K & 15) == 0) {
+    out.is_i8 = true;
+    std::vector<int8_t> hq(elems);
+    std::vector<float> hsc(N);
+    const __nv_bfloat16* bf = is_bf16 ? reinterpret_cast<const __nv_bfloat16*>(raw) : nullptr;
+    const float* ff = is_f32 ? reinterpret_cast<const float*>(raw) : nullptr;
+    const int nt = std::max(1, std::min<int>(16, static_cast<int>(std::thread::hardware_concurrency())));
+    std::vector<std::thread> ths;
+    ths.reserve(nt);
+    for (int t = 0; t < nt; ++t) {
+      ths.emplace_back([&, t]() {
+        int r0 = static_cast<int>((static_cast<int64_t>(t) * N) / nt);
+        int r1 = static_cast<int>((static_cast<int64_t>(t + 1) * N) / nt);
+        for (int r = r0; r < r1; ++r) {
+          size_t off = static_cast<size_t>(r) * K;
+          float amax = 0.0f;
+          for (int k = 0; k < K; ++k) {
+            float v = is_bf16 ? __bfloat162float(bf[off + k]) : ff[off + k];
+            float av = std::fabs(v);
+            if (av > amax) amax = av;
+          }
+          float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+          float inv = 1.0f / sc;
+          hsc[r] = sc;
+          for (int k = 0; k < K; ++k) {
+            float v = is_bf16 ? __bfloat162float(bf[off + k]) : ff[off + k];
+            hq[off + k] = static_cast<int8_t>(std::lrintf(std::clamp(v * inv, -127.0f, 127.0f)));
+          }
+        }
+      });
+    }
+    for (auto& th : ths) th.join();
+    if (cudaMalloc(&out.w_i8, elems) != cudaSuccess ||
+        cudaMalloc(&out.scale_i8, size_t(N) * 4) != cudaSuccess ||
+        cudaMemcpyAsync(out.w_i8, hq.data(), elems, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(out.scale_i8, hsc.data(), size_t(N) * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      out.free_all();
+      set_err(err_buf, err_cap, "Gemma4Assistant: OOM uploading INT8 " + name);
+      return false;
+    }
+    *vram_bytes += elems + uint64_t(N) * 4ULL;
+    return true;
+  }
+  out.is_i8 = false;
+  if (cudaMalloc(&out.w_bf16, elems * sizeof(__nv_bfloat16)) != cudaSuccess) {
+    set_err(err_buf, err_cap, "Gemma4Assistant: OOM allocating BF16 " + name);
+    return false;
+  }
+  if (is_bf16) {
+    if (cudaMemcpyAsync(out.w_bf16, raw, elems * 2, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      out.free_all();
+      set_err(err_buf, err_cap, "Gemma4Assistant: H2D failed for " + name);
+      return false;
+    }
+  } else {
+    const float* ff = reinterpret_cast<const float*>(raw);
+    std::vector<__nv_bfloat16> hb(elems);
+    for (size_t i = 0; i < elems; ++i) hb[i] = __float2bfloat16_rn(ff[i]);
+    if (cudaMemcpyAsync(out.w_bf16, hb.data(), elems * 2, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      out.free_all();
+      set_err(err_buf, err_cap, "Gemma4Assistant: H2D failed for " + name);
+      return false;
+    }
+  }
+  *vram_bytes += elems * 2ULL;
+  return true;
+}
+
+inline cudaError_t run_asst_proj(
+    const AsstProj& p, const __nv_bfloat16* in, __nv_bfloat16* out, int M, cudaStream_t st) {
+  if (p.is_i8) return cuda::generic_i8_gemv_bf16(in, p.w_i8, p.scale_i8, out, M, p.N, p.K, st);
+  return cuda::generic_bf16_linear(in, p.w_bf16, out, M, p.N, p.K, st);
+}
+
+class Gemma4MtpDrafter final : public IDrafter {
+ public:
+  ~Gemma4MtpDrafter() override { free_all(); }
+
+  bool enabled() const override { return enabled_; }
+  const char* name() const override { return "gemma4_assistant"; }
+  int draft_k() const override { return draft_k_; }
+  int max_verify_m() const override { return draft_k_ + 1; }
+  uint64_t vram_bytes() const override { return vram_bytes_; }
+  const char* dtype_label() const override { return use_i8_ ? "i8" : "bf16"; }
+
+  cudaError_t seed_hidden(
+      const __nv_bfloat16* d_h, int hidden_size, cudaStream_t stream) override {
+    return cudaMemcpyAsync(
+        last_hidden_, d_h, static_cast<size_t>(hidden_size) * 2,
+        cudaMemcpyDeviceToDevice, stream);
+  }
+
+  cudaError_t draft_tokens(
+      TargetDraftContext& tctx,
+      int32_t last_tok,
+      int kv_len,
+      int k_step,
+      int32_t* draft_toks_out) override {
+    const auto& mc = *tctx.mc;
+    const auto stream = tctx.stream;
+    const int bH = backbone_hidden_size_;
+    const int aH = hidden_size_;
+    const int rope_pos = std::max(0, kv_len - 1);
+    const int sdpa_pos = std::max(0, kv_len - 1);
+    const float sc = mc.embed_scale;
+    const bool apply_sc = (sc != 1.0f);
+    cudaError_t ce = cudaSuccess;
+    for (int s = 0; s < k_step && ce == cudaSuccess; ++s) {
+      int tid = (last_tok >= 0 && last_tok < mc.vocab_size) ? last_tok : 0;
+      if (tctx.h_embed_mmap != nullptr) {
+        const __nv_bfloat16* src = tctx.h_embed_mmap + static_cast<size_t>(tid) * bH;
+        if (!apply_sc) {
+          std::memcpy(h_embed_pin_, src, static_cast<size_t>(bH) * 2);
+        } else {
+          for (int i = 0; i < bH; ++i) {
+            h_embed_pin_[i] = __float2bfloat16_rn(__bfloat162float(src[i]) * sc);
+          }
+        }
+        ce = cudaMemcpyAsync(in_2h_, h_embed_pin_, static_cast<size_t>(bH) * 2, cudaMemcpyHostToDevice, stream);
+      } else if (tctx.h_embed_mmap_f32 != nullptr) {
+        const float* src = tctx.h_embed_mmap_f32 + static_cast<size_t>(tid) * bH;
+        for (int i = 0; i < bH; ++i) h_embed_pin_[i] = __float2bfloat16_rn(src[i] * sc);
+        ce = cudaMemcpyAsync(in_2h_, h_embed_pin_, static_cast<size_t>(bH) * 2, cudaMemcpyHostToDevice, stream);
+      } else {
+        ce = cudaMemcpyAsync(tctx.d_toks, &tid, 4, cudaMemcpyHostToDevice, stream);
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_embed_bf16(tctx.embed_tokens, tctx.d_toks, in_2h_, 1, mc.vocab_size, bH, sc, stream);
+        }
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(in_2h_ + bH, last_hidden_, static_cast<size_t>(bH) * 2,
+                             cudaMemcpyDeviceToDevice, stream);
+      }
+      if (ce == cudaSuccess) ce = run_asst_proj(pre_proj_, in_2h_, x_, 1, stream);
+      for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
+        const auto& AL = layers_[li];
+        const KvLayerView TL = tctx.kv_layer(AL.src_kv_layer);
+        const int D = AL.head_dim;
+        const float attn_scale = (mc.attn_scale > 0.0f) ? mc.attn_scale : (1.0f / std::sqrt(static_cast<float>(D)));
+        ce = cuda::generic_rmsnorm_bf16(x_, AL.input_ln, nullptr, h_, 1, aH, norm_eps_, stream);
+        if (ce == cudaSuccess) ce = run_asst_proj(AL.q_proj, h_, q_, 1, stream);
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_q_norm_rope_bf16(
+              q_, AL.q_norm, AL.inv_freq, q_rope_, 1, num_heads_, D, rope_pos, norm_eps_, stream);
+        }
+        if (ce == cudaSuccess) {
+          if (tctx.use_i8_kv) {
+            ce = cuda::generic_sdpa_i8(
+                q_rope_, TL.k_cache_i8, TL.v_cache_i8, TL.k_scale, TL.v_scale, attn_out_,
+                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
+                attn_scale, stream, nullptr);
+          } else {
+            ce = cuda::generic_sdpa_bf16(
+                q_rope_, TL.k_cache, TL.v_cache, attn_out_,
+                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
+                attn_scale, stream, nullptr);
+          }
+        }
+        if (ce == cudaSuccess) ce = run_asst_proj(AL.o_proj, attn_out_, o_out_, 1, stream);
+        if (ce == cudaSuccess && AL.post_attn_ln != nullptr) {
+          ce = cuda::generic_rmsnorm_bf16(o_out_, AL.post_attn_ln, nullptr, o_out_, 1, aH, norm_eps_, stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_residual_add_scale_bf16(x_, o_out_, x_, aH, 1.0f, nullptr, stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_rmsnorm_bf16(x_, AL.pre_ffn_ln, nullptr, h_, 1, aH, norm_eps_, stream);
+        }
+        if (ce == cudaSuccess) ce = run_asst_proj(AL.gate_proj, h_, gate_, 1, stream);
+        if (ce == cudaSuccess) ce = run_asst_proj(AL.up_proj, h_, up_, 1, stream);
+        if (ce == cudaSuccess) ce = cuda::generic_geglu_bf16(gate_, up_, mid_, 1, ffn_size_, stream);
+        if (ce == cudaSuccess) ce = run_asst_proj(AL.down_proj, mid_, mlp_out_, 1, stream);
+        if (ce == cudaSuccess && AL.post_ffn_ln != nullptr) {
+          ce = cuda::generic_rmsnorm_bf16(mlp_out_, AL.post_ffn_ln, nullptr, mlp_out_, 1, aH, norm_eps_, stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_residual_add_scale_bf16(x_, mlp_out_, x_, aH, AL.layer_scalar, nullptr, stream);
+        }
+      }
+      if (ce == cudaSuccess) ce = cuda::generic_rmsnorm_bf16(x_, norm_, nullptr, h_, 1, aH, norm_eps_, stream);
+      if (ce == cudaSuccess) ce = run_asst_proj(lm_head_, h_, logits_, 1, stream);
+      if (ce == cudaSuccess) ce = cuda::generic_argmax_bf16(logits_, vocab_size_, d_argmax_, stream);
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(&draft_toks_out[s], d_argmax_, 4, cudaMemcpyDeviceToHost, stream);
+      }
+      if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+      if (ce != cudaSuccess) return ce;
+      if (s + 1 < k_step) {
+        ce = run_asst_proj(post_proj_, h_, last_hidden_, 1, stream);
+        last_tok = draft_toks_out[s];
+      }
+    }
+    return ce;
+  }
+
+  static std::unique_ptr<Gemma4MtpDrafter> try_load(
+      const std::string& asst_dir,
+      WeightArchive&& ar,
+      const std::string& acfg,
+      const ModelConfig& mc,
+      const std::vector<CompiledLayer>& target_layers,
+      int max_verify_m,
+      cudaStream_t stream,
+      uint64_t* resident_bytes,
+      char* err_buf,
+      size_t err_cap) {
+    int bH = static_cast<int>(j_get_num(acfg, "backbone_hidden_size", 0));
+    std::string tc = j_find_obj(acfg, "text_config");
+    if (tc.empty()) tc = acfg;
+    int aV = static_cast<int>(j_get_num(tc, "vocab_size", 0));
+    if (bH != mc.hidden_size || aV != mc.vocab_size) return nullptr;
+
+    auto A = std::make_unique<Gemma4MtpDrafter>();
+    A->archive_ = std::move(ar);
+    A->hidden_size_ = static_cast<int>(j_get_num(tc, "hidden_size", 1024));
+    A->ffn_size_ = static_cast<int>(j_get_num(tc, "intermediate_size", 8192));
+    A->num_heads_ = static_cast<int>(j_get_num(tc, "num_attention_heads", 32));
+    A->head_dim_ = static_cast<int>(j_get_num(tc, "head_dim", 256));
+    A->global_head_dim_ = static_cast<int>(j_get_num(tc, "global_head_dim", A->head_dim_));
+    A->vocab_size_ = aV;
+    A->backbone_hidden_size_ = bH;
+    A->norm_eps_ = static_cast<float>(j_get_num(tc, "rms_norm_eps", 1e-6));
+    std::string rp = j_find_obj(tc, "rope_parameters");
+    std::string rp_full = j_find_obj(rp, "full_attention");
+    std::string rp_swa = j_find_obj(rp, "sliding_attention");
+    A->rope_theta_ = static_cast<float>(j_get_num(rp_swa, "rope_theta", 10000.0));
+    A->global_rope_theta_ = static_cast<float>(j_get_num(rp_full, "rope_theta", 1000000.0));
+    A->partial_rotary_factor_ = static_cast<float>(j_get_num(rp_full, "partial_rotary_factor", 0.25));
+    int num_al = static_cast<int>(j_get_num(tc, "num_hidden_layers", 4));
+    auto ltypes = j_get_str_list(tc, "layer_types");
+    A->draft_k_ = 3;
+    if (const char* dk = std::getenv("SMIDDY_DRAFT_K")) {
+      int kv = std::atoi(dk);
+      if (kv >= 1 && kv <= max_verify_m - 1) A->draft_k_ = kv;
+    }
+    A->use_i8_ = true;
+    if (const char* dd = std::getenv("SMIDDY_DRAFT_DTYPE")) {
+      if (std::string(dd) == "bf16") A->use_i8_ = false;
+    }
+    int last_swa = -1, last_full = -1;
+    for (int li = 0; li < mc.num_layers; ++li) {
+      if (target_layers[li].seq_mixer.attn.kv.is_global) last_full = li;
+      else last_swa = li;
+    }
+    if (last_swa < 0 || last_full < 0) return nullptr;
+
+    bool ok = true;
+    uint64_t avram = 0;
+    ok = ok && load_asst_proj(A->archive_, "pre_projection.weight", A->hidden_size_, 2 * bH, A->use_i8_, stream, A->pre_proj_, &avram, err_buf, err_cap);
+    ok = ok && load_asst_proj(A->archive_, "post_projection.weight", bH, A->hidden_size_, A->use_i8_, stream, A->post_proj_, &avram, err_buf, err_cap);
+    ok = ok && load_asst_proj(A->archive_, "model.embed_tokens.weight", A->vocab_size_, A->hidden_size_, A->use_i8_, stream, A->lm_head_, &avram, err_buf, err_cap);
+    if (ok) {
+      A->norm_ = load_bf16_tensor(A->archive_, "model.norm.weight", A->hidden_size_, stream, err_buf, err_cap);
+      ok = (A->norm_ != nullptr);
+      avram += uint64_t(A->hidden_size_) * 2ULL;
+    }
+    A->layers_.resize(num_al);
+    int max_aq = 0;
+    for (int li = 0; li < num_al && ok; ++li) {
+      auto& AL = A->layers_[li];
+      std::string lp = "model.layers." + std::to_string(li);
+      bool is_glob = (li < static_cast<int>(ltypes.size()))
+          ? (ltypes[li].find("full") != std::string::npos)
+          : (li == num_al - 1);
+      AL.is_global = is_glob;
+      AL.head_dim = is_glob ? A->global_head_dim_ : A->head_dim_;
+      AL.src_kv_layer = is_glob ? last_full : last_swa;
+      int q_dim = A->num_heads_ * AL.head_dim;
+      max_aq = std::max(max_aq, q_dim);
+      AL.input_ln = load_bf16_tensor(A->archive_, lp + ".input_layernorm.weight", A->hidden_size_, stream, err_buf, err_cap);
+      AL.q_norm = load_bf16_tensor(A->archive_, lp + ".self_attn.q_norm.weight", AL.head_dim, stream, err_buf, err_cap);
+      AL.post_attn_ln = load_bf16_tensor_opt(A->archive_, lp + ".post_attention_layernorm.weight", A->hidden_size_, stream, &ok, err_buf, err_cap);
+      AL.pre_ffn_ln = load_bf16_tensor_opt(A->archive_, lp + ".pre_feedforward_layernorm.weight", A->hidden_size_, stream, &ok, err_buf, err_cap);
+      AL.post_ffn_ln = load_bf16_tensor_opt(A->archive_, lp + ".post_feedforward_layernorm.weight", A->hidden_size_, stream, &ok, err_buf, err_cap);
+      if (!AL.input_ln || !AL.q_norm) ok = false;
+      const TensorInfo* ls_ti = A->archive_.find(lp + ".layer_scalar");
+      if (ls_ti && A->archive_.data_ptr(*ls_ti)) {
+        if (ls_ti->dtype == "BF16" && ls_ti->nbytes == 2) {
+          AL.layer_scalar = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(A->archive_.data_ptr(*ls_ti)));
+        } else if (ls_ti->dtype == "F32" && ls_ti->nbytes == 4) {
+          std::memcpy(&AL.layer_scalar, A->archive_.data_ptr(*ls_ti), 4);
+        }
+      }
+      int half_d = AL.head_dim / 2;
+      std::vector<float> hinv(half_d, 0.0f);
+      float theta = is_glob ? A->global_rope_theta_ : A->rope_theta_;
+      float frac = is_glob ? A->partial_rotary_factor_ : 1.0f;
+      int rope_angles = static_cast<int>(frac * static_cast<float>(AL.head_dim) / 2.0f);
+      for (int j = 0; j < rope_angles; ++j) {
+        hinv[j] = 1.0f / std::pow(theta, (2.0f * j) / static_cast<float>(AL.head_dim));
+      }
+      if (cudaMalloc(&AL.inv_freq, size_t(half_d) * 4) != cudaSuccess ||
+          cudaMemcpyAsync(AL.inv_freq, hinv.data(), size_t(half_d) * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        ok = false;
+      }
+      ok = ok && load_asst_proj(A->archive_, lp + ".self_attn.q_proj.weight", q_dim, A->hidden_size_, A->use_i8_, stream, AL.q_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(A->archive_, lp + ".self_attn.o_proj.weight", A->hidden_size_, q_dim, A->use_i8_, stream, AL.o_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(A->archive_, lp + ".mlp.gate_proj.weight", A->ffn_size_, A->hidden_size_, A->use_i8_, stream, AL.gate_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(A->archive_, lp + ".mlp.up_proj.weight", A->ffn_size_, A->hidden_size_, A->use_i8_, stream, AL.up_proj, &avram, err_buf, err_cap);
+      ok = ok && load_asst_proj(A->archive_, lp + ".mlp.down_proj.weight", A->hidden_size_, A->ffn_size_, A->use_i8_, stream, AL.down_proj, &avram, err_buf, err_cap);
+    }
+    auto ab = [&](__nv_bfloat16*& p, size_t n) -> bool {
+      avram += n * 2ULL;
+      return cudaMalloc(&p, n * 2ULL) == cudaSuccess;
+    };
+    if (ok &&
+        ab(A->in_2h_, 2ULL * bH) && ab(A->x_, A->hidden_size_) && ab(A->h_, A->hidden_size_) &&
+        ab(A->q_, max_aq) && ab(A->q_rope_, max_aq) && ab(A->attn_out_, max_aq) &&
+        ab(A->o_out_, A->hidden_size_) && ab(A->gate_, A->ffn_size_) && ab(A->up_, A->ffn_size_) &&
+        ab(A->mid_, A->ffn_size_) && ab(A->mlp_out_, A->hidden_size_) && ab(A->logits_, A->vocab_size_) &&
+        ab(A->last_hidden_, bH) &&
+        cudaMalloc(&A->d_argmax_, 4) == cudaSuccess &&
+        cudaMallocHost(&A->h_embed_pin_, static_cast<size_t>(bH) * 2) == cudaSuccess) {
+      A->vram_bytes_ = avram;
+      A->enabled_ = true;
+      *resident_bytes += avram;
+      if (err_buf && err_cap) err_buf[0] = '\0';
+      return A;
+    }
+    std::fprintf(stderr, "[smiddy] warn: failed loading companion assistant %s: %s\n",
+                 asst_dir.c_str(), (err_buf && err_buf[0]) ? err_buf : "OOM");
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    cudaGetLastError();
+    return nullptr;
+  }
+
+ private:
+  void free_all() {
+    auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    pre_proj_.free_all();
+    post_proj_.free_all();
+    lm_head_.free_all();
+    f(norm_);
+    for (auto& L : layers_) L.free_all();
+    layers_.clear();
+    f(in_2h_); f(x_); f(h_); f(q_); f(q_rope_); f(attn_out_); f(o_out_);
+    f(gate_); f(up_); f(mid_); f(mlp_out_); f(logits_); f(last_hidden_); f(d_argmax_);
+    if (h_embed_pin_) { cudaFreeHost(h_embed_pin_); h_embed_pin_ = nullptr; }
+    archive_.close();
+    enabled_ = false;
+  }
+
+  bool enabled_ = false;
+  bool use_i8_ = true;
+  int draft_k_ = 4;
+  int hidden_size_ = 0;
+  int ffn_size_ = 0;
+  int num_heads_ = 0;
+  int head_dim_ = 256;
+  int global_head_dim_ = 512;
+  int vocab_size_ = 0;
+  int backbone_hidden_size_ = 0;
+  float norm_eps_ = 1e-6f;
+  float rope_theta_ = 10000.0f;
+  float global_rope_theta_ = 1000000.0f;
+  float partial_rotary_factor_ = 0.25f;
+  uint64_t vram_bytes_ = 0;
+
+  WeightArchive archive_;
+  AsstProj pre_proj_;
+  AsstProj post_proj_;
+  AsstProj lm_head_;
+  __nv_bfloat16* norm_ = nullptr;
+  std::vector<AsstLayer> layers_;
+
+  __nv_bfloat16* in_2h_ = nullptr;
+  __nv_bfloat16* x_ = nullptr;
+  __nv_bfloat16* h_ = nullptr;
+  __nv_bfloat16* q_ = nullptr;
+  __nv_bfloat16* q_rope_ = nullptr;
+  __nv_bfloat16* attn_out_ = nullptr;
+  __nv_bfloat16* o_out_ = nullptr;
+  __nv_bfloat16* gate_ = nullptr;
+  __nv_bfloat16* up_ = nullptr;
+  __nv_bfloat16* mid_ = nullptr;
+  __nv_bfloat16* mlp_out_ = nullptr;
+  __nv_bfloat16* logits_ = nullptr;
+  __nv_bfloat16* last_hidden_ = nullptr;
+  __nv_bfloat16* h_embed_pin_ = nullptr;
+  int32_t* d_argmax_ = nullptr;
+};
+
+}  // namespace
+
+std::unique_ptr<IDrafter> try_load_companion_drafter(
+    const char* model_path,
+    const ModelConfig& mc,
+    const std::vector<CompiledLayer>& layers,
+    int max_verify_m,
+    cudaStream_t stream,
+    uint64_t* resident_bytes,
+    char* err_buf,
+    size_t err_cap) {
+  std::string asst_dir = find_companion_assistant_dir(model_path);
+  if (asst_dir.empty()) return nullptr;
+  WeightArchive ar;
+  std::string aerr;
+  if (!ar.open(asst_dir, &aerr) || !ar.has_config_json()) {
+    return nullptr;
+  }
+  const std::string& acfg = ar.config_json();
+  std::string amt = j_get_str(acfg, "model_type", "");
+  if (amt == "gemma4_assistant") {
+    return Gemma4MtpDrafter::try_load(
+        asst_dir, std::move(ar), acfg, mc, layers, max_verify_m, stream, resident_bytes, err_buf, err_cap);
+  }
+  return nullptr;
+}
+
+}  // namespace smiddy::runtime

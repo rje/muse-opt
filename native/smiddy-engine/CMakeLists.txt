@@ -86,11 +86,20 @@ if(SMIDDY_BUILD_TOOLS)
         add_library(smiddy_engine SHARED
             src/engine.cpp
             src/generic_engine.cpp
+            src/runtime/weights.cpp
+            src/runtime/kv_store.cpp
+            src/runtime/mixers.cpp
+            src/runtime/ffn.cpp
+            src/runtime/drafters.cpp
+            src/runtime/model_builder.cpp
             src/cpu_nvfp4.cpp
         )
         target_compile_definitions(smiddy_engine PRIVATE SMIDDY_ENGINE_BUILD_SHARED=1)
         target_include_directories(smiddy_engine PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_include_directories(smiddy_engine PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
         )
         target_link_libraries(smiddy_engine PRIVATE
             smiddy_cuda

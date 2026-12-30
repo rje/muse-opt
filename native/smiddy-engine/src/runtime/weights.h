@@ -1,0 +1,129 @@
+#pragma once
+
+#include "runtime/types.h"
+#include "smiddy/smiddy_engine_c.h"
+
+#include <random>
+#include <string>
+#include <vector>
+
+namespace smiddy::runtime {
+
+struct RuntimeContext;
+
+__nv_bfloat16* load_bf16_tensor(
+    const WeightArchive& ar,
+    const std::string& name,
+    size_t expected_elems,
+    cudaStream_t st,
+    char* err_buf,
+    size_t err_cap);
+
+__nv_bfloat16* load_bf16_tensor_opt(
+    const WeightArchive& ar,
+    const std::string& name,
+    size_t expected_elems,
+    cudaStream_t st,
+    bool* ok,
+    char* err_buf,
+    size_t err_cap);
+
+float* load_scalar_f32_opt(
+    const WeightArchive& ar,
+    const std::string& name,
+    cudaStream_t st,
+    bool* ok,
+    char* err_buf,
+    size_t err_cap);
+
+uint64_t estimate_proj_bytes(
+    const WeightArchive& ar, const std::string& prefix, int N, int K);
+
+bool load_linear_proj(
+    const WeightArchive& ar,
+    const std::string& prefix,
+    int N,
+    int K,
+    bool force_offload,
+    uint64_t reserve_bytes,
+    uint64_t* resident_bytes,
+    uint64_t* offloaded_bytes,
+    uint64_t* max_stage_b,
+    uint64_t* max_stage_s,
+    uint64_t* max_stage_bf16,
+    cudaStream_t st,
+    LinearProj& out,
+    char* err_buf,
+    size_t err_cap);
+
+int load_fused_linear_proj(
+    const WeightArchive& ar,
+    const std::vector<std::string>& prefixes,
+    const std::vector<int>& Ns,
+    int K,
+    bool force_offload,
+    bool allow_offload,
+    uint64_t reserve_bytes,
+    uint64_t* resident_bytes,
+    uint64_t* offloaded_bytes,
+    uint64_t* max_stage_b,
+    uint64_t* max_stage_s,
+    uint64_t* max_stage_bf16,
+    cudaStream_t st,
+    LinearProj& out,
+    char* err_buf,
+    size_t err_cap);
+
+bool load_moe_block(
+    const WeightArchive& ar,
+    const std::string& layer_pfx,
+    int E,
+    int top_k,
+    int H,
+    int moe_ffn,
+    bool force_offload,
+    uint64_t reserve_bytes,
+    uint64_t* resident_bytes,
+    uint64_t* offloaded_bytes,
+    uint64_t* max_stage_b,
+    uint64_t* max_stage_s,
+    uint64_t* max_stage_bf16,
+    uint64_t* max_exp_packed_stride,
+    bool* need_unfused_dma,
+    cudaStream_t st,
+    MoEBlock& out,
+    char* err_buf,
+    size_t err_cap);
+
+cudaError_t run_linear(
+    RuntimeContext& ctx,
+    const LinearProj& proj,
+    const __nv_bfloat16* in,
+    __nv_bfloat16* out,
+    int M);
+
+cudaError_t run_expert_proj(
+    RuntimeContext& ctx,
+    const MoEBlock& moe,
+    int e,
+    int kind,  // 0=gate, 1=up, 2=down, 3=fused gate_up
+    const __nv_bfloat16* in,
+    __nv_bfloat16* out,
+    int M);
+
+cudaError_t prefetch_dense_nvfp4(
+    RuntimeContext& ctx, const LinearProj& p, int slot);
+
+cudaError_t run_prefetched_nvfp4(
+    RuntimeContext& ctx,
+    const LinearProj& p,
+    int slot,
+    const __nv_bfloat16* in,
+    __nv_bfloat16* out);
+
+int32_t sample_logits_host(
+    std::vector<float>& logits,
+    const SmiddySampleParams& sp,
+    std::mt19937_64& rng);
+
+}  // namespace smiddy::runtime

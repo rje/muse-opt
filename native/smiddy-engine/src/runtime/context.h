@@ -1,0 +1,196 @@
+#pragma once
+
+#include "runtime/drafters.h"
+#include "runtime/ffn.h"
+#include "runtime/mixers.h"
+#include "runtime/types.h"
+
+#include "smiddy/cpu_nvfp4.h"
+#include "smiddy/smiddy_engine_c.h"
+
+#include <memory>
+#include <vector>
+
+namespace smiddy::runtime {
+
+struct CompiledLayer {
+  LayerNorms norms;
+  SequenceMixer seq_mixer;
+  ChannelMixer ffn;
+
+  void free_all() {
+    norms.free_all();
+    seq_mixer.free_all();
+    ffn.free_all();
+  }
+};
+
+struct RuntimeContext {
+  static constexpr int kChunkM = 256;
+  static constexpr int kMaxVerifyM = 9;
+
+  WeightArchive archive;
+  ModelConfig mc;
+  SmiddyEngineConfig cfg{};
+  cudaStream_t stream = nullptr;
+
+  bool use_geglu = false;
+  bool use_i8_kv = false;
+  bool dense_async_dma = false;
+  bool cpu_offload_gemv = false;
+  bool cpu_offload_moe = false;
+  bool use_tied_i8_lm_head = false;
+  bool in_graph_capture = false;
+
+  std::unique_ptr<cpu::CpuThreadPool> cpu_pool;
+  uint16_t* h_cpu_in = nullptr;
+  uint16_t* h_cpu_out = nullptr;
+  std::vector<float> cpu_x_f32;
+  std::vector<float> cpu_mid_f32;
+  std::vector<float> cpu_y_f32;
+  std::vector<cpu::MoeCpuExpertDesc> cpu_moe_descs;
+
+  __nv_bfloat16* embed_tokens = nullptr;
+  const __nv_bfloat16* h_embed_mmap = nullptr;
+  const float* h_embed_mmap_f32 = nullptr;
+  __nv_bfloat16* h_embed_pin = nullptr;
+  int8_t* lm_head_i8 = nullptr;
+  float* lm_head_i8_scale = nullptr;
+  LinearProj lm_head_proj;
+  bool has_untied_head = false;
+  __nv_bfloat16* final_norm = nullptr;
+
+  std::vector<CompiledLayer> layers;
+  std::unique_ptr<IDrafter> drafter;
+
+  // Persistent M=1 greedy decode CUDA graph state.
+  cudaGraphExec_t decode_graph = nullptr;
+  cudaGraphExec_t res_prefix_graph = nullptr;
+  int first_offload_layer = 0;
+  bool use_full_decode_graph = false;
+  bool use_prefix_decode_graph = false;
+  bool decode_warmed_up = false;
+  int32_t* h_decode_meta_pin = nullptr;  // [tok_id, pos]
+
+  // Reusable device staging buffers for offloaded projections (d_stage_b/s alias slot 0).
+  uint8_t* d_stage_b = nullptr;
+  uint8_t* d_stage_s = nullptr;
+  uint8_t* d_lin_b[2] = {nullptr, nullptr};
+  uint8_t* d_lin_s[2] = {nullptr, nullptr};
+  __nv_bfloat16* d_stage_bf16 = nullptr;
+
+  // Double-buffered async DMA stream & staging slots for offloaded NVFP4 MoE experts.
+  cudaStream_t dma_stream = nullptr;
+  cudaEvent_t dma_ready_ev[2] = {nullptr, nullptr};
+  cudaEvent_t dma_done_ev[2] = {nullptr, nullptr};
+  uint8_t* d_exp_packed[2] = {nullptr, nullptr};
+  uint8_t* d_exp_b[2][3] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+  uint8_t* d_exp_s[2][3] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+
+  // Hot-Expert LRU GPU cache for offloaded fused NVFP4 MoE layers.
+  uint8_t* d_exp_cache = nullptr;
+  size_t exp_cache_stride = 0;
+  int exp_cache_slots = 0;
+  std::vector<int32_t> exp_to_slot;
+  std::vector<int32_t> slot_layer;
+  std::vector<int32_t> slot_exp;
+  std::vector<uint64_t> slot_last_use;
+  std::vector<int32_t> lru_use_slot;
+  std::vector<uint8_t> lru_need_dma;
+  std::vector<uint8_t> lru_slot_pin;
+  uint64_t lru_clock = 0;
+  uint64_t lru_hits = 0;
+  uint64_t lru_misses = 0;
+  cudaEvent_t cache_evict_ev = nullptr;
+  std::vector<cudaEvent_t> exp_dma_ev;
+
+  // Scratch buffers sized for kChunkM.
+  __nv_bfloat16* x = nullptr;
+  __nv_bfloat16* h = nullptr;
+  __nv_bfloat16* qkv_buf = nullptr;
+  __nv_bfloat16* q_buf = nullptr;
+  __nv_bfloat16* q_rope = nullptr;
+  __nv_bfloat16* k_buf = nullptr;
+  __nv_bfloat16* v_buf = nullptr;
+  __nv_bfloat16* attn_out = nullptr;
+  __nv_bfloat16* o_out = nullptr;
+  __nv_bfloat16* gate_buf = nullptr;
+  __nv_bfloat16* up_buf = nullptr;
+  __nv_bfloat16* mid_buf = nullptr;
+  __nv_bfloat16* mlp_out = nullptr;
+  __nv_bfloat16* logits_bf16 = nullptr;
+  __nv_bfloat16* logits_bf16_batch = nullptr;
+  float* logits_f32 = nullptr;
+  int32_t* d_toks = nullptr;
+  int32_t* d_argmax = nullptr;
+  int32_t* d_argmax_batch = nullptr;
+  std::vector<float> h_logits;
+
+  // MoE scratch buffers (allocated only when mc.num_experts > 0).
+  int max_E = 0;
+  int max_top_k = 0;
+  __nv_bfloat16* router_logits_bf16 = nullptr;
+  int32_t* d_topk_ids = nullptr;
+  float* d_topk_weights = nullptr;
+  int32_t* d_exp_row_ids = nullptr;
+  float* d_exp_weights = nullptr;
+  __nv_bfloat16* exp_in_buf = nullptr;
+  __nv_bfloat16* exp_out_buf = nullptr;
+  int32_t* h_topk_ids_pin = nullptr;
+  float* h_topk_weights_pin = nullptr;
+
+  int max_q_dim = 0;
+  int max_kv_dim = 0;
+  int max_ffn = 0;
+
+  ~RuntimeContext() {
+    auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
+    if (res_prefix_graph) { cudaGraphExecDestroy(res_prefix_graph); res_prefix_graph = nullptr; }
+    if (lru_hits + lru_misses > 0) {
+      std::fprintf(stderr, "[smiddy] MoE LRU cache stats: hits=%llu misses=%llu (hit_rate=%.1f%%, slots=%d)\n",
+                   static_cast<unsigned long long>(lru_hits),
+                   static_cast<unsigned long long>(lru_misses),
+                   100.0 * static_cast<double>(lru_hits) / static_cast<double>(lru_hits + lru_misses),
+                   exp_cache_slots);
+    }
+    f(d_exp_cache);
+    if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
+    for (auto ev : exp_dma_ev) { if (ev) cudaEventDestroy(ev); }
+    exp_dma_ev.clear();
+    if (h_embed_pin) { cudaFreeHost(h_embed_pin); h_embed_pin = nullptr; }
+    if (h_cpu_in) { cudaFreeHost(h_cpu_in); h_cpu_in = nullptr; }
+    if (h_cpu_out) { cudaFreeHost(h_cpu_out); h_cpu_out = nullptr; }
+    if (h_decode_meta_pin) { cudaFreeHost(h_decode_meta_pin); h_decode_meta_pin = nullptr; }
+    f(embed_tokens);
+    f(lm_head_i8);
+    f(lm_head_i8_scale);
+    lm_head_proj.free_all();
+    drafter.reset();
+    f(final_norm);
+    for (auto& L : layers) L.free_all();
+    f(d_lin_b[0]); f(d_lin_b[1]); f(d_lin_s[0]); f(d_lin_s[1]);
+    d_stage_b = nullptr; d_stage_s = nullptr;
+    f(d_stage_bf16);
+    for (int s = 0; s < 2; ++s) {
+      f(d_exp_packed[s]);
+      for (int k = 0; k < 3; ++k) {
+        f(d_exp_b[s][k]);
+        f(d_exp_s[s][k]);
+      }
+      if (dma_ready_ev[s]) cudaEventDestroy(dma_ready_ev[s]);
+      if (dma_done_ev[s]) cudaEventDestroy(dma_done_ev[s]);
+    }
+    if (dma_stream) cudaStreamDestroy(dma_stream);
+    if (h_topk_ids_pin) cudaFreeHost(h_topk_ids_pin);
+    if (h_topk_weights_pin) cudaFreeHost(h_topk_weights_pin);
+    f(x); f(h); f(qkv_buf); f(q_buf); f(q_rope); f(k_buf); f(v_buf);
+    f(attn_out); f(o_out); f(gate_buf); f(up_buf); f(mid_buf); f(mlp_out);
+    f(logits_bf16); f(logits_bf16_batch); f(logits_f32); f(d_toks); f(d_argmax); f(d_argmax_batch);
+    f(router_logits_bf16); f(d_topk_ids); f(d_topk_weights);
+    f(d_exp_row_ids); f(d_exp_weights); f(exp_in_buf); f(exp_out_buf);
+    if (stream) cudaStreamDestroy(stream);
+  }
+};
+
+}  // namespace smiddy::runtime
