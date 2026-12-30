@@ -361,6 +361,42 @@ fn resolve_native_auto_offload(
     off
 }
 
+fn has_companion_glimmer_assistant(data_path: &std::path::Path) -> bool {
+    if std::env::var("SMIDDY_NO_DRAFT").ok().as_deref() == Some("1") {
+        return false;
+    }
+    let base_str = data_path.to_string_lossy();
+    let trimmed = base_str.trim_end_matches('/');
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dm) = std::env::var("SMIDDY_DRAFT_MODEL") {
+        if !dm.is_empty() {
+            cands.push(std::path::PathBuf::from(dm));
+        }
+    }
+    cands.push(std::path::PathBuf::from(format!("{trimmed}-assistant")));
+    cands.push(std::path::PathBuf::from(trimmed).join("assistant"));
+    for cand in cands {
+        if let Ok(cfg) = std::fs::read_to_string(cand.join("config.json")) {
+            if cfg.contains("\"muse_glimmer_assistant\"") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn apply_companion_assistant_offload_bump(
+    base_offload: i32,
+    vram_total_mib: u64,
+    has_companion_assistant: bool,
+) -> i32 {
+    if has_companion_assistant && vram_total_mib < 22_000 {
+        (base_offload + 6).min(104)
+    } else {
+        base_offload
+    }
+}
+
 fn resolve_native_default_tree(arch: Arch, vram_total_mib: u64) -> u32 {
     match arch {
         Arch::Sm120 | Arch::Sm89 => 32, // verified faster on RTX 5090, 5080, and 4080
@@ -529,7 +565,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let native_offload = if split.devices.len() > 1 && split.effective_vram_mib >= 19_500 {
                 0
             } else {
-                resolve_native_auto_offload(arch, eff_vram, plan.context as i32, args.vision, kv_dtype)
+                let base = resolve_native_auto_offload(arch, eff_vram, plan.context as i32, args.vision, kv_dtype);
+                let has_comp_asst = has_companion_glimmer_assistant(&model_dir.join("aoti_cuda_blob.ptd"));
+                apply_companion_assistant_offload_bump(base, eff_vram, has_comp_asst)
             };
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "gpu": gpu,
@@ -712,7 +750,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let auto_offload = if multi_gpu && split.effective_vram_mib >= 19_500 {
                     0
                 } else {
-                    resolve_native_auto_offload(arch, eff_vram, max_ctx, want_vis, kv_dtype)
+                    let base = resolve_native_auto_offload(arch, eff_vram, max_ctx, want_vis, kv_dtype);
+                    let has_comp_asst = has_companion_glimmer_assistant(&data_path);
+                    apply_companion_assistant_offload_bump(base, eff_vram, has_comp_asst)
                 };
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
                 let default_tree = resolve_native_default_tree(arch, eff_vram);
@@ -863,6 +903,12 @@ mod tests {
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 10_240, 65_536, false, 1), 74);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 10_240, 131_072, false, 1), 76);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 10_240, 262_144, false, 1), 80);
+
+        // 4-bit companion DFlash assistant bump (<22 GB GPUs only; Glimmer 1.5 unchanged)
+        assert_eq!(apply_companion_assistant_offload_bump(4, 16_303, true), 10);
+        assert_eq!(apply_companion_assistant_offload_bump(8, 16_303, true), 14);
+        assert_eq!(apply_companion_assistant_offload_bump(0, 32_607, true), 0);
+        assert_eq!(apply_companion_assistant_offload_bump(8, 16_303, false), 8);
     }
 
     #[test]

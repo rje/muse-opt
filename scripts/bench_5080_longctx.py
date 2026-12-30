@@ -223,7 +223,6 @@ CONFIGS: list[dict[str, Any]] = [
             "--tokenizer", f"{MODELS_DIR}/Muse-Glimmer-30B-NVFP4/tokenizer.json",
             "--chat-template", f"{MODELS_DIR}/Muse-Glimmer-30B-NVFP4/chat_template.jinja",
             "--model-id", "muse-glimmer-1.0",
-            "--offload-mlps", "6",
         ],
         "env": {},
     },
