@@ -1114,8 +1114,19 @@ struct GenericEngine::Impl {
               }
             }
           }
+          const bool fuse_router_sgate =
+              !(std::getenv("SMIDDY_FUSE_ROUTER_SGATE") &&
+                std::string(std::getenv("SMIDDY_FUSE_ROUTER_SGATE")) == "0");
+          const runtime::LinearProj* sg_fuse =
+              (fuse_router_sgate && M >= 2 && M <= 9 && L.ffn.shared_expert.enabled &&
+               L.ffn.shared_expert_gate.N == 1 && !L.ffn.shared_expert_gate.is_nvfp4 &&
+               !L.ffn.shared_expert_gate.offloaded && L.ffn.shared_expert_gate.bias == nullptr &&
+               L.ffn.shared_expert_gate.w_bf16 != nullptr &&
+               L.ffn.shared_expert_gate.K == H && C.shared_gate_buf != nullptr)
+                  ? &L.ffn.shared_expert_gate
+                  : nullptr;
           if (cap == cudaSuccess && is_off_moe) {
-            cap = L.ffn.moe.run_router_d2h(C, M);
+            cap = L.ffn.moe.run_router_d2h(C, M, sg_fuse);
           }
           cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
           C.in_graph_capture = false;
@@ -1141,7 +1152,17 @@ struct GenericEngine::Impl {
           ce = const_cast<runtime::PleNgramModule&>(C.layers[li + 1].ple).prepare_host_cpu(C, host_toks, M);
         }
         if (ce == cudaSuccess) {
-          ce = L.ffn.run(C, li, M, no_pf, nullptr, /*skip_router_d2h=*/is_off_moe);
+          static const bool fuse_router_sgate =
+              !(std::getenv("SMIDDY_FUSE_ROUTER_SGATE") &&
+                std::string(std::getenv("SMIDDY_FUSE_ROUTER_SGATE")) == "0");
+          const bool sg_done_in_graph =
+              is_off_moe && fuse_router_sgate && M >= 2 && M <= 9 && L.ffn.shared_expert.enabled &&
+              L.ffn.shared_expert_gate.N == 1 && !L.ffn.shared_expert_gate.is_nvfp4 &&
+              !L.ffn.shared_expert_gate.offloaded && L.ffn.shared_expert_gate.bias == nullptr &&
+              L.ffn.shared_expert_gate.w_bf16 != nullptr &&
+              L.ffn.shared_expert_gate.K == H && C.shared_gate_buf != nullptr;
+          ce = L.ffn.run(C, li, M, no_pf, nullptr, /*skip_router_d2h=*/is_off_moe,
+                         /*next_prefill_li=*/-1, /*shared_gate_done=*/sg_done_in_graph);
         }
       }
       if (ce == cudaSuccess && C.mc.num_layers > 0) {

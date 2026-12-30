@@ -43,12 +43,16 @@ bool GatedResidual::load(
   const bool want_hc_w4a16 =
       (std::getenv("SMIDDY_HC_W4A16_WEIGHTS") &&
        std::string(std::getenv("SMIDDY_HC_W4A16_WEIGHTS")) == "1");
+  const bool want_hc_up_w4a16 =
+      want_hc_w4a16 ||
+      (std::getenv("SMIDDY_HC_UP_W4A16") &&
+       std::string(std::getenv("SMIDDY_HC_UP_W4A16")) == "1");
   struct HcW4a4Guard {
     bool prev_;
     explicit HcW4a4Guard(bool on) : prev_(get_w4a4_build_mode()) { set_w4a4_build_mode(on); }
     ~HcW4a4Guard() { set_w4a4_build_mode(prev_); }
   };
-  auto load_hc_proj = [&](const std::string& pfx, int N, int K, LinearProj& dst) -> bool {
+  auto load_hc_proj = [&](const std::string& pfx, int N, int K, LinearProj& dst, bool force_w4a16) -> bool {
     if (want_hc_nvfp4 && (N % 64) == 0 && (K % 64) == 0 &&
         ar.find(pfx + ".weight_scale_2") == nullptr) {
       const TensorInfo* ti = ar.find(pfx + ".weight");
@@ -57,7 +61,7 @@ bool GatedResidual::load(
       const bool is_b = (ti && ti->dtype == "BF16" && ti->nbytes == elems * 2);
       const bool is_f = (ti && ti->dtype == "F32" && ti->nbytes == elems * 4);
       if (raw && (is_b || is_f)) {
-        HcW4a4Guard guard(want_hc_w4a16 ? false : get_w4a4_build_mode());
+        HcW4a4Guard guard(force_w4a16 ? false : get_w4a4_build_mode());
         return load_quantized_nvfp4_proj_raw(
             raw, is_f, N, K, st, dst, resident_bytes, err_buf, err_cap);
       }
@@ -66,10 +70,10 @@ bool GatedResidual::load(
         ar, pfx, N, K, false, reserve_bytes, resident_bytes, offloaded_bytes,
         max_stage_b, max_stage_s, max_stage_bf16, st, dst, err_buf, err_cap);
   };
-  if (!load_hc_proj(prefix + ".input_mix_weight_down", lowrank, hcH, mix_down)) {
+  if (!load_hc_proj(prefix + ".input_mix_weight_down", lowrank, hcH, mix_down, want_hc_w4a16)) {
     return false;
   }
-  if (!load_hc_proj(prefix + ".input_mix_weight_up", hcH, lowrank, mix_up)) {
+  if (!load_hc_proj(prefix + ".input_mix_weight_up", hcH, lowrank, mix_up, want_hc_up_w4a16)) {
     return false;
   }
   if (use_combine) {

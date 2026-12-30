@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 
 namespace smiddy::runtime {
 
@@ -271,12 +273,29 @@ cudaError_t AttentionMixer::run(
   }
   if (ce == cudaSuccess) {
     SubopScope _s(sp.attn_out_proj, ctx.stream, do_sp, ctx.device_id);
-    if (has_output_gate) {
-      ce = cuda::generic_apply_sigmoid_gate_bf16(
-          ctx.attn_out, ctx.q_gate_out, ctx.attn_out, int64_t(M) * q_dim, ctx.stream);
-    }
-    if (ce == cudaSuccess) {
-      ce = run_linear(ctx, o_proj, ctx.attn_out, ctx.o_out, M);
+    static const bool fuse_mixer_quant =
+        !(std::getenv("SMIDDY_FUSE_MIXER_QUANT") &&
+          std::string(std::getenv("SMIDDY_FUSE_MIXER_QUANT")) == "0");
+    const bool o_uses_splitk =
+        (M >= 1 && M <= 16 && o_proj.N <= 512 && o_proj.K >= 2048 &&
+         (o_proj.N % 64) == 0 && (o_proj.K % 64) == 0);
+    const bool fuse_o_q =
+        has_output_gate && fuse_mixer_quant && can_w4a4_linear(ctx, o_proj, M) &&
+        o_proj.K == q_dim && (q_dim & 15) == 0 && !o_uses_splitk;
+    if (fuse_o_q) {
+      ce = cuda::generic_apply_sigmoid_gate_to_nvfp4(
+          ctx.attn_out, ctx.q_gate_out, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, q_dim, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = run_linear_w4a4_prequant(ctx, o_proj, ctx.attn_out, ctx.o_out, M, /*input_is_quantized=*/true);
+      }
+    } else {
+      if (has_output_gate) {
+        ce = cuda::generic_apply_sigmoid_gate_bf16(
+            ctx.attn_out, ctx.q_gate_out, ctx.attn_out, int64_t(M) * q_dim, ctx.stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = run_linear(ctx, o_proj, ctx.attn_out, ctx.o_out, M);
+      }
     }
   }
   return ce;
@@ -370,15 +389,37 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
         S_state, ctx.gdn_y_buf, M, n_k_heads, n_v_heads, dk, dv, ctx.stream,
         ctx.gdn_chunk_scratch, update_state, ab_stride);
   }
+  static const bool fuse_mixer_quant =
+      !(std::getenv("SMIDDY_FUSE_MIXER_QUANT") &&
+        std::string(std::getenv("SMIDDY_FUSE_MIXER_QUANT")) == "0");
+  const bool out_uses_splitk =
+      (M >= 1 && M <= 16 && out_proj.N <= 512 && out_proj.K >= 2048 &&
+       (out_proj.N % 64) == 0 && (out_proj.K % 64) == 0);
+  const bool fuse_gdn_q =
+      fuse_mixer_quant && dv == 128 && can_w4a4_linear(ctx, out_proj, M) &&
+      out_proj.K == val_dim && !out_uses_splitk &&
+      (((reinterpret_cast<uintptr_t>(ctx.gdn_y_buf) |
+         reinterpret_cast<uintptr_t>(ctx.gdn_z_buf) |
+         reinterpret_cast<uintptr_t>(norm_w)) & 7u) == 0);
   if (ce == cudaSuccess) {
     SubopScope _s(sp.gdn_norm_gate, ctx.stream, do_sp, ctx.device_id);
-    ce = cuda::generic_rmsnorm_gated_bf16(
-        ctx.gdn_y_buf, ctx.gdn_z_buf, norm_w, ctx.gdn_y_buf,
-        M * n_v_heads, dv, ctx.mc.norm_eps, use_sigmoid_gate, ctx.stream);
+    if (fuse_gdn_q) {
+      ce = cuda::generic_rmsnorm_gated_to_nvfp4(
+          ctx.gdn_y_buf, ctx.gdn_z_buf, norm_w, ctx.w4a4_a_fp4, ctx.w4a4_a_sc,
+          M * n_v_heads, dv, ctx.mc.norm_eps, use_sigmoid_gate, ctx.stream);
+    } else {
+      ce = cuda::generic_rmsnorm_gated_bf16(
+          ctx.gdn_y_buf, ctx.gdn_z_buf, norm_w, ctx.gdn_y_buf,
+          M * n_v_heads, dv, ctx.mc.norm_eps, use_sigmoid_gate, ctx.stream);
+    }
   }
   if (ce == cudaSuccess) {
     SubopScope _s(sp.gdn_out_proj, ctx.stream, do_sp, ctx.device_id);
-    ce = run_linear(ctx, out_proj, ctx.gdn_y_buf, ctx.o_out, M);
+    if (fuse_gdn_q) {
+      ce = run_linear_w4a4_prequant(ctx, out_proj, ctx.gdn_y_buf, ctx.o_out, M, /*input_is_quantized=*/true);
+    } else {
+      ce = run_linear(ctx, out_proj, ctx.gdn_y_buf, ctx.o_out, M);
+    }
   }
   (void)val_dim;
   return ce;

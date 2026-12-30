@@ -3411,13 +3411,16 @@ __global__ void generic_bf16_gemv_smallm_kernel(
     __nv_bfloat16* __restrict__ y,
     int M,
     int N,
-    int K) {
+    int K,
+    const __nv_bfloat16* __restrict__ extra_w = nullptr,
+    __nv_bfloat16* __restrict__ extra_y = nullptr) {
   int warp_in_block = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int n = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
-  if (n >= N) return;
+  const int total_n = (extra_w != nullptr && extra_y != nullptr) ? (N + 1) : N;
+  if (n >= total_n) return;
   int k8 = K >> 3;
-  const uint4* wv = reinterpret_cast<const uint4*>(w + static_cast<size_t>(n) * K);
+  const uint4* wv = reinterpret_cast<const uint4*>((n < N) ? (w + static_cast<size_t>(n) * K) : extra_w);
   const uint4* xv = reinterpret_cast<const uint4*>(x);
   float acc[MAX_M];
   #pragma unroll
@@ -3450,7 +3453,10 @@ __global__ void generic_bf16_gemv_smallm_kernel(
       for (int off = 16; off > 0; off >>= 1) {
         a += __shfl_down_sync(0xffffffffu, a, off);
       }
-      if (lane == 0) y[static_cast<size_t>(m) * N + n] = __float2bfloat16_rn(a);
+      if (lane == 0) {
+        if (n < N) y[static_cast<size_t>(m) * N + n] = __float2bfloat16_rn(a);
+        else extra_y[m] = __float2bfloat16_rn(a);
+      }
     }
   }
 }
@@ -3971,30 +3977,48 @@ cudaError_t generic_bf16_linear(
     int M,
     int N,
     int K,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const __nv_bfloat16* extra_w,
+    __nv_bfloat16* extra_y) {
   if (M <= 0 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
-  bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0;
+  const bool fuse_extra = (extra_w != nullptr && extra_y != nullptr);
+  const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0;
+  const bool extra_al16 = !fuse_extra || ((reinterpret_cast<uintptr_t>(extra_w) & 15u) == 0);
+  if (M >= 2 && M <= 9 && N > 64 && (K & 7) == 0 && aligned16 && extra_al16) {
+    const int warps = (N <= 512) ? 2 : 4;
+    const int total_n = fuse_extra ? (N + 1) : N;
+    const int blocks = (total_n + warps - 1) / warps;
+    if (M <= 4) {
+      generic_bf16_gemv_smallm_kernel<4><<<blocks, warps * 32, 0, stream>>>(
+          x, w, y, M, N, K, fuse_extra ? extra_w : nullptr, fuse_extra ? extra_y : nullptr);
+    } else if (M <= 6) {
+      generic_bf16_gemv_smallm_kernel<6><<<blocks, warps * 32, 0, stream>>>(
+          x, w, y, M, N, K, fuse_extra ? extra_w : nullptr, fuse_extra ? extra_y : nullptr);
+    } else {
+      generic_bf16_gemv_smallm_kernel<9><<<blocks, warps * 32, 0, stream>>>(
+          x, w, y, M, N, K, fuse_extra ? extra_w : nullptr, fuse_extra ? extra_y : nullptr);
+    }
+    return cudaGetLastError();
+  }
+  cudaError_t ce = cudaSuccess;
   if (N <= 64 && M >= 2 && M <= 16 && (K & 7) == 0 && aligned16) {
     if (M <= 8) {
       generic_bf16_smalln_multi_m_kernel<8><<<N, 256, 0, stream>>>(x, w, y, M, N, K);
     } else {
       generic_bf16_smalln_multi_m_kernel<16><<<N, 256, 0, stream>>>(x, w, y, M, N, K);
     }
-    return cudaGetLastError();
-  }
-  if (N <= 64 && M <= 32 && (K & 7) == 0 && aligned16) {
+    ce = cudaGetLastError();
+  } else if (N <= 64 && M <= 32 && (K & 7) == 0 && aligned16) {
     generic_bf16_smalln_decode_kernel<<<M * N, 256, 0, stream>>>(x, w, y, N, K);
-    return cudaGetLastError();
-  }
-  if (N <= 16 && (K & 7) == 0 && aligned16) {
+    ce = cudaGetLastError();
+  } else if (N <= 16 && (K & 7) == 0 && aligned16) {
     if (N <= 4) {
       generic_bf16_smalln_prefill_kernel<4><<<M, 256, 0, stream>>>(x, w, y, N, K);
     } else {
       generic_bf16_smalln_prefill_kernel<16><<<M, 256, 0, stream>>>(x, w, y, N, K);
     }
-    return cudaGetLastError();
-  }
-  if (M == 1 && (K & 7) == 0 && aligned16) {
+    ce = cudaGetLastError();
+  } else if (M == 1 && (K & 7) == 0 && aligned16) {
     constexpr int kWarpsPerBlock = 4;
     if (N > 4096) {
       int rows_per_block = kWarpsPerBlock * 4;
@@ -4005,22 +4029,27 @@ cudaError_t generic_bf16_linear(
       int blocks = (N + rows_per_block - 1) / rows_per_block;
       generic_bf16_gemv_m1_multi_kernel<2><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, y, N, K);
     }
+    ce = cudaGetLastError();
   } else if (M >= 2 && M <= 4 && (K & 7) == 0 && aligned16) {
     int warps = (N <= 512) ? 2 : 4;
     int blocks = (N + warps - 1) / warps;
     generic_bf16_gemv_smallm_kernel<4><<<blocks, warps * 32, 0, stream>>>(x, w, y, M, N, K);
+    ce = cudaGetLastError();
   } else if (M >= 5 && M <= 6 && (K & 7) == 0 && aligned16) {
     int warps = (N <= 512) ? 2 : 4;
     int blocks = (N + warps - 1) / warps;
     generic_bf16_gemv_smallm_kernel<6><<<blocks, warps * 32, 0, stream>>>(x, w, y, M, N, K);
+    ce = cudaGetLastError();
   } else if (M >= 7 && M <= 9 && (K & 7) == 0 && aligned16) {
     int warps = (N <= 512) ? 2 : 4;
     int blocks = (N + warps - 1) / warps;
     generic_bf16_gemv_smallm_kernel<9><<<blocks, warps * 32, 0, stream>>>(x, w, y, M, N, K);
+    ce = cudaGetLastError();
   } else if (M <= 4) {
     constexpr int kWarpsPerBlock = 8;
     int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
     generic_bf16_gemv_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, y, M, N, K);
+    ce = cudaGetLastError();
   } else {
     if ((K & 15) == 0 && aligned16) {
       dim3 block(128);
@@ -4031,8 +4060,12 @@ cudaError_t generic_bf16_linear(
       dim3 grid((N + 15) / 16, (M + 15) / 16);
       generic_bf16_gemm_tiled_kernel<<<grid, block, 0, stream>>>(x, w, y, M, N, K);
     }
+    ce = cudaGetLastError();
   }
-  return cudaGetLastError();
+  if (ce == cudaSuccess && fuse_extra) {
+    ce = generic_bf16_linear(x, extra_w, extra_y, M, 1, K, stream);
+  }
+  return ce;
 }
 
 cudaError_t generic_absmax_bf16(
@@ -12334,6 +12367,169 @@ cudaError_t generic_hc_silu_div_to_nvfp4(
   int blocks = (total + 255) / 256;
   generic_hc_silu_div_to_nvfp4_kernel<<<blocks, 256, 0, stream>>>(
       x, out_fp4, out_sc, M, K, 1.0f / div_val);
+  return cudaGetLastError();
+}
+
+__global__ void __launch_bounds__(128)
+generic_rmsnorm_gated_d128_to_nvfp4_warp_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ z,
+    const __nv_bfloat16* __restrict__ w,
+    uint8_t* __restrict__ out_fp4,
+    uint8_t* __restrict__ out_sc,
+    int rows,
+    float eps,
+    bool use_sigmoid) {
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int r = blockIdx.x * 4 + wid;
+  if (r >= rows) return;
+  const int off = lane << 2;
+  const size_t row_off = static_cast<size_t>(r) * 128 + off;
+
+  uint2 ux = *reinterpret_cast<const uint2*>(x + row_off);
+  uint2 uz = *reinterpret_cast<const uint2*>(z + row_off);
+  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&ux);
+  const __nv_bfloat162* z2 = reinterpret_cast<const __nv_bfloat162*>(&uz);
+  float2 fx0 = __bfloat1622float2(x2[0]);
+  float2 fx1 = __bfloat1622float2(x2[1]);
+  float sq = fx0.x * fx0.x + fx0.y * fx0.y + fx1.x * fx1.x + fx1.y * fx1.y;
+  #pragma unroll
+  for (int sh = 16; sh > 0; sh >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, sh);
+  float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+
+  float2 fw0 = make_float2(1.0f, 1.0f), fw1 = make_float2(1.0f, 1.0f);
+  if (w != nullptr) {
+    uint2 uw = *reinterpret_cast<const uint2*>(w + off);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&uw);
+    fw0 = __bfloat1622float2(w2[0]);
+    fw1 = __bfloat1622float2(w2[1]);
+  }
+  float2 fz0 = __bfloat1622float2(z2[0]);
+  float2 fz1 = __bfloat1622float2(z2[1]);
+  float g00 = use_sigmoid ? qwen4_sigmoidf(fz0.x) : qwen4_siluf(fz0.x);
+  float g01 = use_sigmoid ? qwen4_sigmoidf(fz0.y) : qwen4_siluf(fz0.y);
+  float g10 = use_sigmoid ? qwen4_sigmoidf(fz1.x) : qwen4_siluf(fz1.x);
+  float g11 = use_sigmoid ? qwen4_sigmoidf(fz1.y) : qwen4_siluf(fz1.y);
+  // Round through BF16 for bit-exact parity with generic_rmsnorm_gated_bf16 + quant_bf16_to_nvfp4.
+  float2 fy0 = __bfloat1622float2(
+      __floats2bfloat162_rn((fx0.x * inv_rms * fw0.x) * g00, (fx0.y * inv_rms * fw0.y) * g01));
+  float2 fy1 = __bfloat1622float2(
+      __floats2bfloat162_rn((fx1.x * inv_rms * fw1.x) * g10, (fx1.y * inv_rms * fw1.y) * g11));
+
+  // 4 consecutive lanes (16 elements) form one NVFP4 block.
+  float amax = fmaxf(fmaxf(fabsf(fy0.x), fabsf(fy0.y)), fmaxf(fabsf(fy1.x), fabsf(fy1.y)));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+  float raw_sc = fminf(amax * (1.0f / 6.0f), kFp8E4M3Max);
+  __nv_fp8_storage_t sc_byte = __nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3);
+  float sc_f = __half2float(__half_raw{__nv_cvt_fp8_to_halfraw(sc_byte, __NV_E4M3)});
+  float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+
+  auto pack2 = [](float a, float b) -> uint8_t {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    uint32_t out_u32;
+    asm volatile(
+        "{\n.reg .b8 r;\ncvt.rn.satfinite.e2m1x2.f32 r, %2, %1;\ncvt.u32.u8 %0, r;\n}\n"
+        : "=r"(out_u32)
+        : "f"(a), "f"(b));
+    return static_cast<uint8_t>(out_u32 & 0xFFu);
+#else
+    uint8_t lo = fp32_to_fp4_e2m1_rn(a) & 0x0Fu;
+    uint8_t hi = fp32_to_fp4_e2m1_rn(b) & 0x0Fu;
+    return lo | (hi << 4);
+#endif
+  };
+  uint8_t b0 = pack2(fy0.x * inv_sc, fy0.y * inv_sc);
+  uint8_t b1 = pack2(fy1.x * inv_sc, fy1.y * inv_sc);
+  *reinterpret_cast<uint16_t*>(out_fp4 + static_cast<size_t>(r) * 64 + lane * 2) =
+      static_cast<uint16_t>(b0) | (static_cast<uint16_t>(b1) << 8);
+  if ((lane & 3) == 0) {
+    out_sc[static_cast<size_t>(r) * 8 + (lane >> 2)] = static_cast<uint8_t>(sc_byte);
+  }
+}
+
+cudaError_t generic_rmsnorm_gated_to_nvfp4(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* z,
+    const __nv_bfloat16* w,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int rows,
+    int D,
+    float eps,
+    bool use_sigmoid,
+    cudaStream_t stream) {
+  if (!x || !z || !out_fp4 || !out_sc || rows <= 0 || D != 128) {
+    return cudaErrorInvalidValue;
+  }
+  const bool al8 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(z) |
+                     reinterpret_cast<uintptr_t>(w)) & 7u) == 0;
+  if (!al8) return cudaErrorInvalidValue;
+  generic_rmsnorm_gated_d128_to_nvfp4_warp_kernel<<<(rows + 3) / 4, 128, 0, stream>>>(
+      x, z, w, out_fp4, out_sc, rows, eps, use_sigmoid);
+  return cudaGetLastError();
+}
+
+__global__ void generic_apply_sigmoid_gate_to_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate,
+    uint8_t* __restrict__ out_fp4,
+    uint8_t* __restrict__ out_sc,
+    int M,
+    int K) {
+  const int n_blk16 = K >> 4;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = M * n_blk16;
+  if (idx >= total) return;
+  const int m = idx / n_blk16;
+  const int b = idx - m * n_blk16;
+  const size_t off = static_cast<size_t>(m) * K + (b << 4);
+  uint4 x0 = *reinterpret_cast<const uint4*>(x + off);
+  uint4 x1 = *reinterpret_cast<const uint4*>(x + off + 8);
+  uint4 g0 = *reinterpret_cast<const uint4*>(gate + off);
+  uint4 g1 = *reinterpret_cast<const uint4*>(gate + off + 8);
+  const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+  const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+  const __nv_bfloat162* gb0 = reinterpret_cast<const __nv_bfloat162*>(&g0);
+  const __nv_bfloat162* gb1 = reinterpret_cast<const __nv_bfloat162*>(&g1);
+  float vals[16];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float2 fx0 = __bfloat1622float2(xb0[j]);
+    float2 fx1 = __bfloat1622float2(xb1[j]);
+    float2 fg0 = __bfloat1622float2(gb0[j]);
+    float2 fg1 = __bfloat1622float2(gb1[j]);
+    float2 r0 = __bfloat1622float2(__floats2bfloat162_rn(
+        fx0.x * qwen4_sigmoidf(fg0.x), fx0.y * qwen4_sigmoidf(fg0.y)));
+    float2 r1 = __bfloat1622float2(__floats2bfloat162_rn(
+        fx1.x * qwen4_sigmoidf(fg1.x), fx1.y * qwen4_sigmoidf(fg1.y)));
+    vals[2 * j + 0] = r0.x;
+    vals[2 * j + 1] = r0.y;
+    vals[8 + 2 * j + 0] = r1.x;
+    vals[8 + 2 * j + 1] = r1.y;
+  }
+  uint8_t sc_u8;
+  uint2 pk = g_pack_f32x16_to_nvfp4(vals, sc_u8);
+  *reinterpret_cast<uint2*>(out_fp4 + static_cast<size_t>(m) * (K >> 1) + (b << 3)) = pk;
+  out_sc[static_cast<size_t>(m) * n_blk16 + b] = sc_u8;
+}
+
+cudaError_t generic_apply_sigmoid_gate_to_nvfp4(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gate,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream) {
+  if (!x || !gate || !out_fp4 || !out_sc || M <= 0 || K <= 0 || (K & 15) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  int total = M * (K >> 4);
+  int blocks = (total + 255) / 256;
+  generic_apply_sigmoid_gate_to_nvfp4_kernel<<<blocks, 256, 0, stream>>>(
+      x, gate, out_fp4, out_sc, M, K);
   return cudaGetLastError();
 }
 

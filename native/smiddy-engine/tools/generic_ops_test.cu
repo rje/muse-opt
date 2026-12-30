@@ -6024,6 +6024,143 @@ void test_sprint_6s() {
   check_df_crn(6, 2048, 16, false, "sprint_6s_df_conv_res_nonorm");
 }
 
+void test_sprint_6t() {
+  std::mt19937 rng(6020);
+  std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+  auto rand_bf16 = [&](size_t n) {
+    std::vector<__nv_bfloat16> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = __float2bfloat16_rn(dist(rng));
+    return v;
+  };
+  auto alloc_up_bf16 = [&](const std::vector<__nv_bfloat16>& h) {
+    __nv_bfloat16* d = nullptr;
+    check_cuda(cudaMalloc(&d, h.size() * 2), "6t_malloc_bf16");
+    check_cuda(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice), "6t_up_bf16");
+    return d;
+  };
+
+  // 1. generic_bf16_linear fused extra_w/extra_y bit-exact parity (M = 1, 6, 32, N = 256, K = 2048)
+  for (int M : {1, 6, 32}) {
+    const int N = 256, K = 2048;
+    auto hx = rand_bf16(size_t(M) * K);
+    auto hw = rand_bf16(size_t(N) * K);
+    auto hew = rand_bf16(size_t(K));
+    auto* dx = alloc_up_bf16(hx);
+    auto* dw = alloc_up_bf16(hw);
+    auto* dew = alloc_up_bf16(hew);
+    __nv_bfloat16 *dy_ref = nullptr, *dy_f = nullptr, *dey_ref = nullptr, *dey_f = nullptr;
+    check_cuda(cudaMalloc(&dy_ref, size_t(M) * N * 2), "6t_dyr");
+    check_cuda(cudaMalloc(&dy_f, size_t(M) * N * 2), "6t_dyf");
+    check_cuda(cudaMalloc(&dey_ref, size_t(M) * 2), "6t_deyr");
+    check_cuda(cudaMalloc(&dey_f, size_t(M) * 2), "6t_deyf");
+
+    check_cuda(smiddy::cuda::generic_bf16_linear(dx, dw, dy_ref, M, N, K, nullptr), "6t_lin_ref");
+    check_cuda(smiddy::cuda::generic_bf16_linear(dx, dew, dey_ref, M, 1, K, nullptr), "6t_elin_ref");
+    check_cuda(smiddy::cuda::generic_bf16_linear(dx, dw, dy_f, M, N, K, nullptr, dew, dey_f), "6t_lin_f");
+    check_cuda(cudaDeviceSynchronize(), "6t_lin_sync");
+
+    std::vector<__nv_bfloat16> hy_r(static_cast<size_t>(M) * N);
+    std::vector<__nv_bfloat16> hy_f(static_cast<size_t>(M) * N);
+    std::vector<__nv_bfloat16> hey_r(static_cast<size_t>(M));
+    std::vector<__nv_bfloat16> hey_f(static_cast<size_t>(M));
+    check_cuda(cudaMemcpy(hy_r.data(), dy_ref, hy_r.size() * 2, cudaMemcpyDeviceToHost), "6t_cpy_yr");
+    check_cuda(cudaMemcpy(hy_f.data(), dy_f, hy_f.size() * 2, cudaMemcpyDeviceToHost), "6t_cpy_yf");
+    check_cuda(cudaMemcpy(hey_r.data(), dey_ref, hey_r.size() * 2, cudaMemcpyDeviceToHost), "6t_cpy_eyr");
+    check_cuda(cudaMemcpy(hey_f.data(), dey_f, hey_f.size() * 2, cudaMemcpyDeviceToHost), "6t_cpy_eyf");
+    if (std::memcmp(hy_r.data(), hy_f.data(), hy_r.size() * 2) != 0 ||
+        std::memcmp(hey_r.data(), hey_f.data(), hey_r.size() * 2) != 0) {
+      std::fprintf(stderr, "FAIL sprint_6t_bf16_linear_extra M=%d\n", M);
+      std::exit(1);
+    }
+    cudaFree(dx); cudaFree(dw); cudaFree(dew);
+    cudaFree(dy_ref); cudaFree(dy_f); cudaFree(dey_ref); cudaFree(dey_f);
+    ++g_checks;
+  }
+
+  // 2. generic_rmsnorm_gated_to_nvfp4 bit-exact parity (use_sigmoid=false, true)
+  for (int sig_i = 0; sig_i < 2; ++sig_i) {
+    const bool use_sig = (sig_i != 0);
+    const int rows = 6 * 32, D = 128;
+    const size_t n_el = size_t(rows) * D;
+    const size_t fp4_b = n_el / 2, sc_b = n_el / 16;
+    auto hx = rand_bf16(n_el);
+    auto hz = rand_bf16(n_el);
+    auto hw = rand_bf16(D);
+    auto* dx = alloc_up_bf16(hx);
+    auto* dz = alloc_up_bf16(hz);
+    auto* dw = alloc_up_bf16(hw);
+    __nv_bfloat16* dy_tmp = nullptr;
+    uint8_t *dfp4_r = nullptr, *dsc_r = nullptr, *dfp4_f = nullptr, *dsc_f = nullptr;
+    check_cuda(cudaMalloc(&dy_tmp, n_el * 2), "6t_ytmp");
+    check_cuda(cudaMalloc(&dfp4_r, fp4_b), "6t_fp4r");
+    check_cuda(cudaMalloc(&dsc_r, sc_b), "6t_scr");
+    check_cuda(cudaMalloc(&dfp4_f, fp4_b), "6t_fp4f");
+    check_cuda(cudaMalloc(&dsc_f, sc_b), "6t_scf");
+
+    check_cuda(smiddy::cuda::generic_rmsnorm_gated_bf16(
+        dx, dz, dw, dy_tmp, rows, D, 1e-6f, use_sig, nullptr), "6t_rng_ref");
+    check_cuda(smiddy::cuda::quant_bf16_to_nvfp4(
+        dy_tmp, nullptr, dfp4_r, dsc_r, rows, D, nullptr), "6t_q_ref");
+    check_cuda(smiddy::cuda::generic_rmsnorm_gated_to_nvfp4(
+        dx, dz, dw, dfp4_f, dsc_f, rows, D, 1e-6f, use_sig, nullptr), "6t_rng_f");
+    check_cuda(cudaDeviceSynchronize(), "6t_rng_sync");
+
+    std::vector<uint8_t> hr_p(fp4_b), hf_p(fp4_b), hr_s(sc_b), hf_s(sc_b);
+    check_cuda(cudaMemcpy(hr_p.data(), dfp4_r, fp4_b, cudaMemcpyDeviceToHost), "6t_cp_pr");
+    check_cuda(cudaMemcpy(hf_p.data(), dfp4_f, fp4_b, cudaMemcpyDeviceToHost), "6t_cp_pf");
+    check_cuda(cudaMemcpy(hr_s.data(), dsc_r, sc_b, cudaMemcpyDeviceToHost), "6t_cp_sr");
+    check_cuda(cudaMemcpy(hf_s.data(), dsc_f, sc_b, cudaMemcpyDeviceToHost), "6t_cp_sf");
+    if (std::memcmp(hr_p.data(), hf_p.data(), fp4_b) != 0 ||
+        std::memcmp(hr_s.data(), hf_s.data(), sc_b) != 0) {
+      std::fprintf(stderr, "FAIL sprint_6t_rmsnorm_gated_to_nvfp4 sig=%d\n", sig_i);
+      std::exit(1);
+    }
+    cudaFree(dx); cudaFree(dz); cudaFree(dw); cudaFree(dy_tmp);
+    cudaFree(dfp4_r); cudaFree(dsc_r); cudaFree(dfp4_f); cudaFree(dsc_f);
+    ++g_checks;
+  }
+
+  // 3. generic_apply_sigmoid_gate_to_nvfp4 bit-exact parity (M = 6, K = 4096)
+  {
+    const int M = 6, K = 4096;
+    const size_t n_el = size_t(M) * K;
+    const size_t fp4_b = n_el / 2, sc_b = n_el / 16;
+    auto hx = rand_bf16(n_el);
+    auto hg = rand_bf16(n_el);
+    auto* dx = alloc_up_bf16(hx);
+    auto* dg = alloc_up_bf16(hg);
+    __nv_bfloat16* dy_tmp = nullptr;
+    uint8_t *dfp4_r = nullptr, *dsc_r = nullptr, *dfp4_f = nullptr, *dsc_f = nullptr;
+    check_cuda(cudaMalloc(&dy_tmp, n_el * 2), "6t_s_ytmp");
+    check_cuda(cudaMalloc(&dfp4_r, fp4_b), "6t_s_fp4r");
+    check_cuda(cudaMalloc(&dsc_r, sc_b), "6t_s_scr");
+    check_cuda(cudaMalloc(&dfp4_f, fp4_b), "6t_s_fp4f");
+    check_cuda(cudaMalloc(&dsc_f, sc_b), "6t_s_scf");
+
+    check_cuda(smiddy::cuda::generic_apply_sigmoid_gate_bf16(
+        dx, dg, dy_tmp, static_cast<int64_t>(n_el), nullptr), "6t_sg_ref");
+    check_cuda(smiddy::cuda::quant_bf16_to_nvfp4(
+        dy_tmp, nullptr, dfp4_r, dsc_r, M, K, nullptr), "6t_sg_q_ref");
+    check_cuda(smiddy::cuda::generic_apply_sigmoid_gate_to_nvfp4(
+        dx, dg, dfp4_f, dsc_f, M, K, nullptr), "6t_sg_f");
+    check_cuda(cudaDeviceSynchronize(), "6t_sg_sync");
+
+    std::vector<uint8_t> hr_p(fp4_b), hf_p(fp4_b), hr_s(sc_b), hf_s(sc_b);
+    check_cuda(cudaMemcpy(hr_p.data(), dfp4_r, fp4_b, cudaMemcpyDeviceToHost), "6t_s_cp_pr");
+    check_cuda(cudaMemcpy(hf_p.data(), dfp4_f, fp4_b, cudaMemcpyDeviceToHost), "6t_s_cp_pf");
+    check_cuda(cudaMemcpy(hr_s.data(), dsc_r, sc_b, cudaMemcpyDeviceToHost), "6t_s_cp_sr");
+    check_cuda(cudaMemcpy(hf_s.data(), dsc_f, sc_b, cudaMemcpyDeviceToHost), "6t_s_cp_sf");
+    if (std::memcmp(hr_p.data(), hf_p.data(), fp4_b) != 0 ||
+        std::memcmp(hr_s.data(), hf_s.data(), sc_b) != 0) {
+      std::fprintf(stderr, "FAIL sprint_6t_apply_sigmoid_gate_to_nvfp4\n");
+      std::exit(1);
+    }
+    cudaFree(dx); cudaFree(dg); cudaFree(dy_tmp);
+    cudaFree(dfp4_r); cudaFree(dsc_r); cudaFree(dfp4_f); cudaFree(dsc_f);
+    ++g_checks;
+  }
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -6132,6 +6269,8 @@ int main() {
   test_sprint_6r();
   // Sprint 6S: fused DFlash2 qkv_norm_rope and conv_res_norm
   test_sprint_6s();
+  // Sprint 6T: fused router+shared_gate, rmsnorm_gated_to_nvfp4, apply_sigmoid_gate_to_nvfp4
+  test_sprint_6t();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }

@@ -45,7 +45,9 @@ cudaError_t generic_bf16_linear(
     int M,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* extra_w = nullptr,
+    __nv_bfloat16* extra_y = nullptr);
 
 // Lightweight Q-only RMSNorm + RoPE (no K/V or KV write) for KV-sharing assistant layers.
 // Computes max_i |x[i]| and updates *d_amax via atomicMax (caller zeros d_amax once before stripes).
@@ -1038,6 +1040,29 @@ cudaError_t generic_hc_silu_div_to_nvfp4(
     int M,
     int K,
     float div_val,
+    cudaStream_t stream);
+
+// Fused per-head RMSNorm(x) * w * {sigmoid,silu}(z) -> NVFP4 activation quant (D == 128).
+cudaError_t generic_rmsnorm_gated_to_nvfp4(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* z,
+    const __nv_bfloat16* w,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int rows,
+    int D,
+    float eps,
+    bool use_sigmoid,
+    cudaStream_t stream);
+
+// Fused x * sigmoid(gate) -> NVFP4 activation quant (block-16 ue4m3 scale, e2m1 codes).
+cudaError_t generic_apply_sigmoid_gate_to_nvfp4(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gate,
+    uint8_t* out_fp4,
+    uint8_t* out_sc,
+    int M,
+    int K,
     cudaStream_t stream);
 
 // Fused HC SiLU(hc_down / 4) -> mix_up (Marlin NVFP4 W4A16/W4A4-layout) -> mean_c(sigmoid(up) * hc_norm).

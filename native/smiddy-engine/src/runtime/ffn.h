@@ -43,7 +43,8 @@ struct RoutedMoeMlp {
 
   cudaError_t run_router_d2h(
       RuntimeContext& ctx,
-      int M) const;
+      int M,
+      const LinearProj* shared_gate_opt = nullptr) const;
 
   cudaError_t run(
       RuntimeContext& ctx,
@@ -54,7 +55,8 @@ struct RoutedMoeMlp {
       bool* shared_ran_out = nullptr,
       bool skip_router_d2h = false,
       int next_prefill_li = -1,
-      bool* shared_added_out = nullptr) const;
+      bool* shared_added_out = nullptr,
+      bool* shared_gate_done_inout = nullptr) const;
 };
 
 struct ChannelMixer {
@@ -76,7 +78,8 @@ struct ChannelMixer {
       DensePrefetchState& pf,
       const LinearProj* next_layer_pf,
       bool skip_router_d2h = false,
-      int next_prefill_li = -1) const;
+      int next_prefill_li = -1,
+      bool shared_gate_done = false) const;
 };
 
 }  // namespace smiddy::runtime
