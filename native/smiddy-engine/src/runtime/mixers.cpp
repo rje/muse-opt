@@ -262,10 +262,11 @@ cudaError_t AttentionMixer::run(
       }
     } else {
       SubopScope _s(sp.attn_sdpa_dense, ctx.stream, do_sp, ctx.device_id);
+      const int max_seq_hint = (qsa.enabled && qsa.budget > 0) ? qsa.budget : 0;
       ce = kv.attend(
           ctx.q_rope, ctx.attn_out,
           M, ctx.mc.num_heads, start_pos, scale,
-          ctx.stream, d_pos_opt);
+          ctx.stream, d_pos_opt, max_seq_hint);
     }
   }
   if (ce == cudaSuccess) {

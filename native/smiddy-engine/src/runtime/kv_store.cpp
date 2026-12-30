@@ -178,26 +178,27 @@ cudaError_t KvLayerCache::attend(
     int start_pos,
     float scale,
     cudaStream_t stream,
-    const int32_t* d_pos_opt) const {
+    const int32_t* d_pos_opt,
+    int max_seq_hint) const {
   if (kv_mode == 2) {
     return cuda::generic_sdpa_q4(
         q_rope, k_cache_q4, v_cache_q4, k_scale_q4, v_scale_q4, attn_out,
         M, num_heads, kv_heads, head_dim,
         start_pos, cache_cap, window_size, ring_mode,
-        scale, stream, d_pos_opt);
+        scale, stream, d_pos_opt, max_seq_hint);
   }
   if (kv_mode == 1) {
     return cuda::generic_sdpa_i8(
         q_rope, k_cache_i8, v_cache_i8, k_scale, v_scale, attn_out,
         M, num_heads, kv_heads, head_dim,
         start_pos, cache_cap, window_size, ring_mode,
-        scale, stream, d_pos_opt);
+        scale, stream, d_pos_opt, max_seq_hint);
   }
   return cuda::generic_sdpa_bf16(
       q_rope, k_cache, v_cache, attn_out,
       M, num_heads, kv_heads, head_dim,
       start_pos, cache_cap, window_size, ring_mode,
-      scale, stream, d_pos_opt);
+      scale, stream, d_pos_opt, max_seq_hint);
 }
 
 }  // namespace smiddy::runtime

@@ -63,7 +63,8 @@ struct KvLayerCache {
       int start_pos,
       float scale,
       cudaStream_t stream,
-      const int32_t* d_pos_opt) const;
+      const int32_t* d_pos_opt,
+      int max_seq_hint = 0) const;
 };
 
 }  // namespace smiddy::runtime

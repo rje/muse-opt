@@ -1315,6 +1315,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMallocHost(&I->h_wp_exp_cnt_pin, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&I->d_wp_exp_off, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
         cudaMallocHost(&I->h_wp_exp_off_pin, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
+        [&]() {
+          const size_t max_va = std::max<size_t>(128ULL, static_cast<size_t>(I->max_top_k) * RuntimeContext::kMaxVerifyM);
+          I->verify_pack_ints = max_va * 6ULL;
+          return cudaMallocHost(&I->h_verify_pack_pin, I->verify_pack_ints * sizeof(int32_t)) == cudaSuccess &&
+                 cudaMalloc(&I->d_verify_pack, I->verify_pack_ints * sizeof(int32_t)) == cudaSuccess;
+        }() == false ||
         !alloc_b(I->exp_in_buf, cm * mc.hidden_size) ||
         !alloc_b(I->exp_out_buf, std::max<size_t>(std::max<size_t>(cm * mc.hidden_size, tk_sz * mc.hidden_size), static_cast<size_t>(moe_out_elems)))) {
       set_err(err_buf, err_cap, "GenericEngine: OOM allocating MoE scratch buffers");

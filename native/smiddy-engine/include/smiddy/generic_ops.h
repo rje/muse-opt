@@ -291,7 +291,8 @@ cudaError_t generic_sdpa_bf16(
     bool ring_mode,
     float scale,
     cudaStream_t stream,
-    const int32_t* d_pos_opt = nullptr);
+    const int32_t* d_pos_opt = nullptr,
+    int max_seq_hint = 0);
 
 // Symmetric per-(token, head) INT8 KV cache write (50% VRAM & bandwidth vs BF16 KV).
 // Scale layout: [cache_cap, Hkv] float32. Q remains BF16.
@@ -343,7 +344,8 @@ cudaError_t generic_sdpa_i8(
     bool ring_mode,
     float scale,
     cudaStream_t stream,
-    const int32_t* d_pos_opt = nullptr);
+    const int32_t* d_pos_opt = nullptr,
+    int max_seq_hint = 0);
 
 // Symmetric group-32 offset-8 INT4 [-7,+7] KV cache write with FP16 scales (raw uint16_t bits).
 // k_cache/v_cache: [cache_cap, Hkv, D/2] U8; k_scale/v_scale: [cache_cap, Hkv, D/32] U16 (half).
@@ -395,7 +397,8 @@ cudaError_t generic_sdpa_q4(
     bool ring_mode,
     float scale,
     cudaStream_t stream,
-    const int32_t* d_pos_opt = nullptr);
+    const int32_t* d_pos_opt = nullptr,
+    int max_seq_hint = 0);
 
 // Computes dst[i] = (residual[i] + sublayer[i]) * scale (where scale comes from host_scale
 // unless d_scale != nullptr, which supports Gemma 4 per-layer learned layer_scalar).

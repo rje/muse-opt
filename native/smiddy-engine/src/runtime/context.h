@@ -283,6 +283,9 @@ struct RuntimeContext {
   int32_t* h_wp_exp_cnt_pin = nullptr;
   int32_t* d_wp_exp_off = nullptr;
   int32_t* h_wp_exp_off_pin = nullptr;
+  int32_t* h_verify_pack_pin = nullptr;
+  int32_t* d_verify_pack = nullptr;
+  size_t verify_pack_ints = 0;
 
   int max_q_dim = 0;
   int max_kv_dim = 0;
@@ -405,8 +408,10 @@ struct RuntimeContext {
     if (h_moe_batch_meta_pin) cudaFreeHost(h_moe_batch_meta_pin);
     if (h_wp_exp_cnt_pin) cudaFreeHost(h_wp_exp_cnt_pin);
     if (h_wp_exp_off_pin) cudaFreeHost(h_wp_exp_off_pin);
+    if (h_verify_pack_pin) cudaFreeHost(h_verify_pack_pin);
     f(d_wp_exp_cnt);
     f(d_wp_exp_off);
+    f(d_verify_pack);
     f(d_red_meta);
     f(d_moe_tile_meta);
     f(d_moe_tile_exp_ids);

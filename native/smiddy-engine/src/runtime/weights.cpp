@@ -1406,8 +1406,18 @@ cudaError_t run_linear(
       b_ptr = ctx.d_stage_b;
       s_ptr = ctx.d_stage_s;
     }
-    if (proj.is_w4a4 && ctx.w4a4_a_fp4 != nullptr &&
-        static_cast<size_t>(M) * proj.K <= ctx.w4a4_a_cap_elems) {
+    static const bool use_smalln_splitk =
+        !(std::getenv("SMIDDY_SMALLN_LINEAR_SPLITK") &&
+          std::string(std::getenv("SMIDDY_SMALLN_LINEAR_SPLITK")) == "0");
+    if (use_smalln_splitk && !proj.offloaded && M >= 1 && M <= 16 &&
+        proj.N <= 512 && proj.K >= 2048 && (proj.N % 64) == 0 && (proj.K % 64) == 0) {
+      ce = cuda::generic_marlin_w4a4b_w4a16_smalln_splitk_bf16(
+          in,
+          reinterpret_cast<const uint4*>(b_ptr),
+          reinterpret_cast<const uint4*>(s_ptr),
+          proj.w_pts, out, M, proj.N, proj.K, proj.is_w4a4, ctx.stream, proj.s_base);
+    } else if (proj.is_w4a4 && ctx.w4a4_a_fp4 != nullptr &&
+               static_cast<size_t>(M) * proj.K <= ctx.w4a4_a_cap_elems) {
       ce = cuda::quant_bf16_to_nvfp4(
           in, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, proj.K, ctx.stream);
       if (ce == cudaSuccess) {
@@ -1471,6 +1481,21 @@ cudaError_t run_linear_w4a4_prequant(
     __nv_bfloat16* out,
     int M,
     bool input_is_quantized) {
+  static const bool use_smalln_splitk =
+      !(std::getenv("SMIDDY_SMALLN_LINEAR_SPLITK") &&
+        std::string(std::getenv("SMIDDY_SMALLN_LINEAR_SPLITK")) == "0");
+  if (use_smalln_splitk && proj.is_nvfp4 && !proj.offloaded && M >= 1 && M <= 16 &&
+      proj.N <= 512 && proj.K >= 2048 && (proj.N % 64) == 0 && (proj.K % 64) == 0) {
+    cudaError_t ce = cuda::generic_marlin_w4a4b_w4a16_smalln_splitk_bf16(
+        in,
+        reinterpret_cast<const uint4*>(proj.b),
+        reinterpret_cast<const uint4*>(proj.s),
+        proj.w_pts, out, M, proj.N, proj.K, proj.is_w4a4, ctx.stream, proj.s_base);
+    if (ce == cudaSuccess && proj.bias != nullptr) {
+      ce = cuda::generic_add_bias_bf16(out, proj.bias, M, proj.N, ctx.stream);
+    }
+    return ce;
+  }
   if (input_is_quantized && can_w4a4_linear(ctx, proj, M)) {
     cudaError_t ce = cuda::marlin_w4a4_linear(
         ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,

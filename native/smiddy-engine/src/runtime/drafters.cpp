@@ -325,6 +325,17 @@ bool load_asst_fused_proj(
 inline cudaError_t run_asst_proj(
     const AsstProj& p, const __nv_bfloat16* in, __nv_bfloat16* out, int M, cudaStream_t st) {
   if (p.is_nvfp4) {
+    static const bool use_asst_smalln_splitk =
+        !(std::getenv("SMIDDY_ASST_SMALLN_SPLITK") &&
+          std::string(std::getenv("SMIDDY_ASST_SMALLN_SPLITK")) == "0");
+    if (use_asst_smalln_splitk && M >= 1 && M <= 16 &&
+        p.N <= 512 && p.K >= 2048 && (p.N % 64) == 0 && (p.K % 64) == 0) {
+      return cuda::generic_marlin_w4a4b_w4a16_smalln_splitk_bf16(
+          in,
+          reinterpret_cast<const uint4*>(p.nvfp4.b),
+          reinterpret_cast<const uint4*>(p.nvfp4.s),
+          p.nvfp4.w_pts, out, M, p.N, p.K, p.nvfp4.is_w4a4, st, p.nvfp4.s_base);
+    }
     return cuda::marlin_w4a16_linear(
         in,
         reinterpret_cast<const uint4*>(p.nvfp4.b),
@@ -657,6 +668,7 @@ struct DFlashLayer {
   __nv_bfloat16* q_norm = nullptr;
   __nv_bfloat16* k_norm = nullptr;
   AsstProj q_proj;
+  AsstProj kv_proj;
   AsstProj k_proj;
   AsstProj v_proj;
   AsstProj o_proj;
@@ -672,7 +684,7 @@ struct DFlashLayer {
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     f(input_ln); f(post_attn_ln); f(q_norm); f(k_norm);
-    q_proj.free_all(); k_proj.free_all(); v_proj.free_all(); o_proj.free_all();
+    q_proj.free_all(); kv_proj.free_all(); k_proj.free_all(); v_proj.free_all(); o_proj.free_all();
     gate_up_proj.free_all(); down_proj.free_all();
     f(attn_conv_base); attn_conv_proj.free_all();
     f(mlp_conv_base); mlp_conv_proj.free_all();
@@ -1259,8 +1271,13 @@ class DFlashDrafter final : public IDrafter {
       avram += 2ULL * (H + head_d) * sizeof(__nv_bfloat16);
 
       ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.q_proj.weight", q_dim, H, D->quant_mode_, stream, L.q_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.k_proj.weight", kv_dim, H, D->quant_mode_, stream, L.k_proj, &avram, err_buf, err_cap);
-      ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.v_proj.weight", kv_dim, H, D->quant_mode_, stream, L.v_proj, &avram, err_buf, err_cap);
+      if (ok && !load_asst_fused_proj(D->archive_, lp + ".self_attn.k_proj.weight", lp + ".self_attn.v_proj.weight",
+                                      kv_dim, kv_dim, H, D->quant_mode_, stream, L.kv_proj, &avram, err_buf, err_cap)) {
+        L.kv_proj.free_all();
+        if (err_buf && err_cap) err_buf[0] = '\0';
+        ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.k_proj.weight", kv_dim, H, D->quant_mode_, stream, L.k_proj, &avram, err_buf, err_cap);
+        ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.v_proj.weight", kv_dim, H, D->quant_mode_, stream, L.v_proj, &avram, err_buf, err_cap);
+      }
       ok = ok && load_asst_proj(D->archive_, lp + ".self_attn.o_proj.weight", H, q_dim, D->quant_mode_, stream, L.o_proj, &avram, err_buf, err_cap);
       ok = ok && load_asst_fused_proj(D->archive_, lp + ".mlp.gate_proj.weight", lp + ".mlp.up_proj.weight",
                                       F, F, H, D->quant_mode_, stream, L.gate_up_proj, &avram, err_buf, err_cap);
@@ -1299,6 +1316,7 @@ class DFlashDrafter final : public IDrafter {
         ab(D->fc_out_, static_cast<size_t>(kIngestMaxBatch) * H) &&
         ab(D->k_ctx_tmp_, static_cast<size_t>(kIngestMaxBatch) * kv_dim) &&
         ab(D->v_ctx_tmp_, static_cast<size_t>(kIngestMaxBatch) * kv_dim) &&
+        ab(D->kv_tmp_, static_cast<size_t>(std::max<size_t>(kIngestMaxBatch, blk)) * 2ULL * kv_dim) &&
         ab(D->x_, blk * H) && ab(D->h_, blk * H) &&
         ab(D->o_out_, blk * H) && ab(D->mlp_out_, blk * H) &&
         (!need_conv_buf || (ab(D->conv_tmp_, blk * H) && ab(D->conv_coeff_, blk * conv_out))) &&
@@ -1323,6 +1341,9 @@ class DFlashDrafter final : public IDrafter {
       D->enabled_ = true;
       *resident_bytes += avram;
       if (err_buf && err_cap) err_buf[0] = '\0';
+      int dev = 0;
+      cudaGetDevice(&dev);
+      cuda::init_generic_smalln_scratch(dev, stream);
       return D;
     }
     std::fprintf(stderr, "[smiddy] warn: failed loading DFlash drafter %s: %s\n",
@@ -1361,8 +1382,17 @@ class DFlashDrafter final : public IDrafter {
         attn_in = conv_tmp_;
       }
       if (ce == cudaSuccess) ce = run_asst_proj(L.q_proj, attn_in, q_, blk, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(L.k_proj, attn_in, k_noise_, blk, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, attn_in, v_noise_, blk, stream);
+      if (ce == cudaSuccess) {
+        if (L.kv_proj.N > 0) {
+          ce = run_asst_proj(L.kv_proj, attn_in, kv_tmp_, blk, stream);
+          if (ce == cudaSuccess) {
+            ce = cuda::generic_split_2d_bf16(kv_tmp_, k_noise_, v_noise_, blk, Hkv * D, Hkv * D, stream);
+          }
+        } else {
+          ce = run_asst_proj(L.k_proj, attn_in, k_noise_, blk, stream);
+          if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, attn_in, v_noise_, blk, stream);
+        }
+      }
       if (ce == cudaSuccess) {
         ce = cuda::generic_q_norm_rope_bf16(
             q_, L.q_norm, inv_freq_, q_rope_, blk, Hq, D, kv_len, norm_eps_, stream, d_kv_len_opt);
@@ -1453,8 +1483,15 @@ class DFlashDrafter final : public IDrafter {
     }
     for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
       const auto& L = layers_[li];
-      ce = run_asst_proj(L.k_proj, fc_out_, k_ctx_tmp_, b, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, fc_out_, v_ctx_tmp_, b, stream);
+      if (L.kv_proj.N > 0) {
+        ce = run_asst_proj(L.kv_proj, fc_out_, kv_tmp_, b, stream);
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_split_2d_bf16(kv_tmp_, k_ctx_tmp_, v_ctx_tmp_, b, Hkv * D, Hkv * D, stream);
+        }
+      } else {
+        ce = run_asst_proj(L.k_proj, fc_out_, k_ctx_tmp_, b, stream);
+        if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, fc_out_, v_ctx_tmp_, b, stream);
+      }
       if (ce == cudaSuccess) {
         ce = cuda::generic_kv_norm_rope_write_bf16(
             k_ctx_tmp_, v_ctx_tmp_, L.k_norm, inv_freq_,
@@ -1495,7 +1532,7 @@ class DFlashDrafter final : public IDrafter {
     f(inv_freq_);
     for (auto& L : layers_) L.free_all();
     layers_.clear();
-    f(tap_concat_); f(fc_out_); f(k_ctx_tmp_); f(v_ctx_tmp_);
+    f(tap_concat_); f(fc_out_); f(k_ctx_tmp_); f(v_ctx_tmp_); f(kv_tmp_);
     f(x_); f(h_); f(o_out_); f(mlp_out_); f(conv_tmp_); f(conv_coeff_);
     f(q_); f(q_rope_); f(attn_out_);
     f(k_noise_); f(k_noise_rope_); f(v_noise_);
@@ -1585,6 +1622,7 @@ class DFlashDrafter final : public IDrafter {
   __nv_bfloat16* fc_out_ = nullptr;
   __nv_bfloat16* k_ctx_tmp_ = nullptr;
   __nv_bfloat16* v_ctx_tmp_ = nullptr;
+  __nv_bfloat16* kv_tmp_ = nullptr;
   __nv_bfloat16* x_ = nullptr;
   __nv_bfloat16* h_ = nullptr;
   __nv_bfloat16* o_out_ = nullptr;
