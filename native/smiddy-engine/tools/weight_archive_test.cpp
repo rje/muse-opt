@@ -192,6 +192,9 @@ int main() {
         "global_head_dim": 512,
         "vocab_size": 262144,
         "sliding_window": 1024,
+        "expert_intermediate_size": null,
+        "num_experts": null,
+        "top_k_experts": null,
         "attention_k_eq_v": true,
         "tie_word_embeddings": true,
         "final_logit_softcapping": 30.0,
@@ -204,6 +207,7 @@ int main() {
       }
     })";
     check(smiddy::ModelConfig::from_hf_config_json(j4, &g4, &err), "parse Gemma 4 31B config");
+    check(g4.num_experts == 0 && g4.num_experts_per_tok == 0 && g4.moe_intermediate_size == 0, "Gemma 4 null MoE fields");
     check(g4.layer_head_dim(0) == 256 && g4.layer_head_dim(5) == 512, "Gemma 4 dual head_dim");
     check(g4.layer_kv_heads(0) == 16 && g4.layer_kv_heads(5) == 4, "Gemma 4 dual kv_heads");
     check(g4.k_eq_v && g4.tie_word_embeddings && g4.use_v_norm && g4.use_layer_scalar && g4.proportional_rope, "Gemma 4 flags");

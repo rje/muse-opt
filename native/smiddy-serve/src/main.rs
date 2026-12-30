@@ -7,7 +7,7 @@ use smiddy::server::{build_router, AppState, SessionTable};
 use smiddy::template::ChatRenderer;
 use smiddy::worker::WorkerClient;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
@@ -245,6 +245,31 @@ fn validate_native_gpu_and_driver(gpus: &[GpuInfo], devices: &[i32]) -> Result<(
         }
     }
     Ok(())
+}
+
+fn is_hf_model_dir(path: &Path) -> bool {
+    path.is_dir()
+        && path.join("config.json").is_file()
+        && (path.join("model.safetensors.index.json").is_file()
+            || path.join("model.safetensors").is_file())
+}
+
+fn resolve_tokenizer_path(explicit: Option<PathBuf>, data_path: &Path, fallback: PathBuf) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if data_path.is_dir() {
+        let dir_tok = data_path.join("tokenizer.json");
+        if dir_tok.is_file() {
+            return dir_tok;
+        }
+    } else if let Some(parent) = data_path.parent() {
+        let side_tok = parent.join("tokenizer.json");
+        if side_tok.is_file() {
+            return side_tok;
+        }
+    }
+    fallback
 }
 
 fn resolve_use_native(spec: &str, engine_lib_exists: bool) -> Result<bool, String> {
@@ -587,9 +612,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 parent.join("aoti_cuda_blob.ptd")
             });
-            let mut tokenizer_path = args
-                .tokenizer
-                .unwrap_or_else(|| home.join("tokenizer").join("tokenizer.json"));
+            let mut tokenizer_path = resolve_tokenizer_path(
+                args.tokenizer,
+                &data_path,
+                home.join("tokenizer").join("tokenizer.json"),
+            );
             let mut pos_embed_path = data_path
                 .parent()
                 .map(|p| p.join("pos_embed.bin"))
@@ -610,7 +637,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && resolved_vision_path.is_none()
                 && !pos_embed_path.as_ref().is_some_and(|p| p.is_file());
             let need_model = if use_native {
-                !data_path.is_file() || (args.vision && resolved_vision_path.is_none() && need_pos_embed)
+                let have_weights = data_path.is_file() || is_hf_model_dir(&data_path);
+                !have_weights || (args.vision && resolved_vision_path.is_none() && need_pos_embed)
             } else {
                 !model_path.is_file() || !data_path.is_file() || need_pos_embed
             };
@@ -919,5 +947,29 @@ mod tests {
         assert!(validate_native_gpu_and_driver(&[mk("RTX 2080", 7.5, "595.45")], &[0]).is_err());
         assert!(validate_native_gpu_and_driver(&[mk("A100", 8.0, "595.45")], &[0]).is_err());
         assert!(validate_native_gpu_and_driver(&[mk("RTX 4090", 8.9, "")], &[0]).is_ok());
+    }
+
+    #[test]
+    fn detects_hf_model_dir_and_sidecar_tokenizer() {
+        let base = std::env::temp_dir().join(format!("smiddy_hfdir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!is_hf_model_dir(&base));
+        std::fs::write(base.join("config.json"), "{}").unwrap();
+        std::fs::write(base.join("model.safetensors.index.json"), "{}").unwrap();
+        assert!(is_hf_model_dir(&base));
+        let fb = PathBuf::from("/fallback/tokenizer.json");
+        assert_eq!(resolve_tokenizer_path(None, &base, fb.clone()), fb);
+        std::fs::write(base.join("tokenizer.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_tokenizer_path(None, &base, fb.clone()),
+            base.join("tokenizer.json")
+        );
+        let explicit = PathBuf::from("/explicit/tokenizer.json");
+        assert_eq!(
+            resolve_tokenizer_path(Some(explicit.clone()), &base, fb),
+            explicit
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

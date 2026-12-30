@@ -150,6 +150,9 @@ def main():
     ap.add_argument("--context", type=int, default=32768)
     args = ap.parse_args()
 
+    import os
+    env = os.environ.copy()
+    env.setdefault("SMIDDY_PIN_DATE", "2026-12-29")
     log_path = pathlib.Path("/tmp/smiddy_reg_gate.log")
     log_f = open(log_path, "w")
     proc = subprocess.Popen(
@@ -162,6 +165,7 @@ def main():
             "--context", str(args.context),
             "--no-auto-pull", "--skip-driver-check",
         ],
+        env=env,
         stdout=log_f, stderr=subprocess.STDOUT,
     )
     try:

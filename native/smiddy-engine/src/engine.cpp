@@ -3183,7 +3183,11 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     delete E; return nullptr;
   }
   const auto& mc = E->mc;
-  if (mc.model_type == "gemma4_text" || mc.model_type == "gemma4") {
+  const bool is_generic_model =
+      mc.model_type == "gemma4_text" || mc.model_type == "gemma4" ||
+      mc.model_type == "qwen3" || mc.model_type == "qwen2" ||
+      mc.model_type == "llama" || mc.model_type == "qwen3_moe";
+  if (is_generic_model) {
     E->generic = smiddy::GenericEngine::create(
         std::move(E->archive), mc, &E->cfg, err_buf, err_cap);
     if (!E->generic) { delete E; return nullptr; }

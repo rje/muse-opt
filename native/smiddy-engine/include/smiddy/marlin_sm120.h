@@ -238,4 +238,22 @@ cudaError_t marlin_w4a16_linear_f16(
     cudaStream_t stream,
     int s_base = -1);
 
+// 6c. Zero-sync batched MoE W4A16 M=1 decode kernel: reads expert id from `d_expert_ids[blockIdx.z]`.
+// Eliminates host-device synchronization for GPU-resident MoE layers across sm_86/sm_89/sm_120a.
+// Output layout: `out[top_k, N]`. If `in_batched`, reads `a_bf16[slot, K]`, else broadcasts `a_bf16[0, K]`.
+cudaError_t marlin_w4a16_moe_decode(
+    const __nv_bfloat16* a_bf16,
+    const uint4* b_pack_all,
+    const uint4* s_pack_all,
+    const float* w_pts_all,
+    const int32_t* d_expert_ids,
+    int top_k,
+    size_t b_stride_u4,
+    size_t s_stride_u4,
+    bool in_batched,
+    __nv_bfloat16* out,
+    int N,
+    int K,
+    cudaStream_t stream);
+
 }  // namespace smiddy::cuda

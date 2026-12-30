@@ -56,6 +56,59 @@ cudaError_t generic_geglu_bf16(
     int F,
     cudaStream_t stream);
 
+// Exact SwiGLU (silu(gate) * up) on [M, F] BF16 inputs -> [M, F] BF16 output.
+cudaError_t generic_swiglu_bf16(
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    __nv_bfloat16* out,
+    int M,
+    int F,
+    cudaStream_t stream);
+
+// Exact SwiGLU on concatenated [M, 2*F] BF16 input (gate=[0..F), up=[F..2*F)) -> [M, F].
+cudaError_t generic_swiglu_concat_bf16(
+    const __nv_bfloat16* gate_up,
+    __nv_bfloat16* out,
+    int M,
+    int F,
+    cudaStream_t stream);
+
+// Exact GeGLU on concatenated [M, 2*F] BF16 input (gate=[0..F), up=[F..2*F)) -> [M, F].
+cudaError_t generic_geglu_concat_bf16(
+    const __nv_bfloat16* gate_up,
+    __nv_bfloat16* out,
+    int M,
+    int F,
+    cudaStream_t stream);
+
+// Reduce top_k expert outputs: out[h] = sum_{k=0..top_k-1} topk_weights[k] * exp_out[k * H + h].
+cudaError_t generic_moe_reduce_weighted_bf16(
+    const __nv_bfloat16* exp_out,
+    const float* topk_weights,
+    __nv_bfloat16* out,
+    int top_k,
+    int H,
+    cudaStream_t stream);
+
+// Split concatenated [M, q_dim + 2*kv_dim] BF16 QKV buffer into contiguous q, k, v buffers.
+cudaError_t generic_split_qkv_bf16(
+    const __nv_bfloat16* qkv,
+    __nv_bfloat16* q,
+    __nv_bfloat16* k,
+    __nv_bfloat16* v,
+    int M,
+    int q_dim,
+    int kv_dim,
+    cudaStream_t stream);
+
+// In-place row-broadcast BF16 bias add: y[m, n] += bias[n].
+cudaError_t generic_add_bias_bf16(
+    __nv_bfloat16* y,
+    const __nv_bfloat16* bias,
+    int M,
+    int N,
+    cudaStream_t stream);
+
 // Fused GeGLU directly quantized to raw ModelOpt NVFP4 activation layout (block-16 FP8 E4M3 + FP4 E2M1).
 // `d_a_gs` holds `1.0f / input_scale` (matching marlin_w4a4_linear convention).
 // Output: a_fp4 [M, F/2] U8, a_fp4_sc [M, F/16] U8 (E4M3). F must be divisible by 16.
@@ -149,6 +202,47 @@ cudaError_t generic_argmax_f32(
     const float* logits,
     int vocab_size,
     int32_t* out_id,
+    cudaStream_t stream);
+
+// MoE router softmax + exact top-k selection (supports E <= 1024, deterministic lower-id tie-break).
+// router_logits: [M, E] BF16 -> topk_ids: [M, top_k] I32, topk_weights: [M, top_k] F32.
+cudaError_t generic_moe_router_topk_bf16(
+    const __nv_bfloat16* router_logits,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int M,
+    int E,
+    int top_k,
+    bool norm_topk_prob,
+    cudaStream_t stream);
+
+// Gather rows dst[r, :] = src[row_ids[r], :] for r in [0, n_rows).
+cudaError_t generic_gather_rows_bf16(
+    const __nv_bfloat16* src,
+    const int32_t* row_ids,
+    __nv_bfloat16* dst,
+    int n_rows,
+    int K,
+    cudaStream_t stream);
+
+// Scatter-add weighted rows dst[row_ids[r], k] += weights[r] * src[r, k] (distinct row_ids per call).
+cudaError_t generic_scatter_weighted_add_bf16(
+    const __nv_bfloat16* src,
+    const int32_t* row_ids,
+    const float* weights,
+    __nv_bfloat16* dst,
+    int n_rows,
+    int K,
+    cudaStream_t stream);
+
+// Single-row weighted accumulate for MoE M=1 decode fast path:
+// if overwrite: dst[k] = weight * src[k]; else: dst[k] += weight * src[k].
+cudaError_t generic_weighted_add_bf16(
+    const __nv_bfloat16* src,
+    float weight,
+    __nv_bfloat16* dst,
+    int K,
+    bool overwrite,
     cudaStream_t stream);
 
 }  // namespace smiddy::cuda

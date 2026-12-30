@@ -5,6 +5,21 @@ use thiserror::Error;
 
 const CHAT_TEMPLATE: &str = include_str!("../assets/chat_template.jinja");
 const CHAT_TEMPLATE_GLIMMER_1_0: &str = include_str!("../assets/chat_template_glimmer_1_0.jinja");
+const CHAT_TEMPLATE_GEMMA: &str = r#"{%- for message in messages -%}
+{%- if message['role'] == 'user' or message['role'] == 'system' -%}<start_of_turn>user
+{{ message['content'] }}<end_of_turn>
+{% elif message['role'] == 'assistant' -%}<start_of_turn>model
+{{ message['content'] }}<end_of_turn>
+{% endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<start_of_turn>model
+{% endif -%}"#;
+const CHAT_TEMPLATE_QWEN: &str = r#"{%- for message in messages -%}
+<|im_start|>{{ message['role'] }}
+{{ message['content'] }}<|im_end|>
+{% endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+{% endif -%}"#;
 
 #[derive(Debug, Error)]
 pub enum TemplateError {
@@ -184,7 +199,11 @@ impl ChatRenderer {
             return Self::from_template_str(&src, pinned);
         }
         let ml = model_id.to_ascii_lowercase();
-        let tpl = if ml.contains("1.0") || ml.contains("1_0") || ml == "muse-glimmer-30b" {
+        let tpl = if ml.contains("gemma") {
+            CHAT_TEMPLATE_GEMMA
+        } else if ml.contains("qwen") {
+            CHAT_TEMPLATE_QWEN
+        } else if ml.contains("1.0") || ml.contains("1_0") || ml == "muse-glimmer-30b" {
             CHAT_TEMPLATE_GLIMMER_1_0
         } else {
             CHAT_TEMPLATE
@@ -765,5 +784,46 @@ mod tests {
         assert!(p.contains("<atem:parameter name=\"path\">foo.rs</atem:parameter>"), "{p}");
         assert!(p.contains("fn main() {}"), "{p}");
         assert!(p.contains("<|start|>assistant"), "{p}");
+    }
+
+    #[test]
+    fn renders_gemma_and_qwen_fallback_templates() {
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Hello!".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(Value::String("Hi there.".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("How are you?".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let rg = ChatRenderer::from_model_or_path("Gemma-4-31B-IT-NVFP4", None, None).unwrap();
+        let pg = rg.render(&msgs, None, None, None).unwrap().prompt.unwrap();
+        assert!(pg.contains("<start_of_turn>user\nHello!<end_of_turn>\n"), "{pg}");
+        assert!(pg.contains("<start_of_turn>model\nHi there.<end_of_turn>\n"), "{pg}");
+        assert!(pg.ends_with("<start_of_turn>model\n"), "{pg}");
+
+        let rq = ChatRenderer::from_model_or_path("Qwen3.8-27B-NVFP4", None, None).unwrap();
+        let pq = rq.render(&msgs, None, None, None).unwrap().prompt.unwrap();
+        assert!(pq.contains("<|im_start|>user\nHello!<|im_end|>\n"), "{pq}");
+        assert!(pq.contains("<|im_start|>assistant\nHi there.<|im_end|>\n"), "{pq}");
+        assert!(pq.ends_with("<|im_start|>assistant\n"), "{pq}");
     }
 }

@@ -119,8 +119,13 @@ struct ModelConfig {
   bool use_layer_scalar = false;
   bool proportional_rope = false;
   bool tie_word_embeddings = false;
+  int num_experts = 0;
+  int num_experts_per_tok = 0;
+  int moe_intermediate_size = 0;
+  bool norm_topk_prob = true;
   std::vector<std::string> layer_types;
   int eos_token_id = 200001;
+  std::vector<int> eos_token_ids;
   int eot_token_id = 200008;
   int image_start_token_id = 200080;
   int image_end_token_id = 200081;
@@ -151,6 +156,16 @@ struct ModelConfig {
   int q_dim() const noexcept { return num_heads * head_dim; }
   int kv_dim() const noexcept { return num_kv_heads * head_dim; }
   int qkv_out_dim() const noexcept { return q_dim() + 2 * kv_dim() + (has_og ? q_dim() : 0); }
+
+  bool is_eos(int tok) const noexcept {
+    if (!eos_token_ids.empty()) {
+      for (int id : eos_token_ids) {
+        if (id == tok) return true;
+      }
+      return false;
+    }
+    return tok == eos_token_id;
+  }
 
   bool is_linear_layer(int layer_idx) const noexcept {
     return layer_idx >= 0 && layer_idx < static_cast<int>(layer_types.size()) &&

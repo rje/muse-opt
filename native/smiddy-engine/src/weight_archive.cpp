@@ -805,7 +805,7 @@ std::vector<int> WeightArchive::meta_int_list(
   return out.empty() ? def : out;
 }
 
-static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_sub, std::string* err) {
+static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_sub, bool* has_head_dim, std::string* err) {
   auto apply_model_type_defaults = [&](const std::string& mt) {
     c.model_type = mt;
     if (mt == "gemma4_text" || mt == "gemma4") {
@@ -825,12 +825,21 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
       c.logit_softcap = 0.0f;
       c.qk_scale_factor = 0.0f;
       c.global_rope_theta = 10000000.0f;
-    } else if (mt == "qwen3" || mt == "llama" || mt == "qwen2") {
+    } else if (mt == "qwen3" || mt == "llama" || mt == "qwen2" || mt == "qwen3_moe") {
       c.has_og = false;
       c.has_post_norm = false;
+      c.sliding_window = 0;
+      c.global_layer_period = 1;
+      c.use_v_norm = false;
+      c.use_layer_scalar = false;
+      c.k_eq_v = false;
+      c.proportional_rope = false;
+      c.attn_scale = 0.0f;
+      c.embed_scale = 1.0f;
       c.output_multiplier = 1.0f;
       c.logit_softcap = 0.0f;
       c.qk_scale_factor = 0.0f;
+      c.hidden_act = "silu";
     } else if (mt == "muse_glimmer_text" || mt == "muse_glimmer") {
       c.has_og = true;
       c.has_post_norm = true;
@@ -852,7 +861,7 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
     }
     jc.skip_ws();
     if (!is_text_sub && k == "text_config" && jc.p < jc.end && *jc.p == '{') {
-      if (!parse_hf_config_object(jc, c, true, err)) return false;
+      if (!parse_hf_config_object(jc, c, true, has_head_dim, err)) return false;
     } else if (k == "model_type" && jc.p < jc.end && *jc.p == '"') {
       std::string mt;
       if (!jc.parse_string(&mt)) { if (err) *err = jc.err; return false; }
@@ -868,6 +877,33 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
     } else if (k == "intermediate_size") {
       int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
       c.ffn_dim = static_cast<int>(v);
+    } else if (k == "moe_intermediate_size" || k == "expert_intermediate_size") {
+      if (jc.p < jc.end && *jc.p != 'n') {
+        int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+        c.moe_intermediate_size = static_cast<int>(v);
+      } else {
+        if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+      }
+    } else if (k == "num_experts" || k == "num_local_experts") {
+      if (jc.p < jc.end && *jc.p != 'n') {
+        int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+        c.num_experts = static_cast<int>(v);
+      } else {
+        if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+      }
+    } else if (k == "num_experts_per_tok" || k == "top_k_experts") {
+      if (jc.p < jc.end && *jc.p != 'n') {
+        int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+        c.num_experts_per_tok = static_cast<int>(v);
+      } else {
+        if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+      }
+    } else if (k == "norm_topk_prob") {
+      if (jc.p < jc.end && *jc.p != 'n') {
+        if (!jc.parse_bool(&c.norm_topk_prob)) { if (err) *err = jc.err; return false; }
+      } else {
+        if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
+      }
     } else if (k == "num_attention_heads") {
       int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
       c.num_heads = static_cast<int>(v);
@@ -877,6 +913,7 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
     } else if (k == "head_dim") {
       int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
       c.head_dim = static_cast<int>(v);
+      if (has_head_dim) *has_head_dim = true;
     } else if (k == "global_head_dim") {
       int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
       c.global_head_dim = static_cast<int>(v);
@@ -920,19 +957,35 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
     } else if (k == "tie_word_embeddings") {
       if (!jc.parse_bool(&c.tie_word_embeddings)) { if (err) *err = jc.err; return false; }
     } else if (k == "eos_token_id") {
+      auto add_eos_id = [&](int id) {
+        for (int existing : c.eos_token_ids) {
+          if (existing == id) return;
+        }
+        c.eos_token_ids.push_back(id);
+      };
       if (jc.p < jc.end && *jc.p == '[') {
         ++jc.p;
-        int64_t first = 0;
-        if (jc.parse_i64(&first)) c.eos_token_id = static_cast<int>(first);
-        while (jc.p < jc.end && *jc.p != ']') {
-          jc.skip_ws();
-          if (jc.p < jc.end && *jc.p == ',') { ++jc.p; if (!jc.skip_value()) return false; }
-          else break;
+        jc.skip_ws();
+        if (jc.p < jc.end && *jc.p == ']') {
+          ++jc.p;
+        } else {
+          for (;;) {
+            int64_t eid = 0;
+            if (!jc.parse_i64(&eid)) { if (err) *err = jc.err; return false; }
+            add_eos_id(static_cast<int>(eid));
+            jc.skip_ws();
+            if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+            if (!jc.expect(']')) { if (err) *err = jc.err; return false; }
+            break;
+          }
         }
-        if (!jc.expect(']')) { if (err) *err = jc.err; return false; }
+        if (!c.eos_token_ids.empty()) {
+          c.eos_token_id = c.eos_token_ids[0];
+        }
       } else if (jc.p < jc.end && *jc.p != 'n') {
         int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
-        c.eos_token_id = static_cast<int>(v);
+        add_eos_id(static_cast<int>(v));
+        c.eos_token_id = c.eos_token_ids[0];
       } else {
         if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
       }
@@ -1020,8 +1073,18 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
 bool ModelConfig::from_hf_config_json(const std::string& json_text, ModelConfig* out, std::string* err) {
   if (!out) return false;
   ModelConfig c{};
+  bool has_head_dim = false;
   JsonCursor jc{json_text.data(), json_text.data() + json_text.size(), ""};
-  if (!parse_hf_config_object(jc, c, false, err)) return false;
+  if (!parse_hf_config_object(jc, c, false, &has_head_dim, err)) return false;
+  bool is_std_dense =
+      (c.model_type == "qwen2" || c.model_type == "qwen3" ||
+       c.model_type == "llama" || c.model_type == "qwen3_moe");
+  if (!has_head_dim && c.num_heads > 0 && is_std_dense) {
+    c.head_dim = c.hidden_size / c.num_heads;
+  }
+  if (c.global_rope_theta == 0.0f && is_std_dense) {
+    c.global_rope_theta = c.rope_theta;
+  }
   if (c.model_type == "gemma4_text" || c.model_type == "gemma4") {
     c.embed_scale = std::sqrt(static_cast<float>(c.hidden_size));
   }

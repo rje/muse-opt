@@ -111,8 +111,7 @@ void test_geglu() {
   ++g_checks;
 }
 
-void test_bf16_linear() {
-  int M = 17, N = 256, K = 512;
+void test_bf16_linear_case(int M, int N, int K, const char* tag) {
   std::vector<__nv_bfloat16> hx(M * K), hw(N * K), hy(M * N);
   for (int i = 0; i < M * K; ++i) hx[i] = f2b(deterministic_rand(i) * 0.5f);
   for (int i = 0; i < N * K; ++i) hw[i] = f2b(deterministic_rand(i + 9999) * 0.5f);
@@ -122,7 +121,7 @@ void test_bf16_linear() {
   check_cuda(cudaMalloc(&dy, hy.size() * 2), "dy");
   check_cuda(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "h2d dx");
   check_cuda(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice), "h2d dw");
-  check_cuda(smiddy::cuda::generic_bf16_linear(dx, dw, dy, M, N, K, nullptr), "bf16_linear");
+  check_cuda(smiddy::cuda::generic_bf16_linear(dx, dw, dy, M, N, K, nullptr), tag);
   check_cuda(cudaMemcpy(hy.data(), dy, hy.size() * 2, cudaMemcpyDeviceToHost), "d2h dy");
 
   float max_err = 0.0f;
@@ -135,8 +134,94 @@ void test_bf16_linear() {
       max_err = std::fmax(max_err, std::fabs(b2f(hy[m * N + n]) - static_cast<float>(acc)));
     }
   }
-  check_close("bf16_linear", max_err, 0.0f, 5e-2f);
+  check_close(tag, max_err, 0.0f, 5e-2f);
   cudaFree(dx); cudaFree(dw); cudaFree(dy);
+  ++g_checks;
+}
+
+void test_bf16_linear() {
+  test_bf16_linear_case(17, 256, 512, "bf16_linear_tiled_17x256x512");
+  test_bf16_linear_case(1, 256, 512, "bf16_linear_vec8_1x256x512");
+  test_bf16_linear_case(3, 128, 130, "bf16_linear_scalar_3x128x130");
+}
+
+void test_fusion_helpers() {
+  int M = 4, F = 256;
+  std::vector<__nv_bfloat16> hgu(M * 2 * F), hout_s(M * F), hout_g(M * F);
+  for (int i = 0; i < M * 2 * F; ++i) hgu[i] = f2b(deterministic_rand(i + 314) * 2.0f);
+  __nv_bfloat16 *dgu = nullptr, *dos = nullptr, *dog = nullptr;
+  check_cuda(cudaMalloc(&dgu, hgu.size() * 2), "dgu");
+  check_cuda(cudaMalloc(&dos, hout_s.size() * 2), "dos");
+  check_cuda(cudaMalloc(&dog, hout_g.size() * 2), "dog");
+  check_cuda(cudaMemcpy(dgu, hgu.data(), hgu.size() * 2, cudaMemcpyHostToDevice), "h2d dgu");
+  check_cuda(smiddy::cuda::generic_swiglu_concat_bf16(dgu, dos, M, F, nullptr), "swiglu_concat");
+  check_cuda(smiddy::cuda::generic_geglu_concat_bf16(dgu, dog, M, F, nullptr), "geglu_concat");
+  check_cuda(cudaMemcpy(hout_s.data(), dos, hout_s.size() * 2, cudaMemcpyDeviceToHost), "d2h dos");
+  check_cuda(cudaMemcpy(hout_g.data(), dog, hout_g.size() * 2, cudaMemcpyDeviceToHost), "d2h dog");
+  float es = 0.0f, eg = 0.0f;
+  for (int m = 0; m < M; ++m) {
+    for (int f = 0; f < F; ++f) {
+      double g = b2f(hgu[m * 2 * F + f]);
+      double u = b2f(hgu[m * 2 * F + F + f]);
+      double rs = (g / (1.0 + std::exp(-g))) * u;
+      double rg = 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * u;
+      es = std::fmax(es, std::fabs(b2f(hout_s[m * F + f]) - static_cast<float>(rs)));
+      eg = std::fmax(eg, std::fabs(b2f(hout_g[m * F + f]) - static_cast<float>(rg)));
+    }
+  }
+  check_close("swiglu_concat_bf16", es, 0.0f, 3e-2f);
+  check_close("geglu_concat_bf16", eg, 0.0f, 3e-2f);
+  cudaFree(dgu); cudaFree(dos); cudaFree(dog);
+  ++g_checks;
+
+  // test_moe_reduce_weighted_bf16
+  int tk = 8, H = 512;
+  std::vector<__nv_bfloat16> heo(tk * H), hro(H);
+  std::vector<float> hw(tk);
+  for (int i = 0; i < tk * H; ++i) heo[i] = f2b(deterministic_rand(i + 271) * 1.5f);
+  float wsum = 0.0f;
+  for (int k = 0; k < tk; ++k) { hw[k] = 0.1f + 0.05f * k; wsum += hw[k]; }
+  for (int k = 0; k < tk; ++k) hw[k] /= wsum;
+  __nv_bfloat16 *deo = nullptr, *dro = nullptr;
+  float* dw = nullptr;
+  check_cuda(cudaMalloc(&deo, heo.size() * 2), "deo");
+  check_cuda(cudaMalloc(&dro, hro.size() * 2), "dro");
+  check_cuda(cudaMalloc(&dw, hw.size() * 4), "dw");
+  check_cuda(cudaMemcpy(deo, heo.data(), heo.size() * 2, cudaMemcpyHostToDevice), "h2d deo");
+  check_cuda(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice), "h2d dw");
+  check_cuda(smiddy::cuda::generic_moe_reduce_weighted_bf16(deo, dw, dro, tk, H, nullptr), "moe_reduce");
+  check_cuda(cudaMemcpy(hro.data(), dro, hro.size() * 2, cudaMemcpyDeviceToHost), "d2h dro");
+  float er = 0.0f;
+  for (int h = 0; h < H; ++h) {
+    double acc = 0.0;
+    for (int k = 0; k < tk; ++k) acc += double(hw[k]) * double(b2f(heo[k * H + h]));
+    er = std::fmax(er, std::fabs(b2f(hro[h]) - static_cast<float>(acc)));
+  }
+  check_close("moe_reduce_weighted_bf16", er, 0.0f, 1.5e-2f);
+  cudaFree(deo); cudaFree(dro); cudaFree(dw);
+  ++g_checks;
+
+  // test_split_qkv_bf16
+  int qm = 5, qd = 256, kvd = 128;
+  int st = qd + 2 * kvd;
+  std::vector<__nv_bfloat16> hqkv(qm * st), hq(qm * qd), hk(qm * kvd), hv(qm * kvd);
+  for (int i = 0; i < qm * st; ++i) hqkv[i] = f2b(deterministic_rand(i + 888));
+  __nv_bfloat16 *dqkv = nullptr, *dq = nullptr, *dk = nullptr, *dv = nullptr;
+  check_cuda(cudaMalloc(&dqkv, hqkv.size() * 2), "dqkv");
+  check_cuda(cudaMalloc(&dq, hq.size() * 2), "dq");
+  check_cuda(cudaMalloc(&dk, hk.size() * 2), "dk");
+  check_cuda(cudaMalloc(&dv, hv.size() * 2), "dv");
+  check_cuda(cudaMemcpy(dqkv, hqkv.data(), hqkv.size() * 2, cudaMemcpyHostToDevice), "h2d dqkv");
+  check_cuda(smiddy::cuda::generic_split_qkv_bf16(dqkv, dq, dk, dv, qm, qd, kvd, nullptr), "split_qkv");
+  check_cuda(cudaMemcpy(hq.data(), dq, hq.size() * 2, cudaMemcpyDeviceToHost), "d2h dq");
+  check_cuda(cudaMemcpy(hk.data(), dk, hk.size() * 2, cudaMemcpyDeviceToHost), "d2h dk");
+  check_cuda(cudaMemcpy(hv.data(), dv, hv.size() * 2, cudaMemcpyDeviceToHost), "d2h dv");
+  for (int m = 0; m < qm; ++m) {
+    for (int i = 0; i < qd; ++i) check_close("split_q", b2f(hq[m * qd + i]), b2f(hqkv[m * st + i]), 0.0f);
+    for (int i = 0; i < kvd; ++i) check_close("split_k", b2f(hk[m * kvd + i]), b2f(hqkv[m * st + qd + i]), 0.0f);
+    for (int i = 0; i < kvd; ++i) check_close("split_v", b2f(hv[m * kvd + i]), b2f(hqkv[m * st + qd + kvd + i]), 0.0f);
+  }
+  cudaFree(dqkv); cudaFree(dq); cudaFree(dk); cudaFree(dv);
   ++g_checks;
 }
 
@@ -330,6 +415,7 @@ int main() {
   test_rmsnorm(4, 512, false, false, "v_norm_512_unscaled");
   test_geglu();
   test_bf16_linear();
+  test_fusion_helpers();
   test_qk_rope_and_sdpa(1, 32, 16, 256, 16, false, 1.0f, "gemma4_swa_d256_decode");
   test_qk_rope_and_sdpa(17, 32, 16, 256, 32, false, 1.0f, "gemma4_swa_d256_prefill");
   test_qk_rope_and_sdpa(1, 32, 4, 512, 0, true, 0.25f, "gemma4_global_d512_keqv_decode");
