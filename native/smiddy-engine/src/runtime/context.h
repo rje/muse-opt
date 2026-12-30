@@ -10,6 +10,8 @@
 #include "smiddy/cpu_nvfp4.h"
 #include "smiddy/smiddy_engine_c.h"
 
+#include <cuda_fp8.h>
+
 #include <memory>
 #include <vector>
 
@@ -127,13 +129,18 @@ struct RuntimeContext {
 
   // Reusable device staging buffers for offloaded projections (d_stage_b/s alias slot 0).
   bool is_sm120 = false;
+  bool is_sm89 = false;
   bool use_w4a4 = false;
+  bool use_w4a8 = false;
   uint8_t* w4a4_a_fp4 = nullptr;
   uint8_t* w4a4_a_sc = nullptr;
   size_t w4a4_a_cap_elems = 0;
   uint8_t* w4a4_mid_fp4 = nullptr;
   uint8_t* w4a4_mid_sc = nullptr;
   size_t w4a4_mid_cap_elems = 0;
+  __nv_fp8_e4m3* w4a8_a_fp8 = nullptr;
+  float* w4a8_a_sc = nullptr;
+  size_t w4a8_a_cap_elems = 0;
   uint8_t* d_stage_b = nullptr;
   uint8_t* d_stage_s = nullptr;
   uint8_t* d_lin_b[2] = {nullptr, nullptr};
@@ -370,6 +377,8 @@ struct RuntimeContext {
     f(w4a4_a_sc);
     f(w4a4_mid_fp4);
     f(w4a4_mid_sc);
+    f(w4a8_a_fp8);
+    f(w4a8_a_sc);
     if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
     if (router_done_ev) { cudaEventDestroy(router_done_ev); router_done_ev = nullptr; }
     if (shared_done_ev) { cudaEventDestroy(shared_done_ev); shared_done_ev = nullptr; }

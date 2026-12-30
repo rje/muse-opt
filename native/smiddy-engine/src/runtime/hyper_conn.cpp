@@ -49,8 +49,16 @@ bool GatedResidual::load(
        std::string(std::getenv("SMIDDY_HC_UP_W4A16")) == "1");
   struct HcW4a4Guard {
     bool prev_;
-    explicit HcW4a4Guard(bool on) : prev_(get_w4a4_build_mode()) { set_w4a4_build_mode(on); }
-    ~HcW4a4Guard() { set_w4a4_build_mode(prev_); }
+    bool prev_w8_;
+    explicit HcW4a4Guard(bool on)
+        : prev_(get_w4a4_build_mode()), prev_w8_(get_w4a8_build_mode()) {
+      set_w4a4_build_mode(on);
+      set_w4a8_build_mode(false);
+    }
+    ~HcW4a4Guard() {
+      set_w4a4_build_mode(prev_);
+      set_w4a8_build_mode(prev_w8_);
+    }
   };
   auto load_hc_proj = [&](const std::string& pfx, int N, int K, LinearProj& dst, bool force_w4a16) -> bool {
     if (want_hc_nvfp4 && (N % 64) == 0 && (K % 64) == 0 &&

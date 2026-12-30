@@ -7551,6 +7551,137 @@ void test_sprint_7c() {
   run_q4_d128_case("sprint_7c_sdpa_q4_d128_dec4w_m6_ring", false, 6, 2048, true);
 }
 
+void test_sprint_8a() {
+  std::mt19937 rng(8001);
+  std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+  // 1) W4A8 linear (generic_quant_bf16_to_fp8_e4m3 + marlin_w4a8_linear) vs W4A16.
+  constexpr int N = 512, K = 512;
+  const size_t qb = size_t(N) * K / 2;
+  const size_t sb = size_t(N) * K / 16;
+  std::vector<uint8_t> hq(qb), hs(sb);
+  for (auto& b : hq) b = static_cast<uint8_t>(rng() & 0xFF);
+  for (auto& b : hs) b = static_cast<uint8_t>(0x30 + (rng() & 0x0F));
+  float hs2 = 0.05f;
+  uint8_t *dq = nullptr, *ds = nullptr, *db8 = nullptr, *ds8 = nullptr, *db16 = nullptr, *ds16 = nullptr;
+  float* ds2 = nullptr;
+  check_cuda(cudaMalloc(&dq, qb), "8a_q");
+  check_cuda(cudaMalloc(&ds, sb), "8a_s");
+  check_cuda(cudaMalloc(&db8, qb), "8a_b8");
+  check_cuda(cudaMalloc(&ds8, sb), "8a_s8");
+  check_cuda(cudaMalloc(&db16, qb), "8a_b16");
+  check_cuda(cudaMalloc(&ds16, sb), "8a_s16");
+  check_cuda(cudaMalloc(&ds2, 4), "8a_s2");
+  check_cuda(cudaMemcpy(dq, hq.data(), qb, cudaMemcpyHostToDevice), "8a_cq");
+  check_cuda(cudaMemcpy(ds, hs.data(), sb, cudaMemcpyHostToDevice), "8a_cs");
+  check_cuda(cudaMemcpy(ds2, &hs2, 4, cudaMemcpyHostToDevice), "8a_cs2");
+  check_cuda(smiddy::cuda::marlin_repack_nvfp4(dq, ds, db8, ds8, N, K, smiddy::cuda::MarlinMode::W4A8, false, 0), "8a_rp8");
+  check_cuda(smiddy::cuda::marlin_repack_nvfp4(dq, ds, db16, ds16, N, K, smiddy::cuda::MarlinMode::W4A16, false, 0), "8a_rp16");
+  for (int M : {6, 128}) {
+    std::vector<__nv_bfloat16> hx(size_t(M) * K);
+    for (auto& v : hx) v = __float2bfloat16_rn(dist(rng));
+    __nv_bfloat16 *dx = nullptr, *dy8 = nullptr, *dy16 = nullptr;
+    __nv_fp8_e4m3* dx8 = nullptr;
+    float* dsc = nullptr;
+    check_cuda(cudaMalloc(&dx, hx.size() * 2), "8a_x");
+    check_cuda(cudaMalloc(&dx8, hx.size()), "8a_x8");
+    check_cuda(cudaMalloc(&dsc, size_t(M) * 4), "8a_sc");
+    check_cuda(cudaMalloc(&dy8, size_t(M) * N * 2), "8a_y8");
+    check_cuda(cudaMalloc(&dy16, size_t(M) * N * 2), "8a_y16");
+    check_cuda(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "8a_cx");
+    check_cuda(smiddy::cuda::generic_quant_bf16_to_fp8_e4m3(dx, dx8, dsc, M, K, 0), "8a_qx");
+    check_cuda(smiddy::cuda::marlin_w4a8_linear(dx8, dsc, reinterpret_cast<const uint4*>(db8), reinterpret_cast<const uint4*>(ds8), ds2, false, dy8, M, N, K, 0), "8a_l8");
+    check_cuda(smiddy::cuda::marlin_w4a16_linear(dx, reinterpret_cast<const uint4*>(db16), reinterpret_cast<const uint4*>(ds16), ds2, false, dy16, M, N, K, 0), "8a_l16");
+    check_cuda(cudaDeviceSynchronize(), "8a_sy");
+    std::vector<__nv_bfloat16> hy8(size_t(M) * N), hy16(size_t(M) * N);
+    check_cuda(cudaMemcpy(hy8.data(), dy8, hy8.size() * 2, cudaMemcpyDeviceToHost), "8a_cy8");
+    check_cuda(cudaMemcpy(hy16.data(), dy16, hy16.size() * 2, cudaMemcpyDeviceToHost), "8a_cy16");
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    for (size_t i = 0; i < hy8.size(); ++i) {
+      float a = __bfloat162float(hy8[i]), b = __bfloat162float(hy16[i]);
+      dot += double(a) * double(b); n0 += double(a) * double(a); n1 += double(b) * double(b);
+    }
+    double cos = dot / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+    if (!(cos >= 0.998)) {
+      std::fprintf(stderr, "FAIL sprint_8a_w4a8_m%d: cos=%.6f\n", M, cos);
+      std::exit(1);
+    }
+    std::printf("  [OK] sprint_8a_w4a8_m%d: cos=%.6f\n", M, cos);
+    ++g_checks;
+    cudaFree(dx); cudaFree(dx8); cudaFree(dsc); cudaFree(dy8); cudaFree(dy16);
+  }
+  cudaFree(dq); cudaFree(ds); cudaFree(db8); cudaFree(ds8); cudaFree(db16); cudaFree(ds16); cudaFree(ds2);
+
+  // 2) Resident GPU-only grouped MoE verify (d_exp_to_slot_layer=nullptr) vs marlin_w4a16_moe_decode.
+  constexpr int M = 6, E = 16, TK = 4, H = 256, FFN = 128, NS = M * TK;
+  const size_t eqb = size_t(FFN) * H / 2, esb = size_t(FFN) * H / 16;
+  std::vector<uint8_t> h_eq(size_t(E) * eqb), h_es(size_t(E) * esb);
+  for (auto& b : h_eq) b = static_cast<uint8_t>(rng() & 0xFF);
+  for (auto& b : h_es) b = static_cast<uint8_t>(0x30 + (rng() & 0x0F));
+  std::vector<float> h_es2(E, 0.05f);
+  std::vector<__nv_bfloat16> h_mx(size_t(M) * H);
+  for (auto& v : h_mx) v = __float2bfloat16_rn(dist(rng));
+  std::vector<int32_t> h_ids(NS);
+  for (int i = 0; i < NS; ++i) h_ids[i] = (i * 3) % E;
+  uint8_t *deq = nullptr, *des = nullptr, *deb = nullptr, *desp = nullptr;
+  float* des2 = nullptr;
+  __nv_bfloat16 *dmx = nullptr, *do_ref = nullptr, *do_grp = nullptr;
+  int32_t *dids = nullptr, *drow = nullptr, *dslot = nullptr, *dmeta = nullptr, *dteid = nullptr, *dnt = nullptr;
+  check_cuda(cudaMalloc(&deq, h_eq.size()), "8a_eq");
+  check_cuda(cudaMalloc(&des, h_es.size()), "8a_es");
+  check_cuda(cudaMalloc(&deb, h_eq.size()), "8a_eb");
+  check_cuda(cudaMalloc(&desp, h_es.size()), "8a_esp");
+  check_cuda(cudaMalloc(&des2, E * 4), "8a_es2");
+  check_cuda(cudaMalloc(&dmx, h_mx.size() * 2), "8a_mx");
+  check_cuda(cudaMalloc(&do_ref, size_t(NS) * FFN * 2), "8a_or");
+  check_cuda(cudaMalloc(&do_grp, size_t(NS) * FFN * 2), "8a_og");
+  check_cuda(cudaMalloc(&dids, NS * 4), "8a_ids");
+  check_cuda(cudaMalloc(&drow, NS * 4), "8a_row");
+  check_cuda(cudaMalloc(&dslot, NS * 4), "8a_sl");
+  check_cuda(cudaMalloc(&dmeta, NS * 3 * 4), "8a_mt");
+  check_cuda(cudaMalloc(&dteid, NS * 4), "8a_te");
+  check_cuda(cudaMalloc(&dnt, 4), "8a_nt");
+  check_cuda(cudaMemcpy(deq, h_eq.data(), h_eq.size(), cudaMemcpyHostToDevice), "8a_ceq");
+  check_cuda(cudaMemcpy(des, h_es.data(), h_es.size(), cudaMemcpyHostToDevice), "8a_ces");
+  check_cuda(cudaMemcpy(des2, h_es2.data(), E * 4, cudaMemcpyHostToDevice), "8a_ces2");
+  check_cuda(cudaMemcpy(dmx, h_mx.data(), h_mx.size() * 2, cudaMemcpyHostToDevice), "8a_cmx");
+  check_cuda(cudaMemcpy(dids, h_ids.data(), NS * 4, cudaMemcpyHostToDevice), "8a_cids");
+  for (int e = 0; e < E; ++e) {
+    check_cuda(smiddy::cuda::marlin_repack_nvfp4(
+        deq + size_t(e) * eqb, des + size_t(e) * esb,
+        deb + size_t(e) * eqb, desp + size_t(e) * esb,
+        FFN, H, smiddy::cuda::MarlinMode::W4A16, false, 0), "8a_erp");
+  }
+  check_cuda(smiddy::cuda::generic_moe_gpu_pack_verify(
+      dids, nullptr, NS, TK, 0, drow, dslot, dmeta, dteid, dnt, nullptr, nullptr, 0, 0), "8a_pack");
+  check_cuda(smiddy::cuda::marlin_w4a16_moe_decode(
+      dmx, reinterpret_cast<const uint4*>(deb), reinterpret_cast<const uint4*>(desp),
+      des2, dids, NS, eqb / 16, esb / 16, true, do_ref, FFN, H, 0, -1, TK), "8a_mref");
+  check_cuda(smiddy::cuda::generic_marlin_w4a16_moe_grouped_bf16(
+      dmx, reinterpret_cast<const uint4*>(deb), reinterpret_cast<const uint4*>(desp),
+      des2, dmeta, NS, eqb / 16, esb / 16, drow, dslot, do_grp, FFN, H, 0, -1, 16, dteid, true, dnt), "8a_mgrp");
+  check_cuda(cudaDeviceSynchronize(), "8a_msy");
+  std::vector<__nv_bfloat16> h_or(size_t(NS) * FFN), h_og(size_t(NS) * FFN);
+  check_cuda(cudaMemcpy(h_or.data(), do_ref, h_or.size() * 2, cudaMemcpyDeviceToHost), "8a_cor");
+  check_cuda(cudaMemcpy(h_og.data(), do_grp, h_og.size() * 2, cudaMemcpyDeviceToHost), "8a_cog");
+  float max_e = 0.0f;
+  double dot = 0.0, n0 = 0.0, n1 = 0.0;
+  for (size_t i = 0; i < h_or.size(); ++i) {
+    float a = __bfloat162float(h_or[i]), b = __bfloat162float(h_og[i]);
+    max_e = std::max(max_e, std::fabs(a - b));
+    dot += double(a) * double(b); n0 += double(a) * double(a); n1 += double(b) * double(b);
+  }
+  double cos = dot / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+  if (!(max_e <= 5e-3f && cos >= 0.9999)) {
+    std::fprintf(stderr, "FAIL sprint_8a_res_moe_grouped: max_err=%.6f cos=%.6f\n", max_e, cos);
+    std::exit(1);
+  }
+  std::printf("  [OK] sprint_8a_res_moe_grouped: max_err=%.6f cos=%.6f\n", max_e, cos);
+  ++g_checks;
+  cudaFree(deq); cudaFree(des); cudaFree(deb); cudaFree(desp); cudaFree(des2);
+  cudaFree(dmx); cudaFree(do_ref); cudaFree(do_grp);
+  cudaFree(dids); cudaFree(drow); cudaFree(dslot); cudaFree(dmeta); cudaFree(dteid); cudaFree(dnt);
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -7679,6 +7810,8 @@ int main() {
   test_sprint_7b();
   // Sprint 7C: Qwen3 Q4 D=128 4-warp cooperative decode
   test_sprint_7c();
+  // Sprint 8A: Ada sm_89 W4A8 quant+linear + 24GB resident GPU-only grouped MoE verify
+  test_sprint_8a();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }

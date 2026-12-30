@@ -179,6 +179,7 @@ struct LinearProj {
   int K = 0;
   int s_base = -1;
   bool is_w4a4 = false;
+  bool is_w4a8 = false;
   uint64_t b_bytes = 0;
   uint64_t s_bytes = 0;
   uint64_t bf16_bytes = 0;

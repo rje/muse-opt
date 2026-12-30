@@ -17463,7 +17463,7 @@ __global__ void generic_moe_gpu_pack_verify_kernel(
     }
     if (found < 0) {
       found = n_uniq++;
-      int cs = d_exp_to_slot_layer[e];
+      int cs = d_exp_to_slot_layer ? d_exp_to_slot_layer[e] : e;
       g_e[found] = e;
       g_cs[found] = cs;
       g_cnt[found] = 0;
@@ -17526,7 +17526,7 @@ cudaError_t generic_moe_gpu_pack_verify(
     int32_t* d_miss_log_cnt,
     int miss_log_cap,
     cudaStream_t stream) {
-  if (!d_topk_ids || !d_exp_to_slot_layer || !d_exp_row_ids || !d_exp_slot_ids ||
+  if (!d_topk_ids || !d_exp_row_ids || !d_exp_slot_ids ||
       !d_tile_meta || !d_tile_exp_ids || !d_n_tiles ||
       n_assign <= 0 || n_assign > 128 || top_k <= 0) {
     return cudaErrorInvalidValue;
@@ -17535,6 +17535,85 @@ cudaError_t generic_moe_gpu_pack_verify(
       d_topk_ids, d_exp_to_slot_layer, n_assign, top_k, layer_idx,
       d_exp_row_ids, d_exp_slot_ids, d_tile_meta, d_tile_exp_ids, d_n_tiles,
       d_miss_log, d_miss_log_cnt, miss_log_cap);
+  return cudaGetLastError();
+}
+
+__device__ __forceinline__ uint16_t g_cvt_f32x2_to_e4m3x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  uint32_t packed;
+  asm volatile(
+      "{\n.reg .b16 r;\ncvt.rn.satfinite.e4m3x2.f32 r, %2, %1;\ncvt.u32.u16 %0, r;\n}\n"
+      : "=r"(packed)
+      : "f"(a), "f"(b));
+  return static_cast<uint16_t>(packed);
+#else
+  __nv_fp8_e4m3 fa(fminf(fmaxf(a, -kFp8E4M3Max), kFp8E4M3Max));
+  __nv_fp8_e4m3 fb(fminf(fmaxf(b, -kFp8E4M3Max), kFp8E4M3Max));
+  return static_cast<uint16_t>(fa.__x) | (static_cast<uint16_t>(fb.__x) << 8);
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+generic_quant_bf16_to_fp8_e4m3_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_fp8_e4m3* __restrict__ out_fp8,
+    float* __restrict__ out_sc,
+    int K) {
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const __nv_bfloat16* row = x + static_cast<size_t>(m) * K;
+  __nv_fp8_e4m3* dst = out_fp8 + static_cast<size_t>(m) * K;
+
+  float amax = 0.0f;
+  for (int col = tid * 8; col < K; col += 256 * 8) {
+    uint4 v4 = *reinterpret_cast<const uint4*>(row + col);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float2 f = __bfloat1622float2(b2[i]);
+      amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+  }
+  __shared__ float s_max[8];
+  if (lane == 0) s_max[wid] = amax;
+  __syncthreads();
+  float row_max = 0.0f;
+  #pragma unroll
+  for (int w = 0; w < 8; ++w) row_max = fmaxf(row_max, s_max[w]);
+  const float sc = (row_max > 0.0f) ? (row_max * (1.0f / kFp8E4M3Max)) : 1.0f;
+  const float inv_sc = (row_max > 0.0f) ? (kFp8E4M3Max / row_max) : 0.0f;
+  if (tid == 0) out_sc[m] = sc;
+
+  for (int col = tid * 8; col < K; col += 256 * 8) {
+    uint4 v4 = *reinterpret_cast<const uint4*>(row + col);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
+    uint16_t pk[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float2 f = __bfloat1622float2(b2[i]);
+      pk[i] = g_cvt_f32x2_to_e4m3x2(f.x * inv_sc, f.y * inv_sc);
+    }
+    *reinterpret_cast<uint2*>(dst + col) = *reinterpret_cast<const uint2*>(pk);
+  }
+}
+
+cudaError_t generic_quant_bf16_to_fp8_e4m3(
+    const __nv_bfloat16* x,
+    __nv_fp8_e4m3* out_fp8,
+    float* out_sc,
+    int M,
+    int K,
+    cudaStream_t stream) {
+  if (!x || !out_fp8 || !out_sc || M <= 0 || K <= 0 || (K & 7) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  generic_quant_bf16_to_fp8_e4m3_kernel<<<M, 256, 0, stream>>>(x, out_fp8, out_sc, K);
   return cudaGetLastError();
 }
 

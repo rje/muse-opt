@@ -118,17 +118,28 @@ std::unique_ptr<RuntimeContext> build_runtime(
     explicit W4A4BuildGuard(bool on) : prev_(get_w4a4_build_mode()) { set_w4a4_build_mode(on); }
     ~W4A4BuildGuard() { set_w4a4_build_mode(prev_); }
   };
+  struct W4A8BuildGuard {
+    bool prev_;
+    explicit W4A8BuildGuard(bool on) : prev_(get_w4a8_build_mode()) { set_w4a8_build_mode(on); }
+    ~W4A8BuildGuard() { set_w4a8_build_mode(prev_); }
+  };
   {
     int cc_major = 0, cc_minor = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, opt.device_id);
     cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, opt.device_id);
     I->is_sm120 = (cc_major == 12 && cc_minor == 0);
+    I->is_sm89 = (cc_major == 8 && cc_minor == 9);
     I->use_w4a4 = I->is_sm120;
     if (const char* we = std::getenv("SMIDDY_W4A4")) {
       if (std::string(we) == "0") I->use_w4a4 = false;
       else if (std::string(we) == "1" && I->is_sm120) I->use_w4a4 = true;
     }
-    bool f16acc = true;
+    I->use_w4a8 = false;
+    if (const char* w8e = std::getenv("SMIDDY_W4A8")) {
+      if (std::string(w8e) == "0") I->use_w4a8 = false;
+      else if (std::string(w8e) == "1" && (I->is_sm89 || I->is_sm120) && !I->use_w4a4) I->use_w4a8 = true;
+    }
+    bool f16acc = !I->use_w4a8;
     if (const char* fe = std::getenv("SMIDDY_PREFILL_F16ACC")) f16acc = (std::string(fe) != "0");
     bool pdl = (cc_major >= 9);
     if (const char* pe = std::getenv("SMIDDY_PDL")) pdl = (std::string(pe) != "0");
@@ -136,6 +147,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     cuda::set_marlin_pdl_enabled(pdl);
   }
   W4A4BuildGuard w4a4_guard(I->use_w4a4);
+  W4A8BuildGuard w4a8_guard(I->use_w4a8);
 
   // Auto-detect HF prefix ("model.language_model" for Gemma 4 multimodal checkpoints, else "model").
   const std::string base_pfx =
@@ -1309,6 +1321,23 @@ std::unique_ptr<RuntimeContext> build_runtime(
       }
     }
   }
+  if (I->use_w4a8) {
+    size_t max_k = static_cast<size_t>(std::max({
+        mc.hidden_size,
+        mc.hc_count * mc.hidden_size,
+        I->max_ffn,
+        I->max_q_dim,
+        max_gdn_val,
+        std::max(1, mc.hc_lowrank),
+    }));
+    max_k = (max_k + 63ULL) & ~63ULL;
+    I->w4a8_a_cap_elems = cm * max_k;
+    if (cudaMalloc(&I->w4a8_a_fp8, I->w4a8_a_cap_elems) != cudaSuccess ||
+        cudaMalloc(&I->w4a8_a_sc, cm * sizeof(float)) != cudaSuccess) {
+      set_err(err_buf, err_cap, "GenericEngine: OOM allocating W4A8 activation scratch");
+      return nullptr;
+    }
+  }
   if (!q4_ok) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating Qwen4 scratch buffers");
     return nullptr;
@@ -1337,6 +1366,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMallocHost(&I->h_moe_tile_meta_pin, tile_meta_bytes) != cudaSuccess ||
         cudaMalloc(&I->d_moe_tile_exp_ids, static_cast<size_t>(I->moe_tile_meta_cap) * sizeof(int32_t)) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_tile_exp_ids_pin, static_cast<size_t>(I->moe_tile_meta_cap) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&I->d_moe_n_tiles, sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&I->d_moe_batch_meta, meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_batch_meta_pin, meta_bytes) != cudaSuccess ||
         cudaMalloc(&I->d_wp_exp_cnt, static_cast<size_t>(I->max_E) * sizeof(int32_t)) != cudaSuccess ||
@@ -1552,7 +1582,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
               const size_t e2s_bytes = I->exp_to_slot.size() * sizeof(int32_t);
               if (cudaMalloc(&I->d_exp_to_slot, e2s_bytes) == cudaSuccess &&
                   cudaMallocHost(&I->h_exp_to_slot_pin, e2s_bytes) == cudaSuccess &&
-                  cudaMalloc(&I->d_moe_n_tiles, sizeof(int32_t)) == cudaSuccess &&
+                  (I->d_moe_n_tiles != nullptr || cudaMalloc(&I->d_moe_n_tiles, sizeof(int32_t)) == cudaSuccess) &&
                   cudaMalloc(&I->d_miss_log, static_cast<size_t>(RuntimeContext::kMissLogCap) * sizeof(int32_t)) == cudaSuccess &&
                   cudaMalloc(&I->d_miss_log_cnt, sizeof(int32_t)) == cudaSuccess &&
                   cudaMallocHost(&I->h_miss_log_pin, static_cast<size_t>(RuntimeContext::kMissLogCap) * sizeof(int32_t)) == cudaSuccess &&
@@ -1630,6 +1660,28 @@ std::unique_ptr<RuntimeContext> build_runtime(
     I->cpu_y_f32.assign(max_cpu_vec, 0.0f);
     I->cpu_mid_f32.assign(max_cpu_mid, 0.0f);
     I->cpu_pool = std::make_unique<cpu::CpuThreadPool>(cpu::default_cpu_threads());
+  }
+
+  if (const char* l2e = std::getenv("SMIDDY_L2_PERSIST");
+      l2e && std::string(l2e) == "1" && I->x_hc != nullptr) {
+    int l2_bytes = 0, max_persist = 0;
+    if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, I->device_id) == cudaSuccess &&
+        cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, I->device_id) == cudaSuccess &&
+        l2_bytes >= 32 * 1024 * 1024 && max_persist > 0) {
+      const size_t x_hc_bytes = cm * static_cast<size_t>(mc.hc_count) * static_cast<size_t>(mc.hidden_size) * sizeof(__nv_bfloat16);
+      const size_t persist_lim = std::min<size_t>(static_cast<size_t>(max_persist), static_cast<size_t>(l2_bytes) / 2ULL);
+      if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_lim) == cudaSuccess) {
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow.base_ptr = I->x_hc;
+        attr.accessPolicyWindow.num_bytes = std::min<size_t>(x_hc_bytes, persist_lim);
+        attr.accessPolicyWindow.hitRatio = 1.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        cudaStreamSetAttribute(I->stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+      } else {
+        cudaGetLastError();
+      }
+    }
   }
 
   cudaStreamSynchronize(I->stream);

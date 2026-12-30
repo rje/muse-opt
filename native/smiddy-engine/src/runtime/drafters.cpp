@@ -144,6 +144,11 @@ bool load_asst_proj(
   }
   if (quant_mode == 2 && (N % 64) == 0 && (K % 64) == 0) {
     out.is_nvfp4 = true;
+    struct LocalW4A8Off {
+      bool prev_;
+      LocalW4A8Off() : prev_(get_w4a8_build_mode()) { set_w4a8_build_mode(false); }
+      ~LocalW4A8Off() { set_w4a8_build_mode(prev_); }
+    } w8_off;
     return load_quantized_nvfp4_proj_raw(
         raw, is_f32, N, K, st, out.nvfp4, vram_bytes, err_buf, err_cap);
   }
@@ -250,6 +255,11 @@ bool load_asst_fused_proj(
   }
   if (quant_mode == 2 && (N % 64) == 0 && (K % 64) == 0) {
     out.is_nvfp4 = true;
+    struct LocalW4A8Off {
+      bool prev_;
+      LocalW4A8Off() : prev_(get_w4a8_build_mode()) { set_w4a8_build_mode(false); }
+      ~LocalW4A8Off() { set_w4a8_build_mode(prev_); }
+    } w8_off;
     return load_quantized_nvfp4_fused_proj_raw(
         r0, f0, N0, r1, f1, N1, K, st, out.nvfp4, vram_bytes, err_buf, err_cap);
   }

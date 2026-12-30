@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -1236,6 +1237,15 @@ cudaError_t generic_moe_gpu_pack_verify(
     int32_t* d_miss_log,
     int32_t* d_miss_log_cnt,
     int miss_log_cap,
+    cudaStream_t stream);
+
+// Sprint 8A: Row-wise BF16 -> FP8 (E4M3FN) activation quantizer for Ada (sm_89) W4A8 Marlin GEMM.
+cudaError_t generic_quant_bf16_to_fp8_e4m3(
+    const __nv_bfloat16* x,
+    __nv_fp8_e4m3* out_fp8,
+    float* out_sc,
+    int M,
+    int K,
     cudaStream_t stream);
 
 }  // namespace smiddy::cuda
