@@ -30,6 +30,111 @@ std::vector<int32_t> parse_dev_csv(const char* s) {
   }
   return out;
 }
+
+// Strictly-lossless online Suffix Automaton (0 VRAM) for hybrid SAM + DFlash2 drafting.
+struct GenericSam {
+  struct Node {
+    int link = -1;
+    int len = 0;
+    int end_pos = -1;
+    int32_t in_k[4] = {};
+    int32_t in_v[4] = {};
+    int n_in = 0;
+    std::vector<std::pair<int32_t, int32_t>> extra;
+  };
+  std::vector<Node> st;
+  std::vector<int32_t> hist;
+  int last = 0;
+
+  void reset(size_t reserve_toks = 0) {
+    st.clear();
+    hist.clear();
+    if (reserve_toks > 0) {
+      st.reserve(reserve_toks * 2 + 16);
+      hist.reserve(reserve_toks + 256);
+    }
+    st.emplace_back();
+    last = 0;
+  }
+
+  int find_edge(int s, int32_t tok) const {
+    const Node& nd = st[s];
+    for (int i = 0; i < nd.n_in; ++i) {
+      if (nd.in_k[i] == tok) return nd.in_v[i];
+    }
+    for (const auto& kv : nd.extra) {
+      if (kv.first == tok) return kv.second;
+    }
+    return -1;
+  }
+
+  void set_edge(int s, int32_t tok, int to) {
+    Node& nd = st[s];
+    for (int i = 0; i < nd.n_in; ++i) {
+      if (nd.in_k[i] == tok) { nd.in_v[i] = to; return; }
+    }
+    for (auto& kv : nd.extra) {
+      if (kv.first == tok) { kv.second = to; return; }
+    }
+    if (nd.n_in < 4) {
+      nd.in_k[nd.n_in] = tok;
+      nd.in_v[nd.n_in] = to;
+      ++nd.n_in;
+    } else {
+      nd.extra.emplace_back(tok, to);
+    }
+  }
+
+  void extend(int32_t tok, int* out_match_len = nullptr, int* out_prev_ep = nullptr) {
+    hist.push_back(tok);
+    const int pos = static_cast<int>(hist.size()) - 1;
+    const int cur = static_cast<int>(st.size());
+    st.emplace_back();
+    st[cur].len = st[last].len + 1;
+    st[cur].end_pos = pos;
+    int p = last;
+    while (p != -1 && find_edge(p, tok) == -1) {
+      set_edge(p, tok, cur);
+      p = st[p].link;
+    }
+    if (p == -1) {
+      st[cur].link = 0;
+    } else {
+      int q = find_edge(p, tok);
+      if (st[p].len + 1 == st[q].len) {
+        st[cur].link = q;
+      } else {
+        const int clone = static_cast<int>(st.size());
+        Node cloned = st[q];
+        cloned.len = st[p].len + 1;
+        st.push_back(std::move(cloned));
+        while (p != -1 && find_edge(p, tok) == q) {
+          set_edge(p, tok, clone);
+          p = st[p].link;
+        }
+        st[q].link = clone;
+        st[cur].link = clone;
+      }
+    }
+    last = cur;
+    const int u = st[cur].link;
+    if (out_match_len) *out_match_len = (u > 0) ? st[u].len : 0;
+    if (out_prev_ep) *out_prev_ep = (u > 0) ? st[u].end_pos : -1;
+    // Freshen end_pos AFTER reading prev_ep so future matches see the latest occurrence without self-match.
+    if (u > 0) st[u].end_pos = pos;
+  }
+
+  int propose(int32_t* out_toks, int max_k, int cur_mlen, int cur_prev_ep) const {
+    if (cur_mlen <= 0 || cur_prev_ep < 0 || cur_prev_ep + 1 >= static_cast<int>(hist.size()) || max_k <= 0) {
+      return 0;
+    }
+    const int avail = std::min(max_k, static_cast<int>(hist.size()) - 1 - cur_prev_ep);
+    for (int i = 0; i < avail; ++i) {
+      out_toks[i] = hist[cur_prev_ep + 1 + i];
+    }
+    return avail;
+  }
+};
 }  // namespace
 
 using runtime::CompiledLayer;
@@ -1301,8 +1406,21 @@ int32_t GenericEngine::generate(
     int32_t v_toks[RuntimeContext::kMaxVerifyM];
     int32_t v_preds[RuntimeContext::kMaxVerifyM];
     TargetDraftContext tctx = I->make_draft_context();
+    static const bool sam_enabled =
+        (std::getenv("SMIDDY_SAM") && std::string(std::getenv("SMIDDY_SAM")) == "1");
+    GenericSam sam;
+    int last_sam_mlen = 0;
+    int last_sam_ep = -1;
+    if (sam_enabled) {
+      const int sam_keep = std::min(n_prompt, 131072);
+      const int sam_skip = n_prompt - sam_keep;
+      sam.reset(static_cast<size_t>(sam_keep) + std::max(0, max_new_tokens));
+      for (int i = sam_skip; i < n_prompt; ++i) sam.extend(prompt_ids[i]);
+      sam.extend(next_tok, &last_sam_mlen, &last_sam_ep);
+    }
     while (!hit_eos && generated < max_new_tokens && pos < C.cfg.max_ctx - 1) {
-      int k_step = std::min({C.drafter->draft_k(), max_new_tokens - generated - 1, C.cfg.max_ctx - 1 - pos});
+      int max_sam_k = std::min({RuntimeContext::kMaxVerifyM - 1, max_new_tokens - generated - 1, C.cfg.max_ctx - 1 - pos});
+      int k_step = std::min(C.drafter->draft_k(), max_sam_k);
       if (k_step <= 0) {
         ce = I->forward_decode_fast(next_tok, pos);
         if (ce == cudaSuccess) ce = I->pick_next_token(sample, rng, &next_tok);
@@ -1318,8 +1436,18 @@ int32_t GenericEngine::generate(
         break;
       }
       cudaSetDevice(C.device_id);
+      bool used_sam = false;
+      if (sam_enabled && (last_sam_mlen >= 6 && max_sam_k >= 4)) {
+        int sam_n = sam.propose(draft_toks, max_sam_k, last_sam_mlen, last_sam_ep);
+        if (sam_n >= 4) {
+          k_step = sam_n;
+          used_sam = true;
+        }
+      }
       auto td0 = std::chrono::steady_clock::now();
-      ce = C.drafter->draft_tokens(tctx, next_tok, pos, k_step, draft_toks);
+      if (!used_sam) {
+        ce = C.drafter->draft_tokens(tctx, next_tok, pos, k_step, draft_toks);
+      }
       auto td1 = std::chrono::steady_clock::now();
       if (ce != cudaSuccess) {
         set_err(err_buf, err_cap, std::string("GenericEngine assistant draft error: ") + cudaGetErrorString(ce));
@@ -1380,6 +1508,10 @@ int32_t GenericEngine::generate(
       }
       pos += (n_acc + 1);
       if (stopped) break;
+      if (sam_enabled) {
+        for (int i = 0; i < n_acc; ++i) sam.extend(draft_toks[i]);
+        sam.extend(next_tok, &last_sam_mlen, &last_sam_ep);
+      }
       cudaSetDevice(C.device_id);
       ce = C.drafter->on_verify_commit(
           n_acc + 1, commit_start,
