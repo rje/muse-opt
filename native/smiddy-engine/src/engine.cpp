@@ -772,7 +772,8 @@ static bool load_modelopt_nvfp4_concat(
     MarlinLinear& ml,
     char* err_buf,
     size_t err_cap,
-    bool try_s6b = false) {
+    bool try_s6b = false,
+    const std::vector<int>* rope_permute_head_dims = nullptr) {
   if (prefixes.empty() || prefixes.size() != n_rows_each.size()) {
     set_err(err_buf, err_cap, "invalid prefixes/rows in load_modelopt_nvfp4_concat");
     return false;
@@ -818,8 +819,35 @@ static bool load_modelopt_nvfp4_concat(
       std::memcpy(&is_v, ish, 4);
       if (idx == 0) shared_is = is_v;
     }
-    if (!ck(cudaMemcpyAsync(stage_q + q_off, qh, qi, cudaMemcpyHostToDevice, stream), "mo memcpy sq")) return false;
-    if (!ck(cudaMemcpyAsync(stage_s + s_off, sh, si, cudaMemcpyHostToDevice, stream), "mo memcpy ss")) return false;
+    int rope_hd = (rope_permute_head_dims && idx < rope_permute_head_dims->size())
+                      ? (*rope_permute_head_dims)[idx]
+                      : 0;
+    if (rope_hd > 0 && (rope_hd % 2) == 0 && (ni % rope_hd) == 0) {
+      std::vector<uint8_t> q_perm(qi);
+      std::vector<uint8_t> s_perm(si);
+      const size_t q_row_b = static_cast<size_t>(K / 2);
+      const size_t s_row_b = static_cast<size_t>(K / 16);
+      const int n_heads = ni / rope_hd;
+      const int half_d = rope_hd / 2;
+      for (int h = 0; h < n_heads; ++h) {
+        for (int j = 0; j < half_d; ++j) {
+          const size_t src0 = static_cast<size_t>(h * rope_hd + j);
+          const size_t src1 = static_cast<size_t>(h * rope_hd + half_d + j);
+          const size_t dst0 = static_cast<size_t>(h * rope_hd + 2 * j);
+          const size_t dst1 = static_cast<size_t>(h * rope_hd + 2 * j + 1);
+          std::memcpy(q_perm.data() + dst0 * q_row_b, qh + src0 * q_row_b, q_row_b);
+          std::memcpy(q_perm.data() + dst1 * q_row_b, qh + src1 * q_row_b, q_row_b);
+          std::memcpy(s_perm.data() + dst0 * s_row_b, sh + src0 * s_row_b, s_row_b);
+          std::memcpy(s_perm.data() + dst1 * s_row_b, sh + src1 * s_row_b, s_row_b);
+        }
+      }
+      if (!ck(cudaMemcpyAsync(stage_q + q_off, q_perm.data(), qi, cudaMemcpyHostToDevice, stream), "mo memcpy sq perm")) return false;
+      if (!ck(cudaMemcpyAsync(stage_s + s_off, s_perm.data(), si, cudaMemcpyHostToDevice, stream), "mo memcpy ss perm")) return false;
+      if (!ck(cudaStreamSynchronize(stream), "mo sync rope perm")) return false;
+    } else {
+      if (!ck(cudaMemcpyAsync(stage_q + q_off, qh, qi, cudaMemcpyHostToDevice, stream), "mo memcpy sq")) return false;
+      if (!ck(cudaMemcpyAsync(stage_s + s_off, sh, si, cudaMemcpyHostToDevice, stream), "mo memcpy ss")) return false;
+    }
     q_off += qi;
     s_off += si;
   }
@@ -3740,7 +3768,9 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
             hf_p + ".self_attn.q_proj", hf_p + ".self_attn.k_proj",
             hf_p + ".self_attn.v_proj", hf_p + ".self_attn.gate_proj"};
         std::vector<int> qkv_ns = {mc.q_dim(), mc.kv_dim(), mc.kv_dim(), mc.q_dim()};
-        if (!load_modelopt_nvfp4_concat(E->archive, qkv_ps, qkv_ns, mc.qkv_out_dim(), mc.hidden_size, st.qkv_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.qkv, err_buf, err_cap, E->enable_s6b) ||
+        // HF rotate_half [0..D/2-1, D/2..D-1] -> ops_sm120 interleaved pairs [0, D/2, 1, D/2+1, ...] on RoPE layers.
+        std::vector<int> qkv_rope_hd = {!L.is_global ? mc.head_dim : 0, !L.is_global ? mc.head_dim : 0, 0, 0};
+        if (!load_modelopt_nvfp4_concat(E->archive, qkv_ps, qkv_ns, mc.qkv_out_dim(), mc.hidden_size, st.qkv_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.qkv, err_buf, err_cap, E->enable_s6b, &qkv_rope_hd) ||
             !load_modelopt_nvfp4_concat(E->archive, {hf_p + ".self_attn.o_proj"}, {mc.hidden_size}, mc.hidden_size, mc.q_dim(), st.o_mode, false, false, false, ssq, sss, stb, sts, st.stream, L.o, err_buf, err_cap, E->enable_s6b) ||
             !load_modelopt_nvfp4_concat(E->archive, {hf_p + ".mlp.gate_proj", hf_p + ".mlp.up_proj"}, {mc.ffn_dim, mc.ffn_dim}, 2 * mc.ffn_dim, mc.hidden_size, st.tgt_mlp_mode, true, true, L.gu_offloaded, ssq, sss, stb, sts, st.stream, L.gate_up, err_buf, err_cap, E->enable_s6b) ||
             !load_modelopt_nvfp4_concat(E->archive, {hf_p + ".mlp.down_proj"}, {mc.hidden_size}, mc.hidden_size, mc.ffn_dim, st.tgt_mlp_mode, false, true, L.offloaded, ssq, sss, stb, sts, st.stream, L.down, err_buf, err_cap, E->enable_s6b)) {
