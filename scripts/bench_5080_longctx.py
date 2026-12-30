@@ -160,10 +160,13 @@ TOKENIZER_CPT: dict[str, float] = {
 
 
 def basalt_glimmer_args(tier: str, ctx: int, spec: int) -> list[str]:
-    args = ["--kv", "nvfp4", "--vram-reserve-mib", "300", "--spec", str(spec), "--max-context", str(ctx)]
-    if tier == "128k" or spec > 0:
-        args.extend(["--kv-resident", "host"])
-    return args
+    return [
+        "--kv", "nvfp4",
+        "--vram-reserve-mib", "300",
+        "--kv-resident", "host",
+        "--spec", str(spec),
+        "--max-context", str(ctx),
+    ]
 
 
 CONFIGS: list[dict[str, Any]] = [
