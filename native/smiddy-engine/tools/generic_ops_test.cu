@@ -2556,6 +2556,13 @@ int main() {
   test_bf16_linear_case(1, 4103, 2048, "bf16_gemv_m1_r4_odd");
   test_bf16_linear_case(4, 4096, 2048, "bf16_gemv_m4_smallm");
   test_bf16_linear_case(8, 4103, 2048, "bf16_gemv_m8_smallm_odd");
+  // Sprint 6C-2: small-N vectorized BF16 linear (block_inject & shared_expert_gate)
+  test_bf16_linear_case(1, 1, 2048, "bf16_smalln_dec_m1_n1");
+  test_bf16_linear_case(4, 4, 8192, "bf16_smalln_dec_m4_n4");
+  test_bf16_linear_case(6, 4, 8192, "bf16_smalln_dec_m6_n4");
+  test_bf16_linear_case(128, 1, 2048, "bf16_smalln_pref_m128_n1");
+  test_bf16_linear_case(128, 4, 8192, "bf16_smalln_pref_m128_n4");
+  test_bf16_linear_case(1024, 4, 8192, "bf16_smalln_pref_m1024_n4");
   test_i8_gemv_case(1, 4096, 5376, "i8_gemv_m1_r4");
   test_i8_gemv_case(1, 1029, 2048, "i8_gemv_m1_r4_odd");
   test_i8_gemv_case(2, 259, 515, "i8_gemv_m2_scalar");

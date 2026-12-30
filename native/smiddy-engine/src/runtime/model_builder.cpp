@@ -114,7 +114,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   if (opt.chunk_m_override > 0) {
     I->chunk_m = opt.chunk_m_override;
   } else if (mc.num_experts > 0 && mc.hidden_size <= 2048) {
-    I->chunk_m = (init_total >= 20ULL * 1024 * 1024 * 1024) ? 2048 : 1024;
+    I->chunk_m = (init_total >= 14ULL * 1024 * 1024 * 1024) ? 4096 : 1024;
   } else if (mc.num_experts == 0 && mc.hidden_size <= 5376) {
     I->chunk_m = (init_total >= 20ULL * 1024 * 1024 * 1024) ? 512 : RuntimeContext::kDefaultChunkM;
   } else {
