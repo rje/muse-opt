@@ -744,6 +744,47 @@ class DFlashDrafter final : public IDrafter {
       cudaStream_t stream) override {
     (void)d_h_last_accepted; (void)hidden_size;
     in_prefill_ = false;
+    if (n_committed <= 0) return cudaSuccess;
+    if (use_ingest_graph_ && n_committed >= 1 && n_committed <= 16 &&
+        d_ingest_pos_ != nullptr && h_ingest_pos_pin_ != nullptr) {
+      if (!ingest_warmed_up_[n_committed]) {
+        cudaError_t ce = ingest_context_taps(0, n_committed, start_pos, stream);
+        if (ce == cudaSuccess) ingest_warmed_up_[n_committed] = true;
+        return ce;
+      }
+      *h_ingest_pos_pin_ = start_pos;
+      cudaError_t ce = cudaMemcpyAsync(d_ingest_pos_, h_ingest_pos_pin_, sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream);
+      cudaGraphExec_t& slot = ingest_graph_[n_committed];
+      if (ce == cudaSuccess && !slot) {
+        cudaGraph_t g = nullptr;
+        ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+          ce = ingest_context_taps_body(0, n_committed, start_pos, d_ingest_pos_, stream);
+        }
+        cudaError_t ec = cudaStreamEndCapture(stream, &g);
+        if (ce == cudaSuccess) ce = ec;
+        if (ce == cudaSuccess && g != nullptr) {
+          ce = cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0);
+          cudaGraphDestroy(g);
+        } else if (g != nullptr) {
+          cudaGraphDestroy(g);
+        }
+        if (ce != cudaSuccess || !slot) {
+          std::fprintf(stderr, "[smiddy] warn: DFlash ingest CUDA graph capture failed (n=%d: %s); falling back to eager\n",
+                       n_committed, cudaGetErrorString(ce));
+          cudaGetLastError();
+          slot = nullptr;
+          use_ingest_graph_ = false;
+          return ingest_context_taps(0, n_committed, start_pos, stream);
+        }
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaGraphLaunch(slot, stream);
+      }
+      ctx_len_ = start_pos + n_committed;
+      return ce;
+    }
     return ingest_context_taps(0, n_committed, start_pos, stream);
   }
 
@@ -845,6 +886,7 @@ class DFlashDrafter final : public IDrafter {
         } else {
           graph_blk_ = blk;
           graph_n_pred_ = n_pred;
+          ce = cudaGraphLaunch(draft_graph_, stream);
         }
       } else if (ce == cudaSuccess) {
         ce = cudaGraphLaunch(draft_graph_, stream);
@@ -874,26 +916,37 @@ class DFlashDrafter final : public IDrafter {
       if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
       if (ce != cudaSuccess) return ce;
 
+      auto bf16_bits_to_f32 = [](uint16_t u) -> float {
+        uint32_t bits = static_cast<uint32_t>(u) << 16;
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+      };
       float ph[512];
       int32_t prev_tok = blk_toks[0];
       for (int p = 0; p < n_pred; ++p) {
         if (prev_tok < 0 || prev_tok >= target_vocab_size_) prev_tok = 0;
-        const __nv_bfloat16* pr = pred_cb_mmap_ + static_cast<size_t>(prev_tok) * R;
-        const __nv_bfloat16* hp = h_sel_h_proj_pin_ + static_cast<size_t>(p) * R;
+        const uint16_t* pr = reinterpret_cast<const uint16_t*>(pred_cb_mmap_ + static_cast<size_t>(prev_tok) * R);
+        const uint16_t* hp = reinterpret_cast<const uint16_t*>(h_sel_h_proj_pin_ + static_cast<size_t>(p) * R);
         for (int r = 0; r < R; ++r) {
-          ph[r] = __bfloat162float(pr[r]) * __bfloat162float(hp[r]);
+          ph[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hp[r]);
         }
         const float* tv = h_topk_vals_pin_ + static_cast<size_t>(p) * K;
         const int32_t* ti = h_topk_ids_pin_ + static_cast<size_t>(p) * K;
         float best_score = -1e30f;
         int32_t best_tok = (ti[0] >= 0 && ti[0] < target_vocab_size_) ? ti[0] : 0;
         for (int c = 0; c < K; ++c) {
+          if (c + 1 < K) {
+            int32_t ncid = ti[c + 1];
+            if (ncid < 0 || ncid >= target_vocab_size_) ncid = 0;
+            __builtin_prefetch(succ_cb_mmap_ + static_cast<size_t>(ncid) * R, 0, 0);
+          }
           int32_t cid = ti[c];
           if (cid < 0 || cid >= target_vocab_size_) cid = 0;
-          const __nv_bfloat16* sr = succ_cb_mmap_ + static_cast<size_t>(cid) * R;
+          const uint16_t* sr = reinterpret_cast<const uint16_t*>(succ_cb_mmap_ + static_cast<size_t>(cid) * R);
           float dot = 0.0f;
           for (int r = 0; r < R; ++r) {
-            dot += ph[r] * __bfloat162float(sr[r]);
+            dot += ph[r] * bf16_bits_to_f32(sr[r]);
           }
           float sc = tv[c] + dot;
           if (sc > best_score) {
@@ -1045,6 +1098,9 @@ class DFlashDrafter final : public IDrafter {
     D->quant_mode_ = parse_draft_quant_mode();
     D->use_draft_graph_ =
         !(std::getenv("SMIDDY_NO_DRAFT_GRAPH") && std::string(std::getenv("SMIDDY_NO_DRAFT_GRAPH")) == "1");
+    D->use_ingest_graph_ =
+        D->use_draft_graph_ &&
+        !(std::getenv("SMIDDY_DFLASH_INGEST_GRAPH") && std::string(std::getenv("SMIDDY_DFLASH_INGEST_GRAPH")) == "0");
     D->tap_id_to_slot_.assign(mc.num_layers + 1, -1);
     for (int s = 0; s < D->n_taps_; ++s) {
       D->tap_id_to_slot_[aux_ids[s]] = s;
@@ -1062,7 +1118,26 @@ class DFlashDrafter final : public IDrafter {
       if (pg > 0) {
         uintptr_t a = reinterpret_cast<uintptr_t>(D->h_embed_mmap_);
         uintptr_t al = a & ~(static_cast<uintptr_t>(pg) - 1ULL);
-        madvise(reinterpret_cast<void*>(al), (a - al) + eti->nbytes, MADV_RANDOM);
+        const size_t fl = (a - al) + eti->nbytes;
+        madvise(reinterpret_cast<void*>(al), fl, MADV_RANDOM);
+        if (!(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0")) {
+          const uint8_t* p = reinterpret_cast<const uint8_t*>(al);
+          const size_t total_pages = (fl + static_cast<size_t>(pg) - 1ULL) / static_cast<size_t>(pg);
+          std::vector<std::thread> ths;
+          ths.reserve(4);
+          for (int t = 0; t < 4; ++t) {
+            ths.emplace_back([p, total_pages, pg, fl, t]() {
+              volatile uint8_t sink = 0;
+              const size_t p0 = (total_pages * static_cast<size_t>(t)) / 4;
+              const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / 4;
+              const size_t end = std::min(fl, p1 * static_cast<size_t>(pg));
+              for (size_t off = p0 * static_cast<size_t>(pg); off < end; off += static_cast<size_t>(pg)) {
+                sink = static_cast<uint8_t>(sink + p[off]);
+              }
+            });
+          }
+          for (auto& th : ths) th.join();
+        }
       }
 #endif
     }
@@ -1128,10 +1203,31 @@ class DFlashDrafter final : public IDrafter {
 #ifdef __linux__
         long pg = sysconf(_SC_PAGESIZE);
         if (pg > 0) {
-          auto adv = [pg, cb_bytes](const void* p) {
+          const bool prewarm =
+              !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
+          auto adv = [pg, cb_bytes, prewarm](const void* p) {
             uintptr_t a = reinterpret_cast<uintptr_t>(p);
             uintptr_t al = a & ~(static_cast<uintptr_t>(pg) - 1ULL);
-            madvise(reinterpret_cast<void*>(al), (a - al) + cb_bytes, MADV_RANDOM);
+            const size_t fl = (a - al) + cb_bytes;
+            madvise(reinterpret_cast<void*>(al), fl, MADV_RANDOM);
+            if (prewarm) {
+              const uint8_t* bp = reinterpret_cast<const uint8_t*>(al);
+              const size_t total_pages = (fl + static_cast<size_t>(pg) - 1ULL) / static_cast<size_t>(pg);
+              std::vector<std::thread> ths;
+              ths.reserve(4);
+              for (int t = 0; t < 4; ++t) {
+                ths.emplace_back([bp, total_pages, pg, fl, t]() {
+                  volatile uint8_t sink = 0;
+                  const size_t p0 = (total_pages * static_cast<size_t>(t)) / 4;
+                  const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / 4;
+                  const size_t end = std::min(fl, p1 * static_cast<size_t>(pg));
+                  for (size_t off = p0 * static_cast<size_t>(pg); off < end; off += static_cast<size_t>(pg)) {
+                    sink = static_cast<uint8_t>(sink + bp[off]);
+                  }
+                });
+              }
+              for (auto& th : ths) th.join();
+            }
           };
           adv(D->pred_cb_mmap_);
           adv(D->succ_cb_mmap_);
@@ -1224,9 +1320,9 @@ class DFlashDrafter final : public IDrafter {
     const size_t conv_out = need_conv_buf ? static_cast<size_t>(4 * (H / D->conv_group_size_)) : 0;
     if (ok &&
         ab(D->tap_concat_, static_cast<size_t>(chunk_m) * fc_in) &&
-        ab(D->fc_out_, 8ULL * H) &&
-        ab(D->k_ctx_tmp_, 8ULL * kv_dim) &&
-        ab(D->v_ctx_tmp_, 8ULL * kv_dim) &&
+        ab(D->fc_out_, static_cast<size_t>(kIngestMaxBatch) * H) &&
+        ab(D->k_ctx_tmp_, static_cast<size_t>(kIngestMaxBatch) * kv_dim) &&
+        ab(D->v_ctx_tmp_, static_cast<size_t>(kIngestMaxBatch) * kv_dim) &&
         ab(D->x_, blk * H) && ab(D->h_, blk * H) &&
         ab(D->o_out_, blk * H) && ab(D->mlp_out_, blk * H) &&
         (!need_conv_buf || (ab(D->conv_tmp_, blk * H) && ab(D->conv_coeff_, blk * conv_out))) &&
@@ -1244,6 +1340,8 @@ class DFlashDrafter final : public IDrafter {
         cudaMalloc(&D->d_argmax_batch_, blk * sizeof(int32_t)) == cudaSuccess &&
         cudaMalloc(&D->d_kv_len_, sizeof(int32_t)) == cudaSuccess &&
         cudaMallocHost(&D->h_kv_len_pin_, sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&D->d_ingest_pos_, sizeof(int32_t)) == cudaSuccess &&
+        cudaMallocHost(&D->h_ingest_pos_pin_, sizeof(int32_t)) == cudaSuccess &&
         cudaMallocHost(&D->h_embed_pin_, blk * H * sizeof(__nv_bfloat16)) == cudaSuccess) {
       D->vram_bytes_ = avram;
       D->enabled_ = true;
@@ -1366,31 +1464,37 @@ class DFlashDrafter final : public IDrafter {
     return ce;
   }
 
-  cudaError_t ingest_context_taps(int row_offset, int n_rows, int start_pos, cudaStream_t stream) {
-    if (n_rows <= 0) return cudaSuccess;
+  cudaError_t ingest_context_taps_body(
+      int row_offset, int b, int start_pos, const int32_t* d_pos_opt, cudaStream_t stream) {
     const int H = hidden_size_;
     const int Hkv = num_kv_heads_;
     const int D = head_dim_;
     const int fc_in = n_taps_ * target_hidden_size_;
-    cudaError_t ce = cudaSuccess;
-    for (int r = 0; r < n_rows && ce == cudaSuccess; r += 8) {
-      const int b = std::min(8, n_rows - r);
-      const __nv_bfloat16* src = tap_concat_ + static_cast<size_t>(row_offset + r) * fc_in;
-      ce = run_asst_proj(fc_, src, fc_out_, b, stream);
+    const __nv_bfloat16* src = tap_concat_ + static_cast<size_t>(row_offset) * fc_in;
+    cudaError_t ce = run_asst_proj(fc_, src, fc_out_, b, stream);
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_rmsnorm_bf16(fc_out_, hidden_norm_, nullptr, fc_out_, b, H, norm_eps_, stream);
+    }
+    for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
+      const auto& L = layers_[li];
+      ce = run_asst_proj(L.k_proj, fc_out_, k_ctx_tmp_, b, stream);
+      if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, fc_out_, v_ctx_tmp_, b, stream);
       if (ce == cudaSuccess) {
-        ce = cuda::generic_rmsnorm_bf16(fc_out_, hidden_norm_, nullptr, fc_out_, b, H, norm_eps_, stream);
+        ce = cuda::generic_kv_norm_rope_write_bf16(
+            k_ctx_tmp_, v_ctx_tmp_, L.k_norm, inv_freq_,
+            L.k_cache, L.v_cache, b, Hkv, D, start_pos,
+            L.cache_cap, L.ring_mode, norm_eps_, stream, d_pos_opt);
       }
-      for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
-        const auto& L = layers_[li];
-        ce = run_asst_proj(L.k_proj, fc_out_, k_ctx_tmp_, b, stream);
-        if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, fc_out_, v_ctx_tmp_, b, stream);
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_kv_norm_rope_write_bf16(
-              k_ctx_tmp_, v_ctx_tmp_, L.k_norm, inv_freq_,
-              L.k_cache, L.v_cache, b, Hkv, D, start_pos + r,
-              L.cache_cap, L.ring_mode, norm_eps_, stream);
-        }
-      }
+    }
+    return ce;
+  }
+
+  cudaError_t ingest_context_taps(int row_offset, int n_rows, int start_pos, cudaStream_t stream) {
+    if (n_rows <= 0) return cudaSuccess;
+    cudaError_t ce = cudaSuccess;
+    for (int r = 0; r < n_rows && ce == cudaSuccess; r += kIngestMaxBatch) {
+      const int b = std::min(kIngestMaxBatch, n_rows - r);
+      ce = ingest_context_taps_body(row_offset + r, b, start_pos + r, nullptr, stream);
     }
     ctx_len_ = start_pos + n_rows;
     return ce;
@@ -1399,6 +1503,12 @@ class DFlashDrafter final : public IDrafter {
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     if (draft_graph_) { cudaGraphExecDestroy(draft_graph_); draft_graph_ = nullptr; }
+    for (int i = 0; i < 17; ++i) {
+      if (ingest_graph_[i]) { cudaGraphExecDestroy(ingest_graph_[i]); ingest_graph_[i] = nullptr; }
+      ingest_warmed_up_[i] = false;
+    }
+    f(d_ingest_pos_);
+    if (h_ingest_pos_pin_) { cudaFreeHost(h_ingest_pos_pin_); h_ingest_pos_pin_ = nullptr; }
     f(d_kv_len_);
     if (h_kv_len_pin_) { cudaFreeHost(h_kv_len_pin_); h_kv_len_pin_ = nullptr; }
     fc_.free_all();
@@ -1425,14 +1535,20 @@ class DFlashDrafter final : public IDrafter {
     enabled_ = false;
   }
 
+  static constexpr int kIngestMaxBatch = 256;
   bool enabled_ = false;
   bool is_dflash2_ = false;
   int quant_mode_ = 2;
   bool use_draft_graph_ = true;
+  bool use_ingest_graph_ = true;
   bool draft_warmed_up_ = false;
   int graph_blk_ = 0;
   int graph_n_pred_ = 0;
   cudaGraphExec_t draft_graph_ = nullptr;
+  cudaGraphExec_t ingest_graph_[17] = {};
+  bool ingest_warmed_up_[17] = {};
+  int32_t* d_ingest_pos_ = nullptr;
+  int32_t* h_ingest_pos_pin_ = nullptr;
   int32_t* d_kv_len_ = nullptr;
   int32_t* h_kv_len_pin_ = nullptr;
   bool use_draft_vocab_ = false;

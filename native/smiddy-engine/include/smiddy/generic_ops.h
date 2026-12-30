@@ -94,7 +94,8 @@ cudaError_t generic_kv_norm_rope_write_bf16(
     int cache_cap,
     bool ring_mode,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // DFlash dual-source SDPA: attends over committed context KV [0..ctx_len-1] (sliding/ring optional)
 // concatenated with current block noise KV [0..M-1] (causal or bidirectional within block).

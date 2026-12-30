@@ -46,10 +46,12 @@ struct PleNgramModule {
   std::vector<ShardView> shards;
   struct PrefaultWorker {
     std::atomic<bool> stop{false};
-    std::thread th;
+    std::vector<std::thread> ths;
     ~PrefaultWorker() {
       stop.store(true, std::memory_order_relaxed);
-      if (th.joinable()) th.join();
+      for (auto& th : ths) {
+        if (th.joinable()) th.join();
+      }
     }
   };
   std::unique_ptr<PrefaultWorker> prefault_worker;

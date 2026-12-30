@@ -210,20 +210,47 @@ bool PleNgramModule::load(
     const bool allow_prewarm =
         !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
     const uint64_t mem_avail = read_mem_available_bytes();
-    if (allow_prewarm && mem_avail > total_ple_bytes + (16ULL << 30)) {
+    if (allow_prewarm && mem_avail > total_ple_bytes + (4ULL << 30)) {
       prefault_worker = std::make_unique<PrefaultWorker>();
       PrefaultWorker* pw = prefault_worker.get();
-      pw->th = std::thread([pw, ranges = std::move(ranges)]() {
-        volatile uint8_t sink = 0;
-        for (const auto& [base, len] : ranges) {
-          size_t pages = 0;
-          for (size_t off = 0; off < len; off += 4096) {
-            if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
-            sink = static_cast<uint8_t>(sink + base[off]);
-            ++pages;
-          }
+      const int hw = static_cast<int>(std::thread::hardware_concurrency());
+      const int nt = std::min<int>(8, std::max<int>(1, hw > 1 ? hw / 2 : 1));
+      pw->ths.reserve(nt);
+      if (ranges.size() >= static_cast<size_t>(nt)) {
+        for (int t = 0; t < nt; ++t) {
+          pw->ths.emplace_back([pw, ranges, t, nt]() {
+            volatile uint8_t sink = 0;
+            size_t pages = 0;
+            for (size_t ri = static_cast<size_t>(t); ri < ranges.size(); ri += static_cast<size_t>(nt)) {
+              const uint8_t* base = ranges[ri].first;
+              const size_t len = ranges[ri].second;
+              for (size_t off = 0; off < len; off += 4096) {
+                if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
+                sink = static_cast<uint8_t>(sink + base[off]);
+                ++pages;
+              }
+            }
+          });
         }
-      });
+      } else {
+        for (int t = 0; t < nt; ++t) {
+          pw->ths.emplace_back([pw, ranges, t, nt]() {
+            volatile uint8_t sink = 0;
+            size_t pages = 0;
+            for (const auto& [base, len] : ranges) {
+              const size_t total_pages = (len + 4095ULL) / 4096ULL;
+              const size_t p0 = (total_pages * static_cast<size_t>(t)) / static_cast<size_t>(nt);
+              const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / static_cast<size_t>(nt);
+              const size_t end = std::min<size_t>(len, p1 * static_cast<size_t>(4096));
+              for (size_t off = p0 * 4096ULL; off < end; off += 4096ULL) {
+                if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
+                sink = static_cast<uint8_t>(sink + base[off]);
+                ++pages;
+              }
+            }
+          });
+        }
+      }
     }
   }
 
@@ -325,6 +352,10 @@ cudaError_t PleNgramModule::prepare_host(
   }
 
   auto gather_range = [&](int m0, int m1) {
+    constexpr int kMaxHeads = 32;
+    const uint8_t* src_ptrs[kMaxHeads];
+    bool src_fp8[kMaxHeads];
+    const uint16_t* src_luts[kMaxHeads];
     for (int m = m0; m < m1; ++m) {
       int p = context_len + m;
       int64_t shifted[8];
@@ -333,7 +364,7 @@ cudaError_t PleNgramModule::prepare_host(
         if (pos_in_seg >= s && p - s >= 0) shifted[s] = static_cast<int64_t>(hist[p - s]);
         else shifted[s] = static_cast<int64_t>(eos_token_id);
       }
-      __nv_bfloat16* row_dst = h_ple_pin + static_cast<size_t>(m) * ple_embed_dim;
+      int n_issued = 0;
       for (int ng = 2; ng <= ngram_size; ++ng) {
         uint64_t mixed = static_cast<uint64_t>(shifted[0]) * static_cast<uint64_t>(multipliers[0]);
         for (int s = 1; s < ng; ++s) {
@@ -357,18 +388,35 @@ cudaError_t PleNgramModule::prepare_host(
           }
           int64_t lrow = gid - sv->row_start;
           if (lrow < 0 || lrow >= sv->rows) lrow = 0;
-          __nv_bfloat16* hd_dst = row_dst + static_cast<size_t>(hi) * head_dim;
-          if (sv->is_fp8) {
-            const uint8_t* src = sv->data + static_cast<size_t>(lrow) * head_dim;
-            uint16_t* hd16 = reinterpret_cast<uint16_t*>(hd_dst);
-            const uint16_t* lut = sv->bf16_lut;
-            for (int d = 0; d < head_dim; ++d) hd16[d] = lut[src[d]];
-          } else {
-            const __nv_bfloat16* src =
-                reinterpret_cast<const __nv_bfloat16*>(sv->data) + static_cast<size_t>(lrow) * head_dim;
-            std::memcpy(hd_dst, src, static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+          const uint8_t* src = sv->is_fp8
+              ? (sv->data + static_cast<size_t>(lrow) * head_dim)
+              : (sv->data + static_cast<size_t>(lrow) * head_dim * sizeof(__nv_bfloat16));
+          if (hi < kMaxHeads) {
+            src_ptrs[hi] = src;
+            src_fp8[hi] = sv->is_fp8;
+            src_luts[hi] = sv->bf16_lut;
+            __builtin_prefetch(src, 0, 0);
+            if (head_dim > 64) __builtin_prefetch(src + 64, 0, 0);
+            ++n_issued;
           }
         }
+      }
+      __nv_bfloat16* row_dst = h_ple_pin + static_cast<size_t>(m) * ple_embed_dim;
+      const int nh = std::min(ngram_heads, n_issued);
+      for (int hi = 0; hi < nh; ++hi) {
+        __nv_bfloat16* hd_dst = row_dst + static_cast<size_t>(hi) * head_dim;
+        if (src_fp8[hi]) {
+          const uint8_t* src = src_ptrs[hi];
+          uint16_t* hd16 = reinterpret_cast<uint16_t*>(hd_dst);
+          const uint16_t* lut = src_luts[hi];
+          for (int d = 0; d < head_dim; ++d) hd16[d] = lut[src[d]];
+        } else {
+          std::memcpy(hd_dst, src_ptrs[hi], static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+        }
+      }
+      for (int hi = nh; hi < ngram_heads; ++hi) {
+        std::memset(row_dst + static_cast<size_t>(hi) * head_dim, 0,
+                    static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
       }
     }
   };

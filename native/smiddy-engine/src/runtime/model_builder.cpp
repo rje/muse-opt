@@ -23,6 +23,22 @@
 namespace smiddy::runtime {
 
 namespace {
+inline uint64_t read_mem_available_bytes_mb() {
+#ifdef __linux__
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  uint64_t kb = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    if (std::sscanf(line, "MemAvailable: %lu kB", &kb) == 1) break;
+  }
+  std::fclose(f);
+  return kb * 1024ULL;
+#else
+  return 0;
+#endif
+}
+
 inline void advise_embed_random(const void* ptr, size_t bytes) {
 #ifdef __linux__
   if (!ptr || bytes == 0) return;
@@ -30,7 +46,30 @@ inline void advise_embed_random(const void* ptr, size_t bytes) {
   if (pg <= 0) return;
   uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
   uintptr_t aligned = addr & ~(static_cast<uintptr_t>(pg) - 1ULL);
-  madvise(reinterpret_cast<void*>(aligned), (addr - aligned) + bytes, MADV_RANDOM);
+  const size_t full_len = (addr - aligned) + bytes;
+  madvise(reinterpret_cast<void*>(aligned), full_len, MADV_RANDOM);
+  const bool allow_prewarm =
+      !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
+  const uint64_t mem_avail = read_mem_available_bytes_mb();
+  if (allow_prewarm && mem_avail > bytes + (4ULL << 30)) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(aligned);
+    const size_t total_pages = (full_len + static_cast<size_t>(pg) - 1ULL) / static_cast<size_t>(pg);
+    constexpr int nt = 4;
+    std::vector<std::thread> ths;
+    ths.reserve(nt);
+    for (int t = 0; t < nt; ++t) {
+      ths.emplace_back([p, total_pages, pg, full_len, t]() {
+        volatile uint8_t sink = 0;
+        const size_t p0 = (total_pages * static_cast<size_t>(t)) / nt;
+        const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / nt;
+        const size_t end = std::min(full_len, p1 * static_cast<size_t>(pg));
+        for (size_t off = p0 * static_cast<size_t>(pg); off < end; off += static_cast<size_t>(pg)) {
+          sink = static_cast<uint8_t>(sink + p[off]);
+        }
+      });
+    }
+    for (auto& th : ths) th.join();
+  }
 #else
   (void)ptr; (void)bytes;
 #endif
