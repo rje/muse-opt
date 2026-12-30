@@ -35,12 +35,24 @@ cudaError_t generic_embed_bf16(
     float embed_scale,
     cudaStream_t stream);
 
-// Row-major BF16 linear via cuBLAS with FP32 accumulation:
+// Row-major BF16 linear with FP32 accumulation (zero libcublas dependency):
 //   y[M, N] = x[M, K] @ w[N, K]^T
 // (Supports tied BF16 lm_head and BF16 attention projections on sm_86 / sm_89 / sm_120a.)
 cudaError_t generic_bf16_linear(
     const __nv_bfloat16* x,
     const __nv_bfloat16* w,
+    __nv_bfloat16* y,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+// Symmetric per-row INT8 linear (for compact tied lm_head on memory-constrained GPUs):
+//   y[m, n] = (sum_k x[m, k] * float(w[n, k])) * row_scale[n]
+cudaError_t generic_i8_gemv_bf16(
+    const __nv_bfloat16* x,
+    const int8_t* w,
+    const float* row_scale,
     __nv_bfloat16* y,
     int M,
     int N,

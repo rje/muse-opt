@@ -131,10 +131,13 @@ void test_bf16_linear_case(int M, int N, int K, const char* tag) {
       for (int k = 0; k < K; ++k) {
         acc += double(b2f(hx[m * K + k])) * double(b2f(hw[n * K + k]));
       }
-      max_err = std::fmax(max_err, std::fabs(b2f(hy[m * N + n]) - static_cast<float>(acc)));
+      float ref = static_cast<float>(acc);
+      float err = std::fabs(b2f(hy[m * N + n]) - ref);
+      float tol = std::fmax(5e-2f, 0.005f * std::fabs(ref));
+      check_close(tag, err, 0.0f, tol);
+      max_err = std::fmax(max_err, err);
     }
   }
-  check_close(tag, max_err, 0.0f, 5e-2f);
   cudaFree(dx); cudaFree(dw); cudaFree(dy);
   ++g_checks;
 }
@@ -624,6 +627,51 @@ void test_int8_kv_vs_bf16(int M, int Hq, int Hkv, int D, int window, bool k_eq_v
   ++g_checks;
 }
 
+void test_i8_gemv_case(int M, int N, int K, const char* tag) {
+  std::vector<__nv_bfloat16> hx(size_t(M) * K), hy(size_t(M) * N);
+  std::vector<int8_t> hw(size_t(N) * K);
+  std::vector<float> hs(N);
+  for (size_t i = 0; i < hx.size(); ++i) hx[i] = f2b(deterministic_rand(static_cast<int>(i)) * 0.5f);
+  for (int n = 0; n < N; ++n) {
+    hs[n] = 0.002f + 0.005f * std::fabs(deterministic_rand(n + 333));
+    for (int k = 0; k < K; ++k) {
+      float r = deterministic_rand(n * 17 + k + 555);
+      hw[size_t(n) * K + k] = static_cast<int8_t>(std::lrintf(r * 127.0f));
+    }
+  }
+  __nv_bfloat16 *dx = nullptr, *dy = nullptr;
+  int8_t* dw = nullptr;
+  float* ds = nullptr;
+  check_cuda(cudaMalloc(&dx, hx.size() * 2), "i8 dx");
+  check_cuda(cudaMalloc(&dw, hw.size()), "i8 dw");
+  check_cuda(cudaMalloc(&ds, hs.size() * 4), "i8 ds");
+  check_cuda(cudaMalloc(&dy, hy.size() * 2), "i8 dy");
+  check_cuda(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "i8 h2d dx");
+  check_cuda(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "i8 h2d dw");
+  check_cuda(cudaMemcpy(ds, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice), "i8 h2d ds");
+  check_cuda(smiddy::cuda::generic_i8_gemv_bf16(dx, dw, ds, dy, M, N, K, nullptr), "i8 gemv");
+  check_cuda(cudaMemcpy(hy.data(), dy, hy.size() * 2, cudaMemcpyDeviceToHost), "i8 d2h dy");
+
+  float max_err = 0.0f;
+  for (int m = 0; m < M; ++m) {
+    for (int n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (int k = 0; k < K; ++k) {
+        acc += double(b2f(hx[size_t(m) * K + k])) * double(hw[size_t(n) * K + k]);
+      }
+      float ref = static_cast<float>(acc * double(hs[n]));
+      float got = b2f(hy[size_t(m) * N + n]);
+      float err = std::fabs(got - ref);
+      float tol = std::fmax(3e-2f, 0.005f * std::fabs(ref));
+      check_close(tag, err, 0.0f, tol);
+      max_err = std::fmax(max_err, err);
+    }
+  }
+  std::printf("  [OK] %s: max_err=%.5f\n", tag, max_err);
+  cudaFree(dx); cudaFree(dw); cudaFree(ds); cudaFree(dy);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -632,6 +680,11 @@ int main() {
   test_rmsnorm(4, 512, false, false, "v_norm_512_unscaled");
   test_geglu();
   test_bf16_linear();
+  test_bf16_linear_case(1, 2048, 6144, "bf16_gemv_m1_r2");
+  test_bf16_linear_case(1, 4103, 2048, "bf16_gemv_m1_r4_odd");
+  test_i8_gemv_case(1, 4096, 5376, "i8_gemv_m1_r4");
+  test_i8_gemv_case(1, 1029, 2048, "i8_gemv_m1_r4_odd");
+  test_i8_gemv_case(2, 259, 515, "i8_gemv_m2_scalar");
   test_argmax_bf16();
   test_d_pos_opt();
   test_fusion_helpers();

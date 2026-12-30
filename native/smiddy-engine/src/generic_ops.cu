@@ -1113,6 +1113,150 @@ __global__ void generic_bf16_gemv_vec8_kernel(
   }
 }
 
+// Multi-row vectorized M=1 BF16 GEMV: loads each uint4 of x ONCE and reuses across ROWS rows.
+// Requires K % 8 == 0 and 16B-aligned x, w.
+template <int ROWS>
+__global__ void generic_bf16_gemv_m1_multi_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int N,
+    int K) {
+  int warp_in_block = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int n0 = (blockIdx.x * (blockDim.x >> 5) + warp_in_block) * ROWS;
+  if (n0 >= N) return;
+  int k8 = K >> 3;
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  const uint4* wv[ROWS];
+  #pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    int nr = (n0 + r < N) ? (n0 + r) : (N - 1);
+    wv[r] = reinterpret_cast<const uint4*>(w + static_cast<size_t>(nr) * K);
+  }
+  float acc[ROWS];
+  #pragma unroll
+  for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+  for (int i = lane; i < k8; i += 32) {
+    uint4 x4 = xv[i];
+    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&x4);
+    float2 xf[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) xf[p] = __bfloat1622float2(xb[p]);
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      if (n0 + r < N) {
+        uint4 w4 = wv[r][i];
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          float2 wf = __bfloat1622float2(wb[p]);
+          acc[r] = fmaf(xf[p].x, wf.x, acc[r]);
+          acc[r] = fmaf(xf[p].y, wf.y, acc[r]);
+        }
+      }
+    }
+  }
+  #pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    if (n0 + r < N) {
+      for (int off = 16; off > 0; off >>= 1) {
+        acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+      }
+      if (lane == 0) y[n0 + r] = __float2bfloat16_rn(acc[r]);
+    }
+  }
+}
+
+// Multi-row vectorized M=1 symmetric per-row INT8 GEMV:
+//   y[n] = (sum_k x[k] * float(w[n, k])) * row_scale[n]
+// Requires K % 16 == 0 and 16B-aligned x, w.
+template <int ROWS>
+__global__ void generic_i8_gemv_m1_multi_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w,
+    const float* __restrict__ row_scale,
+    __nv_bfloat16* __restrict__ y,
+    int N,
+    int K) {
+  int warp_in_block = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int n0 = (blockIdx.x * (blockDim.x >> 5) + warp_in_block) * ROWS;
+  if (n0 >= N) return;
+  int k16 = K >> 4;
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  const uint4* wv[ROWS];
+  #pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    int nr = (n0 + r < N) ? (n0 + r) : (N - 1);
+    wv[r] = reinterpret_cast<const uint4*>(w + static_cast<size_t>(nr) * K);
+  }
+  float acc[ROWS];
+  #pragma unroll
+  for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+  for (int i = lane; i < k16; i += 32) {
+    uint4 xa = xv[2 * i];
+    uint4 xb = xv[2 * i + 1];
+    const __nv_bfloat162* xap = reinterpret_cast<const __nv_bfloat162*>(&xa);
+    const __nv_bfloat162* xbp = reinterpret_cast<const __nv_bfloat162*>(&xb);
+    float2 xf[8];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      xf[p] = __bfloat1622float2(xap[p]);
+      xf[4 + p] = __bfloat1622float2(xbp[p]);
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      if (n0 + r < N) {
+        uint4 w4 = wv[r][i];
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&w4);
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+          acc[r] = fmaf(xf[p].x, static_cast<float>(wb[2 * p]), acc[r]);
+          acc[r] = fmaf(xf[p].y, static_cast<float>(wb[2 * p + 1]), acc[r]);
+        }
+      }
+    }
+  }
+  #pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    if (n0 + r < N) {
+      for (int off = 16; off > 0; off >>= 1) {
+        acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+      }
+      if (lane == 0) y[n0 + r] = __float2bfloat16_rn(acc[r] * row_scale[n0 + r]);
+    }
+  }
+}
+
+// Scalar fallback for INT8 GEMV (M > 1, unaligned, or K % 16 != 0).
+__global__ void generic_i8_gemv_scalar_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w,
+    const float* __restrict__ row_scale,
+    __nv_bfloat16* __restrict__ y,
+    int M,
+    int N,
+    int K) {
+  int warp_in_block = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int n = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+  if (n >= N) return;
+  const int8_t* w_row = w + static_cast<size_t>(n) * K;
+  float sc = row_scale[n];
+  for (int m = 0; m < M; ++m) {
+    const __nv_bfloat16* x_row = x + static_cast<size_t>(m) * K;
+    float acc = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+      acc = fmaf(__bfloat162float(x_row[k]), static_cast<float>(w_row[k]), acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) y[static_cast<size_t>(m) * N + n] = __float2bfloat16_rn(acc * sc);
+  }
+}
+
 // Scalar decode fallback (M <= 4, unaligned or K % 8 != 0).
 __global__ void generic_bf16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -1341,12 +1485,25 @@ cudaError_t generic_bf16_linear(
     cudaStream_t stream) {
   if (M <= 0 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
   if (M <= 4) {
-    constexpr int kWarpsPerBlock = 8;
-    int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
     bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0;
-    if ((K & 7) == 0 && aligned16) {
+    if (M == 1 && (K & 7) == 0 && aligned16) {
+      constexpr int kWarpsPerBlock = 4;
+      if (N > 4096) {
+        int rows_per_block = kWarpsPerBlock * 4;
+        int blocks = (N + rows_per_block - 1) / rows_per_block;
+        generic_bf16_gemv_m1_multi_kernel<4><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, y, N, K);
+      } else {
+        int rows_per_block = kWarpsPerBlock * 2;
+        int blocks = (N + rows_per_block - 1) / rows_per_block;
+        generic_bf16_gemv_m1_multi_kernel<2><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, y, N, K);
+      }
+    } else if ((K & 7) == 0 && aligned16) {
+      constexpr int kWarpsPerBlock = 8;
+      int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
       generic_bf16_gemv_vec8_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, y, M, N, K);
     } else {
+      constexpr int kWarpsPerBlock = 8;
+      int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
       generic_bf16_gemv_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, y, M, N, K);
     }
   } else {
@@ -1360,6 +1517,30 @@ cudaError_t generic_bf16_linear(
       dim3 grid((N + 15) / 16, (M + 15) / 16);
       generic_bf16_gemm_tiled_kernel<<<grid, block, 0, stream>>>(x, w, y, M, N, K);
     }
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t generic_i8_gemv_bf16(
+    const __nv_bfloat16* x,
+    const int8_t* w,
+    const float* row_scale,
+    __nv_bfloat16* y,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream) {
+  if (M <= 0 || N <= 0 || K <= 0) return cudaErrorInvalidValue;
+  bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0;
+  if (M == 1 && (K & 15) == 0 && aligned16) {
+    constexpr int kWarpsPerBlock = 4;
+    int rows_per_block = kWarpsPerBlock * 4;
+    int blocks = (N + rows_per_block - 1) / rows_per_block;
+    generic_i8_gemv_m1_multi_kernel<4><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, row_scale, y, N, K);
+  } else {
+    constexpr int kWarpsPerBlock = 8;
+    int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    generic_i8_gemv_scalar_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, row_scale, y, M, N, K);
   }
   return cudaGetLastError();
 }
