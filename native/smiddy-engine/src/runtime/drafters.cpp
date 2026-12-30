@@ -929,14 +929,17 @@ class DFlashDrafter final : public IDrafter {
 
     const bool can_graph =
         use_draft_graph_ && d_kv_len_ != nullptr && h_kv_len_pin_ != nullptr &&
+        n_pred >= 1 && n_pred <= 16 &&
         !(use_target_lm_head_ && tctx.rctx && tctx.rctx->lm_head_proj.offloaded);
     if (can_graph && draft_warmed_up_) {
       *h_kv_len_pin_ = kv_len;
       ce = cudaMemcpyAsync(d_kv_len_, h_kv_len_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-      if (ce == cudaSuccess && (!draft_graph_ || graph_blk_ != blk || graph_n_pred_ != n_pred)) {
-        if (draft_graph_) {
-          cudaGraphExecDestroy(draft_graph_);
-          draft_graph_ = nullptr;
+      cudaGraphExec_t& dg = draft_graph_[n_pred];
+      int& dg_blk = draft_graph_blk_[n_pred];
+      if (ce == cudaSuccess && (!dg || dg_blk != blk)) {
+        if (dg) {
+          cudaGraphExecDestroy(dg);
+          dg = nullptr;
         }
         cudaGraph_t g = nullptr;
         ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
@@ -944,25 +947,24 @@ class DFlashDrafter final : public IDrafter {
         cudaError_t ec = cudaStreamEndCapture(stream, &g);
         if (ce == cudaSuccess) ce = ec;
         if (ce == cudaSuccess && g != nullptr) {
-          ce = cudaGraphInstantiate(&draft_graph_, g, nullptr, nullptr, 0);
+          ce = cudaGraphInstantiate(&dg, g, nullptr, nullptr, 0);
           cudaGraphDestroy(g);
         } else if (g != nullptr) {
           cudaGraphDestroy(g);
         }
-        if (ce != cudaSuccess || !draft_graph_) {
+        if (ce != cudaSuccess || !dg) {
           std::fprintf(stderr, "[smiddy] warn: DFlash CUDA graph capture failed (blk=%d n_pred=%d: %s); falling back to eager\n",
                        blk, n_pred, cudaGetErrorString(ce));
           cudaGetLastError();
-          draft_graph_ = nullptr;
+          dg = nullptr;
           use_draft_graph_ = false;
           ce = run_draft_body_gpu(tctx, blk, n_pred, kv_len, nullptr);
         } else {
-          graph_blk_ = blk;
-          graph_n_pred_ = n_pred;
-          ce = cudaGraphLaunch(draft_graph_, stream);
+          dg_blk = blk;
+          ce = cudaGraphLaunch(dg, stream);
         }
       } else if (ce == cudaSuccess) {
-        ce = cudaGraphLaunch(draft_graph_, stream);
+        ce = cudaGraphLaunch(dg, stream);
       }
     } else {
       ce = run_draft_body_gpu(tctx, blk, n_pred, kv_len, nullptr);
@@ -1190,7 +1192,7 @@ class DFlashDrafter final : public IDrafter {
     D->chunk_m_ = chunk_m;
     D->draft_k_ = D->sample_from_anchor_ ? D->block_size_ : (D->block_size_ - 1);
     if (mc.num_experts >= 32) {
-      const int moe_k_cap = D->is_dflash2_ ? 5 : 2;
+      const int moe_k_cap = D->is_dflash2_ ? 7 : 2;
       if (D->draft_k_ > moe_k_cap) D->draft_k_ = moe_k_cap;
     }
     if (const char* dk = std::getenv("SMIDDY_DRAFT_K")) {
@@ -1216,7 +1218,7 @@ class DFlashDrafter final : public IDrafter {
       const char* df_w4a4_env = std::getenv("SMIDDY_DFLASH_W4A4");
       const bool want_df_w4a4 = (df_w4a4_env && df_w4a4_env[0] != '\0')
           ? (std::string(df_w4a4_env) != "0")
-          : D->is_dflash2_;  // Keep DFlash v1 (e.g. Qwen3) on W4A16; W4A4 hurt its acceptance 2x.
+          : false;  // Keep DFlash2/v1 on W4A16; W4A4 drops DFlash2 K=7 acceptance (6.05 -> 5.29).
       D->use_w4a4_ = (D->quant_mode_ == 2 && is_sm120 && allow_w4a4 && want_df_w4a4);
     }
     struct LocalW4A4Guard {
@@ -1750,7 +1752,10 @@ class DFlashDrafter final : public IDrafter {
 
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-    if (draft_graph_) { cudaGraphExecDestroy(draft_graph_); draft_graph_ = nullptr; }
+    for (int i = 0; i < 17; ++i) {
+      if (draft_graph_[i]) { cudaGraphExecDestroy(draft_graph_[i]); draft_graph_[i] = nullptr; }
+      draft_graph_blk_[i] = 0;
+    }
     for (int i = 0; i < 17; ++i) {
       if (ingest_graph_[i]) { cudaGraphExecDestroy(ingest_graph_[i]); ingest_graph_[i] = nullptr; }
       ingest_warmed_up_[i] = false;
@@ -1795,9 +1800,8 @@ class DFlashDrafter final : public IDrafter {
   bool use_draft_graph_ = true;
   bool use_ingest_graph_ = true;
   bool draft_warmed_up_ = false;
-  int graph_blk_ = 0;
-  int graph_n_pred_ = 0;
-  cudaGraphExec_t draft_graph_ = nullptr;
+  int draft_graph_blk_[17] = {};
+  cudaGraphExec_t draft_graph_[17] = {};
   cudaGraphExec_t ingest_graph_[17] = {};
   bool ingest_warmed_up_[17] = {};
   int32_t* d_ingest_pos_ = nullptr;

@@ -1678,6 +1678,12 @@ int32_t GenericEngine::generate(
     GenericSam sam;
     int last_sam_mlen = 0;
     int last_sam_ep = -1;
+    static const bool adaptive_k_env =
+        (std::getenv("SMIDDY_ADAPTIVE_K") && std::string(std::getenv("SMIDDY_ADAPTIVE_K")) == "1");
+    static const bool fixed_draft_k_env =
+        (std::getenv("SMIDDY_DRAFT_K") != nullptr && std::getenv("SMIDDY_DRAFT_K")[0] != '\0');
+    float acc_ema = 5.5f;
+    bool cur_high_k = true;
     if (sam_enabled) {
       const int sam_keep = std::min(n_prompt, 131072);
       const int sam_skip = n_prompt - sam_keep;
@@ -1687,7 +1693,16 @@ int32_t GenericEngine::generate(
     }
     while (!hit_eos && generated < max_new_tokens && pos < C.cfg.max_ctx - 1) {
       int max_sam_k = std::min({RuntimeContext::kMaxVerifyM - 1, max_new_tokens - generated - 1, C.cfg.max_ctx - 1 - pos});
-      int k_step = std::min(C.drafter->draft_k(), max_sam_k);
+      int base_k = C.drafter->draft_k();
+      if (adaptive_k_env && !fixed_draft_k_env && base_k >= 7) {
+        if (cur_high_k && acc_ema < 3.5f) {
+          cur_high_k = false;
+        } else if (!cur_high_k && acc_ema >= 3.8f) {
+          cur_high_k = true;
+        }
+        base_k = cur_high_k ? base_k : std::min(5, base_k);
+      }
+      int k_step = std::min(base_k, max_sam_k);
       if (k_step <= 0) {
         ce = I->forward_decode_fast(next_tok, pos);
         if (ce == cudaSuccess) ce = I->pick_next_token(sample, rng, &next_tok);
@@ -1739,6 +1754,9 @@ int32_t GenericEngine::generate(
       int n_acc = 0;
       while (n_acc < k_step && v_preds[n_acc] == draft_toks[n_acc]) ++n_acc;
       total_accepted += (n_acc + 1);
+      if (!used_sam) {
+        acc_ema = 0.80f * acc_ema + 0.20f * static_cast<float>(n_acc + 1);
+      }
       const int commit_start = pos;
       auto tc0 = std::chrono::steady_clock::now();
       ce = I->commit_spec_state(n_acc + 1, commit_start);

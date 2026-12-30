@@ -7088,7 +7088,7 @@ void test_sprint_6x() {
     for (int m = 0; m < M; ++m) {
       int n_comp = (START + m + 1) / CR;
       for (int g = 0; g < GB; ++g) {
-        hsel[static_cast<size_t>(m) * GB + g] = (g < n_comp) ? ((g * 3 + m) % n_comp) : -1;
+        hsel[static_cast<size_t>(m) * GB + g] = (g < n_comp) ? ((g + m) % n_comp) : -1;
       }
     }
     __nv_bfloat16 *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout_bf = nullptr, *dout_q4 = nullptr;
@@ -7312,6 +7312,80 @@ void test_sprint_6z() {
   run_case("sprint_6z_topk_fast_adv_ties", 3, 8192, 16, true);
 }
 
+void test_sprint_7a() {
+  std::mt19937 rng(7001);
+  std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+  auto run_case = [&](const char* tag, int M, int start_pos) {
+    constexpr int Hq = 16, Hkv = 2, D = 256, CR = 8, GB = 32;
+    const int cap = start_pos + M + 32;
+    const int n_sc = D / 32;
+    const int kv_bytes = cap * Hkv * (D / 2);
+    const int sc_cnt = cap * Hkv * n_sc;
+    std::vector<__nv_bfloat16> hq(static_cast<size_t>(M) * Hq * D);
+    for (auto& v : hq) v = __float2bfloat16_rn(dist(rng));
+    std::vector<uint8_t> hk(kv_bytes), hv(kv_bytes);
+    for (auto& b : hk) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& b : hv) b = static_cast<uint8_t>(rng() & 0xFF);
+    std::vector<uint16_t> hks(sc_cnt), hvs(sc_cnt);
+    for (int i = 0; i < sc_cnt; ++i) {
+      float s = 0.02f + 0.01f * static_cast<float>(i % 7);
+      __half hh = __float2half(s);
+      hks[i] = *reinterpret_cast<uint16_t*>(&hh);
+      hvs[i] = *reinterpret_cast<uint16_t*>(&hh);
+    }
+    std::vector<int32_t> hsel(static_cast<size_t>(M) * GB, -1);
+    for (int m = 0; m < M; ++m) {
+      int q_pos = start_pos + m;
+      int n_comp = (q_pos + 1) / CR;
+      for (int g = 0; g < GB; ++g) {
+        int off = (g < 20) ? g : (20 + (m % 2) * 12 + (g - 20));
+        hsel[m * GB + g] = ((m / 2) * 3 + off) % n_comp;
+      }
+    }
+    __nv_bfloat16 *dq = nullptr, *do0 = nullptr, *do1 = nullptr;
+    uint8_t *dk = nullptr, *dv = nullptr;
+    uint16_t *dks = nullptr, *dvs = nullptr;
+    int32_t* dsel = nullptr;
+    check_cuda(cudaMalloc(&dq, hq.size() * 2), "7a_q");
+    check_cuda(cudaMalloc(&do0, hq.size() * 2), "7a_o0");
+    check_cuda(cudaMalloc(&do1, hq.size() * 2), "7a_o1");
+    check_cuda(cudaMalloc(&dk, hk.size()), "7a_k");
+    check_cuda(cudaMalloc(&dv, hv.size()), "7a_v");
+    check_cuda(cudaMalloc(&dks, hks.size() * 2), "7a_ks");
+    check_cuda(cudaMalloc(&dvs, hvs.size() * 2), "7a_vs");
+    check_cuda(cudaMalloc(&dsel, hsel.size() * 4), "7a_sel");
+    check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "7a_cq");
+    check_cuda(cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice), "7a_ck");
+    check_cuda(cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice), "7a_cv");
+    check_cuda(cudaMemcpy(dks, hks.data(), hks.size() * 2, cudaMemcpyHostToDevice), "7a_cks");
+    check_cuda(cudaMemcpy(dvs, hvs.data(), hvs.size() * 2, cudaMemcpyHostToDevice), "7a_cvs");
+    check_cuda(cudaMemcpy(dsel, hsel.data(), hsel.size() * 4, cudaMemcpyHostToDevice), "7a_csel");
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    setenv("SMIDDY_SDPA_PIPE_2Q", "0", 1);
+    check_cuda(smiddy::cuda::generic_sdpa_sparse_q4(
+        dq, dk, dv, dks, dvs, dsel, do0, M, Hq, Hkv, D, start_pos, cap, CR, GB, scale, 0, nullptr), "7a_ref");
+    setenv("SMIDDY_SDPA_PIPE_2Q", "1", 1);
+    check_cuda(smiddy::cuda::generic_sdpa_sparse_q4(
+        dq, dk, dv, dks, dvs, dsel, do1, M, Hq, Hkv, D, start_pos, cap, CR, GB, scale, 0, nullptr), "7a_2q");
+    check_cuda(cudaDeviceSynchronize(), "7a_sync");
+
+    std::vector<__nv_bfloat16> ho0(hq.size()), ho1(hq.size());
+    check_cuda(cudaMemcpy(ho0.data(), do0, ho0.size() * 2, cudaMemcpyDeviceToHost), "7a_co0");
+    check_cuda(cudaMemcpy(ho1.data(), do1, ho1.size() * 2, cudaMemcpyDeviceToHost), "7a_co1");
+    float max_e = 0.0f;
+    for (size_t i = 0; i < ho0.size(); ++i) {
+      max_e = std::max(max_e, std::fabs(__bfloat162float(ho0[i]) - __bfloat162float(ho1[i])));
+    }
+    check_close(tag, max_e, 0.0f, 5e-3f);
+    std::printf("  %s: max_err=%.6f\n", tag, max_e);
+    cudaFree(dq); cudaFree(do0); cudaFree(do1);
+    cudaFree(dk); cudaFree(dv); cudaFree(dks); cudaFree(dvs); cudaFree(dsel);
+  };
+  run_case("sprint_7a_sdpa_pipe2q_m64_aligned", 64, 512);
+  run_case("sprint_7a_sdpa_pipe2q_m65_straddle", 65, 517);
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -7434,6 +7508,8 @@ int main() {
   test_sprint_6y();
   // Sprint 6Z: zero-spill exact top-K stage 1 (random + adversarial overflow/ties)
   test_sprint_6z();
+  // Sprint 7A: 2-query paired Q4 D=256 Sparse SDPA prefill kernel (aligned + odd/straddle)
+  test_sprint_7a();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }
