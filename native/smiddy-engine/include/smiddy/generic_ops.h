@@ -191,8 +191,9 @@ cudaError_t generic_geglu_to_nvfp4(
 // inv_freq[D/2] (tail zeros give proportional/partial RoPE with exact (j, j+D/2) pairing),
 // optional unscaled RMSNorm on V (Gemma 4 v_norm), and optional k_eq_v (when k_eq_v is true
 // and v_in is null, raw K prior to k_norm/RoPE is used as V).
-// Writes q_out[M, Hq*D] and appends K/V into cache[cache_cap, Hkv*D].
-// If ring_mode is true and window_size > 0, cache slot = (start_pos + m) % window_size.
+// Writes ring slot modulo cache_cap so cache_cap = window_size + slack enables lossless rollback.
+// If norm_1plus is true, Q/K RMSNorm multiplies by (1.0f + w) instead of w.
+// If 0 < rotary_dim < D, applies HF rotate_half RoPE on [:rotary_dim] pairing (j, j + rotary_dim/2).
 cudaError_t generic_qk_norm_rope_kv_write(
     const __nv_bfloat16* q_in,
     const __nv_bfloat16* k_in,
@@ -217,7 +218,9 @@ cudaError_t generic_qk_norm_rope_kv_write(
     bool k_eq_v,
     float eps,
     cudaStream_t stream,
-    const int32_t* d_pos_opt = nullptr);
+    const int32_t* d_pos_opt = nullptr,
+    bool norm_1plus = false,
+    int rotary_dim = 0);
 
 // Pre-allocates persistent Split-KV scratch buffers on the current device so
 // subsequent CUDA graph captures never invoke cudaMalloc.
@@ -276,7 +279,9 @@ cudaError_t generic_qk_norm_rope_kv_write_i8(
     bool k_eq_v,
     float eps,
     cudaStream_t stream,
-    const int32_t* d_pos_opt = nullptr);
+    const int32_t* d_pos_opt = nullptr,
+    bool norm_1plus = false,
+    int rotary_dim = 0);
 
 // Online-softmax causal GQA SDPA reading symmetric per-(token, head) INT8 KV caches.
 cudaError_t generic_sdpa_i8(
@@ -376,6 +381,223 @@ cudaError_t generic_weighted_add_bf16(
     __nv_bfloat16* dst,
     int K,
     bool overwrite,
+    cudaStream_t stream);
+
+// ==================== Qwen4 Hybrid MoE Primitives ====================
+
+// Grouped RMSNorm with optional (1 + w) scaling:
+//   x, y: [M, total_dim] BF16, w: [total_dim] BF16 (may be nullptr), group_size divides total_dim.
+cudaError_t generic_group_rmsnorm_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w_bf16,
+    __nv_bfloat16* y,
+    int M,
+    int total_dim,
+    int group_size,
+    float eps,
+    bool norm_1plus,
+    cudaStream_t stream);
+
+// Hyper-connection init: repeats each row of x [M, H] hc_count times into x_hc [M, hc_count * H].
+cudaError_t generic_hc_init_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* x_hc,
+    int M,
+    int hc_count,
+    int H,
+    cudaStream_t stream);
+
+// Elementwise y[i] = silu(x[i] / div_val).
+cudaError_t generic_hc_silu_div_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* y,
+    int64_t numel,
+    float div_val,
+    cudaStream_t stream);
+
+// Hyper-connection input mix reduction:
+//   out[m, h] = mean_{c=0..hc_count-1}(sigmoid(mix_up[m, c, h]) * h_norm[m, c, h]).
+cudaError_t generic_hc_mix_reduce_bf16(
+    const __nv_bfloat16* mix_up,
+    const __nv_bfloat16* h_norm,
+    __nv_bfloat16* out,
+    int M,
+    int hc_count,
+    int H,
+    cudaStream_t stream);
+
+// Hyper-connection residual injection (in-place on x_hc):
+//   w_c = 2.0f * sigmoid(inj_logits[m, c] / hc_count);
+//   x_hc[m, c, h] += sub_out[m, h] * w_c.
+cudaError_t generic_hc_inject_bf16(
+    __nv_bfloat16* x_hc,
+    const __nv_bfloat16* sub_out,
+    const __nv_bfloat16* inj_logits,
+    int M,
+    int hc_count,
+    int H,
+    cudaStream_t stream);
+
+// Causal depthwise Conv1D with optional dilation & SiLU activation (shared by GatedDeltaNet & PLE).
+// x, y: [M, C] BF16; w: [C, K_conv] BF16; conv_state: [(K_conv-1)*dilation, C] BF16 (updated in-place).
+cudaError_t generic_causal_conv1d_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* conv_state,
+    __nv_bfloat16* y,
+    int M,
+    int C,
+    int K_conv,
+    int dilation,
+    bool apply_silu,
+    cudaStream_t stream);
+
+// GatedDeltaNet exact FP32 recurrent rule (L2-norm Q/K + scaling + decay + delta update).
+// qkv: [M, 2*n_k*dk + n_v*dv] BF16, a/b: [M, n_v] BF16, A_log/dt_bias: [n_v] F32,
+// S_state: [n_v, dk, dv] F32 (updated in-place), out: [M, n_v * dv] BF16.
+cudaError_t generic_gated_delta_rule_bf16(
+    const __nv_bfloat16* qkv,
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    const float* A_log,
+    const float* dt_bias,
+    float* S_state,
+    __nv_bfloat16* out,
+    int M,
+    int n_k_heads,
+    int n_v_heads,
+    int dk,
+    int dv,
+    cudaStream_t stream);
+
+// Gated RMSNorm (plain w, NOT 1+w): y = rmsnorm(x) * w * (use_sigmoid ? sigmoid(z) : silu(z)).
+cudaError_t generic_rmsnorm_gated_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* z,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* y,
+    int rows,
+    int D,
+    float eps,
+    bool use_sigmoid,
+    cudaStream_t stream);
+
+// Split interleaved [M, Hq, 2*D] into q_out [M, Hq, D] and gate_out [M, Hq, D].
+cudaError_t generic_split_q_gate_bf16(
+    const __nv_bfloat16* qg,
+    __nv_bfloat16* q_out,
+    __nv_bfloat16* gate_out,
+    int M,
+    int Hq,
+    int D,
+    cudaStream_t stream);
+
+// Elementwise out[i] = x[i] * sigmoid(gate[i]).
+cudaError_t generic_apply_sigmoid_gate_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gate,
+    __nv_bfloat16* out,
+    int64_t numel,
+    cudaStream_t stream);
+
+// Shared expert scalar gate add: mlp_out[m, h] += sigmoid(gate_logit[m]) * shared_out[m, h].
+cudaError_t generic_sigmoid_scalar_gate_add_bf16(
+    const __nv_bfloat16* shared_out,
+    const __nv_bfloat16* gate_logit,
+    __nv_bfloat16* mlp_out,
+    int M,
+    int H,
+    cudaStream_t stream);
+
+// PLE gating:
+//   g[m, c] = sum_h(key_normed[m, c, h] * query_normed[m, c, h]) / sqrt(H)
+//   gs = copysign(sqrt(max(|g|, 1e-6)), g)
+//   out[m, c, h] = sigmoid(gs) * value[m, h]
+cudaError_t generic_ple_gate_bf16(
+    const __nv_bfloat16* key_normed,
+    const __nv_bfloat16* query_normed,
+    const __nv_bfloat16* value,
+    __nv_bfloat16* gated_val_out,
+    int M,
+    int hc_count,
+    int H,
+    cudaStream_t stream);
+
+// QSA Indexer key compression: appends raw k_idx [M, D_idx] into tail [compress_ratio, D_idx],
+// flushes complete groups via mean -> RMSNorm(1+w) -> partial RoPE (at group start pos = g * ratio)
+// into idx_k_cache [max_groups, D_idx].
+cudaError_t generic_qsa_update_keys_bf16(
+    const __nv_bfloat16* k_idx,
+    const __nv_bfloat16* k_norm_w,
+    const float* inv_freq,
+    __nv_bfloat16* idx_k_tail,
+    __nv_bfloat16* idx_k_cache,
+    int M,
+    int start_pos,
+    int D_idx,
+    int rotary_dim,
+    int compress_ratio,
+    int max_groups,
+    float eps,
+    cudaStream_t stream);
+
+// QSA Indexer scoring + exact top-k group selection per token.
+// q_idx: [M, n_q_heads, D_idx] BF16 (raw, before q_layernorm & partial RoPE).
+// d_scores: [M, max_groups] FP32 scratch; d_sel_groups: [M, group_budget] int32 output (-1 padded).
+cudaError_t generic_qsa_score_and_topk_bf16(
+    const __nv_bfloat16* q_idx,
+    const __nv_bfloat16* q_norm_w,
+    const __nv_bfloat16* idx_k_cache,
+    const float* inv_freq,
+    float* d_scores,
+    int32_t* d_sel_groups,
+    int M,
+    int start_pos,
+    int n_q_heads,
+    int D_idx,
+    int rotary_dim,
+    int compress_ratio,
+    int group_budget,
+    int max_groups,
+    float eps,
+    cudaStream_t stream);
+
+// Sparse GQA SDPA attending over selected compressed groups + unfinished tail tokens (BF16 KV).
+cudaError_t generic_sdpa_sparse_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const int32_t* d_sel_groups,
+    __nv_bfloat16* out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int compress_ratio,
+    int group_budget,
+    float scale,
+    cudaStream_t stream);
+
+// Sparse GQA SDPA attending over selected compressed groups + unfinished tail tokens (INT8 KV).
+cudaError_t generic_sdpa_sparse_i8(
+    const __nv_bfloat16* q,
+    const int8_t* k_cache,
+    const int8_t* v_cache,
+    const float* k_scale,
+    const float* v_scale,
+    const int32_t* d_sel_groups,
+    __nv_bfloat16* out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int compress_ratio,
+    int group_budget,
+    float scale,
     cudaStream_t stream);
 
 }  // namespace smiddy::cuda

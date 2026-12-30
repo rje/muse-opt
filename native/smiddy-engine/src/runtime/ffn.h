@@ -9,6 +9,7 @@ struct RuntimeContext;
 struct DenseMlp {
   bool enabled = false;
   bool has_fused_gate_up = false;
+  int ffn_dim_override = 0;  // 0 => ctx.mc.ffn_dim (used for shared_expert)
   LinearProj gate_up_proj;
   LinearProj gate_proj;
   LinearProj up_proj;
@@ -22,7 +23,8 @@ struct DenseMlp {
       RuntimeContext& ctx,
       int M,
       DensePrefetchState& pf,
-      const LinearProj* next_layer_pf) const;
+      const LinearProj* next_layer_pf,
+      __nv_bfloat16* out_override = nullptr) const;
 };
 
 struct RoutedMoeMlp {
@@ -42,6 +44,8 @@ struct RoutedMoeMlp {
 struct ChannelMixer {
   DenseMlp dense;
   RoutedMoeMlp moe;
+  DenseMlp shared_expert;
+  LinearProj shared_expert_gate;
 
   void free_all();
   bool has_offloaded_weights() const;

@@ -264,6 +264,20 @@ CONFIGS: list[dict[str, Any]] = [
         "env": {"SMIDDY_VRAM_HEADROOM_MB": "256"},
     },
     {
+        "id": "smiddy_qwen4_35b_a3b",
+        "engine": "smiddy",
+        "family": "qwen4_35b_a3b",
+        "tok_family": "qwen4",
+        "tiers": ["32k", "128k"],
+        "args": [
+            "--data-path", f"{MODELS_DIR}/Qwen4-35B-A3B-NVFP4",
+            "--tokenizer", f"{MODELS_DIR}/Qwen4-35B-A3B-NVFP4/tokenizer.json",
+            "--chat-template", f"{MODELS_DIR}/Qwen4-35B-A3B-NVFP4/chat_template.jinja",
+            "--model-id", "qwen4-35b-a3b",
+        ],
+        "env": {"SMIDDY_KV_DTYPE": "i8"},
+    },
+    {
         "id": "basalt_qwen4_35b_default",
         "engine": "basalt",
         "family": "qwen4_35b_a3b",

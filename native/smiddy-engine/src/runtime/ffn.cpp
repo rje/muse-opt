@@ -41,7 +41,10 @@ cudaError_t DenseMlp::run(
     RuntimeContext& ctx,
     int M,
     DensePrefetchState& pf,
-    const LinearProj* next_layer_pf) const {
+    const LinearProj* next_layer_pf,
+    __nv_bfloat16* out_override) const {
+  __nv_bfloat16* dst_out = out_override ? out_override : ctx.mlp_out;
+  const int ffn_d = (ffn_dim_override > 0) ? ffn_dim_override : ctx.mc.ffn_dim;
   cudaError_t ce = cudaSuccess;
   const bool cpu_fused_mlp =
       (M >= 1 && M <= RuntimeContext::kMaxVerifyM && !ctx.in_graph_capture &&
@@ -154,11 +157,11 @@ cudaError_t DenseMlp::run(
     if (ce == cudaSuccess) ce = run_linear(ctx, up_proj, ctx.h, ctx.up_buf, M);
     if (ce == cudaSuccess) {
       ce = ctx.use_geglu
-          ? cuda::generic_geglu_bf16(ctx.gate_buf, ctx.up_buf, ctx.mid_buf, M, ctx.mc.ffn_dim, ctx.stream)
-          : cuda::generic_swiglu_bf16(ctx.gate_buf, ctx.up_buf, ctx.mid_buf, M, ctx.mc.ffn_dim, ctx.stream);
+          ? cuda::generic_geglu_bf16(ctx.gate_buf, ctx.up_buf, ctx.mid_buf, M, ffn_d, ctx.stream)
+          : cuda::generic_swiglu_bf16(ctx.gate_buf, ctx.up_buf, ctx.mid_buf, M, ffn_d, ctx.stream);
     }
   }
-  if (ce == cudaSuccess) ce = run_linear(ctx, down_proj, ctx.mid_buf, ctx.mlp_out, M);
+  if (ce == cudaSuccess) ce = run_linear(ctx, down_proj, ctx.mid_buf, dst_out, M);
   return ce;
 }
 
@@ -1110,14 +1113,18 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
 void ChannelMixer::free_all() {
   dense.free_all();
   moe.free_all();
+  shared_expert.free_all();
+  shared_expert_gate.free_all();
 }
 
 bool ChannelMixer::has_offloaded_weights() const {
-  return dense.has_offloaded_weights() || moe.has_offloaded_weights();
+  return dense.has_offloaded_weights() || moe.has_offloaded_weights() ||
+         shared_expert.has_offloaded_weights() || shared_expert_gate.offloaded;
 }
 
 bool ChannelMixer::has_offloaded_dense_weights() const {
-  return dense.has_offloaded_weights();
+  return dense.has_offloaded_weights() || shared_expert.has_offloaded_weights() ||
+         shared_expert_gate.offloaded;
 }
 
 bool ChannelMixer::has_sync_moe() const {
@@ -1136,7 +1143,23 @@ cudaError_t ChannelMixer::run(
     DensePrefetchState& pf,
     const LinearProj* next_layer_pf) const {
   if (moe.enabled()) {
-    return moe.run(ctx, li, M);
+    cudaError_t ce = moe.run(ctx, li, M);
+    if (ce == cudaSuccess && shared_expert.enabled) {
+      DensePrefetchState no_pf;
+      ce = shared_expert.run(ctx, M, no_pf, nullptr, ctx.shared_mlp_out);
+      if (ce == cudaSuccess && shared_expert_gate.N > 0) {
+        ce = run_linear(ctx, shared_expert_gate, ctx.h, ctx.shared_gate_buf, M);
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_sigmoid_scalar_gate_add_bf16(
+              ctx.shared_mlp_out, ctx.shared_gate_buf, ctx.mlp_out, M, ctx.mc.hidden_size, ctx.stream);
+        }
+      } else if (ce == cudaSuccess) {
+        ce = cuda::generic_residual_add_scale_bf16(
+            ctx.mlp_out, ctx.shared_mlp_out, ctx.mlp_out,
+            int64_t(M) * ctx.mc.hidden_size, 1.0f, nullptr, ctx.stream);
+      }
+    }
+    return ce;
   }
   return dense.run(ctx, M, pf, next_layer_pf);
 }

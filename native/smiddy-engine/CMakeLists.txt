@@ -90,6 +90,8 @@ if(SMIDDY_BUILD_TOOLS)
             src/runtime/kv_store.cpp
             src/runtime/mixers.cpp
             src/runtime/ffn.cpp
+            src/runtime/hyper_conn.cpp
+            src/runtime/ple.cpp
             src/runtime/drafters.cpp
             src/runtime/model_builder.cpp
             src/cpu_nvfp4.cpp

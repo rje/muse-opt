@@ -4,9 +4,28 @@
 #include "runtime/weights.h"
 #include "smiddy/generic_ops.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace smiddy::runtime {
+
+void QsaIndexer::free_all() {
+  auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+  index_qk_proj.free_all();
+  f(q_layernorm);
+  f(k_layernorm);
+  f(inv_freq);
+  f(idx_k_tail);
+  f(idx_k_cache);
+  enabled = false;
+}
+
+void QsaIndexer::reset_state(cudaStream_t st) {
+  if (!enabled) return;
+  if (idx_k_tail) {
+    cudaMemsetAsync(idx_k_tail, 0, size_t(compress_ratio) * head_dim * sizeof(__nv_bfloat16), st);
+  }
+}
 
 void AttentionMixer::free_all() {
   auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -19,11 +38,16 @@ void AttentionMixer::free_all() {
   v_proj.free_all();
   o_proj.free_all();
   kv.free_all();
+  qsa.free_all();
+}
+
+void AttentionMixer::reset_state(cudaStream_t st) {
+  qsa.reset_state(st);
 }
 
 bool AttentionMixer::has_offloaded_weights() const {
   return q_proj.offloaded || k_proj.offloaded || v_proj.offloaded ||
-         qkv_proj.offloaded || o_proj.offloaded;
+         qkv_proj.offloaded || o_proj.offloaded || qsa.index_qk_proj.offloaded;
 }
 
 bool AttentionMixer::has_offloaded_dense_weights() const {
@@ -44,7 +68,15 @@ cudaError_t AttentionMixer::run(
   const __nv_bfloat16* q_in_ptr = ctx.q_buf;
   const __nv_bfloat16* k_in_ptr = ctx.k_buf;
   const __nv_bfloat16* v_in_ptr = kv.k_eq_v ? nullptr : ctx.v_buf;
-  if (has_fused_qkv) {
+  if (has_output_gate) {
+    ce = run_linear(ctx, q_proj, ctx.h, ctx.q_gate_buf, M);
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_split_q_gate_bf16(
+          ctx.q_gate_buf, ctx.q_buf, ctx.q_gate_out, M, ctx.mc.num_heads, kv.head_dim, ctx.stream);
+    }
+    if (ce == cudaSuccess) ce = run_linear(ctx, k_proj, ctx.h, ctx.k_buf, M);
+    if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear(ctx, v_proj, ctx.h, ctx.v_buf, M);
+  } else if (has_fused_qkv) {
     int kv_dim = kv.kv_heads * kv.head_dim;
     ce = run_linear(ctx, qkv_proj, ctx.h, ctx.qkv_buf, M);
     if (ce == cudaSuccess) {
@@ -68,13 +100,72 @@ cudaError_t AttentionMixer::run(
         q_norm, k_norm, inv_freq, ctx.q_rope,
         M, ctx.mc.num_heads, start_pos,
         ctx.mc.use_v_norm, ctx.mc.norm_eps,
-        ctx.stream, d_pos_opt);
+        ctx.stream, d_pos_opt, norm_1plus, rotary_dim);
+  }
+  const bool use_sparse = qsa.enabled && (start_pos + M > qsa.budget) && (d_pos_opt == nullptr);
+  if (ce == cudaSuccess && qsa.enabled) {
+    int qi_dim = qsa.n_q_heads * qsa.head_dim;
+    int ki_dim = qsa.head_dim;
+    ce = run_linear(ctx, qsa.index_qk_proj, ctx.h, ctx.qsa_qk_buf, M);
+    if (ce == cudaSuccess) {
+      size_t row_bytes = size_t(qi_dim + ki_dim) * sizeof(__nv_bfloat16);
+      ce = cudaMemcpy2DAsync(
+          ctx.qsa_q_buf, size_t(qi_dim) * 2,
+          ctx.qsa_qk_buf, row_bytes, size_t(qi_dim) * 2, M, cudaMemcpyDeviceToDevice, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpy2DAsync(
+            ctx.qsa_k_buf, size_t(ki_dim) * 2,
+            ctx.qsa_qk_buf + qi_dim, row_bytes, size_t(ki_dim) * 2, M, cudaMemcpyDeviceToDevice, ctx.stream);
+      }
+    }
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_qsa_update_keys_bf16(
+          ctx.qsa_k_buf, qsa.k_layernorm, qsa.inv_freq,
+          qsa.idx_k_tail, qsa.idx_k_cache,
+          M, start_pos, qsa.head_dim, qsa.rotary_dim, qsa.compress_ratio,
+          qsa.max_groups, ctx.mc.norm_eps, ctx.stream);
+    }
+    if (ce == cudaSuccess && use_sparse) {
+      for (int r = 0; r < M && ce == cudaSuccess; r += RuntimeContext::kQsaBatch) {
+        int b = std::min(RuntimeContext::kQsaBatch, M - r);
+        ce = cuda::generic_qsa_score_and_topk_bf16(
+            ctx.qsa_q_buf + static_cast<size_t>(r) * qi_dim,
+            qsa.q_layernorm, qsa.idx_k_cache, qsa.inv_freq,
+            ctx.qsa_scores_buf,
+            ctx.qsa_sel_groups + static_cast<size_t>(r) * qsa.group_budget,
+            b, start_pos + r, qsa.n_q_heads, qsa.head_dim, qsa.rotary_dim,
+            qsa.compress_ratio, qsa.group_budget, qsa.max_groups,
+            ctx.mc.norm_eps, ctx.stream);
+      }
+    }
   }
   if (ce == cudaSuccess) {
-    ce = kv.attend(
-        ctx.q_rope, ctx.attn_out,
-        M, ctx.mc.num_heads, start_pos, scale,
-        ctx.stream, d_pos_opt);
+    if (use_sparse) {
+      if (kv.use_i8_kv) {
+        ce = cuda::generic_sdpa_sparse_i8(
+            ctx.q_rope, kv.k_cache_i8, kv.v_cache_i8, kv.k_scale, kv.v_scale,
+            ctx.qsa_sel_groups, ctx.attn_out,
+            M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
+            start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
+            scale, ctx.stream);
+      } else {
+        ce = cuda::generic_sdpa_sparse_bf16(
+            ctx.q_rope, kv.k_cache, kv.v_cache,
+            ctx.qsa_sel_groups, ctx.attn_out,
+            M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
+            start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
+            scale, ctx.stream);
+      }
+    } else {
+      ce = kv.attend(
+          ctx.q_rope, ctx.attn_out,
+          M, ctx.mc.num_heads, start_pos, scale,
+          ctx.stream, d_pos_opt);
+    }
+  }
+  if (ce == cudaSuccess && has_output_gate) {
+    ce = cuda::generic_apply_sigmoid_gate_bf16(
+        ctx.attn_out, ctx.q_gate_out, ctx.attn_out, int64_t(M) * q_dim, ctx.stream);
   }
   if (ce == cudaSuccess) {
     ce = run_linear(ctx, o_proj, ctx.attn_out, ctx.o_out, M);
@@ -82,16 +173,85 @@ cudaError_t AttentionMixer::run(
   return ce;
 }
 
+void GatedDeltaNetMixer::free_all() {
+  auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+  in_proj_qkv.free_all();
+  in_proj_z.free_all();
+  in_proj_a.free_all();
+  in_proj_b.free_all();
+  out_proj.free_all();
+  f(conv1d_w);
+  f(norm_w);
+  f(A_log);
+  f(dt_bias);
+  f(conv_state);
+  f(S_state);
+}
+
+void GatedDeltaNetMixer::reset_state(cudaStream_t st) {
+  int qkv_dim = 2 * n_k_heads * dk + n_v_heads * dv;
+  if (conv_state && conv_k > 1 && qkv_dim > 0) {
+    cudaMemsetAsync(conv_state, 0, size_t(conv_k - 1) * qkv_dim * sizeof(__nv_bfloat16), st);
+  }
+  if (S_state && n_v_heads > 0 && dk > 0 && dv > 0) {
+    cudaMemsetAsync(S_state, 0, size_t(n_v_heads) * dk * dv * sizeof(float), st);
+  }
+}
+
+bool GatedDeltaNetMixer::has_offloaded_weights() const {
+  return in_proj_qkv.offloaded || in_proj_z.offloaded || in_proj_a.offloaded ||
+         in_proj_b.offloaded || out_proj.offloaded;
+}
+
+bool GatedDeltaNetMixer::has_offloaded_dense_weights() const {
+  return has_offloaded_weights();
+}
+
+cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
+  int qkv_dim = 2 * n_k_heads * dk + n_v_heads * dv;
+  int val_dim = n_v_heads * dv;
+  cudaError_t ce = run_linear(ctx, in_proj_qkv, ctx.h, ctx.gdn_qkv_buf, M);
+  if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M);
+  if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_a, ctx.h, ctx.gdn_a_buf, M);
+  if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, ctx.gdn_b_buf, M);
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_causal_conv1d_bf16(
+        ctx.gdn_qkv_buf, conv1d_w, conv_state, ctx.gdn_conv_out,
+        M, qkv_dim, conv_k, /*dilation=*/1, /*apply_silu=*/true, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_gated_delta_rule_bf16(
+        ctx.gdn_conv_out, ctx.gdn_a_buf, ctx.gdn_b_buf, A_log, dt_bias,
+        S_state, ctx.gdn_y_buf, M, n_k_heads, n_v_heads, dk, dv, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_rmsnorm_gated_bf16(
+        ctx.gdn_y_buf, ctx.gdn_z_buf, norm_w, ctx.gdn_y_buf,
+        M * n_v_heads, dv, ctx.mc.norm_eps, use_sigmoid_gate, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = run_linear(ctx, out_proj, ctx.gdn_y_buf, ctx.o_out, M);
+  }
+  (void)val_dim;
+  return ce;
+}
+
 void SequenceMixer::free_all() {
   attn.free_all();
+  gdn.free_all();
+}
+
+void SequenceMixer::reset_state(cudaStream_t st) {
+  if (kind == Kind::GatedDeltaNet) gdn.reset_state(st);
+  else attn.reset_state(st);
 }
 
 bool SequenceMixer::has_offloaded_weights() const {
-  return attn.has_offloaded_weights();
+  return (kind == Kind::GatedDeltaNet) ? gdn.has_offloaded_weights() : attn.has_offloaded_weights();
 }
 
 bool SequenceMixer::has_offloaded_dense_weights() const {
-  return attn.has_offloaded_dense_weights();
+  return (kind == Kind::GatedDeltaNet) ? gdn.has_offloaded_dense_weights() : attn.has_offloaded_dense_weights();
 }
 
 cudaError_t SequenceMixer::run(
@@ -99,6 +259,7 @@ cudaError_t SequenceMixer::run(
     int M,
     int start_pos,
     const int32_t* d_pos_opt) const {
+  if (kind == Kind::GatedDeltaNet) return gdn.run(ctx, M);
   return attn.run(ctx, M, start_pos, d_pos_opt);
 }
 

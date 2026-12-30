@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,24 +58,70 @@ std::unique_ptr<RuntimeContext> build_runtime(
 
   int max_ctx = std::max(64, cfg->max_ctx);
   I->layers.resize(mc.num_layers);
+  I->hc_active = (mc.hc_count > 1);
+  bool has_gdn = false;
+  bool has_ple = false;
+  bool has_qsa = false;
+  bool has_attn_og = false;
+  bool has_shared_exp = false;
+  int max_gdn_qkv = 0;
+  int max_gdn_val = 0;
+  int max_gdn_nv = 0;
+  int max_qsa_q = 0;
+  int max_qsa_k = 0;
+  int max_qsa_gb = 0;
+  int max_qsa_groups = 0;
 
   // Precompute KV cache & scratch reservation so auto-offload leaves safe VRAM headroom.
   uint64_t total_kv_bytes = 0;
+  uint64_t extra_state_bytes = 0;
   int max_head_dim = 64;
   for (int li = 0; li < mc.num_layers; ++li) {
+    if (mc.is_linear_layer(li)) {
+      has_gdn = true;
+      int nk = std::max(1, mc.linear_num_key_heads);
+      int nv = std::max(1, mc.linear_num_value_heads);
+      int dk = (mc.linear_key_head_dim > 0) ? mc.linear_key_head_dim : 128;
+      int dv = (mc.linear_value_head_dim > 0) ? mc.linear_value_head_dim : 128;
+      int qkv_d = 2 * nk * dk + nv * dv;
+      max_gdn_qkv = std::max(max_gdn_qkv, qkv_d);
+      max_gdn_val = std::max(max_gdn_val, nv * dv);
+      max_gdn_nv = std::max(max_gdn_nv, nv);
+      extra_state_bytes += uint64_t(nv) * dk * dv * 4ULL +
+                           uint64_t(std::max(1, mc.linear_conv_kernel_dim - 1)) * qkv_d * 2ULL;
+      continue;
+    }
     auto& kv = I->layers[li].seq_mixer.attn.kv;
     kv.configure(mc, li, max_ctx, RuntimeContext::kChunkM, I->use_i8_kv);
     total_kv_bytes += KvLayerCache::estimate_bytes(mc, li, max_ctx, RuntimeContext::kChunkM, I->use_i8_kv);
     max_head_dim = std::max(max_head_dim, kv.head_dim);
     I->max_q_dim = std::max(I->max_q_dim, mc.num_heads * kv.head_dim);
     I->max_kv_dim = std::max(I->max_kv_dim, kv.kv_heads * kv.head_dim);
+    if (mc.has_attn_output_gate) has_attn_og = true;
+    if (mc.indexer_budget > 0 && mc.indexer_compress_ratio > 0 && mc.indexer_head_dim > 0) {
+      has_qsa = true;
+      int mg = (max_ctx + mc.indexer_compress_ratio - 1) / mc.indexer_compress_ratio;
+      int gb = mc.indexer_budget / mc.indexer_compress_ratio;
+      max_qsa_q = std::max(max_qsa_q, mc.indexer_n_heads * mc.indexer_head_dim);
+      max_qsa_k = std::max(max_qsa_k, mc.indexer_head_dim);
+      max_qsa_gb = std::max(max_qsa_gb, gb);
+      max_qsa_groups = std::max(max_qsa_groups, mg);
+      extra_state_bytes += uint64_t(mg) * mc.indexer_head_dim * 2ULL;
+    }
+  }
+  if (!mc.ple_layer_ids.empty()) has_ple = true;
+  if (mc.shared_expert_intermediate_size > 0) has_shared_exp = true;
+  if (I->max_q_dim == 0) {
+    I->max_q_dim = mc.num_heads * mc.head_dim;
+    I->max_kv_dim = mc.num_kv_heads * mc.head_dim;
+    max_head_dim = std::max(max_head_dim, mc.head_dim);
   }
   if (cuda::init_generic_sdpa_scratch(
           RuntimeContext::kMaxVerifyM, mc.num_heads, max_head_dim, I->stream) != cudaSuccess) {
     set_err(err_buf, err_cap, "GenericEngine: Split-KV SDPA scratch init failed");
     return nullptr;
   }
-  I->max_ffn = std::max(mc.ffn_dim, mc.moe_intermediate_size);
+  I->max_ffn = std::max({mc.ffn_dim, mc.moe_intermediate_size, mc.shared_expert_intermediate_size});
   if (mc.num_experts > 0) {
     I->max_E = mc.num_experts;
     I->max_top_k = std::max(1, mc.num_experts_per_tok);
@@ -122,8 +169,23 @@ std::unique_ptr<RuntimeContext> build_runtime(
   const uint64_t sdpa_scratch_bytes =
       static_cast<uint64_t>(RuntimeContext::kMaxVerifyM) * static_cast<uint64_t>(mc.num_heads) * 32ULL *
       (static_cast<uint64_t>(max_head_dim) * 4ULL + 8ULL);
+  uint64_t qwen4_scratch_bytes = 0;
+  if (I->hc_active) {
+    qwen4_scratch_bytes += cm_u64 * uint64_t(mc.hc_count) * mc.hidden_size * 4ULL +
+                           cm_u64 * uint64_t(std::max(1, mc.hc_lowrank)) * 2ULL;
+  }
+  if (has_gdn) {
+    qwen4_scratch_bytes += cm_u64 * (uint64_t(max_gdn_qkv) * 4ULL + uint64_t(max_gdn_val) * 4ULL);
+  }
+  if (has_ple) {
+    qwen4_scratch_bytes += cm_u64 * uint64_t(mc.hc_count) * mc.hidden_size * 6ULL;
+  }
+  if (has_qsa) {
+    qwen4_scratch_bytes += uint64_t(RuntimeContext::kQsaBatch) * uint64_t(max_qsa_groups) * 4ULL;
+  }
   const uint64_t base_reserve_bytes =
       exact_scratch_bytes + sdpa_scratch_bytes + dense_stage_reserve +
+      extra_state_bytes + qwen4_scratch_bytes +
       21ULL * 1024 * 1024 + 64ULL * 1024 * 1024 + headroom_bytes;
   uint64_t remaining_kv_bytes = total_kv_bytes;
 
@@ -178,7 +240,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
     } else if (lm_mode != "bf16" && embed_bf16_bytes >= (1ULL << 30)) {
       uint64_t text_bytes = 0;
       for (const auto& te : I->archive.entries()) {
-        if (te.name.find("vision") != std::string::npos) continue;
+        if (te.name.find("vision") != std::string::npos ||
+            te.name.find(".visual.") != std::string::npos ||
+            te.name.rfind("mtp.", 0) == 0 ||
+            te.name.find("ngram_embedding") != std::string::npos) {
+          continue;
+        }
         text_bytes += te.nbytes;
       }
       size_t cur_free = 0, cur_total = 0;
@@ -271,86 +338,276 @@ std::unique_ptr<RuntimeContext> build_runtime(
     if (I->lm_head_proj.is_nvfp4 && I->lm_head_proj.s_base >= 0) ++s6b_lin;
   }
 
-  I->final_norm = load_bf16_tensor(
-      I->archive, base_pfx + ".norm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
-  if (!I->final_norm) return nullptr;
+  if (I->hc_active) {
+    if (!I->final_hc.load(
+            I->archive, base_pfx + ".hyper_connection_mixer",
+            mc.hc_count, mc.hidden_size, mc.hc_lowrank, /*use_combine=*/false,
+            base_reserve_bytes + remaining_kv_bytes,
+            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+            I->stream, err_buf, err_cap)) {
+      return nullptr;
+    }
+  } else {
+    I->final_norm = load_bf16_tensor(
+        I->archive, base_pfx + ".norm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
+    if (!I->final_norm) return nullptr;
+  }
 
   const int req_offload_layers = std::max(0, std::min(cfg->offload_mlps, mc.num_layers));
   const int offload_start_layer = mc.num_layers - req_offload_layers;
 
   for (int li = 0; li < mc.num_layers; ++li) {
     auto& L = I->layers[li];
-    auto& attn = L.seq_mixer.attn;
     std::string p = base_pfx + ".layers." + std::to_string(li);
-    int q_dim = mc.num_heads * attn.kv.head_dim;
-    int kv_dim = attn.kv.kv_heads * attn.kv.head_dim;
-
-    L.norms.input_ln = load_bf16_tensor(I->archive, p + ".input_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
-    if (!L.norms.input_ln) return nullptr;
-
-    if (mc.has_post_norm) {
-      L.norms.post_attn_ln = load_bf16_tensor(I->archive, p + ".post_attention_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
-      L.norms.pre_ffn_ln = load_bf16_tensor(I->archive, p + ".pre_feedforward_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
-      L.norms.post_ffn_ln = load_bf16_tensor(I->archive, p + ".post_feedforward_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
-      if (!L.norms.post_attn_ln || !L.norms.pre_ffn_ln || !L.norms.post_ffn_ln) return nullptr;
-    } else {
-      L.norms.post_attn_ln = nullptr;
-      L.norms.post_ffn_ln = nullptr;
-      L.norms.pre_ffn_ln = load_bf16_tensor(I->archive, p + ".post_attention_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
-      if (!L.norms.pre_ffn_ln) return nullptr;
-    }
-
-    bool ok = true;
-    attn.q_norm = load_bf16_tensor_opt(I->archive, p + ".self_attn.q_norm.weight", attn.kv.head_dim, I->stream, &ok, err_buf, err_cap);
-    if (!ok) return nullptr;
-    attn.k_norm = load_bf16_tensor_opt(I->archive, p + ".self_attn.k_norm.weight", attn.kv.head_dim, I->stream, &ok, err_buf, err_cap);
-    if (!ok) return nullptr;
-    L.norms.layer_scalar = load_scalar_f32_opt(I->archive, p + ".layer_scalar", I->stream, &ok, err_buf, err_cap);
-    if (!ok) return nullptr;
-
     const uint64_t pass_a_res = base_reserve_bytes + remaining_kv_bytes;
-    if (!attn.kv.k_eq_v) {
-      int fr = load_fused_linear_proj(
-          I->archive,
-          {p + ".self_attn.q_proj", p + ".self_attn.k_proj", p + ".self_attn.v_proj"},
-          {q_dim, kv_dim, kv_dim}, mc.hidden_size,
-          false, false, pass_a_res,
-          &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-          I->stream, attn.qkv_proj, err_buf, err_cap);
-      if (fr < 0) return nullptr;
-      if (fr == 1) {
-        attn.has_fused_qkv = true;
-        ++fused_qkv_layers;
-        if (attn.qkv_proj.is_nvfp4 && attn.qkv_proj.s_base >= 0) ++s6b_lin;
-      }
-    }
-    if (!attn.has_fused_qkv) {
-      if (!load_linear_proj(
-              I->archive, p + ".self_attn.q_proj", q_dim, mc.hidden_size, false, pass_a_res,
+
+    // 1. Optional PLE n-gram module (ple_layer_ids is 1-indexed).
+    if (std::find(mc.ple_layer_ids.begin(), mc.ple_layer_ids.end(), li + 1) != mc.ple_layer_ids.end()) {
+      I->has_stateful_layers = true;
+      if (!L.ple.load(
+              I->archive, p, mc, RuntimeContext::kChunkM, pass_a_res,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-              I->stream, attn.q_proj, err_buf, err_cap) ||
-          !load_linear_proj(
-              I->archive, p + ".self_attn.k_proj", kv_dim, mc.hidden_size, false, pass_a_res,
-              &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-              I->stream, attn.k_proj, err_buf, err_cap) ||
-          (!attn.kv.k_eq_v && !load_linear_proj(
-              I->archive, p + ".self_attn.v_proj", kv_dim, mc.hidden_size, false, pass_a_res,
-              &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-              I->stream, attn.v_proj, err_buf, err_cap))) {
+              I->stream, err_buf, err_cap)) {
         return nullptr;
       }
-      if (attn.q_proj.is_nvfp4 && attn.q_proj.s_base >= 0) ++s6b_lin;
-      if (attn.k_proj.is_nvfp4 && attn.k_proj.s_base >= 0) ++s6b_lin;
-      if (!attn.kv.k_eq_v && attn.v_proj.is_nvfp4 && attn.v_proj.s_base >= 0) ++s6b_lin;
     }
-    if (!load_linear_proj(
-            I->archive, p + ".self_attn.o_proj", mc.hidden_size, q_dim, false, pass_a_res,
-            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-            I->stream, attn.o_proj, err_buf, err_cap)) {
-      return nullptr;
-    }
-    if (attn.o_proj.is_nvfp4 && attn.o_proj.s_base >= 0) ++s6b_lin;
 
+    // 2. Norms or Hyper-Connections.
+    if (I->hc_active) {
+      if (!L.attn_hc.load(
+              I->archive, p + ".attn_hyper_connection",
+              mc.hc_count, mc.hidden_size, mc.hc_lowrank, /*use_combine=*/true,
+              pass_a_res, &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+              I->stream, err_buf, err_cap) ||
+          !L.mlp_hc.load(
+              I->archive, p + ".mlp_hyper_connection",
+              mc.hc_count, mc.hidden_size, mc.hc_lowrank, /*use_combine=*/true,
+              pass_a_res, &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+              I->stream, err_buf, err_cap)) {
+        return nullptr;
+      }
+    } else {
+      L.norms.input_ln = load_bf16_tensor(I->archive, p + ".input_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
+      if (!L.norms.input_ln) return nullptr;
+
+      if (mc.has_post_norm) {
+        L.norms.post_attn_ln = load_bf16_tensor(I->archive, p + ".post_attention_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
+        L.norms.pre_ffn_ln = load_bf16_tensor(I->archive, p + ".pre_feedforward_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
+        L.norms.post_ffn_ln = load_bf16_tensor(I->archive, p + ".post_feedforward_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
+        if (!L.norms.post_attn_ln || !L.norms.pre_ffn_ln || !L.norms.post_ffn_ln) return nullptr;
+      } else {
+        L.norms.post_attn_ln = nullptr;
+        L.norms.post_ffn_ln = nullptr;
+        L.norms.pre_ffn_ln = load_bf16_tensor(I->archive, p + ".post_attention_layernorm.weight", mc.hidden_size, I->stream, err_buf, err_cap);
+        if (!L.norms.pre_ffn_ln) return nullptr;
+      }
+      bool ok_s = true;
+      L.norms.layer_scalar = load_scalar_f32_opt(I->archive, p + ".layer_scalar", I->stream, &ok_s, err_buf, err_cap);
+      if (!ok_s) return nullptr;
+    }
+
+    // 3. Sequence Mixer: GatedDeltaNet OR Full/Sliding Attention (+ optional QSA Indexer).
+    if (mc.is_linear_layer(li)) {
+      I->has_stateful_layers = true;
+      L.seq_mixer.kind = SequenceMixer::Kind::GatedDeltaNet;
+      auto& gdn = L.seq_mixer.gdn;
+      gdn.n_k_heads = mc.linear_num_key_heads;
+      gdn.n_v_heads = mc.linear_num_value_heads;
+      gdn.dk = (mc.linear_key_head_dim > 0) ? mc.linear_key_head_dim : 128;
+      gdn.dv = (mc.linear_value_head_dim > 0) ? mc.linear_value_head_dim : 128;
+      gdn.conv_k = mc.linear_conv_kernel_dim;
+      gdn.use_sigmoid_gate = (mc.output_gate_type != "silu");
+      int qkv_d = 2 * gdn.n_k_heads * gdn.dk + gdn.n_v_heads * gdn.dv;
+      int val_d = gdn.n_v_heads * gdn.dv;
+      std::string lp = p + ".linear_attn";
+      if (!load_linear_proj(I->archive, lp + ".in_proj_qkv", qkv_d, mc.hidden_size, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, gdn.in_proj_qkv, err_buf, err_cap) ||
+          !load_linear_proj(I->archive, lp + ".in_proj_z", val_d, mc.hidden_size, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, gdn.in_proj_z, err_buf, err_cap) ||
+          !load_linear_proj(I->archive, lp + ".in_proj_a", gdn.n_v_heads, mc.hidden_size, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, gdn.in_proj_a, err_buf, err_cap) ||
+          !load_linear_proj(I->archive, lp + ".in_proj_b", gdn.n_v_heads, mc.hidden_size, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, gdn.in_proj_b, err_buf, err_cap) ||
+          !load_linear_proj(I->archive, lp + ".out_proj", mc.hidden_size, val_d, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, gdn.out_proj, err_buf, err_cap)) {
+        return nullptr;
+      }
+      if (gdn.in_proj_qkv.is_nvfp4 && gdn.in_proj_qkv.s_base >= 0) ++s6b_lin;
+      if (gdn.in_proj_z.is_nvfp4 && gdn.in_proj_z.s_base >= 0) ++s6b_lin;
+      if (gdn.out_proj.is_nvfp4 && gdn.out_proj.s_base >= 0) ++s6b_lin;
+
+      gdn.conv1d_w = load_bf16_tensor(I->archive, lp + ".conv1d.weight", size_t(qkv_d) * gdn.conv_k, I->stream, err_buf, err_cap);
+      gdn.norm_w = load_bf16_tensor(I->archive, lp + ".norm.weight", gdn.dv, I->stream, err_buf, err_cap);
+      if (!gdn.conv1d_w || !gdn.norm_w) return nullptr;
+      auto load_f32_vec = [&](const std::string& name, int n) -> float* {
+        const TensorInfo* ti = I->archive.find(name);
+        const uint8_t* ptr = ti ? I->archive.data_ptr(*ti) : nullptr;
+        if (!ptr || (ti->dtype != "BF16" && ti->dtype != "F32")) {
+          set_err(err_buf, err_cap, "GDN: missing/bad tensor " + name);
+          return nullptr;
+        }
+        std::vector<float> tmp(n);
+        if (ti->dtype == "F32" && ti->nbytes == size_t(n) * 4) {
+          std::memcpy(tmp.data(), ptr, size_t(n) * 4);
+        } else if (ti->dtype == "BF16" && ti->nbytes == size_t(n) * 2) {
+          const __nv_bfloat16* bf = reinterpret_cast<const __nv_bfloat16*>(ptr);
+          for (int i = 0; i < n; ++i) tmp[i] = __bfloat162float(bf[i]);
+        } else {
+          set_err(err_buf, err_cap, "GDN: unexpected size for " + name);
+          return nullptr;
+        }
+        float* d = nullptr;
+        if (cudaMalloc(&d, size_t(n) * 4) != cudaSuccess ||
+            cudaMemcpyAsync(d, tmp.data(), size_t(n) * 4, cudaMemcpyHostToDevice, I->stream) != cudaSuccess) {
+          if (d) cudaFree(d);
+          set_err(err_buf, err_cap, "GDN: OOM uploading " + name);
+          return nullptr;
+        }
+        return d;
+      };
+      gdn.A_log = load_f32_vec(lp + ".A_log", gdn.n_v_heads);
+      gdn.dt_bias = load_f32_vec(lp + ".dt_bias", gdn.n_v_heads);
+      if (!gdn.A_log || !gdn.dt_bias) return nullptr;
+      size_t cs_bytes = size_t(std::max(1, gdn.conv_k - 1)) * qkv_d * sizeof(__nv_bfloat16);
+      size_t ss_bytes = size_t(gdn.n_v_heads) * gdn.dk * gdn.dv * sizeof(float);
+      if (cudaMalloc(&gdn.conv_state, cs_bytes) != cudaSuccess ||
+          cudaMalloc(&gdn.S_state, ss_bytes) != cudaSuccess ||
+          cudaMemsetAsync(gdn.conv_state, 0, cs_bytes, I->stream) != cudaSuccess ||
+          cudaMemsetAsync(gdn.S_state, 0, ss_bytes, I->stream) != cudaSuccess) {
+        set_err(err_buf, err_cap, "GDN: OOM allocating recurrent state");
+        return nullptr;
+      }
+      resident_bytes += cs_bytes + ss_bytes + uint64_t(qkv_d * gdn.conv_k + gdn.dv) * 2ULL;
+    } else {
+      auto& attn = L.seq_mixer.attn;
+      int q_dim = mc.num_heads * attn.kv.head_dim;
+      int kv_dim = attn.kv.kv_heads * attn.kv.head_dim;
+      attn.has_output_gate = mc.has_attn_output_gate;
+      attn.norm_1plus = mc.norm_1plus;
+      attn.rotary_dim = (mc.partial_rotary_factor > 0.0f && mc.partial_rotary_factor < 1.0f && !mc.proportional_rope)
+                            ? static_cast<int>(mc.partial_rotary_factor * attn.kv.head_dim)
+                            : 0;
+      bool ok = true;
+      attn.q_norm = load_bf16_tensor_opt(I->archive, p + ".self_attn.q_norm.weight", attn.kv.head_dim, I->stream, &ok, err_buf, err_cap);
+      if (!ok) return nullptr;
+      attn.k_norm = load_bf16_tensor_opt(I->archive, p + ".self_attn.k_norm.weight", attn.kv.head_dim, I->stream, &ok, err_buf, err_cap);
+      if (!ok) return nullptr;
+
+      if (!attn.kv.k_eq_v && !attn.has_output_gate) {
+        int fr = load_fused_linear_proj(
+            I->archive,
+            {p + ".self_attn.q_proj", p + ".self_attn.k_proj", p + ".self_attn.v_proj"},
+            {q_dim, kv_dim, kv_dim}, mc.hidden_size,
+            false, false, pass_a_res,
+            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+            I->stream, attn.qkv_proj, err_buf, err_cap);
+        if (fr < 0) return nullptr;
+        if (fr == 1) {
+          attn.has_fused_qkv = true;
+          ++fused_qkv_layers;
+          if (attn.qkv_proj.is_nvfp4 && attn.qkv_proj.s_base >= 0) ++s6b_lin;
+        }
+      }
+      if (!attn.has_fused_qkv) {
+        int q_proj_n = attn.has_output_gate ? (2 * q_dim) : q_dim;
+        if (!load_linear_proj(
+                I->archive, p + ".self_attn.q_proj", q_proj_n, mc.hidden_size, false, pass_a_res,
+                &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                I->stream, attn.q_proj, err_buf, err_cap) ||
+            !load_linear_proj(
+                I->archive, p + ".self_attn.k_proj", kv_dim, mc.hidden_size, false, pass_a_res,
+                &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                I->stream, attn.k_proj, err_buf, err_cap) ||
+            (!attn.kv.k_eq_v && !load_linear_proj(
+                I->archive, p + ".self_attn.v_proj", kv_dim, mc.hidden_size, false, pass_a_res,
+                &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                I->stream, attn.v_proj, err_buf, err_cap))) {
+          return nullptr;
+        }
+        if (attn.q_proj.is_nvfp4 && attn.q_proj.s_base >= 0) ++s6b_lin;
+        if (attn.k_proj.is_nvfp4 && attn.k_proj.s_base >= 0) ++s6b_lin;
+        if (!attn.kv.k_eq_v && attn.v_proj.is_nvfp4 && attn.v_proj.s_base >= 0) ++s6b_lin;
+      }
+      if (!load_linear_proj(
+              I->archive, p + ".self_attn.o_proj", mc.hidden_size, q_dim, false, pass_a_res,
+              &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+              I->stream, attn.o_proj, err_buf, err_cap)) {
+        return nullptr;
+      }
+      if (attn.o_proj.is_nvfp4 && attn.o_proj.s_base >= 0) ++s6b_lin;
+
+      int eff_rot = (attn.rotary_dim > 0) ? attn.rotary_dim : attn.kv.head_dim;
+      int half_d = eff_rot / 2;
+      std::vector<float> hinv(half_d, 0.0f);
+      float theta = attn.kv.is_global ? mc.global_rope_theta : mc.rope_theta;
+      float frac = (attn.kv.is_global && mc.proportional_rope) ? mc.partial_rotary_factor : 1.0f;
+      if (theta > 0.0f) {
+        int rope_angles = static_cast<int>(frac * static_cast<float>(eff_rot) / 2.0f);
+        for (int j = 0; j < rope_angles; ++j) {
+          hinv[j] = 1.0f / std::pow(theta, (2.0f * j) / static_cast<float>(eff_rot));
+        }
+      }
+      if (cudaMalloc(&attn.inv_freq, size_t(half_d) * 4) != cudaSuccess ||
+          cudaMemcpyAsync(attn.inv_freq, hinv.data(), size_t(half_d) * 4, cudaMemcpyHostToDevice, I->stream) != cudaSuccess) {
+        set_err(err_buf, err_cap, "OOM allocating inv_freq for layer " + std::to_string(li));
+        return nullptr;
+      }
+
+      if (!attn.kv.allocate(li, &remaining_kv_bytes, err_buf, err_cap)) {
+        return nullptr;
+      }
+
+      // Optional QSA Indexer for full-attention layers.
+      std::string ip = p + ".self_attn.indexer";
+      if (mc.indexer_budget > 0 && mc.indexer_compress_ratio > 0 &&
+          I->archive.find(ip + ".index_qk_proj.weight") != nullptr) {
+        I->has_stateful_layers = true;
+        auto& qsa = attn.qsa;
+        qsa.n_q_heads = mc.indexer_n_heads;
+        qsa.head_dim = mc.indexer_head_dim;
+        qsa.rotary_dim = (attn.rotary_dim > 0) ? attn.rotary_dim : mc.indexer_head_dim;
+        qsa.budget = mc.indexer_budget;
+        qsa.compress_ratio = mc.indexer_compress_ratio;
+        qsa.group_budget = qsa.budget / qsa.compress_ratio;
+        qsa.max_groups = (max_ctx + qsa.compress_ratio - 1) / qsa.compress_ratio;
+        int qk_n = (qsa.n_q_heads + 1) * qsa.head_dim;
+        if (!load_linear_proj(
+                I->archive, ip + ".index_qk_proj", qk_n, mc.hidden_size, false, pass_a_res,
+                &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                I->stream, qsa.index_qk_proj, err_buf, err_cap)) {
+          return nullptr;
+        }
+        qsa.q_layernorm = load_bf16_tensor(I->archive, ip + ".q_layernorm.weight", qsa.head_dim, I->stream, err_buf, err_cap);
+        qsa.k_layernorm = load_bf16_tensor(I->archive, ip + ".k_layernorm.weight", qsa.head_dim, I->stream, err_buf, err_cap);
+        if (!qsa.q_layernorm || !qsa.k_layernorm) return nullptr;
+        int qsa_hr = qsa.rotary_dim / 2;
+        std::vector<float> qi_inv(qsa_hr, 0.0f);
+        if (theta > 0.0f) {
+          for (int j = 0; j < qsa_hr; ++j) {
+            qi_inv[j] = 1.0f / std::pow(theta, (2.0f * j) / static_cast<float>(qsa.rotary_dim));
+          }
+        }
+        size_t tail_b = size_t(qsa.compress_ratio) * qsa.head_dim * sizeof(__nv_bfloat16);
+        size_t kc_b = size_t(qsa.max_groups) * qsa.head_dim * sizeof(__nv_bfloat16);
+        if (cudaMalloc(&qsa.inv_freq, size_t(qsa_hr) * 4) != cudaSuccess ||
+            cudaMemcpyAsync(qsa.inv_freq, qi_inv.data(), size_t(qsa_hr) * 4, cudaMemcpyHostToDevice, I->stream) != cudaSuccess ||
+            cudaMalloc(&qsa.idx_k_tail, tail_b) != cudaSuccess ||
+            cudaMemsetAsync(qsa.idx_k_tail, 0, tail_b, I->stream) != cudaSuccess ||
+            cudaMalloc(&qsa.idx_k_cache, kc_b) != cudaSuccess) {
+          set_err(err_buf, err_cap, "QSA: OOM allocating indexer buffers");
+          return nullptr;
+        }
+        resident_bytes += tail_b + kc_b + uint64_t(2 * qsa.head_dim) * 2ULL;
+        qsa.enabled = true;
+      }
+    }
+
+    // 4. Router weight (always resident on GPU for MoE layers).
     if (mc.num_experts > 0 && I->archive.find(p + ".mlp.gate.weight") != nullptr) {
       auto& router_w = L.ffn.moe.moe.router_w;
       router_w = load_bf16_tensor(
@@ -360,24 +617,31 @@ std::unique_ptr<RuntimeContext> build_runtime(
       resident_bytes += uint64_t(mc.num_experts) * mc.hidden_size * sizeof(__nv_bfloat16);
     }
 
-    int half_d = attn.kv.head_dim / 2;
-    std::vector<float> hinv(half_d, 0.0f);
-    float theta = attn.kv.is_global ? mc.global_rope_theta : mc.rope_theta;
-    float frac = (attn.kv.is_global && mc.proportional_rope) ? mc.partial_rotary_factor : 1.0f;
-    if (theta > 0.0f) {
-      int rope_angles = static_cast<int>(frac * static_cast<float>(attn.kv.head_dim) / 2.0f);
-      for (int j = 0; j < rope_angles; ++j) {
-        hinv[j] = 1.0f / std::pow(theta, (2.0f * j) / static_cast<float>(attn.kv.head_dim));
+    // 5. Optional shared_expert + scalar gate (always resident in Pass A).
+    if (mc.shared_expert_intermediate_size > 0 &&
+        I->archive.find(p + ".mlp.shared_expert.gate_proj.weight") != nullptr) {
+      auto& se = L.ffn.shared_expert;
+      int sffn = mc.shared_expert_intermediate_size;
+      se.enabled = true;
+      se.ffn_dim_override = sffn;
+      if (!load_linear_proj(I->archive, p + ".mlp.shared_expert.gate_proj", sffn, mc.hidden_size, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, se.gate_proj, err_buf, err_cap) ||
+          !load_linear_proj(I->archive, p + ".mlp.shared_expert.up_proj", sffn, mc.hidden_size, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, se.up_proj, err_buf, err_cap) ||
+          !load_linear_proj(I->archive, p + ".mlp.shared_expert.down_proj", mc.hidden_size, sffn, false, pass_a_res,
+                            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                            I->stream, se.down_proj, err_buf, err_cap)) {
+        return nullptr;
       }
-    }
-    if (cudaMalloc(&attn.inv_freq, size_t(half_d) * 4) != cudaSuccess ||
-        cudaMemcpyAsync(attn.inv_freq, hinv.data(), size_t(half_d) * 4, cudaMemcpyHostToDevice, I->stream) != cudaSuccess) {
-      set_err(err_buf, err_cap, "OOM allocating inv_freq for layer " + std::to_string(li));
-      return nullptr;
-    }
-
-    if (!attn.kv.allocate(li, &remaining_kv_bytes, err_buf, err_cap)) {
-      return nullptr;
+      if (I->archive.find(p + ".mlp.shared_expert_gate.weight") != nullptr) {
+        if (!load_linear_proj(I->archive, p + ".mlp.shared_expert_gate", 1, mc.hidden_size, false, pass_a_res,
+                              &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                              I->stream, L.ffn.shared_expert_gate, err_buf, err_cap)) {
+          return nullptr;
+        }
+      }
     }
   }
 
@@ -531,6 +795,47 @@ std::unique_ptr<RuntimeContext> build_runtime(
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating scratch buffers");
     return nullptr;
   }
+  bool q4_ok = true;
+  if (I->hc_active) {
+    size_t hcH = size_t(mc.hc_count) * mc.hidden_size;
+    q4_ok = q4_ok && alloc_b(I->x_hc, cm * hcH) && alloc_b(I->hc_norm_buf, cm * hcH) &&
+            alloc_b(I->hc_down_buf, cm * std::max(1, mc.hc_lowrank)) &&
+            alloc_b(I->hc_up_buf, cm * hcH) && alloc_b(I->hc_inj_buf, cm * mc.hc_count);
+  }
+  if (has_attn_og) {
+    q4_ok = q4_ok && alloc_b(I->q_gate_buf, cm * 2ULL * I->max_q_dim) &&
+            alloc_b(I->q_gate_out, cm * I->max_q_dim);
+  }
+  if (has_gdn) {
+    q4_ok = q4_ok && alloc_b(I->gdn_qkv_buf, cm * max_gdn_qkv) &&
+            alloc_b(I->gdn_conv_out, cm * max_gdn_qkv) &&
+            alloc_b(I->gdn_z_buf, cm * max_gdn_val) &&
+            alloc_b(I->gdn_a_buf, cm * max_gdn_nv) &&
+            alloc_b(I->gdn_b_buf, cm * max_gdn_nv) &&
+            alloc_b(I->gdn_y_buf, cm * max_gdn_val);
+  }
+  if (has_ple) {
+    size_t hcH = size_t(mc.hc_count) * mc.hidden_size;
+    size_t pdim = size_t(mc.ple_embed_dim > 0 ? mc.ple_embed_dim : mc.hidden_size);
+    q4_ok = q4_ok && alloc_b(I->ple_emb_buf, cm * pdim) &&
+            alloc_b(I->ple_k_buf, cm * hcH) && alloc_b(I->ple_q_buf, cm * hcH) &&
+            alloc_b(I->ple_v_buf, cm * mc.hidden_size) && alloc_b(I->ple_gv_buf, cm * hcH);
+  }
+  if (has_shared_exp) {
+    q4_ok = q4_ok && alloc_b(I->shared_mlp_out, cm * mc.hidden_size) &&
+            alloc_b(I->shared_gate_buf, cm);
+  }
+  if (has_qsa) {
+    q4_ok = q4_ok && alloc_b(I->qsa_qk_buf, cm * (max_qsa_q + max_qsa_k)) &&
+            alloc_b(I->qsa_q_buf, cm * max_qsa_q) &&
+            alloc_b(I->qsa_k_buf, cm * max_qsa_k) &&
+            cudaMalloc(&I->qsa_scores_buf, size_t(RuntimeContext::kQsaBatch) * max_qsa_groups * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&I->qsa_sel_groups, cm * max_qsa_gb * sizeof(int32_t)) == cudaSuccess;
+  }
+  if (!q4_ok) {
+    set_err(err_buf, err_cap, "GenericEngine: OOM allocating Qwen4 scratch buffers");
+    return nullptr;
+  }
   if (I->max_E > 0) {
     size_t n_assign = cm * static_cast<size_t>(I->max_top_k);
     I->moe_batch_meta_cap = RuntimeContext::kMaxVerifyM * I->max_top_k;
@@ -587,7 +892,10 @@ std::unique_ptr<RuntimeContext> build_runtime(
       break;
     }
   }
-  if (I->first_offload_layer == mc.num_layers && !I->lm_head_proj.offloaded) {
+  if (I->has_stateful_layers || I->hc_active) {
+    I->use_full_decode_graph = false;
+    I->use_prefix_decode_graph = false;
+  } else if (I->first_offload_layer == mc.num_layers && !I->lm_head_proj.offloaded) {
     I->use_full_decode_graph = true;
   } else if (I->first_offload_layer >= 4) {
     I->use_prefix_decode_graph = true;

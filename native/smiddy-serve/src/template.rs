@@ -168,6 +168,45 @@ fn default_pinned_date() -> String {
     }
 }
 
+/// Rewrites HuggingFace's `{% generation %}` / `{% endgeneration %}` extension tags
+/// (used for `return_assistant_tokens_mask`) into Jinja comments while preserving the
+/// exact leading/trailing `-` whitespace-trim markers so `minijinja` can parse them.
+fn strip_hf_generation_tags(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(pos) = rest.find("{%") {
+        out.push_str(&rest[..pos]);
+        let after_open = &rest[pos + 2..];
+        if let Some(end_rel) = after_open.find("%}") {
+            let inner = &after_open[..end_rel];
+            let (lead_dash, inner_l) = match inner.strip_prefix('-') {
+                Some(s) => ("-", s),
+                None => ("", inner),
+            };
+            let (trail_dash, inner_lr) = match inner_l.strip_suffix('-') {
+                Some(s) => ("-", s),
+                None => ("", inner_l),
+            };
+            let kw = inner_lr.trim();
+            if kw == "generation" || kw == "endgeneration" {
+                out.push_str("{#");
+                out.push_str(lead_dash);
+                out.push(' ');
+                out.push_str(trail_dash);
+                out.push_str("#}");
+            } else {
+                out.push_str(&rest[pos..pos + 2 + end_rel + 2]);
+            }
+            rest = &after_open[end_rel + 2..];
+        } else {
+            out.push_str(&rest[pos..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 impl ChatRenderer {
     pub fn new() -> Self {
         Self::with_pinned_date(default_pinned_date())
@@ -257,15 +296,30 @@ impl ChatRenderer {
             |seq: MjValue, kwargs: minijinja::value::Kwargs| -> Result<Vec<MjValue>, MjError> {
                 let cs = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
                 let reverse = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
+                let attr = kwargs.get::<Option<String>>("attribute")?;
                 kwargs.assert_all_used()?;
+                let extract_key = |item: &MjValue| -> MjValue {
+                    if let Some(ref name) = attr {
+                        let mut cur = item.clone();
+                        for seg in name.split('.') {
+                            cur = cur.get_attr(seg).unwrap_or(MjValue::UNDEFINED);
+                        }
+                        cur
+                    } else {
+                        item.clone()
+                    }
+                };
                 let mut items: Vec<MjValue> = seq.try_iter()?.collect();
                 items.sort_by(|a, b| {
-                    let sa = a.to_string();
-                    let sb = b.to_string();
-                    let ord = if cs {
-                        sa.cmp(&sb)
+                    let ka = extract_key(a);
+                    let kb = extract_key(b);
+                    let ord = if !cs
+                        && ka.kind() == minijinja::value::ValueKind::String
+                        && kb.kind() == minijinja::value::ValueKind::String
+                    {
+                        ka.to_string().to_lowercase().cmp(&kb.to_string().to_lowercase())
                     } else {
-                        sa.to_lowercase().cmp(&sb.to_lowercase())
+                        ka.cmp(&kb)
                     };
                     if reverse { ord.reverse() } else { ord }
                 });
@@ -341,7 +395,7 @@ impl ChatRenderer {
                 format!("{} has no method named {}", value.kind(), method),
             ))
         });
-        env.add_template_owned("chat".to_string(), template_src.to_string())?;
+        env.add_template_owned("chat".to_string(), strip_hf_generation_tags(template_src))?;
         Ok(Self { env })
     }
 
@@ -825,5 +879,65 @@ mod tests {
         assert!(pq.contains("<|im_start|>user\nHello!<|im_end|>\n"), "{pq}");
         assert!(pq.contains("<|im_start|>assistant\nHi there.<|im_end|>\n"), "{pq}");
         assert!(pq.ends_with("<|im_start|>assistant\n"), "{pq}");
+    }
+
+    #[test]
+    fn strips_hf_generation_tags_and_preserves_trimming() {
+        let raw = concat!(
+            "{%- for m in messages -%}",
+            "<|im_start|>{{ m['role'] }}\n",
+            "{% if m['role'] == 'assistant' -%}",
+            "{%- generation -%}\n",
+            "        {{ m['content'] }}<|im_end|>\n",
+            "{%- endgeneration -%}",
+            "{%- else -%}{{ m['content'] }}<|im_end|>{% endif %}\n",
+            "{%- endfor -%}",
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}",
+        );
+        let r = ChatRenderer::from_template_str(raw, "2026-12-30".into()).unwrap();
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Hi".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(Value::String("Hello!".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let p = r.render(&msgs, None, None, None).unwrap().prompt.unwrap();
+        assert!(p.contains("<|im_start|>assistant\nHello!<|im_end|>"), "{p:?}");
+        assert!(!p.contains("generation"), "{p:?}");
+
+        // Also validate non-dash variants keep plain comments without trimming errors.
+        let stripped = strip_hf_generation_tags("a {% generation %}b{% endgeneration %} c");
+        assert_eq!(stripped, "a {# #}b{# #} c");
+        let stripped_dash = strip_hf_generation_tags("a {%- generation -%}b{%- endgeneration -%} c");
+        assert_eq!(stripped_dash, "a {#- -#}b{#- -#} c");
+
+        // Smoke-test the downloaded Qwen4 template if present on this host.
+        let qwen4_tpl = std::path::Path::new("/mnt/data/smiddy/models/Qwen4-35B-A3B-NVFP4/chat_template.jinja");
+        if qwen4_tpl.is_file() {
+            let rq4 = ChatRenderer::from_model_or_path("qwen4-35b-a3b", Some(qwen4_tpl), None).unwrap();
+            let qmsgs = vec![ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("What is 2+2?".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }];
+            let pq4 = rq4.render(&qmsgs, None, None, None).unwrap().prompt.unwrap();
+            assert!(pq4.contains("What is 2+2?"), "{pq4:?}");
+            assert!(pq4.contains("<|im_start|>assistant\n"), "{pq4:?}");
+        }
     }
 }

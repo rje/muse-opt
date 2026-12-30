@@ -904,6 +904,79 @@ static bool parse_hf_config_object(JsonCursor& jc, ModelConfig& c, bool is_text_
       } else {
         if (!jc.skip_value()) { if (err) *err = jc.err; return false; }
       }
+    } else if (k == "hc_count") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.hc_count = static_cast<int>(v);
+    } else if (k == "hc_lowrank") {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.hc_lowrank = static_cast<int>(v);
+    } else if (k == "shared_expert_intermediate_size" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.shared_expert_intermediate_size = static_cast<int>(v);
+    } else if (k == "linear_conv_kernel_dim" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.linear_conv_kernel_dim = static_cast<int>(v);
+    } else if (k == "linear_key_head_dim" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.linear_key_head_dim = static_cast<int>(v);
+    } else if (k == "linear_num_key_heads" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.linear_num_key_heads = static_cast<int>(v);
+    } else if (k == "linear_value_head_dim" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.linear_value_head_dim = static_cast<int>(v);
+    } else if (k == "linear_num_value_heads" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.linear_num_value_heads = static_cast<int>(v);
+    } else if (k == "output_gate_type" && jc.p < jc.end && *jc.p != 'n') {
+      if (!jc.parse_string(&c.output_gate_type)) { if (err) *err = jc.err; return false; }
+    } else if (k == "ple_embed_dim" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.ple_embed_dim = static_cast<int>(v);
+    } else if (k == "ple_conv_kernel_size" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.ple_conv_kernel_size = static_cast<int>(v);
+    } else if (k == "ngram_size" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.ngram_size = static_cast<int>(v);
+    } else if (k == "heads_per_ngram" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.heads_per_ngram = static_cast<int>(v);
+    } else if (k == "split_ngram_parts" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.split_ngram_parts = static_cast<int>(v);
+    } else if (k == "indexer_n_heads" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.indexer_n_heads = static_cast<int>(v);
+    } else if (k == "indexer_kv_heads" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.indexer_kv_heads = static_cast<int>(v);
+    } else if (k == "indexer_head_dim" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.indexer_head_dim = static_cast<int>(v);
+    } else if (k == "indexer_budget" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.indexer_budget = static_cast<int>(v);
+    } else if (k == "indexer_compress_ratio" && jc.p < jc.end && *jc.p != 'n') {
+      int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
+      c.indexer_compress_ratio = static_cast<int>(v);
+    } else if (k == "ple_layer_ids" && jc.p < jc.end && *jc.p == '[') {
+      c.ple_layer_ids.clear();
+      ++jc.p;
+      jc.skip_ws();
+      if (jc.p < jc.end && *jc.p == ']') {
+        ++jc.p;
+      } else {
+        for (;;) {
+          int64_t lid = 0;
+          if (!jc.parse_i64(&lid)) { if (err) *err = jc.err; return false; }
+          c.ple_layer_ids.push_back(static_cast<int>(lid));
+          jc.skip_ws();
+          if (jc.p < jc.end && *jc.p == ',') { ++jc.p; continue; }
+          if (!jc.expect(']')) { if (err) *err = jc.err; return false; }
+          break;
+        }
+      }
     } else if (k == "num_attention_heads") {
       int64_t v = 0; if (!jc.parse_i64(&v)) { if (err) *err = jc.err; return false; }
       c.num_heads = static_cast<int>(v);
@@ -1087,6 +1160,18 @@ bool ModelConfig::from_hf_config_json(const std::string& json_text, ModelConfig*
   }
   if (c.model_type == "gemma4_text" || c.model_type == "gemma4") {
     c.embed_scale = std::sqrt(static_cast<float>(c.hidden_size));
+  }
+  const bool is_qwen4 = (c.model_type == "qwen4_moe_text" || c.model_type == "qwen4_moe");
+  if (is_qwen4) {
+    c.norm_1plus = true;
+    c.has_attn_output_gate = true;
+    c.has_post_norm = false;
+    c.logit_softcap = 0.0f;
+    c.has_og = false;
+    if (c.global_rope_theta == 0.0f) c.global_rope_theta = c.rope_theta;
+    if (c.ffn_dim == 19968 && c.moe_intermediate_size > 0) c.ffn_dim = c.moe_intermediate_size;
+    if (c.ple_embed_dim <= 0) c.ple_embed_dim = c.hidden_size;
+    if (c.hc_count <= 1) c.hc_count = 4;
   }
   c.vocab_padded = ((c.vocab_size + 127) / 128) * 128;
   *out = std::move(c);

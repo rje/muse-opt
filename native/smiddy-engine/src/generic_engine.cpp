@@ -62,9 +62,15 @@ struct GenericEngine::Impl {
         ctx->mc.vocab_size, ctx->mc.hidden_size, ctx->mc.embed_scale, ctx->stream);
   }
 
-  cudaError_t run_layers(int li_begin, int li_end, int M, int start_pos, const int32_t* d_pos_opt) {
+  cudaError_t run_layers(
+      int li_begin, int li_end, int M, int start_pos, const int32_t* d_pos_opt,
+      const int32_t* host_toks_opt = nullptr) {
     auto& C = *ctx;
     cudaError_t ce = cudaSuccess;
+    if (C.hc_active && li_begin == 0) {
+      ce = cuda::generic_hc_init_bf16(C.x, C.x_hc, M, C.mc.hc_count, C.mc.hidden_size, C.stream);
+      if (ce != cudaSuccess) return ce;
+    }
     DensePrefetchState pf;
     pf.enabled =
         (M == 1 && C.dense_async_dma && C.d_lin_b[1] != nullptr && C.d_lin_s[1] != nullptr &&
@@ -93,34 +99,46 @@ struct GenericEngine::Impl {
     }
     for (int li = li_begin; li < li_end; ++li) {
       const auto& L = C.layers[li];
-      ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.input_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
-      if (ce == cudaSuccess) ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
-      if (ce == cudaSuccess && L.norms.post_attn_ln != nullptr) {
-        ce = cuda::generic_rmsnorm_bf16(C.o_out, L.norms.post_attn_ln, nullptr, C.o_out, M, H, C.mc.norm_eps, C.stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_residual_add_scale_bf16(C.x, C.o_out, C.x, int64_t(M) * H, 1.0f, nullptr, C.stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
-      }
-      if (ce == cudaSuccess) {
-        const LinearProj* next_pf = nullptr;
-        if (pf.enabled && !L.ffn.moe.enabled() && L.ffn.dense.has_fused_gate_up) {
-          for (int nj = li + 1; nj < li_end; ++nj) {
-            if (C.layers[nj].ffn.moe.enabled()) break;
-            next_pf = C.layers[nj].ffn.first_offloaded_dense_nvfp4();
-            if (next_pf != nullptr) break;
-          }
+      if (C.hc_active) {
+        if (L.ple.enabled) {
+          ce = const_cast<runtime::PleNgramModule&>(L.ple).run(C, host_toks_opt, M, C.x_hc);
         }
-        ce = L.ffn.run(C, li, M, pf, next_pf);
-      }
-      if (ce == cudaSuccess && L.norms.post_ffn_ln != nullptr) {
-        ce = cuda::generic_rmsnorm_bf16(C.mlp_out, L.norms.post_ffn_ln, nullptr, C.mlp_out, M, H, C.mc.norm_eps, C.stream);
-      }
-      if (ce == cudaSuccess) {
-        ce = cuda::generic_residual_add_scale_bf16(
-            C.x, C.mlp_out, C.x, int64_t(M) * H, 1.0f, L.norms.layer_scalar, C.stream);
+        if (ce == cudaSuccess) ce = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+        if (ce == cudaSuccess) ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
+        if (ce == cudaSuccess) ce = L.attn_hc.inject(C, C.x_hc, C.o_out, C.hc_inj_buf, M);
+        if (ce == cudaSuccess) ce = L.mlp_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+        if (ce == cudaSuccess) ce = L.ffn.run(C, li, M, pf, nullptr);
+        if (ce == cudaSuccess) ce = L.mlp_hc.inject(C, C.x_hc, C.mlp_out, C.hc_inj_buf, M);
+      } else {
+        ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.input_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
+        if (ce == cudaSuccess) ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
+        if (ce == cudaSuccess && L.norms.post_attn_ln != nullptr) {
+          ce = cuda::generic_rmsnorm_bf16(C.o_out, L.norms.post_attn_ln, nullptr, C.o_out, M, H, C.mc.norm_eps, C.stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_residual_add_scale_bf16(C.x, C.o_out, C.x, int64_t(M) * H, 1.0f, nullptr, C.stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
+        }
+        if (ce == cudaSuccess) {
+          const LinearProj* next_pf = nullptr;
+          if (pf.enabled && !L.ffn.moe.enabled() && L.ffn.dense.has_fused_gate_up) {
+            for (int nj = li + 1; nj < li_end; ++nj) {
+              if (C.layers[nj].ffn.moe.enabled()) break;
+              next_pf = C.layers[nj].ffn.first_offloaded_dense_nvfp4();
+              if (next_pf != nullptr) break;
+            }
+          }
+          ce = L.ffn.run(C, li, M, pf, next_pf);
+        }
+        if (ce == cudaSuccess && L.norms.post_ffn_ln != nullptr) {
+          ce = cuda::generic_rmsnorm_bf16(C.mlp_out, L.norms.post_ffn_ln, nullptr, C.mlp_out, M, H, C.mc.norm_eps, C.stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_residual_add_scale_bf16(
+              C.x, C.mlp_out, C.x, int64_t(M) * H, 1.0f, L.norms.layer_scalar, C.stream);
+        }
       }
       if (ce == cudaSuccess && tap_active) {
         ce = C.drafter->on_layer_output(li + 1, C.x, M, start_pos, H, C.stream);
@@ -132,9 +150,15 @@ struct GenericEngine::Impl {
 
   cudaError_t run_head(int M, bool greedy_fast) {
     auto& C = *ctx;
-    const __nv_bfloat16* last_x = C.x + size_t(M - 1) * C.mc.hidden_size;
-    cudaError_t ce = cuda::generic_rmsnorm_bf16(
-        last_x, C.final_norm, nullptr, C.h, 1, C.mc.hidden_size, C.mc.norm_eps, C.stream);
+    cudaError_t ce = cudaSuccess;
+    if (C.hc_active) {
+      const size_t hcH = size_t(C.mc.hc_count) * C.mc.hidden_size;
+      ce = C.final_hc.mix_in(C, C.x_hc + size_t(M - 1) * hcH, C.h, nullptr, 1);
+    } else {
+      const __nv_bfloat16* last_x = C.x + size_t(M - 1) * C.mc.hidden_size;
+      ce = cuda::generic_rmsnorm_bf16(
+          last_x, C.final_norm, nullptr, C.h, 1, C.mc.hidden_size, C.mc.norm_eps, C.stream);
+    }
     if (ce == cudaSuccess) {
       if (C.has_untied_head) {
         ce = run_linear(C, C.lm_head_proj, C.h, C.logits_bf16, 1);
@@ -217,7 +241,7 @@ struct GenericEngine::Impl {
       ce = gather_embed_host(host_toks, M);
     }
     if (ce != cudaSuccess) return ce;
-    ce = run_layers(0, ctx->mc.num_layers, M, start_pos, nullptr);
+    ce = run_layers(0, ctx->mc.num_layers, M, start_pos, nullptr, host_toks);
     if (ce != cudaSuccess || !need_logits) return ce;
     return run_head(M, greedy_fast);
   }
@@ -367,6 +391,12 @@ int32_t GenericEngine::generate(
   std::mt19937_64 rng((sample && sample->seed != 0) ? sample->seed : 0x9e3779b97f4a7c15ULL);
 
   const bool is_sampling = (sample && sample->temperature > 0.0f);
+  if (C.has_stateful_layers) {
+    for (auto& L : C.layers) {
+      L.ple.reset_state(C.stream);
+      L.seq_mixer.reset_state(C.stream);
+    }
+  }
   const bool want_spec = (C.drafter && C.drafter->enabled() && !is_sampling && max_new_tokens > 1);
   if (want_spec) {
     C.drafter->on_generate_begin(n_prompt, C.stream);

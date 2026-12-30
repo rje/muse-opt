@@ -274,11 +274,59 @@ impl SpecialAwareDecoder {
 const EOS_TOKEN_TEXT: u32 = 200_001; // <|end_of_text|>
 const EOS_TOKEN_TURN: u32 = 200_008; // <|eot|>
 
+/// Loads `eos_token_id` (single integer or array of integers) from `generation_config.json`
+/// beside the model/tokenizer, falling back to Glimmer's `[200001, 200008]`.
+fn load_eos_token_ids(ptd_path: &Path, tokenizer_path: &Path) -> Vec<u32> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if ptd_path.is_dir() {
+        candidates.push(ptd_path.join("generation_config.json"));
+    } else if let Some(parent) = ptd_path.parent() {
+        candidates.push(parent.join("generation_config.json"));
+    }
+    if let Some(parent) = tokenizer_path.parent() {
+        let p = parent.join("generation_config.json");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    for cand in candidates {
+        let Ok(raw) = std::fs::read_to_string(&cand) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let mut ids: Vec<u32> = Vec::new();
+        match val.get("eos_token_id") {
+            Some(serde_json::Value::Number(n)) => {
+                if let Some(id) = n.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    ids.push(id);
+                }
+            }
+            Some(serde_json::Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(id) = item.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    vec![EOS_TOKEN_TEXT, EOS_TOKEN_TURN]
+}
+
 struct CallbackState {
     decoder: SpecialAwareDecoder,
     tx: mpsc::Sender<WorkerEvent>,
     cancelled: Arc<AtomicBool>,
     stop_eos: bool,
+    eos_token_ids: Vec<u32>,
     stop: Vec<String>,
     accum_text: String,
     hit_stop: bool,
@@ -333,7 +381,7 @@ extern "C" fn on_token_cb(token_id: i32, user_data: *mut std::ffi::c_void) -> i3
         return 0;
     }
     let tid = token_id as u32;
-    if st.stop_eos && (tid == EOS_TOKEN_TEXT || tid == EOS_TOKEN_TURN) {
+    if st.stop_eos && st.eos_token_ids.contains(&tid) {
         if let Some(tail) = st.decoder.flush() {
             let _ = emit_delta(st, tail);
         }
@@ -350,6 +398,7 @@ pub struct NativeEngine {
     handle: Mutex<Option<Handle>>,
     tokenizer: Arc<Tokenizer>,
     special_map: Arc<HashMap<u32, String>>,
+    eos_token_ids: Arc<Vec<u32>>,
     max_ctx: i32,
     has_vision: AtomicBool,
     healthy: AtomicBool,
@@ -569,10 +618,12 @@ impl NativeEngine {
         }
 
         let special_map = Arc::new(SpecialAwareDecoder::build_special_map(&tokenizer));
+        let eos_token_ids = Arc::new(load_eos_token_ids(&opts.ptd_path, &opts.tokenizer_path));
         Ok(Arc::new(Self {
             handle: Mutex::new(Some(Handle { ptr, lib })),
             tokenizer: Arc::new(tokenizer),
             special_map,
+            eos_token_ids,
             max_ctx: opts.max_ctx,
             has_vision: AtomicBool::new(has_vision),
             healthy: AtomicBool::new(true),
@@ -669,6 +720,7 @@ impl NativeEngine {
         let engine = self.clone();
         let tokenizer = self.tokenizer.clone();
         let special_map = self.special_map.clone();
+        let eos_token_ids = self.eos_token_ids.clone();
         let max_new = if params.max_new_tokens > 0 {
             params.max_new_tokens
         } else {
@@ -707,6 +759,7 @@ impl NativeEngine {
                 tx: tx.clone(),
                 cancelled: cancelled.clone(),
                 stop_eos: stop_eos != 0,
+                eos_token_ids: (*eos_token_ids).clone(),
                 stop,
                 accum_text: String::new(),
                 hit_stop: false,

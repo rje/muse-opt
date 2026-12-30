@@ -46,7 +46,9 @@ struct KvLayerCache {
       bool use_v_norm,
       float norm_eps,
       cudaStream_t stream,
-      const int32_t* d_pos_opt) const;
+      const int32_t* d_pos_opt,
+      bool norm_1plus = false,
+      int rotary_dim = 0) const;
 
   cudaError_t attend(
       const __nv_bfloat16* q_rope,

@@ -1,0 +1,334 @@
+#include "runtime/ple.h"
+
+#include "runtime/context.h"
+#include "runtime/weights.h"
+#include "smiddy/generic_ops.h"
+
+#include <cmath>
+#include <cstring>
+
+namespace smiddy::runtime {
+
+namespace {
+
+void init_fp8_e4m3_lut(float lut[256]) {
+  for (int b = 0; b < 256; ++b) {
+    int sign = (b >> 7) & 1;
+    int exp = (b >> 3) & 0xF;
+    int mant = b & 0x7;
+    float v = 0.0f;
+    if (exp == 0xF && mant == 0x7) {
+      v = 0.0f;  // NaN in E4M3FN
+    } else if (exp == 0) {
+      v = std::ldexp(static_cast<float>(mant), -9);
+    } else {
+      v = std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+    }
+    lut[b] = sign ? -v : v;
+  }
+}
+
+bool read_i64_tensor(
+    const WeightArchive& ar,
+    const std::string& name,
+    std::vector<int64_t>& out,
+    char* err_buf,
+    size_t err_cap) {
+  const TensorInfo* ti = ar.find(name);
+  const uint8_t* ptr = ti ? ar.data_ptr(*ti) : nullptr;
+  if (!ptr || ti->dtype != "I64" || (ti->nbytes % 8) != 0) {
+    set_err(err_buf, err_cap, "PLE: missing/bad I64 tensor " + name);
+    return false;
+  }
+  out.resize(ti->nbytes / 8);
+  std::memcpy(out.data(), ptr, ti->nbytes);
+  return true;
+}
+
+}  // namespace
+
+bool PleNgramModule::load(
+    const WeightArchive& ar,
+    const std::string& layer_pfx,
+    const ModelConfig& mc,
+    int chunk_m,
+    uint64_t reserve_bytes,
+    uint64_t* resident_bytes,
+    uint64_t* offloaded_bytes,
+    uint64_t* max_stage_b,
+    uint64_t* max_stage_s,
+    uint64_t* max_stage_bf16,
+    cudaStream_t st,
+    char* err_buf,
+    size_t err_cap) {
+  init_fp8_e4m3_lut(fp8_lut);
+  hc_count = mc.hc_count;
+  H = mc.hidden_size;
+  ple_embed_dim = (mc.ple_embed_dim > 0) ? mc.ple_embed_dim : H;
+  ngram_size = mc.ngram_size;
+  context_len = ngram_size - 1;
+  heads_per_ngram = mc.heads_per_ngram;
+  ngram_heads = context_len * heads_per_ngram;
+  if (ngram_heads <= 0 || (ple_embed_dim % ngram_heads) != 0) {
+    set_err(err_buf, err_cap, "PLE: invalid ple_embed_dim / ngram_heads");
+    return false;
+  }
+  head_dim = ple_embed_dim / ngram_heads;
+  conv_k = mc.ple_conv_kernel_size;
+  conv_dilation = ngram_size;
+  conv_state_len = (conv_k - 1) * conv_dilation;
+  eos_token_id = mc.eos_token_id;
+  const int hcH = hc_count * H;
+  const std::string pp = layer_pfx + ".ple";
+  const std::string ep = pp + ".ple_embedding";
+
+  if (!read_i64_tensor(ar, ep + ".layer_multipliers", multipliers, err_buf, err_cap) ||
+      !read_i64_tensor(ar, ep + ".ngram_heads_vocab_sizes", head_vocab_sizes, err_buf, err_cap) ||
+      !read_i64_tensor(ar, ep + ".ngram_heads_offsets", head_offsets, err_buf, err_cap)) {
+    return false;
+  }
+  if (static_cast<int>(multipliers.size()) < ngram_size ||
+      static_cast<int>(head_vocab_sizes.size()) < ngram_heads ||
+      static_cast<int>(head_offsets.size()) < ngram_heads) {
+    set_err(err_buf, err_cap, "PLE: metadata tensor size mismatch");
+    return false;
+  }
+
+  // Discover sharded (shard_0..shard_N-1) or unsharded ngram_embedding table (strictly host-mmap!).
+  shards.clear();
+  int64_t row_cursor = 0;
+  for (int si = 0;; ++si) {
+    std::string wn = ep + ".ngram_embedding.shard_" + std::to_string(si) + ".weight";
+    const TensorInfo* ti = ar.find(wn);
+    if (!ti) break;
+    const uint8_t* ptr = ar.data_ptr(*ti);
+    if (!ptr || ti->shape.size() != 2 || ti->shape[1] != head_dim) {
+      set_err(err_buf, err_cap, "PLE: bad shard tensor " + wn);
+      return false;
+    }
+    ShardView sv;
+    sv.data = ptr;
+    sv.rows = ti->shape[0];
+    sv.row_start = row_cursor;
+    if (ti->dtype == "F8_E4M3") {
+      sv.is_fp8 = true;
+      const TensorInfo* sti = ar.find(ep + ".ngram_embedding.shard_" + std::to_string(si) + ".weight_scale");
+      if (sti && ar.data_ptr(*sti) && sti->dtype == "F32" && sti->nbytes == 4) {
+        std::memcpy(&sv.scale, ar.data_ptr(*sti), 4);
+      } else {
+        sv.scale = 1.0f;
+      }
+    } else if (ti->dtype == "BF16") {
+      sv.is_fp8 = false;
+      sv.scale = 1.0f;
+    } else {
+      set_err(err_buf, err_cap, "PLE: unsupported shard dtype " + ti->dtype);
+      return false;
+    }
+    row_cursor += sv.rows;
+    shards.push_back(sv);
+  }
+  if (shards.empty()) {
+    std::string wn = ep + ".ngram_embedding.weight";
+    const TensorInfo* ti = ar.find(wn);
+    const uint8_t* ptr = ti ? ar.data_ptr(*ti) : nullptr;
+    if (!ptr || ti->shape.size() != 2 || ti->shape[1] != head_dim) {
+      set_err(err_buf, err_cap, "PLE: missing ngram_embedding shards/weight");
+      return false;
+    }
+    ShardView sv;
+    sv.data = ptr;
+    sv.rows = ti->shape[0];
+    sv.row_start = 0;
+    if (ti->dtype == "F8_E4M3") {
+      sv.is_fp8 = true;
+      const TensorInfo* sti = ar.find(ep + ".ngram_embedding.weight_scale");
+      if (sti && ar.data_ptr(*sti) && sti->dtype == "F32" && sti->nbytes == 4) {
+        std::memcpy(&sv.scale, ar.data_ptr(*sti), 4);
+      }
+    } else if (ti->dtype == "BF16") {
+      sv.is_fp8 = false;
+    } else {
+      set_err(err_buf, err_cap, "PLE: unsupported unsharded dtype " + ti->dtype);
+      return false;
+    }
+    shards.push_back(sv);
+  }
+
+  // GPU projections, norms, conv1d weight, and conv state.
+  if (!load_linear_proj(
+          ar, pp + ".key_proj", hcH, ple_embed_dim,
+          false, reserve_bytes, resident_bytes, offloaded_bytes,
+          max_stage_b, max_stage_s, max_stage_bf16, st, key_proj, err_buf, err_cap) ||
+      !load_linear_proj(
+          ar, pp + ".value_proj", H, ple_embed_dim,
+          false, reserve_bytes, resident_bytes, offloaded_bytes,
+          max_stage_b, max_stage_s, max_stage_bf16, st, value_proj, err_buf, err_cap)) {
+    return false;
+  }
+  norm_key = load_bf16_tensor(ar, pp + ".norm_key.weight", hcH, st, err_buf, err_cap);
+  norm_query = load_bf16_tensor(ar, pp + ".norm_query.weight", hcH, st, err_buf, err_cap);
+  norm_conv = load_bf16_tensor(ar, pp + ".norm_conv.weight", hcH, st, err_buf, err_cap);
+  conv1d_w = load_bf16_tensor(ar, pp + ".conv1d.weight", size_t(hcH) * conv_k, st, err_buf, err_cap);
+  if (!norm_key || !norm_query || !norm_conv || !conv1d_w) return false;
+  if (resident_bytes) {
+    *resident_bytes += uint64_t(3 * hcH + size_t(hcH) * conv_k) * sizeof(__nv_bfloat16);
+  }
+
+  size_t st_bytes = static_cast<size_t>(conv_state_len) * hcH * sizeof(__nv_bfloat16);
+  if (cudaMalloc(&conv_state, st_bytes) != cudaSuccess ||
+      cudaMemsetAsync(conv_state, 0, st_bytes, st) != cudaSuccess) {
+    set_err(err_buf, err_cap, "PLE: OOM allocating conv_state");
+    return false;
+  }
+  if (resident_bytes) *resident_bytes += st_bytes;
+
+  if (cudaMallocHost(&h_ple_pin, static_cast<size_t>(chunk_m) * ple_embed_dim * sizeof(__nv_bfloat16)) != cudaSuccess) {
+    set_err(err_buf, err_cap, "PLE: OOM allocating pinned host gather buffer");
+    return false;
+  }
+  prev_tokens.assign(context_len, eos_token_id);
+  enabled = true;
+  return true;
+}
+
+void PleNgramModule::free_all() {
+  auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+  key_proj.free_all();
+  value_proj.free_all();
+  f(norm_key);
+  f(norm_query);
+  f(norm_conv);
+  f(conv1d_w);
+  f(conv_state);
+  if (h_ple_pin) {
+    cudaFreeHost(h_ple_pin);
+    h_ple_pin = nullptr;
+  }
+  shards.clear();
+  enabled = false;
+}
+
+void PleNgramModule::reset_state(cudaStream_t st) {
+  if (!enabled) return;
+  prev_tokens.assign(context_len, eos_token_id);
+  if (conv_state) {
+    size_t st_bytes = static_cast<size_t>(conv_state_len) * hc_count * H * sizeof(__nv_bfloat16);
+    cudaMemsetAsync(conv_state, 0, st_bytes, st);
+  }
+}
+
+cudaError_t PleNgramModule::run(
+    RuntimeContext& ctx,
+    const int32_t* host_toks,
+    int M,
+    __nv_bfloat16* x_hc) {
+  if (!enabled || !host_toks || M <= 0) return cudaErrorInvalidValue;
+
+  // Build token history = [prev_tokens; host_toks] and compute exact hashed n-gram gather on host.
+  const int hist_len = context_len + M;
+  std::vector<int32_t> hist(hist_len);
+  for (int i = 0; i < context_len; ++i) hist[i] = prev_tokens[i];
+  for (int m = 0; m < M; ++m) hist[context_len + m] = host_toks[m];
+
+  // Track last EOS position before each index (matching _shift_right_ignore_eos).
+  std::vector<int> seg_start(hist_len, 0);
+  int last_eos = -1;
+  for (int i = 0; i < hist_len; ++i) {
+    seg_start[i] = last_eos + 1;
+    if (hist[i] == eos_token_id) last_eos = i;
+  }
+
+  for (int m = 0; m < M; ++m) {
+    int p = context_len + m;
+    int64_t shifted[8];
+    for (int s = 0; s < ngram_size && s < 8; ++s) {
+      int pos_in_seg = p - seg_start[p];
+      if (pos_in_seg >= s && p - s >= 0) shifted[s] = static_cast<int64_t>(hist[p - s]);
+      else shifted[s] = static_cast<int64_t>(eos_token_id);
+    }
+    __nv_bfloat16* row_dst = h_ple_pin + static_cast<size_t>(m) * ple_embed_dim;
+    for (int ng = 2; ng <= ngram_size; ++ng) {
+      uint64_t mixed = static_cast<uint64_t>(shifted[0]) * static_cast<uint64_t>(multipliers[0]);
+      for (int s = 1; s < ng; ++s) {
+        mixed ^= static_cast<uint64_t>(shifted[s]) * static_cast<uint64_t>(multipliers[s]);
+      }
+      int64_t smixed = static_cast<int64_t>(mixed);
+      int h0 = (ng - 2) * heads_per_ngram;
+      for (int hi = h0; hi < h0 + heads_per_ngram; ++hi) {
+        int64_t vsz = head_vocab_sizes[hi];
+        int64_t rem = smixed % vsz;
+        if (rem < 0) rem += vsz;
+        int64_t gid = rem + head_offsets[hi];
+        // Locate shard holding gid (fast O(1) for equal-size shards with linear fallback).
+        const ShardView* sv = &shards[0];
+        if (shards.size() > 1) {
+          size_t est = static_cast<size_t>(gid / std::max<int64_t>(1, shards[0].rows));
+          if (est >= shards.size()) est = shards.size() - 1;
+          while (est > 0 && gid < shards[est].row_start) --est;
+          while (est + 1 < shards.size() && gid >= shards[est].row_start + shards[est].rows) ++est;
+          sv = &shards[est];
+        }
+        int64_t lrow = gid - sv->row_start;
+        if (lrow < 0 || lrow >= sv->rows) lrow = 0;
+        __nv_bfloat16* hd_dst = row_dst + static_cast<size_t>(hi) * head_dim;
+        if (sv->is_fp8) {
+          const uint8_t* src = sv->data + static_cast<size_t>(lrow) * head_dim;
+          const float sc = sv->scale;
+          for (int d = 0; d < head_dim; ++d) {
+            hd_dst[d] = __float2bfloat16_rn(fp8_lut[src[d]] * sc);
+          }
+        } else {
+          const __nv_bfloat16* src =
+              reinterpret_cast<const __nv_bfloat16*>(sv->data) + static_cast<size_t>(lrow) * head_dim;
+          std::memcpy(hd_dst, src, static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+        }
+      }
+    }
+  }
+
+  // Persist last context_len tokens for the next chunk / decode step.
+  for (int i = 0; i < context_len; ++i) {
+    prev_tokens[i] = hist[hist_len - context_len + i];
+  }
+
+  const int hcH = hc_count * H;
+  cudaError_t ce = cudaMemcpyAsync(
+      ctx.ple_emb_buf, h_ple_pin,
+      static_cast<size_t>(M) * ple_embed_dim * sizeof(__nv_bfloat16),
+      cudaMemcpyHostToDevice, ctx.stream);
+  if (ce == cudaSuccess) ce = run_linear(ctx, key_proj, ctx.ple_emb_buf, ctx.ple_k_buf, M);
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_group_rmsnorm_bf16(
+        ctx.ple_k_buf, norm_key, ctx.ple_k_buf, M, hcH, H, ctx.mc.norm_eps, true, ctx.stream);
+  }
+  if (ce == cudaSuccess) ce = run_linear(ctx, value_proj, ctx.ple_emb_buf, ctx.ple_v_buf, M);
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_group_rmsnorm_bf16(
+        x_hc, norm_query, ctx.ple_q_buf, M, hcH, H, ctx.mc.norm_eps, true, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_ple_gate_bf16(
+        ctx.ple_k_buf, ctx.ple_q_buf, ctx.ple_v_buf, ctx.ple_gv_buf, M, hc_count, H, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_group_rmsnorm_bf16(
+        ctx.ple_gv_buf, norm_conv, ctx.ple_k_buf, M, hcH, H, ctx.mc.norm_eps, true, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_causal_conv1d_bf16(
+        ctx.ple_k_buf, conv1d_w, conv_state, ctx.ple_q_buf,
+        M, hcH, conv_k, conv_dilation, /*apply_silu=*/true, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_residual_add_scale_bf16(
+        ctx.ple_gv_buf, ctx.ple_q_buf, ctx.ple_gv_buf, int64_t(M) * hcH, 1.0f, nullptr, ctx.stream);
+  }
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_residual_add_scale_bf16(
+        x_hc, ctx.ple_gv_buf, x_hc, int64_t(M) * hcH, 1.0f, nullptr, ctx.stream);
+  }
+  return ce;
+}
+
+}  // namespace smiddy::runtime

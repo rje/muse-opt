@@ -107,7 +107,9 @@ cudaError_t KvLayerCache::write_and_rope(
     bool use_v_norm,
     float norm_eps,
     cudaStream_t stream,
-    const int32_t* d_pos_opt) const {
+    const int32_t* d_pos_opt,
+    bool norm_1plus,
+    int rotary_dim) const {
   if (use_i8_kv) {
     return cuda::generic_qk_norm_rope_kv_write_i8(
         q_in, k_in, v_in,
@@ -115,7 +117,7 @@ cudaError_t KvLayerCache::write_and_rope(
         q_rope, k_cache_i8, v_cache_i8, k_scale, v_scale,
         M, num_heads, kv_heads, head_dim,
         start_pos, cache_cap, window_size, ring_mode,
-        use_v_norm, k_eq_v, norm_eps, stream, d_pos_opt);
+        use_v_norm, k_eq_v, norm_eps, stream, d_pos_opt, norm_1plus, rotary_dim);
   }
   return cuda::generic_qk_norm_rope_kv_write(
       q_in, k_in, v_in,
@@ -123,7 +125,7 @@ cudaError_t KvLayerCache::write_and_rope(
       q_rope, k_cache, v_cache,
       M, num_heads, kv_heads, head_dim,
       start_pos, cache_cap, window_size, ring_mode,
-      use_v_norm, k_eq_v, norm_eps, stream, d_pos_opt);
+      use_v_norm, k_eq_v, norm_eps, stream, d_pos_opt, norm_1plus, rotary_dim);
 }
 
 cudaError_t KvLayerCache::attend(

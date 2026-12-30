@@ -1,0 +1,81 @@
+#pragma once
+
+#include "runtime/types.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace smiddy::runtime {
+
+struct RuntimeContext;
+
+// Host-mmap FP8 E4M3 / BF16 Per-Layer Embedding (PLE) hashed n-gram module for Qwen4.
+// Keeps the 20.5 GB n-gram table strictly in host mmap (0 GPU VRAM) and runs gating +
+// dilated depthwise causal Conv1D on GPU.
+struct PleNgramModule {
+  bool enabled = false;
+  int hc_count = 4;
+  int H = 0;
+  int ple_embed_dim = 0;
+  int ngram_size = 3;
+  int context_len = 2;
+  int heads_per_ngram = 8;
+  int ngram_heads = 16;
+  int head_dim = 128;
+  int conv_k = 4;
+  int conv_dilation = 3;
+  int conv_state_len = 9;
+  int32_t eos_token_id = 248044;
+
+  // Host-side hash metadata & mmap shard pointers (zero GPU VRAM).
+  std::vector<int64_t> multipliers;
+  std::vector<int64_t> head_vocab_sizes;
+  std::vector<int64_t> head_offsets;
+  struct ShardView {
+    const uint8_t* data = nullptr;
+    bool is_fp8 = true;
+    float scale = 1.0f;
+    int64_t rows = 0;
+    int64_t row_start = 0;
+  };
+  std::vector<ShardView> shards;
+  float fp8_lut[256] = {};
+  std::vector<int32_t> prev_tokens;
+  __nv_bfloat16* h_ple_pin = nullptr;
+
+  // GPU-resident PLE projections, norms, conv weight, and O(1) conv state.
+  LinearProj key_proj;
+  LinearProj value_proj;
+  __nv_bfloat16* norm_key = nullptr;
+  __nv_bfloat16* norm_query = nullptr;
+  __nv_bfloat16* norm_conv = nullptr;
+  __nv_bfloat16* conv1d_w = nullptr;     // [hc*H, conv_k]
+  __nv_bfloat16* conv_state = nullptr;   // [conv_state_len, hc*H]
+
+  bool load(
+      const WeightArchive& ar,
+      const std::string& layer_pfx,
+      const ModelConfig& mc,
+      int chunk_m,
+      uint64_t reserve_bytes,
+      uint64_t* resident_bytes,
+      uint64_t* offloaded_bytes,
+      uint64_t* max_stage_b,
+      uint64_t* max_stage_s,
+      uint64_t* max_stage_bf16,
+      cudaStream_t st,
+      char* err_buf,
+      size_t err_cap);
+
+  void free_all();
+  void reset_state(cudaStream_t st);
+
+  cudaError_t run(
+      RuntimeContext& ctx,
+      const int32_t* host_toks,
+      int M,
+      __nv_bfloat16* x_hc);
+};
+
+}  // namespace smiddy::runtime

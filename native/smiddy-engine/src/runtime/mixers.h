@@ -7,7 +7,31 @@ namespace smiddy::runtime {
 
 struct RuntimeContext;
 
+struct QsaIndexer {
+  bool enabled = false;
+  int n_q_heads = 4;
+  int head_dim = 128;
+  int rotary_dim = 64;
+  int budget = 2048;
+  int compress_ratio = 4;
+  int group_budget = 512;
+  int max_groups = 0;
+
+  LinearProj index_qk_proj;
+  __nv_bfloat16* q_layernorm = nullptr;
+  __nv_bfloat16* k_layernorm = nullptr;
+  float* inv_freq = nullptr;
+  __nv_bfloat16* idx_k_tail = nullptr;   // [compress_ratio, head_dim]
+  __nv_bfloat16* idx_k_cache = nullptr;  // [max_groups, head_dim]
+
+  void free_all();
+  void reset_state(cudaStream_t st);
+};
+
 struct AttentionMixer {
+  bool has_output_gate = false;
+  bool norm_1plus = false;
+  int rotary_dim = 0;
   __nv_bfloat16* q_norm = nullptr;
   __nv_bfloat16* k_norm = nullptr;
   float* inv_freq = nullptr;
@@ -19,8 +43,10 @@ struct AttentionMixer {
   LinearProj v_proj;
   LinearProj o_proj;
   KvLayerCache kv;
+  QsaIndexer qsa;
 
   void free_all();
+  void reset_state(cudaStream_t st);
   bool has_offloaded_weights() const;
   bool has_offloaded_dense_weights() const;
 
@@ -31,16 +57,48 @@ struct AttentionMixer {
       const int32_t* d_pos_opt) const;
 };
 
+struct GatedDeltaNetMixer {
+  int n_k_heads = 0;
+  int n_v_heads = 0;
+  int dk = 128;
+  int dv = 128;
+  int conv_k = 4;
+  bool use_sigmoid_gate = true;
+
+  LinearProj in_proj_qkv;
+  LinearProj in_proj_z;
+  LinearProj in_proj_a;
+  LinearProj in_proj_b;
+  LinearProj out_proj;
+  __nv_bfloat16* conv1d_w = nullptr;   // [qkv_dim, conv_k]
+  __nv_bfloat16* norm_w = nullptr;     // [dv] (plain w, NOT 1+w)
+  float* A_log = nullptr;              // [n_v_heads] F32
+  float* dt_bias = nullptr;            // [n_v_heads] F32
+
+  // O(1) recurrent state (constant across arbitrary context length!).
+  __nv_bfloat16* conv_state = nullptr; // [conv_k - 1, qkv_dim]
+  float* S_state = nullptr;            // [n_v_heads, dk, dv] F32
+
+  void free_all();
+  void reset_state(cudaStream_t st);
+  bool has_offloaded_weights() const;
+  bool has_offloaded_dense_weights() const;
+
+  cudaError_t run(RuntimeContext& ctx, int M) const;
+};
+
 struct SequenceMixer {
   enum class Kind {
     Attention,
-    // GatedDeltaNet will plug in here for Qwen4 without changing RuntimeContext or GenericEngine.
+    GatedDeltaNet,
   };
 
   Kind kind = Kind::Attention;
   AttentionMixer attn;
+  GatedDeltaNetMixer gdn;
 
   void free_all();
+  void reset_state(cudaStream_t st);
   bool has_offloaded_weights() const;
   bool has_offloaded_dense_weights() const;
 

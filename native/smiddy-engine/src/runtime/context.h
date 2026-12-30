@@ -2,7 +2,9 @@
 
 #include "runtime/drafters.h"
 #include "runtime/ffn.h"
+#include "runtime/hyper_conn.h"
 #include "runtime/mixers.h"
+#include "runtime/ple.h"
 #include "runtime/types.h"
 
 #include "smiddy/cpu_nvfp4.h"
@@ -15,11 +17,17 @@ namespace smiddy::runtime {
 
 struct CompiledLayer {
   LayerNorms norms;
+  PleNgramModule ple;
+  GatedResidual attn_hc;
+  GatedResidual mlp_hc;
   SequenceMixer seq_mixer;
   ChannelMixer ffn;
 
   void free_all() {
     norms.free_all();
+    ple.free_all();
+    attn_hc.free_all();
+    mlp_hc.free_all();
     seq_mixer.free_all();
     ffn.free_all();
   }
@@ -28,6 +36,7 @@ struct CompiledLayer {
 struct RuntimeContext {
   static constexpr int kChunkM = 256;
   static constexpr int kMaxVerifyM = 9;
+  static constexpr int kQsaBatch = 16;
 
   WeightArchive archive;
   ModelConfig mc;
@@ -59,6 +68,9 @@ struct RuntimeContext {
   LinearProj lm_head_proj;
   bool has_untied_head = false;
   __nv_bfloat16* final_norm = nullptr;
+  bool hc_active = false;
+  bool has_stateful_layers = false;
+  GatedResidual final_hc;
 
   std::vector<CompiledLayer> layers;
   std::unique_ptr<IDrafter> drafter;
@@ -146,6 +158,33 @@ struct RuntimeContext {
   int max_kv_dim = 0;
   int max_ffn = 0;
 
+  // Qwen4 hybrid MoE scratch buffers (allocated only when enabled by model config).
+  __nv_bfloat16* x_hc = nullptr;
+  __nv_bfloat16* hc_norm_buf = nullptr;
+  __nv_bfloat16* hc_down_buf = nullptr;
+  __nv_bfloat16* hc_up_buf = nullptr;
+  __nv_bfloat16* hc_inj_buf = nullptr;
+  __nv_bfloat16* q_gate_buf = nullptr;
+  __nv_bfloat16* q_gate_out = nullptr;
+  __nv_bfloat16* gdn_qkv_buf = nullptr;
+  __nv_bfloat16* gdn_conv_out = nullptr;
+  __nv_bfloat16* gdn_z_buf = nullptr;
+  __nv_bfloat16* gdn_a_buf = nullptr;
+  __nv_bfloat16* gdn_b_buf = nullptr;
+  __nv_bfloat16* gdn_y_buf = nullptr;
+  __nv_bfloat16* ple_emb_buf = nullptr;
+  __nv_bfloat16* ple_k_buf = nullptr;
+  __nv_bfloat16* ple_q_buf = nullptr;
+  __nv_bfloat16* ple_v_buf = nullptr;
+  __nv_bfloat16* ple_gv_buf = nullptr;
+  __nv_bfloat16* shared_mlp_out = nullptr;
+  __nv_bfloat16* shared_gate_buf = nullptr;
+  __nv_bfloat16* qsa_qk_buf = nullptr;
+  __nv_bfloat16* qsa_q_buf = nullptr;
+  __nv_bfloat16* qsa_k_buf = nullptr;
+  float* qsa_scores_buf = nullptr;
+  int32_t* qsa_sel_groups = nullptr;
+
   ~RuntimeContext() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
@@ -171,7 +210,14 @@ struct RuntimeContext {
     lm_head_proj.free_all();
     drafter.reset();
     f(final_norm);
+    final_hc.free_all();
     for (auto& L : layers) L.free_all();
+    f(x_hc); f(hc_norm_buf); f(hc_down_buf); f(hc_up_buf); f(hc_inj_buf);
+    f(q_gate_buf); f(q_gate_out);
+    f(gdn_qkv_buf); f(gdn_conv_out); f(gdn_z_buf); f(gdn_a_buf); f(gdn_b_buf); f(gdn_y_buf);
+    f(ple_emb_buf); f(ple_k_buf); f(ple_q_buf); f(ple_v_buf); f(ple_gv_buf);
+    f(shared_mlp_out); f(shared_gate_buf);
+    f(qsa_qk_buf); f(qsa_q_buf); f(qsa_k_buf); f(qsa_scores_buf); f(qsa_sel_groups);
     f(d_lin_b[0]); f(d_lin_b[1]); f(d_lin_s[0]); f(d_lin_s[1]);
     d_stage_b = nullptr; d_stage_s = nullptr;
     f(d_stage_bf16);
