@@ -511,6 +511,119 @@ void test_residual_and_softcap() {
   ++g_checks;
 }
 
+void test_int8_kv_vs_bf16(int M, int Hq, int Hkv, int D, int window, bool k_eq_v, bool apply_v_norm, bool use_dpos, float attn_scale, const char* tag) {
+  int start_pos = (window > 0) ? (window + 3) : 5;
+  int cache_cap = (window > 0) ? (window + M + 8) : (start_pos + M + 8);
+  bool ring = (window > 0);
+  float eps = 1e-6f;
+
+  std::vector<__nv_bfloat16> hq(M * Hq * D), hk(M * Hkv * D), hv(M * Hkv * D), hqn(D), hkn(D);
+  std::vector<float> hinv(D / 2);
+  for (int j = 0; j < D / 2; ++j) {
+    hinv[j] = 1.0f / std::pow(k_eq_v ? 1e6f : 1e4f, (2.0f * j) / static_cast<float>(D));
+  }
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(static_cast<int>(i) + 101));
+  for (size_t i = 0; i < hk.size(); ++i) hk[i] = f2b(deterministic_rand(static_cast<int>(i) + 202));
+  for (size_t i = 0; i < hv.size(); ++i) hv[i] = f2b(deterministic_rand(static_cast<int>(i) + 303));
+  for (int d = 0; d < D; ++d) {
+    hqn[d] = f2b(0.8f + 0.3f * deterministic_rand(d + 404));
+    hkn[d] = f2b(0.8f + 0.3f * deterministic_rand(d + 505));
+  }
+
+  size_t kv_elems = static_cast<size_t>(cache_cap) * Hkv * D;
+  size_t sc_elems = static_cast<size_t>(cache_cap) * Hkv;
+  __nv_bfloat16 *dq, *dk, *dv = nullptr, *dqn, *dkn, *dqo_bf, *dqo_i8, *dkc_bf, *dvc_bf, *dao_bf, *dao_i8;
+  int8_t *dkc_i8, *dvc_i8;
+  float *dinv, *dks, *dvs;
+  int32_t* dpos = nullptr;
+  check_cuda(cudaMalloc(&dq, hq.size() * 2), "dq");
+  check_cuda(cudaMalloc(&dk, hk.size() * 2), "dk");
+  if (!k_eq_v) check_cuda(cudaMalloc(&dv, hv.size() * 2), "dv");
+  check_cuda(cudaMalloc(&dqn, D * 2), "dqn");
+  check_cuda(cudaMalloc(&dkn, D * 2), "dkn");
+  check_cuda(cudaMalloc(&dinv, (D / 2) * 4), "dinv");
+  check_cuda(cudaMalloc(&dqo_bf, hq.size() * 2), "dqo_bf");
+  check_cuda(cudaMalloc(&dqo_i8, hq.size() * 2), "dqo_i8");
+  check_cuda(cudaMalloc(&dkc_bf, kv_elems * 2), "dkc_bf");
+  check_cuda(cudaMalloc(&dvc_bf, kv_elems * 2), "dvc_bf");
+  check_cuda(cudaMalloc(&dkc_i8, kv_elems), "dkc_i8");
+  check_cuda(cudaMalloc(&dvc_i8, kv_elems), "dvc_i8");
+  check_cuda(cudaMalloc(&dks, sc_elems * 4), "dks");
+  check_cuda(cudaMalloc(&dvs, sc_elems * 4), "dvs");
+  check_cuda(cudaMalloc(&dao_bf, hq.size() * 2), "dao_bf");
+  check_cuda(cudaMalloc(&dao_i8, hq.size() * 2), "dao_i8");
+  check_cuda(cudaMemset(dkc_bf, 0, kv_elems * 2), "zero k_bf");
+  check_cuda(cudaMemset(dvc_bf, 0, kv_elems * 2), "zero v_bf");
+  check_cuda(cudaMemset(dkc_i8, 0, kv_elems), "zero k_i8");
+  check_cuda(cudaMemset(dvc_i8, 0, kv_elems), "zero v_i8");
+  check_cuda(cudaMemset(dks, 0, sc_elems * 4), "zero ks");
+  check_cuda(cudaMemset(dvs, 0, sc_elems * 4), "zero vs");
+  check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "h2d dq");
+  check_cuda(cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice), "h2d dk");
+  if (!k_eq_v) check_cuda(cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice), "h2d dv");
+  check_cuda(cudaMemcpy(dqn, hqn.data(), D * 2, cudaMemcpyHostToDevice), "h2d dqn");
+  check_cuda(cudaMemcpy(dkn, hkn.data(), D * 2, cudaMemcpyHostToDevice), "h2d dkn");
+  check_cuda(cudaMemcpy(dinv, hinv.data(), (D / 2) * 4, cudaMemcpyHostToDevice), "h2d dinv");
+  if (use_dpos) {
+    check_cuda(cudaMalloc(&dpos, sizeof(int32_t)), "dpos");
+    check_cuda(cudaMemcpy(dpos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d dpos");
+  }
+
+  // Prefill earlier slots so softmax mixes across multiple keys (including ring wrap).
+  for (int p0 = 0; p0 < start_pos; ++p0) {
+    const int32_t* dp_tmp = use_dpos ? dpos : nullptr;
+    if (use_dpos) check_cuda(cudaMemcpy(dpos, &p0, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d p0");
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+        dq, dk, dv, dqn, nullptr, dkn, nullptr, dinv,
+        dqo_bf, dkc_bf, dvc_bf, 1, Hq, Hkv, D, p0, cache_cap, window, ring, apply_v_norm, k_eq_v, eps, nullptr, dp_tmp), "bf16 write p");
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_i8(
+        dq, dk, dv, dqn, nullptr, dkn, nullptr, dinv,
+        dqo_i8, dkc_i8, dvc_i8, dks, dvs, 1, Hq, Hkv, D, p0, cache_cap, window, ring, apply_v_norm, k_eq_v, eps, nullptr, dp_tmp), "i8 write p");
+  }
+  if (use_dpos) check_cuda(cudaMemcpy(dpos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d start_pos");
+
+  check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+      dq, dk, dv, dqn, nullptr, dkn, nullptr, dinv,
+      dqo_bf, dkc_bf, dvc_bf, M, Hq, Hkv, D, start_pos, cache_cap, window, ring, apply_v_norm, k_eq_v, eps, nullptr, dpos), "bf16 write");
+  check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_i8(
+      dq, dk, dv, dqn, nullptr, dkn, nullptr, dinv,
+      dqo_i8, dkc_i8, dvc_i8, dks, dvs, M, Hq, Hkv, D, start_pos, cache_cap, window, ring, apply_v_norm, k_eq_v, eps, nullptr, dpos), "i8 write");
+  check_cuda(smiddy::cuda::generic_sdpa_bf16(
+      dqo_bf, dkc_bf, dvc_bf, dao_bf, M, Hq, Hkv, D, start_pos, cache_cap, window, ring, attn_scale, nullptr, dpos), "bf16 sdpa");
+  check_cuda(smiddy::cuda::generic_sdpa_i8(
+      dqo_i8, dkc_i8, dvc_i8, dks, dvs, dao_i8, M, Hq, Hkv, D, start_pos, cache_cap, window, ring, attn_scale, nullptr, dpos), "i8 sdpa");
+
+  std::vector<__nv_bfloat16> hao_bf(hq.size()), hao_i8(hq.size());
+  check_cuda(cudaMemcpy(hao_bf.data(), dao_bf, hq.size() * 2, cudaMemcpyDeviceToHost), "d2h bf");
+  check_cuda(cudaMemcpy(hao_i8.data(), dao_i8, hq.size() * 2, cudaMemcpyDeviceToHost), "d2h i8");
+
+  float max_err = 0.0f;
+  double dot = 0.0, n0 = 0.0, n1 = 0.0;
+  for (size_t i = 0; i < hao_bf.size(); ++i) {
+    float a = b2f(hao_bf[i]);
+    float b = b2f(hao_i8[i]);
+    max_err = std::fmax(max_err, std::fabs(a - b));
+    dot += double(a) * double(b);
+    n0 += double(a) * double(a);
+    n1 += double(b) * double(b);
+  }
+  double cos = dot / std::max(std::sqrt(n0) * std::sqrt(n1), 1e-12);
+  float tol = (D == 512 && attn_scale >= 1.0f) ? 0.25f : 0.025f;
+  if (max_err > tol || cos < 0.9995) {
+    std::fprintf(stderr, "FAIL %s: max_err=%.6f (tol=%.3f) cos=%.6f\n", tag, max_err, tol, cos);
+    std::exit(1);
+  }
+  std::printf("  [OK] %s: max_err=%.5f cos=%.6f\n", tag, max_err, cos);
+  cudaFree(dq); cudaFree(dk); if (dv) cudaFree(dv);
+  cudaFree(dqn); cudaFree(dkn); cudaFree(dinv);
+  cudaFree(dqo_bf); cudaFree(dqo_i8);
+  cudaFree(dkc_bf); cudaFree(dvc_bf); cudaFree(dkc_i8); cudaFree(dvc_i8);
+  cudaFree(dks); cudaFree(dvs);
+  cudaFree(dao_bf); cudaFree(dao_i8);
+  if (dpos) cudaFree(dpos);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -526,6 +639,10 @@ int main() {
   test_qk_rope_and_sdpa(17, 32, 16, 256, 32, false, 1.0f, "gemma4_swa_d256_prefill");
   test_qk_rope_and_sdpa(1, 32, 4, 512, 0, true, 0.25f, "gemma4_global_d512_keqv_decode");
   test_qk_rope_and_sdpa(17, 32, 4, 512, 0, true, 0.25f, "gemma4_global_d512_keqv_prefill");
+  test_int8_kv_vs_bf16(1, 16, 4, 128, 0, false, false, true, 1.0f / std::sqrt(128.0f), "i8_kv_d128_decode_dpos");
+  test_int8_kv_vs_bf16(13, 16, 4, 128, 16, false, false, false, 1.0f / std::sqrt(128.0f), "i8_kv_d128_ring_prefill");
+  test_int8_kv_vs_bf16(1, 32, 16, 256, 16, false, true, true, 1.0f, "i8_kv_d256_vnorm_ring_dpos");
+  test_int8_kv_vs_bf16(9, 32, 4, 512, 0, true, true, false, 1.0f, "i8_kv_d512_keqv_vnorm_prefill");
   test_residual_and_softcap();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;

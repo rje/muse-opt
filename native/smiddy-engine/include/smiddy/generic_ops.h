@@ -174,6 +174,56 @@ cudaError_t generic_sdpa_bf16(
     cudaStream_t stream,
     const int32_t* d_pos_opt = nullptr);
 
+// Symmetric per-(token, head) INT8 KV cache write (50% VRAM & bandwidth vs BF16 KV).
+// Scale layout: [cache_cap, Hkv] float32. Q remains BF16.
+cudaError_t generic_qk_norm_rope_kv_write_i8(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_bf16,
+    const float* q_norm_f32,
+    const __nv_bfloat16* k_norm_bf16,
+    const float* k_norm_f32,
+    const float* inv_freq,
+    __nv_bfloat16* q_out,
+    int8_t* k_cache,
+    int8_t* v_cache,
+    float* k_scale,
+    float* v_scale,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    bool apply_v_norm,
+    bool k_eq_v,
+    float eps,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
+
+// Online-softmax causal GQA SDPA reading symmetric per-(token, head) INT8 KV caches.
+cudaError_t generic_sdpa_i8(
+    const __nv_bfloat16* q,
+    const int8_t* k_cache,
+    const int8_t* v_cache,
+    const float* k_scale,
+    const float* v_scale,
+    __nv_bfloat16* out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    float scale,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
+
 // Computes dst[i] = (residual[i] + sublayer[i]) * scale (where scale comes from host_scale
 // unless d_scale != nullptr, which supports Gemma 4 per-layer learned layer_scalar).
 cudaError_t generic_residual_add_scale_bf16(

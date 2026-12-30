@@ -106,11 +106,12 @@ def swiglu(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     return ((gf / (1.0 + torch.exp(-gf))) * u.float()).to(torch.bfloat16)
 
 
-def run_smiddy(lib, ckpt_dir: Path, prompt: list[int], gen_n: int, offload_mlps: int) -> tuple[list[int], SmiddyStats]:
+def run_smiddy(lib, ckpt_dir: Path, prompt: list[int], gen_n: int, offload_mlps: int, kv_dtype: int = 0) -> tuple[list[int], SmiddyStats]:
     path_bytes = str(ckpt_dir).encode()
     ecfg = lib.smiddy_default_config(path_bytes)
     ecfg.max_ctx = 128
     ecfg.offload_mlps = offload_mlps
+    ecfg.kv_dtype = kv_dtype
     ebuf = ctypes.create_string_buffer(1024)
     eng = lib.smiddy_engine_create(ctypes.byref(ecfg), ebuf, len(ebuf))
     if not eng:
@@ -255,14 +256,18 @@ def test_gemma4(lib) -> None:
             ref_out.append(nt)
             ref_seq.append(nt)
 
-        got0, st0 = run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=0)
-        got2, st2 = run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=2)
-        print(f"[Gemma4] PyTorch ref ({gen_n} tok): {ref_out}")
-        print(f"[Gemma4] offload=0   ({gen_n} tok): {got0} (prefill={st0.prefill_s*1000:.2f}ms decode={st0.decode_s*1000:.2f}ms)")
-        print(f"[Gemma4] offload=2   ({gen_n} tok): {got2} (prefill={st2.prefill_s*1000:.2f}ms decode={st2.decode_s*1000:.2f}ms)")
-        assert got0 == ref_out, f"Gemma4 offload=0 mismatch: ref={ref_out} got={got0}"
-        assert got2 == ref_out, f"Gemma4 offload=2 mismatch: ref={ref_out} got={got2}"
-        print("PASS: Gemma 4 multi-shard E2E parity (12/12 resident AND offloaded!)")
+        got0, st0 = run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=0, kv_dtype=0)
+        got2, st2 = run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=2, kv_dtype=0)
+        print(f"[Gemma4 bf16] PyTorch ref ({gen_n} tok): {ref_out}")
+        print(f"[Gemma4 bf16] offload=0   ({gen_n} tok): {got0} (prefill={st0.prefill_s*1000:.2f}ms decode={st0.decode_s*1000:.2f}ms)")
+        print(f"[Gemma4 bf16] offload=2   ({gen_n} tok): {got2} (prefill={st2.prefill_s*1000:.2f}ms decode={st2.decode_s*1000:.2f}ms)")
+        assert got0 == ref_out, f"Gemma4 bf16 offload=0 mismatch: ref={ref_out} got={got0}"
+        assert got2 == ref_out, f"Gemma4 bf16 offload=2 mismatch: ref={ref_out} got={got2}"
+        i8_0, _ = run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=0, kv_dtype=1)
+        i8_2, _ = run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=2, kv_dtype=1)
+        assert i8_0 == i8_2, f"Gemma4 i8 offload mismatch: {i8_0} vs {i8_2}"
+        print(f"[Gemma4 i8]   offload=0==2 ({gen_n} tok): {i8_0}")
+        print("PASS: Gemma 4 multi-shard E2E parity (12/12 BF16 resident+offloaded, INT8 resident==offloaded!)")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

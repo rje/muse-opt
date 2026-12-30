@@ -53,6 +53,27 @@ __device__ __forceinline__ float block_reduce_sum(float val) {
   return smem[0];
 }
 
+__device__ __forceinline__ float block_reduce_max(float val) {
+  __shared__ float smem[32];
+  int lane = threadIdx.x & 31;
+  int wid = threadIdx.x >> 5;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val = fmaxf(val, __shfl_down_sync(0xffffffffu, val, offset));
+  }
+  if (lane == 0) smem[wid] = val;
+  __syncthreads();
+  int nwarps = (blockDim.x + 31) >> 5;
+  val = (threadIdx.x < nwarps) ? smem[lane] : 0.0f;
+  if (wid == 0) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      val = fmaxf(val, __shfl_down_sync(0xffffffffu, val, offset));
+    }
+    if (lane == 0) smem[0] = val;
+  }
+  __syncthreads();
+  return smem[0];
+}
+
 __global__ void generic_rmsnorm_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w_bf16,
@@ -545,6 +566,281 @@ __global__ void generic_sdpa_bf16_warp_kernel(
     #pragma unroll
     for (int i = 0; i < E; ++i) {
       acc[i] = fmaf(beta, v_reg[i], acc[i] * alpha);
+    }
+  }
+
+  float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+  __nv_bfloat16* o_ptr = out + (static_cast<size_t>(m) * Hq + hq) * D;
+  store_f32_vec_as_bf16<VEC_PAIRS>(o_ptr, lane, acc, inv_l);
+}
+
+__global__ void generic_qk_norm_rope_kv_write_i8_kernel(
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ q_norm_bf16,
+    const float* __restrict__ q_norm_f32,
+    const __nv_bfloat16* __restrict__ k_norm_bf16,
+    const float* __restrict__ k_norm_f32,
+    const float* __restrict__ inv_freq,
+    __nv_bfloat16* __restrict__ q_out,
+    int8_t* __restrict__ k_cache,
+    int8_t* __restrict__ v_cache,
+    float* __restrict__ k_scale,
+    float* __restrict__ v_scale,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    bool apply_v_norm,
+    bool k_eq_v,
+    float eps,
+    const int32_t* __restrict__ d_pos_opt) {
+  int m = blockIdx.y;
+  int h_idx = blockIdx.x;
+  int pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
+  int half_d = D >> 1;
+
+  extern __shared__ float smem_all[];  // 2 * D floats: smem_head[0..D-1], smem_rot[D..2D-1]
+  float* smem_head = smem_all;
+  float* smem_rot = smem_all + D;
+
+  if (h_idx < Hq) {
+    const __nv_bfloat16* src = q_in + (static_cast<size_t>(m) * Hq + h_idx) * D;
+    __nv_bfloat16* dst = q_out + (static_cast<size_t>(m) * Hq + h_idx) * D;
+
+    float sq = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      float v = __bfloat162float(src[d]);
+      smem_head[d] = v;
+      sq += v * v;
+    }
+    bool has_qn = (q_norm_bf16 != nullptr || q_norm_f32 != nullptr);
+    float inv_rms = has_qn ? rsqrtf(block_reduce_sum(sq) / static_cast<float>(D) + eps) : 1.0f;
+    if (has_qn) {
+      for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float w = (q_norm_bf16 != nullptr) ? __bfloat162float(q_norm_bf16[d]) : q_norm_f32[d];
+        smem_head[d] = smem_head[d] * inv_rms * w;
+      }
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < half_d; j += blockDim.x) {
+      float x0 = smem_head[j];
+      float x1 = smem_head[j + half_d];
+      float c = 1.0f, s = 0.0f;
+      if (inv_freq != nullptr) {
+        float ang = static_cast<float>(pos) * inv_freq[j];
+        c = cosf(ang);
+        s = sinf(ang);
+      }
+      dst[j] = __float2bfloat16_rn(x0 * c - x1 * s);
+      dst[j + half_d] = __float2bfloat16_rn(x1 * c + x0 * s);
+    }
+  } else {
+    int kv_h = h_idx - Hq;
+    int slot = (ring_mode && window_size > 0) ? (pos % window_size) : pos;
+    if (slot < 0 || slot >= cache_cap) return;
+
+    const __nv_bfloat16* k_src = k_in + (static_cast<size_t>(m) * Hkv + kv_h) * D;
+    int8_t* k_dst = k_cache + (static_cast<size_t>(slot) * Hkv + kv_h) * D;
+    int8_t* v_dst = v_cache + (static_cast<size_t>(slot) * Hkv + kv_h) * D;
+    size_t sc_idx = static_cast<size_t>(slot) * Hkv + kv_h;
+
+    // 1. Write V first (when k_eq_v, V uses raw K BEFORE k_norm and RoPE).
+    const __nv_bfloat16* v_src = k_eq_v ? k_src : (v_in + (static_cast<size_t>(m) * Hkv + kv_h) * D);
+    if (v_src != nullptr) {
+      float sq_v = 0.0f;
+      float amax_v = 0.0f;
+      for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float vv = __bfloat162float(v_src[d]);
+        smem_head[d] = vv;
+        sq_v += vv * vv;
+      }
+      if (apply_v_norm) {
+        float inv_v = rsqrtf(block_reduce_sum(sq_v) / static_cast<float>(D) + eps);
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+          float nv = smem_head[d] * inv_v;
+          smem_head[d] = nv;
+          amax_v = fmaxf(amax_v, fabsf(nv));
+        }
+      } else {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+          amax_v = fmaxf(amax_v, fabsf(smem_head[d]));
+        }
+      }
+      float v_sc = fmaxf(block_reduce_max(amax_v) / 127.0f, 1e-8f);
+      float v_inv = 1.0f / v_sc;
+      if (threadIdx.x == 0) v_scale[sc_idx] = v_sc;
+      for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float qv = rintf(fminf(fmaxf(smem_head[d] * v_inv, -127.0f), 127.0f));
+        v_dst[d] = static_cast<int8_t>(static_cast<int>(qv));
+      }
+      __syncthreads();
+    }
+
+    // 2. Load K, apply optional k_norm and HF rotate_half RoPE, quantize to symmetric INT8.
+    float sq_k = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      float kv = __bfloat162float(k_src[d]);
+      smem_head[d] = kv;
+      sq_k += kv * kv;
+    }
+    bool has_kn = (k_norm_bf16 != nullptr || k_norm_f32 != nullptr);
+    float inv_k = has_kn ? rsqrtf(block_reduce_sum(sq_k) / static_cast<float>(D) + eps) : 1.0f;
+    if (has_kn) {
+      for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float w = (k_norm_bf16 != nullptr) ? __bfloat162float(k_norm_bf16[d]) : k_norm_f32[d];
+        smem_head[d] = smem_head[d] * inv_k * w;
+      }
+    }
+    __syncthreads();
+    float amax_k = 0.0f;
+    for (int j = threadIdx.x; j < half_d; j += blockDim.x) {
+      float x0 = smem_head[j];
+      float x1 = smem_head[j + half_d];
+      float c = 1.0f, s = 0.0f;
+      if (inv_freq != nullptr) {
+        float ang = static_cast<float>(pos) * inv_freq[j];
+        c = cosf(ang);
+        s = sinf(ang);
+      }
+      float r0 = x0 * c - x1 * s;
+      float r1 = x1 * c + x0 * s;
+      smem_rot[j] = r0;
+      smem_rot[j + half_d] = r1;
+      amax_k = fmaxf(amax_k, fmaxf(fabsf(r0), fabsf(r1)));
+    }
+    float k_sc = fmaxf(block_reduce_max(amax_k) / 127.0f, 1e-8f);
+    float k_inv = 1.0f / k_sc;
+    if (threadIdx.x == 0) k_scale[sc_idx] = k_sc;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      float qk = rintf(fminf(fmaxf(smem_rot[d] * k_inv, -127.0f), 127.0f));
+      k_dst[d] = static_cast<int8_t>(static_cast<int>(qk));
+    }
+  }
+}
+
+// Element layout matches load_bf16_vec_as_f32<VEC_PAIRS> 1-for-1 for every D in {64, 128, 256, 512}.
+template <int VEC_PAIRS>
+__device__ __forceinline__ void load_i8_vec_as_f32(
+    const int8_t* __restrict__ ptr,
+    int lane,
+    float out[2 * VEC_PAIRS]) {
+  if constexpr (VEC_PAIRS == 1) {
+    char2 v = reinterpret_cast<const char2*>(ptr)[lane];
+    out[0] = static_cast<float>(v.x);
+    out[1] = static_cast<float>(v.y);
+  } else if constexpr (VEC_PAIRS == 2) {
+    char4 v = reinterpret_cast<const char4*>(ptr)[lane];
+    out[0] = static_cast<float>(v.x);
+    out[1] = static_cast<float>(v.y);
+    out[2] = static_cast<float>(v.z);
+    out[3] = static_cast<float>(v.w);
+  } else if constexpr (VEC_PAIRS == 4) {
+    uint2 u = reinterpret_cast<const uint2*>(ptr)[lane];
+    const int8_t* b = reinterpret_cast<const int8_t*>(&u);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      out[i] = static_cast<float>(b[i]);
+    }
+  } else {
+    static_assert(VEC_PAIRS == 8, "unsupported VEC_PAIRS");
+    const uint2* u2 = reinterpret_cast<const uint2*>(ptr);
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      uint2 u = u2[lane + c * 32];
+      const int8_t* b = reinterpret_cast<const int8_t*>(&u);
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        out[c * 8 + i] = static_cast<float>(b[i]);
+      }
+    }
+  }
+}
+
+template <int VEC_PAIRS>
+__global__ void generic_sdpa_i8_warp_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const int8_t* __restrict__ k_cache,
+    const int8_t* __restrict__ v_cache,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    __nv_bfloat16* __restrict__ out,
+    int Hq,
+    int Hkv,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    float scale,
+    const int32_t* __restrict__ d_pos_opt) {
+  constexpr int D = VEC_PAIRS * 64;
+  constexpr int E = 2 * VEC_PAIRS;
+  int lane = threadIdx.x;
+  int hq = blockIdx.x;
+  int m = blockIdx.y;
+  int q_pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
+  int gqa = Hq / Hkv;
+  int hkv = hq / gqa;
+
+  int kv_start = 0;
+  if (window_size > 0 && q_pos - window_size + 1 > 0) {
+    kv_start = q_pos - window_size + 1;
+  }
+  int kv_end = q_pos + 1;
+  if (!ring_mode && kv_end > cache_cap) {
+    kv_end = cache_cap;
+  }
+
+  const __nv_bfloat16* q_ptr = q + (static_cast<size_t>(m) * Hq + hq) * D;
+  float q_reg[E];
+  float acc[E];
+  load_bf16_vec_as_f32<VEC_PAIRS>(q_ptr, lane, q_reg);
+  #pragma unroll
+  for (int i = 0; i < E; ++i) {
+    q_reg[i] *= scale;
+    acc[i] = 0.0f;
+  }
+
+  float m_i = -INFINITY;
+  float l_i = 0.0f;
+
+  for (int p = kv_start; p < kv_end; ++p) {
+    int slot = (ring_mode && window_size > 0) ? (p % window_size) : p;
+    size_t sc_idx = static_cast<size_t>(slot) * Hkv + hkv;
+    const int8_t* k_ptr = k_cache + sc_idx * D;
+    const int8_t* v_ptr = v_cache + sc_idx * D;
+    float ks = k_scale[sc_idx];
+    float vs = v_scale[sc_idx];
+
+    float k_reg[E];
+    load_i8_vec_as_f32<VEC_PAIRS>(k_ptr, lane, k_reg);
+    float partial = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < E; ++i) {
+      partial = fmaf(q_reg[i], k_reg[i], partial);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      partial += __shfl_xor_sync(0xffffffffu, partial, off);
+    }
+    partial *= ks;
+
+    float m_new = fmaxf(m_i, partial);
+    float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+    float beta = expf(partial - m_new);
+    l_i = l_i * alpha + beta;
+    m_i = m_new;
+
+    float pv = beta * vs;
+    float v_reg[E];
+    load_i8_vec_as_f32<VEC_PAIRS>(v_ptr, lane, v_reg);
+    #pragma unroll
+    for (int i = 0; i < E; ++i) {
+      acc[i] = fmaf(pv, v_reg[i], acc[i] * alpha);
     }
   }
 
@@ -1257,6 +1553,84 @@ cudaError_t generic_sdpa_bf16(
   } else if (D == 512) {
     generic_sdpa_bf16_warp_kernel<8><<<grid, 32, 0, stream>>>(
         q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
+  } else {
+    return cudaErrorInvalidValue;
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t generic_qk_norm_rope_kv_write_i8(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_bf16,
+    const float* q_norm_f32,
+    const __nv_bfloat16* k_norm_bf16,
+    const float* k_norm_f32,
+    const float* inv_freq,
+    __nv_bfloat16* q_out,
+    int8_t* k_cache,
+    int8_t* v_cache,
+    float* k_scale,
+    float* v_scale,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    bool apply_v_norm,
+    bool k_eq_v,
+    float eps,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
+  if (M <= 0 || Hq <= 0 || Hkv <= 0 || (D != 64 && D != 128 && D != 256 && D != 512)) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(Hq + Hkv, M);
+  int threads = (D >= 256) ? 128 : 64;
+  size_t smem = static_cast<size_t>(2 * D) * sizeof(float);
+  generic_qk_norm_rope_kv_write_i8_kernel<<<grid, threads, smem, stream>>>(
+      q_in, k_in, v_in, q_norm_bf16, q_norm_f32, k_norm_bf16, k_norm_f32, inv_freq,
+      q_out, k_cache, v_cache, k_scale, v_scale, Hq, Hkv, D, start_pos, cache_cap, window_size,
+      ring_mode, apply_v_norm, k_eq_v, eps, d_pos_opt);
+  return cudaGetLastError();
+}
+
+cudaError_t generic_sdpa_i8(
+    const __nv_bfloat16* q,
+    const int8_t* k_cache,
+    const int8_t* v_cache,
+    const float* k_scale,
+    const float* v_scale,
+    __nv_bfloat16* out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    float scale,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
+  if (M <= 0 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0) return cudaErrorInvalidValue;
+  dim3 grid(Hq, M);
+  if (D == 64) {
+    generic_sdpa_i8_warp_kernel<1><<<grid, 32, 0, stream>>>(
+        q, k_cache, v_cache, k_scale, v_scale, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
+  } else if (D == 128) {
+    generic_sdpa_i8_warp_kernel<2><<<grid, 32, 0, stream>>>(
+        q, k_cache, v_cache, k_scale, v_scale, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
+  } else if (D == 256) {
+    generic_sdpa_i8_warp_kernel<4><<<grid, 32, 0, stream>>>(
+        q, k_cache, v_cache, k_scale, v_scale, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
+  } else if (D == 512) {
+    generic_sdpa_i8_warp_kernel<8><<<grid, 32, 0, stream>>>(
+        q, k_cache, v_cache, k_scale, v_scale, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
   } else {
     return cudaErrorInvalidValue;
   }

@@ -198,6 +198,10 @@ struct LayerWeights {
 
   __nv_bfloat16* k_cache = nullptr;
   __nv_bfloat16* v_cache = nullptr;
+  int8_t* k_cache_i8 = nullptr;
+  int8_t* v_cache_i8 = nullptr;
+  float* k_scale = nullptr;
+  float* v_scale = nullptr;
 
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -214,6 +218,7 @@ struct LayerWeights {
     down_proj.free_all();
     moe.free_all();
     f(k_cache); f(v_cache);
+    f(k_cache_i8); f(v_cache_i8); f(k_scale); f(v_scale);
   }
 };
 
@@ -1223,6 +1228,8 @@ struct GenericEngine::Impl {
   cudaStream_t stream = nullptr;
 
   bool use_geglu = false;
+  bool use_i8_kv = false;
+  bool dense_async_dma = false;
   __nv_bfloat16* embed_tokens = nullptr;
   const __nv_bfloat16* h_embed_mmap = nullptr;
   const float* h_embed_mmap_f32 = nullptr;
@@ -1241,9 +1248,11 @@ struct GenericEngine::Impl {
   bool decode_warmed_up = false;
   int32_t* h_decode_meta_pin = nullptr;  // [tok_id, pos]
 
-  // Reusable device staging buffers for offloaded projections.
+  // Reusable device staging buffers for offloaded projections (d_stage_b/s alias slot 0).
   uint8_t* d_stage_b = nullptr;
   uint8_t* d_stage_s = nullptr;
+  uint8_t* d_lin_b[2] = {nullptr, nullptr};
+  uint8_t* d_lin_s[2] = {nullptr, nullptr};
   __nv_bfloat16* d_stage_bf16 = nullptr;
 
   // Double-buffered async DMA stream & staging slots for offloaded NVFP4 MoE experts.
@@ -1332,7 +1341,9 @@ struct GenericEngine::Impl {
     lm_head_proj.free_all();
     f(final_norm);
     for (auto& L : layers) L.free_all();
-    f(d_stage_b); f(d_stage_s); f(d_stage_bf16);
+    f(d_lin_b[0]); f(d_lin_b[1]); f(d_lin_s[0]); f(d_lin_s[1]);
+    d_stage_b = nullptr; d_stage_s = nullptr;
+    f(d_stage_bf16);
     for (int s = 0; s < 2; ++s) {
       f(d_exp_packed[s]);
       for (int k = 0; k < 3; ++k) {
@@ -1478,8 +1489,74 @@ struct GenericEngine::Impl {
     return cuda::generic_embed_bf16(embed_tokens, d_toks, x, M, mc.vocab_size, mc.hidden_size, mc.embed_scale, stream);
   }
 
+  cudaError_t prefetch_dense_nvfp4(const LinearProj& p, int slot) {
+    cudaError_t ce = cudaStreamWaitEvent(dma_stream, dma_done_ev[slot], 0);
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(d_lin_b[slot], p.h_b, p.b_bytes, cudaMemcpyHostToDevice, dma_stream);
+    }
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(d_lin_s[slot], p.h_s, p.s_bytes, cudaMemcpyHostToDevice, dma_stream);
+    }
+    if (ce == cudaSuccess) {
+      ce = cudaEventRecord(dma_ready_ev[slot], dma_stream);
+    }
+    return ce;
+  }
+
+  cudaError_t run_prefetched_nvfp4(const LinearProj& p, int slot, const __nv_bfloat16* in, __nv_bfloat16* out) {
+    cudaError_t ce = cudaStreamWaitEvent(stream, dma_ready_ev[slot], 0);
+    if (ce == cudaSuccess) {
+      ce = cuda::marlin_w4a16_linear(
+          in,
+          reinterpret_cast<const uint4*>(d_lin_b[slot]),
+          reinterpret_cast<const uint4*>(d_lin_s[slot]),
+          p.w_pts, false, out, 1, p.N, p.K, stream, p.s_base);
+    }
+    if (ce == cudaSuccess) {
+      ce = cudaEventRecord(dma_done_ev[slot], stream);
+    }
+    if (ce == cudaSuccess && p.bias != nullptr) {
+      ce = cuda::generic_add_bias_bf16(out, p.bias, 1, p.N, stream);
+    }
+    return ce;
+  }
+
+  const LinearProj* first_offloaded_dense_nvfp4(int li) const {
+    if (li < 0 || li >= mc.num_layers) return nullptr;
+    const auto& L = layers[li];
+    if (L.moe.enabled) return nullptr;
+    if (L.has_fused_gate_up) {
+      if (L.gate_up_proj.offloaded && L.gate_up_proj.is_nvfp4) return &L.gate_up_proj;
+      if (L.down_proj.offloaded && L.down_proj.is_nvfp4) return &L.down_proj;
+    } else {
+      if (L.gate_proj.offloaded && L.gate_proj.is_nvfp4) return &L.gate_proj;
+      if (L.up_proj.offloaded && L.up_proj.is_nvfp4) return &L.up_proj;
+      if (L.down_proj.offloaded && L.down_proj.is_nvfp4) return &L.down_proj;
+    }
+    return nullptr;
+  }
+
   cudaError_t run_layers(int li_begin, int li_end, int M, int start_pos, const int32_t* d_pos_opt) {
     cudaError_t ce = cudaSuccess;
+    const bool use_dp =
+        (M == 1 && dense_async_dma && d_lin_b[1] != nullptr && d_lin_s[1] != nullptr &&
+         dma_stream != nullptr && d_pos_opt == nullptr);
+    const LinearProj* pf_proj = nullptr;
+    int pf_slot = 0;
+    if (use_dp) {
+      int first_pf_li = li_begin;
+      while (first_pf_li < li_end && !layers[first_pf_li].moe.enabled &&
+             first_offloaded_dense_nvfp4(first_pf_li) == nullptr) {
+        ++first_pf_li;
+      }
+      const LinearProj* p0 = (first_pf_li < li_end) ? first_offloaded_dense_nvfp4(first_pf_li) : nullptr;
+      if (p0 != nullptr) {
+        ce = prefetch_dense_nvfp4(*p0, 0);
+        if (ce != cudaSuccess) return ce;
+        pf_proj = p0;
+        pf_slot = 0;
+      }
+    }
     for (int li = li_begin; li < li_end; ++li) {
       const auto& L = layers[li];
       int q_dim = mc.num_heads * L.head_dim;
@@ -1507,20 +1584,38 @@ struct GenericEngine::Impl {
         if (ce == cudaSuccess && !L.k_eq_v) ce = run_linear(L.v_proj, h, v_buf, M);
       }
       if (ce == cudaSuccess) {
-        ce = cuda::generic_qk_norm_rope_kv_write(
-            q_in_ptr, k_in_ptr, v_in_ptr,
-            L.q_norm, nullptr, L.k_norm, nullptr, L.inv_freq,
-            q_rope, L.k_cache, L.v_cache,
-            M, mc.num_heads, L.kv_heads, L.head_dim,
-            start_pos, L.cache_cap, L.window_size, L.ring_mode,
-            mc.use_v_norm, L.k_eq_v, mc.norm_eps, stream, d_pos_opt);
+        if (use_i8_kv) {
+          ce = cuda::generic_qk_norm_rope_kv_write_i8(
+              q_in_ptr, k_in_ptr, v_in_ptr,
+              L.q_norm, nullptr, L.k_norm, nullptr, L.inv_freq,
+              q_rope, L.k_cache_i8, L.v_cache_i8, L.k_scale, L.v_scale,
+              M, mc.num_heads, L.kv_heads, L.head_dim,
+              start_pos, L.cache_cap, L.window_size, L.ring_mode,
+              mc.use_v_norm, L.k_eq_v, mc.norm_eps, stream, d_pos_opt);
+        } else {
+          ce = cuda::generic_qk_norm_rope_kv_write(
+              q_in_ptr, k_in_ptr, v_in_ptr,
+              L.q_norm, nullptr, L.k_norm, nullptr, L.inv_freq,
+              q_rope, L.k_cache, L.v_cache,
+              M, mc.num_heads, L.kv_heads, L.head_dim,
+              start_pos, L.cache_cap, L.window_size, L.ring_mode,
+              mc.use_v_norm, L.k_eq_v, mc.norm_eps, stream, d_pos_opt);
+        }
       }
       if (ce == cudaSuccess) {
-        ce = cuda::generic_sdpa_bf16(
-            q_rope, L.k_cache, L.v_cache, attn_out,
-            M, mc.num_heads, L.kv_heads, L.head_dim,
-            start_pos, L.cache_cap, L.window_size, L.ring_mode,
-            scale, stream, d_pos_opt);
+        if (use_i8_kv) {
+          ce = cuda::generic_sdpa_i8(
+              q_rope, L.k_cache_i8, L.v_cache_i8, L.k_scale, L.v_scale, attn_out,
+              M, mc.num_heads, L.kv_heads, L.head_dim,
+              start_pos, L.cache_cap, L.window_size, L.ring_mode,
+              scale, stream, d_pos_opt);
+        } else {
+          ce = cuda::generic_sdpa_bf16(
+              q_rope, L.k_cache, L.v_cache, attn_out,
+              M, mc.num_heads, L.kv_heads, L.head_dim,
+              start_pos, L.cache_cap, L.window_size, L.ring_mode,
+              scale, stream, d_pos_opt);
+        }
       }
       if (ce == cudaSuccess) ce = run_linear(L.o_proj, attn_out, o_out, M);
       if (ce == cudaSuccess && L.post_attn_ln != nullptr) {
@@ -1909,23 +2004,83 @@ struct GenericEngine::Impl {
           }
         }
       } else if (ce == cudaSuccess) {
-        if (L.has_fused_gate_up) {
-          ce = run_linear(L.gate_up_proj, h, gate_buf, M);
-          if (ce == cudaSuccess) {
-            ce = use_geglu
-                ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream)
-                : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream);
+        if (use_dp && L.has_fused_gate_up) {
+          bool gu_off = L.gate_up_proj.offloaded && L.gate_up_proj.is_nvfp4;
+          bool dn_off = L.down_proj.offloaded && L.down_proj.is_nvfp4;
+          const LinearProj* next_p = nullptr;
+          for (int nj = li + 1; nj < li_end; ++nj) {
+            if (layers[nj].moe.enabled) break;
+            next_p = first_offloaded_dense_nvfp4(nj);
+            if (next_p != nullptr) break;
+          }
+          if (gu_off && pf_proj == &L.gate_up_proj) {
+            int gu_slot = pf_slot;
+            int dn_slot = gu_slot ^ 1;
+            pf_proj = nullptr;
+            if (dn_off) {
+              ce = prefetch_dense_nvfp4(L.down_proj, dn_slot);
+            } else if (next_p != nullptr) {
+              ce = prefetch_dense_nvfp4(*next_p, dn_slot);
+              if (ce == cudaSuccess) { pf_proj = next_p; pf_slot = dn_slot; }
+            }
+            if (ce == cudaSuccess) ce = run_prefetched_nvfp4(L.gate_up_proj, gu_slot, h, gate_buf);
+            if (ce == cudaSuccess) {
+              ce = use_geglu
+                  ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream)
+                  : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream);
+            }
+            if (dn_off) {
+              if (ce == cudaSuccess && next_p != nullptr) {
+                ce = prefetch_dense_nvfp4(*next_p, gu_slot);
+                if (ce == cudaSuccess) { pf_proj = next_p; pf_slot = gu_slot; }
+              }
+              if (ce == cudaSuccess) ce = run_prefetched_nvfp4(L.down_proj, dn_slot, mid_buf, mlp_out);
+            } else if (ce == cudaSuccess) {
+              ce = run_linear(L.down_proj, mid_buf, mlp_out, M);
+            }
+          } else if (!gu_off && dn_off && pf_proj == &L.down_proj) {
+            int dn_slot = pf_slot;
+            int next_slot = dn_slot ^ 1;
+            pf_proj = nullptr;
+            ce = run_linear(L.gate_up_proj, h, gate_buf, M);
+            if (ce == cudaSuccess) {
+              ce = use_geglu
+                  ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream)
+                  : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream);
+            }
+            if (ce == cudaSuccess && next_p != nullptr) {
+              ce = prefetch_dense_nvfp4(*next_p, next_slot);
+              if (ce == cudaSuccess) { pf_proj = next_p; pf_slot = next_slot; }
+            }
+            if (ce == cudaSuccess) ce = run_prefetched_nvfp4(L.down_proj, dn_slot, mid_buf, mlp_out);
+          } else {
+            ce = run_linear(L.gate_up_proj, h, gate_buf, M);
+            if (ce == cudaSuccess) {
+              ce = use_geglu
+                  ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream)
+                  : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream);
+            }
+            if (ce == cudaSuccess) ce = run_linear(L.down_proj, mid_buf, mlp_out, M);
           }
         } else {
-          ce = run_linear(L.gate_proj, h, gate_buf, M);
-          if (ce == cudaSuccess) ce = run_linear(L.up_proj, h, up_buf, M);
-          if (ce == cudaSuccess) {
-            ce = use_geglu
-                ? cuda::generic_geglu_bf16(gate_buf, up_buf, mid_buf, M, mc.ffn_dim, stream)
-                : cuda::generic_swiglu_bf16(gate_buf, up_buf, mid_buf, M, mc.ffn_dim, stream);
+          if (L.has_fused_gate_up) {
+            ce = run_linear(L.gate_up_proj, h, gate_buf, M);
+            if (ce == cudaSuccess) {
+              ce = use_geglu
+                  ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream)
+                  : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, M, mc.ffn_dim, stream);
+            }
+          } else {
+            ce = run_linear(L.gate_proj, h, gate_buf, M);
+            if (ce == cudaSuccess) ce = run_linear(L.up_proj, h, up_buf, M);
+            if (ce == cudaSuccess) {
+              ce = use_geglu
+                  ? cuda::generic_geglu_bf16(gate_buf, up_buf, mid_buf, M, mc.ffn_dim, stream)
+                  : cuda::generic_swiglu_bf16(gate_buf, up_buf, mid_buf, M, mc.ffn_dim, stream);
+            }
           }
+          if (ce == cudaSuccess) ce = run_linear(L.down_proj, mid_buf, mlp_out, M);
         }
-        if (ce == cudaSuccess) ce = run_linear(L.down_proj, mid_buf, mlp_out, M);
       }
       if (ce == cudaSuccess && L.post_ffn_ln != nullptr) {
         ce = cuda::generic_rmsnorm_bf16(mlp_out, L.post_ffn_ln, nullptr, mlp_out, M, mc.hidden_size, mc.norm_eps, stream);
@@ -2078,6 +2233,8 @@ GenericEngine* GenericEngine::create(
   I->mc = mc;
   I->cfg = *cfg;
   I->use_geglu = (mc.hidden_act.find("gelu") != std::string::npos);
+  I->use_i8_kv = (cfg->kv_dtype != 0);
+  I->dense_async_dma = !(std::getenv("SMIDDY_DENSE_ASYNC_DMA") && std::string(std::getenv("SMIDDY_DENSE_ASYNC_DMA")) == "0");
 
   if (cudaStreamCreate(&I->stream) != cudaSuccess ||
       cuda::init_marlin_scratch(0, I->stream) != cudaSuccess) {
@@ -2107,7 +2264,11 @@ GenericEngine* GenericEngine::create(
     L.ring_mode = (!L.is_global && mc.sliding_window > 0 && mc.sliding_window < max_ctx);
     L.cache_cap = L.ring_mode ? (mc.sliding_window + Impl::kChunkM) : max_ctx;
     int kv_dim = L.kv_heads * L.head_dim;
-    total_kv_bytes += 2ULL * static_cast<uint64_t>(L.cache_cap) * kv_dim * sizeof(__nv_bfloat16);
+    uint64_t kv_plane_b = I->use_i8_kv
+        ? (static_cast<uint64_t>(L.cache_cap) * kv_dim * sizeof(int8_t) +
+           static_cast<uint64_t>(L.cache_cap) * L.kv_heads * sizeof(float))
+        : (static_cast<uint64_t>(L.cache_cap) * kv_dim * sizeof(__nv_bfloat16));
+    total_kv_bytes += 2ULL * kv_plane_b;
     I->max_q_dim = std::max(I->max_q_dim, mc.num_heads * L.head_dim);
     I->max_kv_dim = std::max(I->max_kv_dim, kv_dim);
   }
@@ -2117,9 +2278,13 @@ GenericEngine* GenericEngine::create(
     I->max_top_k = std::max(1, mc.num_experts_per_tok);
   }
   size_t init_free = 0, init_total = 0;
-  uint64_t headroom_bytes = 1024ULL * 1024 * 1024;
+  uint64_t headroom_bytes = 512ULL * 1024 * 1024;
   if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess && init_total > 0) {
-    headroom_bytes = std::clamp<uint64_t>(init_total / 16ULL, 512ULL * 1024 * 1024, 1024ULL * 1024 * 1024);
+    headroom_bytes = std::clamp<uint64_t>(init_total / 24ULL, 384ULL * 1024 * 1024, 512ULL * 1024 * 1024);
+  }
+  if (const char* hr_env = std::getenv("SMIDDY_VRAM_HEADROOM_MB")) {
+    long mb = std::atol(hr_env);
+    if (mb > 0) headroom_bytes = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
   }
   // Exact scratch buffer reservation (matches allocations below) + Marlin split-K (21 MiB) + 64 MiB margin.
   const uint64_t cm_u64 = Impl::kChunkM;
@@ -2147,8 +2312,15 @@ GenericEngine* GenericEngine::create(
         2ULL * (cm_u64 * mc.hidden_size + std::max(cm_u64, tk_u64) * mc.hidden_size) +
         2ULL * exp_packed_est;                                         // d_exp_packed[2]
   }
-  const uint64_t reserve_bytes =
-      total_kv_bytes + exact_scratch_bytes + 21ULL * 1024 * 1024 + 64ULL * 1024 * 1024 + headroom_bytes;
+  uint64_t dense_stage_reserve = 0;
+  if (I->max_E == 0 && I->dense_async_dma) {
+    uint64_t est_gu = 2ULL * static_cast<uint64_t>(mc.ffn_dim) *
+                      (static_cast<uint64_t>(mc.hidden_size / 2) + static_cast<uint64_t>(mc.hidden_size / 16));
+    dense_stage_reserve = 2ULL * est_gu;
+  }
+  const uint64_t base_reserve_bytes =
+      exact_scratch_bytes + dense_stage_reserve + 21ULL * 1024 * 1024 + 64ULL * 1024 * 1024 + headroom_bytes;
+  uint64_t remaining_kv_bytes = total_kv_bytes;
 
   uint64_t resident_bytes = 0;
   uint64_t offloaded_bytes = 0;
@@ -2204,7 +2376,7 @@ GenericEngine* GenericEngine::create(
       (I->archive.find("lm_head.weight") != nullptr || I->archive.find("lm_head.weight_scale_2") != nullptr)) {
     I->has_untied_head = true;
     if (!load_linear_proj(
-            I->archive, "lm_head", mc.vocab_size, mc.hidden_size, false, reserve_bytes,
+            I->archive, "lm_head", mc.vocab_size, mc.hidden_size, false, base_reserve_bytes + remaining_kv_bytes,
             &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
             I->stream, I->lm_head_proj, err_buf, err_cap)) {
       delete ge;
@@ -2249,12 +2421,13 @@ GenericEngine* GenericEngine::create(
     L.layer_scalar = load_scalar_f32_opt(I->archive, p + ".layer_scalar", I->stream, &ok, err_buf, err_cap);
     if (!ok) { delete ge; return nullptr; }
 
+    const uint64_t pass_a_res = base_reserve_bytes + remaining_kv_bytes;
     if (!L.k_eq_v) {
       int fr = load_fused_linear_proj(
           I->archive,
           {p + ".self_attn.q_proj", p + ".self_attn.k_proj", p + ".self_attn.v_proj"},
           {q_dim, kv_dim, kv_dim}, mc.hidden_size,
-          false, false, reserve_bytes,
+          false, false, pass_a_res,
           &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
           I->stream, L.qkv_proj, err_buf, err_cap);
       if (fr < 0) { delete ge; return nullptr; }
@@ -2266,15 +2439,15 @@ GenericEngine* GenericEngine::create(
     }
     if (!L.has_fused_qkv) {
       if (!load_linear_proj(
-              I->archive, p + ".self_attn.q_proj", q_dim, mc.hidden_size, false, reserve_bytes,
+              I->archive, p + ".self_attn.q_proj", q_dim, mc.hidden_size, false, pass_a_res,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               I->stream, L.q_proj, err_buf, err_cap) ||
           !load_linear_proj(
-              I->archive, p + ".self_attn.k_proj", kv_dim, mc.hidden_size, false, reserve_bytes,
+              I->archive, p + ".self_attn.k_proj", kv_dim, mc.hidden_size, false, pass_a_res,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               I->stream, L.k_proj, err_buf, err_cap) ||
           (!L.k_eq_v && !load_linear_proj(
-              I->archive, p + ".self_attn.v_proj", kv_dim, mc.hidden_size, false, reserve_bytes,
+              I->archive, p + ".self_attn.v_proj", kv_dim, mc.hidden_size, false, pass_a_res,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               I->stream, L.v_proj, err_buf, err_cap))) {
         delete ge;
@@ -2285,7 +2458,7 @@ GenericEngine* GenericEngine::create(
       if (!L.k_eq_v && L.v_proj.is_nvfp4 && L.v_proj.s_base >= 0) ++s6b_lin;
     }
     if (!load_linear_proj(
-            I->archive, p + ".self_attn.o_proj", mc.hidden_size, q_dim, false, reserve_bytes,
+            I->archive, p + ".self_attn.o_proj", mc.hidden_size, q_dim, false, pass_a_res,
             &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
             I->stream, L.o_proj, err_buf, err_cap)) {
       delete ge;
@@ -2320,16 +2493,34 @@ GenericEngine* GenericEngine::create(
       return nullptr;
     }
 
-    size_t kv_bytes = size_t(L.cache_cap) * kv_dim * sizeof(__nv_bfloat16);
-    if (cudaMalloc(&L.k_cache, kv_bytes) != cudaSuccess ||
-        cudaMalloc(&L.v_cache, kv_bytes) != cudaSuccess) {
-      set_err(err_buf, err_cap, "OOM allocating KV cache for layer " + std::to_string(li));
-      delete ge;
-      return nullptr;
+    if (I->use_i8_kv) {
+      size_t kv_i8_b = size_t(L.cache_cap) * kv_dim * sizeof(int8_t);
+      size_t kv_sc_b = size_t(L.cache_cap) * L.kv_heads * sizeof(float);
+      if (cudaMalloc(&L.k_cache_i8, kv_i8_b) != cudaSuccess ||
+          cudaMalloc(&L.v_cache_i8, kv_i8_b) != cudaSuccess ||
+          cudaMalloc(&L.k_scale, kv_sc_b) != cudaSuccess ||
+          cudaMalloc(&L.v_scale, kv_sc_b) != cudaSuccess) {
+        set_err(err_buf, err_cap, "OOM allocating INT8 KV cache for layer " + std::to_string(li));
+        delete ge;
+        return nullptr;
+      }
+      uint64_t dec = 2ULL * (kv_i8_b + kv_sc_b);
+      remaining_kv_bytes = (remaining_kv_bytes > dec) ? (remaining_kv_bytes - dec) : 0ULL;
+    } else {
+      size_t kv_bytes = size_t(L.cache_cap) * kv_dim * sizeof(__nv_bfloat16);
+      if (cudaMalloc(&L.k_cache, kv_bytes) != cudaSuccess ||
+          cudaMalloc(&L.v_cache, kv_bytes) != cudaSuccess) {
+        set_err(err_buf, err_cap, "OOM allocating KV cache for layer " + std::to_string(li));
+        delete ge;
+        return nullptr;
+      }
+      uint64_t dec = 2ULL * kv_bytes;
+      remaining_kv_bytes = (remaining_kv_bytes > dec) ? (remaining_kv_bytes - dec) : 0ULL;
     }
   }
 
   // ==================== PASS B: MoE expert slabs & dense MLPs ====================
+  // All KV caches are already allocated in Pass A, so Pass B reserves only `base_reserve_bytes`.
   for (int li = 0; li < mc.num_layers; ++li) {
     auto& L = I->layers[li];
     std::string p = base_pfx + ".layers." + std::to_string(li);
@@ -2339,7 +2530,7 @@ GenericEngine* GenericEngine::create(
       int moe_ffn = (mc.moe_intermediate_size > 0) ? mc.moe_intermediate_size : mc.ffn_dim;
       if (!load_moe_block(
               I->archive, p, mc.num_experts, std::max(1, mc.num_experts_per_tok),
-              mc.hidden_size, moe_ffn, force_mlp_offload, reserve_bytes,
+              mc.hidden_size, moe_ffn, force_mlp_offload, base_reserve_bytes,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               &max_exp_packed_stride, &need_unfused_dma,
               I->stream, L.moe, err_buf, err_cap)) {
@@ -2356,7 +2547,7 @@ GenericEngine* GenericEngine::create(
           I->archive,
           {p + ".mlp.gate_proj", p + ".mlp.up_proj"},
           {mc.ffn_dim, mc.ffn_dim}, mc.hidden_size,
-          force_mlp_offload, true, reserve_bytes,
+          force_mlp_offload, true, base_reserve_bytes,
           &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
           I->stream, L.gate_up_proj, err_buf, err_cap);
       if (fr < 0) { delete ge; return nullptr; }
@@ -2366,11 +2557,11 @@ GenericEngine* GenericEngine::create(
         if (L.gate_up_proj.is_nvfp4 && L.gate_up_proj.s_base >= 0) ++s6b_lin;
       } else {
         if (!load_linear_proj(
-                I->archive, p + ".mlp.gate_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, reserve_bytes,
+                I->archive, p + ".mlp.gate_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, base_reserve_bytes,
                 &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
                 I->stream, L.gate_proj, err_buf, err_cap) ||
             !load_linear_proj(
-                I->archive, p + ".mlp.up_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, reserve_bytes,
+                I->archive, p + ".mlp.up_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, base_reserve_bytes,
                 &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
                 I->stream, L.up_proj, err_buf, err_cap)) {
           delete ge;
@@ -2380,7 +2571,7 @@ GenericEngine* GenericEngine::create(
         if (L.up_proj.is_nvfp4 && L.up_proj.s_base >= 0) ++s6b_lin;
       }
       if (!load_linear_proj(
-              I->archive, p + ".mlp.down_proj", mc.hidden_size, mc.ffn_dim, force_mlp_offload, reserve_bytes,
+              I->archive, p + ".mlp.down_proj", mc.hidden_size, mc.ffn_dim, force_mlp_offload, base_reserve_bytes,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               I->stream, L.down_proj, err_buf, err_cap)) {
         delete ge;
@@ -2390,21 +2581,63 @@ GenericEngine* GenericEngine::create(
     }
   }
 
-  // Allocate reusable staging buffers for offloaded projections.
-  if (max_stage_b > 0 && cudaMalloc(&I->d_stage_b, max_stage_b) != cudaSuccess) {
+  // Allocate reusable staging buffers for offloaded projections (slot 1 enables dense async DMA).
+  if (max_stage_b > 0 && cudaMalloc(&I->d_lin_b[0], max_stage_b) != cudaSuccess) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating NVFP4 offload staging buffer (b)");
     delete ge;
     return nullptr;
   }
-  if (max_stage_s > 0 && cudaMalloc(&I->d_stage_s, max_stage_s) != cudaSuccess) {
+  if (max_stage_s > 0 && cudaMalloc(&I->d_lin_s[0], max_stage_s) != cudaSuccess) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating NVFP4 offload staging buffer (s)");
     delete ge;
     return nullptr;
   }
+  I->d_stage_b = I->d_lin_b[0];
+  I->d_stage_s = I->d_lin_s[0];
   if (max_stage_bf16 > 0 && cudaMalloc(&I->d_stage_bf16, max_stage_bf16) != cudaSuccess) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating BF16 offload staging buffer");
     delete ge;
     return nullptr;
+  }
+  bool all_attn_res = true;
+  for (int li = 0; li < mc.num_layers; ++li) {
+    const auto& L = I->layers[li];
+    if (L.q_proj.offloaded || L.k_proj.offloaded || L.v_proj.offloaded ||
+        L.qkv_proj.offloaded || L.o_proj.offloaded) {
+      all_attn_res = false;
+      break;
+    }
+  }
+  if (!all_attn_res) I->dense_async_dma = false;
+  if (I->dense_async_dma && I->max_E == 0 && max_stage_b > 0 && max_stage_s > 0) {
+    size_t free_dp = 0, total_dp = 0;
+    if (cudaMemGetInfo(&free_dp, &total_dp) == cudaSuccess &&
+        free_dp > max_stage_b + max_stage_s + headroom_bytes) {
+      if (cudaMalloc(&I->d_lin_b[1], max_stage_b) == cudaSuccess &&
+          cudaMalloc(&I->d_lin_s[1], max_stage_s) == cudaSuccess) {
+        if (cudaStreamCreateWithFlags(&I->dma_stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreateWithFlags(&I->dma_ready_ev[0], cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&I->dma_ready_ev[1], cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&I->dma_done_ev[0], cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&I->dma_done_ev[1], cudaEventDisableTiming) == cudaSuccess) {
+          cudaEventRecord(I->dma_done_ev[0], I->stream);
+          cudaEventRecord(I->dma_done_ev[1], I->stream);
+        } else {
+          if (I->d_lin_b[1]) { cudaFree(I->d_lin_b[1]); I->d_lin_b[1] = nullptr; }
+          if (I->d_lin_s[1]) { cudaFree(I->d_lin_s[1]); I->d_lin_s[1] = nullptr; }
+          I->dense_async_dma = false;
+        }
+      } else {
+        if (I->d_lin_b[1]) { cudaFree(I->d_lin_b[1]); I->d_lin_b[1] = nullptr; }
+        if (I->d_lin_s[1]) { cudaFree(I->d_lin_s[1]); I->d_lin_s[1] = nullptr; }
+        cudaGetLastError();
+        I->dense_async_dma = false;
+      }
+    } else {
+      I->dense_async_dma = false;
+    }
+  } else if (I->max_E > 0 || max_stage_b == 0) {
+    I->dense_async_dma = false;
   }
 
   const size_t cm = Impl::kChunkM;
@@ -2550,12 +2783,13 @@ GenericEngine* GenericEngine::create(
 
   cudaStreamSynchronize(I->stream);
   std::fprintf(stderr,
-               "[smiddy] GenericEngine loaded model_type=%s (%dL, prefix=%s, act=%s): "
+               "[smiddy] GenericEngine loaded model_type=%s (%dL, prefix=%s, act=%s, kv_dtype=%s): "
                "resident=%.2f GB, offloaded=%.2f GB, kv=%.2f GB, headroom=%.0f MiB, "
                "fused_qkv=%d, fused_dense_gu=%d, fused_moe_gu=%d, moe_res=%d, moe_off=%d, "
-               "s6b_lin=%d, s6b_moe_gu=%d, s6b_moe_dn=%d, embed_mmap=%d, decode_graph=%s(%d/%d), "
+               "s6b_lin=%d, s6b_moe_gu=%d, s6b_moe_dn=%d, embed_mmap=%d, dense_async_dma=%d, decode_graph=%s(%d/%d), "
                "exp_lru_slots=%d (%.0f MiB)\n",
                mc.model_type.c_str(), mc.num_layers, base_pfx.c_str(), mc.hidden_act.c_str(),
+               I->use_i8_kv ? "i8" : "bf16",
                static_cast<double>(resident_bytes) / 1e9,
                static_cast<double>(offloaded_bytes) / 1e9,
                static_cast<double>(total_kv_bytes) / 1e9,
@@ -2564,6 +2798,7 @@ GenericEngine* GenericEngine::create(
                resident_moe_layers, offloaded_moe_layers,
                s6b_lin, s6b_moe_gu, s6b_moe_dn,
                embed_mmap ? 1 : 0,
+               I->dense_async_dma ? 1 : 0,
                I->use_full_decode_graph ? "full" : (I->use_prefix_decode_graph ? "prefix" : "off"),
                I->first_offload_layer, mc.num_layers,
                I->exp_cache_slots,
