@@ -203,17 +203,20 @@ void PleNgramModule::free_all() {
   f(norm_conv);
   f(conv1d_w);
   f(conv_state);
+  f(verify_conv_in);
   if (h_ple_pin) {
     cudaFreeHost(h_ple_pin);
     h_ple_pin = nullptr;
   }
   shards.clear();
+  verify_toks.clear();
   enabled = false;
 }
 
 void PleNgramModule::reset_state(cudaStream_t st) {
   if (!enabled) return;
   prev_tokens.assign(context_len, eos_token_id);
+  verify_toks.clear();
   if (conv_state) {
     size_t st_bytes = static_cast<size_t>(conv_state_len) * hc_count * H * sizeof(__nv_bfloat16);
     cudaMemsetAsync(conv_state, 0, st_bytes, st);
@@ -303,9 +306,13 @@ cudaError_t PleNgramModule::prepare_host(
     gather_range(0, M);
   }
 
-  // Persist last context_len tokens for the next chunk / decode step.
-  for (int i = 0; i < context_len; ++i) {
-    prev_tokens[i] = hist[hist_len - context_len + i];
+  // Persist last context_len tokens unless inside speculative verify (committed later).
+  if (ctx.in_spec_verify) {
+    verify_toks.assign(host_toks, host_toks + M);
+  } else {
+    for (int i = 0; i < context_len; ++i) {
+      prev_tokens[i] = hist[hist_len - context_len + i];
+    }
   }
 
   return cudaMemcpyAsync(
@@ -338,10 +345,17 @@ cudaError_t PleNgramModule::run_gpu(
     ce = cuda::generic_group_rmsnorm_bf16(
         ctx.ple_gv_buf, norm_conv, ctx.ple_k_buf, M, hcH, H, ctx.mc.norm_eps, true, ctx.stream);
   }
+  if (ce == cudaSuccess && ctx.in_spec_verify && verify_conv_in != nullptr) {
+    ce = cudaMemcpyAsync(
+        verify_conv_in, ctx.ple_k_buf,
+        static_cast<size_t>(M) * hcH * sizeof(__nv_bfloat16),
+        cudaMemcpyDeviceToDevice, ctx.stream);
+  }
   if (ce == cudaSuccess) {
     ce = cuda::generic_causal_conv1d_bf16(
         ctx.ple_k_buf, conv1d_w, conv_state, ctx.ple_q_buf,
-        M, hcH, conv_k, conv_dilation, /*apply_silu=*/true, ctx.stream);
+        M, hcH, conv_k, conv_dilation, /*apply_silu=*/true, ctx.stream,
+        /*update_state=*/!ctx.in_spec_verify);
   }
   if (ce == cudaSuccess) {
     ce = cuda::generic_residual_add_scale_bf16(
@@ -362,6 +376,24 @@ cudaError_t PleNgramModule::run(
   cudaError_t ce = prepare_host(ctx, host_toks, M);
   if (ce != cudaSuccess) return ce;
   return run_gpu(ctx, M, x_hc);
+}
+
+cudaError_t PleNgramModule::commit_verify(
+    RuntimeContext& ctx,
+    int n_commit) {
+  if (!enabled || n_commit <= 0) return cudaSuccess;
+  if (!verify_conv_in || static_cast<int>(verify_toks.size()) < n_commit) {
+    return cudaErrorInvalidValue;
+  }
+  const int hist_len = context_len + n_commit;
+  std::vector<int32_t> hist(hist_len);
+  for (int i = 0; i < context_len; ++i) hist[i] = prev_tokens[i];
+  for (int m = 0; m < n_commit; ++m) hist[context_len + m] = verify_toks[m];
+  for (int i = 0; i < context_len; ++i) {
+    prev_tokens[i] = hist[hist_len - context_len + i];
+  }
+  return cuda::generic_causal_conv1d_state_update_bf16(
+      verify_conv_in, conv_state, n_commit, hc_count * H, conv_state_len, ctx.stream);
 }
 
 }  // namespace smiddy::runtime

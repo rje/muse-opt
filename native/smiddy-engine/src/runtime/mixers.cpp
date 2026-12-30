@@ -17,6 +17,8 @@ void QsaIndexer::free_all() {
   f(inv_freq);
   f(idx_k_tail);
   f(idx_k_cache);
+  f(idx_k_tail_saved);
+  f(verify_k_buf);
   enabled = false;
 }
 
@@ -25,6 +27,22 @@ void QsaIndexer::reset_state(cudaStream_t st) {
   if (idx_k_tail) {
     cudaMemsetAsync(idx_k_tail, 0, size_t(compress_ratio) * head_dim * sizeof(__nv_bfloat16), st);
   }
+}
+
+cudaError_t QsaIndexer::commit_verify(RuntimeContext& ctx, int n_commit, int start_pos) const {
+  if (!enabled || n_commit <= 0) return cudaSuccess;
+  if (!idx_k_tail_saved || !verify_k_buf) return cudaErrorInvalidDevicePointer;
+  cudaError_t ce = cudaMemcpyAsync(
+      idx_k_tail, idx_k_tail_saved,
+      size_t(compress_ratio) * head_dim * sizeof(__nv_bfloat16),
+      cudaMemcpyDeviceToDevice, ctx.stream);
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_qsa_update_keys_bf16(
+        verify_k_buf, k_layernorm, inv_freq, idx_k_tail, idx_k_cache,
+        n_commit, start_pos, head_dim, rotary_dim, compress_ratio, max_groups,
+        ctx.mc.norm_eps, ctx.stream, nullptr);
+  }
+  return ce;
 }
 
 void AttentionMixer::free_all() {
@@ -118,6 +136,18 @@ cudaError_t AttentionMixer::run(
             ctx.qsa_qk_buf + qi_dim, row_bytes, size_t(ki_dim) * 2, M, cudaMemcpyDeviceToDevice, ctx.stream);
       }
     }
+    if (ce == cudaSuccess && ctx.in_spec_verify && qsa.idx_k_tail_saved && qsa.verify_k_buf) {
+      ce = cudaMemcpyAsync(
+          qsa.idx_k_tail_saved, qsa.idx_k_tail,
+          size_t(qsa.compress_ratio) * qsa.head_dim * sizeof(__nv_bfloat16),
+          cudaMemcpyDeviceToDevice, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(
+            qsa.verify_k_buf, ctx.qsa_k_buf,
+            size_t(M) * qsa.head_dim * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, ctx.stream);
+      }
+    }
     if (ce == cudaSuccess) {
       ce = cuda::generic_qsa_update_keys_bf16(
           ctx.qsa_k_buf, qsa.k_layernorm, qsa.inv_freq,
@@ -186,6 +216,9 @@ void GatedDeltaNetMixer::free_all() {
   f(dt_bias);
   f(conv_state);
   f(S_state);
+  f(verify_qkv);
+  f(verify_a);
+  f(verify_b);
 }
 
 void GatedDeltaNetMixer::reset_state(cudaStream_t st) {
@@ -214,16 +247,29 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_z, ctx.h, ctx.gdn_z_buf, M);
   if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_a, ctx.h, ctx.gdn_a_buf, M);
   if (ce == cudaSuccess) ce = run_linear(ctx, in_proj_b, ctx.h, ctx.gdn_b_buf, M);
+  if (ce == cudaSuccess && ctx.in_spec_verify && verify_qkv && verify_a && verify_b) {
+    ce = cudaMemcpyAsync(verify_qkv, ctx.gdn_qkv_buf, size_t(M) * qkv_dim * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToDevice, ctx.stream);
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(verify_a, ctx.gdn_a_buf, size_t(M) * n_v_heads * sizeof(__nv_bfloat16),
+                           cudaMemcpyDeviceToDevice, ctx.stream);
+    }
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(verify_b, ctx.gdn_b_buf, size_t(M) * n_v_heads * sizeof(__nv_bfloat16),
+                           cudaMemcpyDeviceToDevice, ctx.stream);
+    }
+  }
+  const bool update_state = !ctx.in_spec_verify;
   if (ce == cudaSuccess) {
     ce = cuda::generic_causal_conv1d_bf16(
         ctx.gdn_qkv_buf, conv1d_w, conv_state, ctx.gdn_conv_out,
-        M, qkv_dim, conv_k, /*dilation=*/1, /*apply_silu=*/true, ctx.stream);
+        M, qkv_dim, conv_k, /*dilation=*/1, /*apply_silu=*/true, ctx.stream, update_state);
   }
   if (ce == cudaSuccess) {
     ce = cuda::generic_gated_delta_rule_bf16(
         ctx.gdn_conv_out, ctx.gdn_a_buf, ctx.gdn_b_buf, A_log, dt_bias,
         S_state, ctx.gdn_y_buf, M, n_k_heads, n_v_heads, dk, dv, ctx.stream,
-        ctx.gdn_chunk_scratch);
+        ctx.gdn_chunk_scratch, update_state);
   }
   if (ce == cudaSuccess) {
     ce = cuda::generic_rmsnorm_gated_bf16(
@@ -234,6 +280,22 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
     ce = run_linear(ctx, out_proj, ctx.gdn_y_buf, ctx.o_out, M);
   }
   (void)val_dim;
+  return ce;
+}
+
+cudaError_t GatedDeltaNetMixer::commit_verify(RuntimeContext& ctx, int n_commit) const {
+  if (n_commit <= 0) return cudaSuccess;
+  if (!verify_qkv || !verify_a || !verify_b) return cudaErrorInvalidDevicePointer;
+  int qkv_dim = 2 * n_k_heads * dk + n_v_heads * dv;
+  cudaError_t ce = cuda::generic_causal_conv1d_bf16(
+      verify_qkv, conv1d_w, conv_state, ctx.gdn_conv_out,
+      n_commit, qkv_dim, conv_k, /*dilation=*/1, /*apply_silu=*/true, ctx.stream, /*update_state=*/true);
+  if (ce == cudaSuccess) {
+    ce = cuda::generic_gated_delta_rule_bf16(
+        ctx.gdn_conv_out, verify_a, verify_b, A_log, dt_bias,
+        S_state, /*out=*/nullptr, n_commit, n_k_heads, n_v_heads, dk, dv,
+        ctx.stream, /*chunk_scratch=*/nullptr, /*update_state=*/true);
+  }
   return ce;
 }
 
@@ -262,6 +324,14 @@ cudaError_t SequenceMixer::run(
     const int32_t* d_pos_opt) const {
   if (kind == Kind::GatedDeltaNet) return gdn.run(ctx, M);
   return attn.run(ctx, M, start_pos, d_pos_opt);
+}
+
+cudaError_t SequenceMixer::commit_verify(
+    RuntimeContext& ctx,
+    int n_commit,
+    int start_pos) const {
+  if (kind == Kind::GatedDeltaNet) return gdn.commit_verify(ctx, n_commit);
+  return attn.qsa.commit_verify(ctx, n_commit, start_pos);
 }
 
 }  // namespace smiddy::runtime

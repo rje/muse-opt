@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -1725,6 +1726,188 @@ void test_gated_delta_rule_chunked_wy() {
   ++g_checks;
 }
 
+void test_dflash2_grouped_conv() {
+  constexpr int M = 8;
+  constexpr int H = 256;
+  constexpr int G = 16;
+  constexpr int NG = H / G;
+  constexpr int PO = 4 * NG;
+  std::vector<__nv_bfloat16> hx(M * H), hbase(4 * H), hcoeff(M * PO), ho(M * H);
+  for (size_t i = 0; i < hx.size(); ++i) hx[i] = f2b(deterministic_rand(int(i) + 17) * 0.7f);
+  for (size_t i = 0; i < hbase.size(); ++i) hbase[i] = f2b(deterministic_rand(int(i) + 113) * 0.5f + (i < H || (i >= 2 * H && i < 3 * H) ? 1.0f : 0.0f));
+  for (size_t i = 0; i < hcoeff.size(); ++i) hcoeff[i] = f2b(deterministic_rand(int(i) + 271) * 0.2f);
+
+  __nv_bfloat16 *dx, *dbase, *dcoeff, *dout;
+  check_cuda(cudaMalloc(&dx, hx.size() * 2), "df2c_dx");
+  check_cuda(cudaMalloc(&dbase, hbase.size() * 2), "df2c_db");
+  check_cuda(cudaMalloc(&dcoeff, hcoeff.size() * 2), "df2c_dc");
+  check_cuda(cudaMalloc(&dout, ho.size() * 2), "df2c_do");
+  check_cuda(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "df2c_cx");
+  check_cuda(cudaMemcpy(dbase, hbase.data(), hbase.size() * 2, cudaMemcpyHostToDevice), "df2c_cb");
+  check_cuda(cudaMemcpy(dcoeff, hcoeff.data(), hcoeff.size() * 2, cudaMemcpyHostToDevice), "df2c_cc");
+
+  for (int side = 0; side < 2; ++side) {
+    check_cuda(smiddy::cuda::generic_dflash_grouped_conv_apply_bf16(
+        dx, dbase, dcoeff, side, dout, M, H, G, 0), "df2c_run");
+    check_cuda(cudaDeviceSynchronize(), "df2c_sync");
+    check_cuda(cudaMemcpy(ho.data(), dout, ho.size() * 2, cudaMemcpyDeviceToHost), "df2c_ro");
+    float max_err = 0.0f;
+    for (int m = 0; m < M; ++m) {
+      for (int c = 0; c < H; ++c) {
+        int g = c / G;
+        float k0 = b2f(hbase[(side * 2 + 0) * H + c]) + b2f(hcoeff[m * PO + (side * 2 + 0) * NG + g]);
+        float k1 = b2f(hbase[(side * 2 + 1) * H + c]) + b2f(hcoeff[m * PO + (side * 2 + 1) * NG + g]);
+        float x0 = b2f(hx[m * H + c]);
+        float x1 = (m > 0) ? b2f(hx[(m - 1) * H + c]) : 0.0f;
+        float ref = b2f(f2b(k0 * x0 + k1 * x1));
+        max_err = std::fmax(max_err, std::fabs(b2f(ho[m * H + c]) - ref));
+      }
+    }
+    check_close("dflash2_grouped_conv", max_err, 0.0f, 1e-4f);
+    std::printf("  [OK] dflash2_grouped_conv(side=%d): max_err=%.6f\n", side, max_err);
+  }
+  cudaFree(dx); cudaFree(dbase); cudaFree(dcoeff); cudaFree(dout);
+  ++g_checks;
+}
+
+void test_topk_rows_bf16() {
+  constexpr int M = 7;
+  constexpr int V = 4096;
+  constexpr int K = 16;
+  std::vector<__nv_bfloat16> hlog(M * V);
+  for (int m = 0; m < M; ++m) {
+    for (int v = 0; v < V; ++v) {
+      // Inject ties and extreme values across lanes.
+      float val = deterministic_rand(m * 10007 + v * 31) * 5.0f;
+      if (v % 373 == m) val = 6.5f;
+      hlog[m * V + v] = f2b(val);
+    }
+  }
+  __nv_bfloat16* dlog = nullptr;
+  float* dvals = nullptr;
+  int32_t* dids = nullptr;
+  check_cuda(cudaMalloc(&dlog, hlog.size() * 2), "tk_dlog");
+  check_cuda(cudaMalloc(&dvals, size_t(M) * K * 4), "tk_dvals");
+  check_cuda(cudaMalloc(&dids, size_t(M) * K * 4), "tk_dids");
+  check_cuda(cudaMemcpy(dlog, hlog.data(), hlog.size() * 2, cudaMemcpyHostToDevice), "tk_clog");
+
+  const float scale = 1.25f;
+  check_cuda(smiddy::cuda::generic_topk_rows_bf16(dlog, M, V, K, dvals, dids, scale, 0), "tk_run");
+  check_cuda(cudaDeviceSynchronize(), "tk_sync");
+  std::vector<float> hvals(M * K);
+  std::vector<int32_t> hids(M * K);
+  check_cuda(cudaMemcpy(hvals.data(), dvals, hvals.size() * 4, cudaMemcpyDeviceToHost), "tk_rv");
+  check_cuda(cudaMemcpy(hids.data(), dids, hids.size() * 4, cudaMemcpyDeviceToHost), "tk_ri");
+
+  for (int m = 0; m < M; ++m) {
+    std::vector<int32_t> ord(V);
+    for (int v = 0; v < V; ++v) ord[v] = v;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+      float va = b2f(hlog[m * V + a]);
+      float vb = b2f(hlog[m * V + b]);
+      return (va != vb) ? (va > vb) : (a < b);
+    });
+    for (int r = 0; r < K; ++r) {
+      int32_t ref_id = ord[r];
+      float ref_val = b2f(hlog[m * V + ref_id]) * scale;
+      if (hids[m * K + r] != ref_id || std::fabs(hvals[m * K + r] - ref_val) > 1e-6f) {
+        std::fprintf(stderr, "FAIL topk_rows_bf16 m=%d r=%d: got=(%d,%.6f) ref=(%d,%.6f)\n",
+                     m, r, hids[m * K + r], hvals[m * K + r], ref_id, ref_val);
+        std::exit(1);
+      }
+    }
+  }
+  std::printf("  [OK] topk_rows_bf16(M=%d, V=%d, K=%d): exact match + deterministic ties\n", M, V, K);
+  cudaFree(dlog); cudaFree(dvals); cudaFree(dids);
+  ++g_checks;
+}
+
+void test_stateful_rollback_parity() {
+  constexpr int NK = 2, NV = 4, DK = 64, DV = 64, CONV_K = 4;
+  constexpr int QKV_D = 2 * NK * DK + NV * DV;
+  constexpr int M_VER = 8;
+  constexpr int N_COMMIT = 3;
+  constexpr int STATE_LEN = CONV_K - 1;
+
+  std::vector<__nv_bfloat16> hqkv(M_VER * QKV_D), hcw(QKV_D * CONV_K), ha(M_VER * NV), hb(M_VER * NV);
+  std::vector<__nv_bfloat16> hcs0(STATE_LEN * QKV_D);
+  std::vector<float> hA(NV), hdt(NV), hS0(NV * DK * DV);
+  for (size_t i = 0; i < hqkv.size(); ++i) hqkv[i] = f2b(deterministic_rand(int(i) + 19) * 0.4f);
+  for (size_t i = 0; i < hcw.size(); ++i) hcw[i] = f2b(deterministic_rand(int(i) + 41) * 0.3f);
+  for (size_t i = 0; i < ha.size(); ++i) ha[i] = f2b(deterministic_rand(int(i) + 67) * 1.1f);
+  for (size_t i = 0; i < hb.size(); ++i) hb[i] = f2b(deterministic_rand(int(i) + 89) * 1.1f);
+  for (size_t i = 0; i < hcs0.size(); ++i) hcs0[i] = f2b(deterministic_rand(int(i) + 131) * 0.3f);
+  for (int h = 0; h < NV; ++h) { hA[h] = -0.8f + 0.2f * h; hdt[h] = -0.3f + 0.1f * h; }
+  for (size_t i = 0; i < hS0.size(); ++i) hS0[i] = deterministic_rand(int(i) + 313) * 0.05f;
+
+  __nv_bfloat16 *dqkv, *dcw, *da, *db, *dcout, *dy, *dcs_ro, *dcs_ref;
+  float *dA, *ddt, *dS_ro, *dS_ref;
+  check_cuda(cudaMalloc(&dqkv, hqkv.size() * 2), "rb_qkv");
+  check_cuda(cudaMalloc(&dcw, hcw.size() * 2), "rb_cw");
+  check_cuda(cudaMalloc(&da, ha.size() * 2), "rb_a");
+  check_cuda(cudaMalloc(&db, hb.size() * 2), "rb_b");
+  check_cuda(cudaMalloc(&dcout, hqkv.size() * 2), "rb_cout");
+  check_cuda(cudaMalloc(&dy, size_t(M_VER) * NV * DV * 2), "rb_dy");
+  check_cuda(cudaMalloc(&dcs_ro, hcs0.size() * 2), "rb_cs_ro");
+  check_cuda(cudaMalloc(&dcs_ref, hcs0.size() * 2), "rb_cs_ref");
+  check_cuda(cudaMalloc(&dA, hA.size() * 4), "rb_A");
+  check_cuda(cudaMalloc(&ddt, hdt.size() * 4), "rb_dt");
+  check_cuda(cudaMalloc(&dS_ro, hS0.size() * 4), "rb_S_ro");
+  check_cuda(cudaMalloc(&dS_ref, hS0.size() * 4), "rb_S_ref");
+  check_cuda(cudaMemcpy(dqkv, hqkv.data(), hqkv.size() * 2, cudaMemcpyHostToDevice), "rb_cq");
+  check_cuda(cudaMemcpy(dcw, hcw.data(), hcw.size() * 2, cudaMemcpyHostToDevice), "rb_ccw");
+  check_cuda(cudaMemcpy(da, ha.data(), ha.size() * 2, cudaMemcpyHostToDevice), "rb_ca");
+  check_cuda(cudaMemcpy(db, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice), "rb_cb");
+  check_cuda(cudaMemcpy(dcs_ro, hcs0.data(), hcs0.size() * 2, cudaMemcpyHostToDevice), "rb_ccs1");
+  check_cuda(cudaMemcpy(dcs_ref, hcs0.data(), hcs0.size() * 2, cudaMemcpyHostToDevice), "rb_ccs2");
+  check_cuda(cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice), "rb_cA");
+  check_cuda(cudaMemcpy(ddt, hdt.data(), hdt.size() * 4, cudaMemcpyHostToDevice), "rb_cdt");
+  check_cuda(cudaMemcpy(dS_ro, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice), "rb_cS1");
+  check_cuda(cudaMemcpy(dS_ref, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice), "rb_cS2");
+
+  // 1) Read-only verify pass (M=8, update_state=false): state must stay bit-identical.
+  check_cuda(smiddy::cuda::generic_causal_conv1d_bf16(
+      dqkv, dcw, dcs_ro, dcout, M_VER, QKV_D, CONV_K, 1, true, 0, false), "rb_v_conv");
+  check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+      dcout, da, db, dA, ddt, dS_ro, dy, M_VER, NK, NV, DK, DV, 0, nullptr, false), "rb_v_gdn");
+  check_cuda(cudaDeviceSynchronize(), "rb_vsync");
+  std::vector<__nv_bfloat16> hcs_chk(hcs0.size());
+  std::vector<float> hS_chk(hS0.size());
+  check_cuda(cudaMemcpy(hcs_chk.data(), dcs_ro, hcs0.size() * 2, cudaMemcpyDeviceToHost), "rb_rcs");
+  check_cuda(cudaMemcpy(hS_chk.data(), dS_ro, hS0.size() * 4, cudaMemcpyDeviceToHost), "rb_rS");
+  if (std::memcmp(hcs_chk.data(), hcs0.data(), hcs0.size() * 2) != 0 ||
+      std::memcmp(hS_chk.data(), hS0.data(), hS0.size() * 4) != 0) {
+    std::fprintf(stderr, "FAIL stateful_rollback: update_state=false mutated state!\n");
+    std::exit(1);
+  }
+
+  // 2) Commit replay (n_commit=3, out=nullptr) vs direct M=3 reference must match bit-identically.
+  check_cuda(smiddy::cuda::generic_causal_conv1d_bf16(
+      dqkv, dcw, dcs_ro, dcout, N_COMMIT, QKV_D, CONV_K, 1, true, 0, true), "rb_c_conv");
+  check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+      dcout, da, db, dA, ddt, dS_ro, nullptr, N_COMMIT, NK, NV, DK, DV, 0, nullptr, true), "rb_c_gdn");
+  check_cuda(smiddy::cuda::generic_causal_conv1d_bf16(
+      dqkv, dcw, dcs_ref, dcout, N_COMMIT, QKV_D, CONV_K, 1, true, 0, true), "rb_r_conv");
+  check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+      dcout, da, db, dA, ddt, dS_ref, dy, N_COMMIT, NK, NV, DK, DV, 0, nullptr, true), "rb_r_gdn");
+  check_cuda(cudaDeviceSynchronize(), "rb_csync");
+  std::vector<__nv_bfloat16> hcs_ref(hcs0.size());
+  std::vector<float> hS_ref(hS0.size());
+  check_cuda(cudaMemcpy(hcs_chk.data(), dcs_ro, hcs0.size() * 2, cudaMemcpyDeviceToHost), "rb_rcs2");
+  check_cuda(cudaMemcpy(hcs_ref.data(), dcs_ref, hcs0.size() * 2, cudaMemcpyDeviceToHost), "rb_rcsr");
+  check_cuda(cudaMemcpy(hS_chk.data(), dS_ro, hS0.size() * 4, cudaMemcpyDeviceToHost), "rb_rS2");
+  check_cuda(cudaMemcpy(hS_ref.data(), dS_ref, hS0.size() * 4, cudaMemcpyDeviceToHost), "rb_rSr");
+  if (std::memcmp(hcs_chk.data(), hcs_ref.data(), hcs0.size() * 2) != 0 ||
+      std::memcmp(hS_chk.data(), hS_ref.data(), hS0.size() * 4) != 0) {
+    std::fprintf(stderr, "FAIL stateful_rollback: commit replay diverged from M=3 ref!\n");
+    std::exit(1);
+  }
+  std::printf("  [OK] stateful_rollback_parity: bit-exact read-only verify + n_commit=%d replay\n", N_COMMIT);
+  cudaFree(dqkv); cudaFree(dcw); cudaFree(da); cudaFree(db); cudaFree(dcout); cudaFree(dy);
+  cudaFree(dcs_ro); cudaFree(dcs_ref); cudaFree(dA); cudaFree(ddt); cudaFree(dS_ro); cudaFree(dS_ref);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -1781,6 +1964,10 @@ int main() {
   test_qsa_radix_topk_large();
   test_marlin_moe_grouped_prefill();
   test_gated_delta_rule_chunked_wy();
+  // Sprint 4C-2C: DFlash2 generic primitives & stateful verify rollback
+  test_dflash2_grouped_conv();
+  test_topk_rows_bf16();
+  test_stateful_rollback_parity();
   test_residual_and_softcap();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;

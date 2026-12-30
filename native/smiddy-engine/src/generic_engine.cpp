@@ -103,7 +103,7 @@ struct GenericEngine::Impl {
 
     const int H = C.mc.hidden_size;
     const bool tap_active = (!C.in_graph_capture && C.drafter && C.drafter->needs_layer_taps());
-    if (tap_active && li_begin == 0) {
+    if (tap_active && li_begin == 0 && !C.hc_active) {
       ce = C.drafter->on_layer_output(0, C.x, M, start_pos, H, C.stream);
       if (ce != cudaSuccess) return ce;
     }
@@ -114,6 +114,11 @@ struct GenericEngine::Impl {
           ce = const_cast<runtime::PleNgramModule&>(L.ple).run_gpu(C, M, C.x_hc);
         }
         if (ce == cudaSuccess) ce = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
+        if (ce == cudaSuccess && tap_active) {
+          // Matches SGLang Qwen4ExpLayerExtensionMixin::_prepare_attn_stage:
+          // target_layer_ids [19,23,27,31,35] maps to tap_id [20,24,28,32,36] (mixed [M, H]).
+          ce = C.drafter->on_layer_output(li, C.h, M, start_pos, H, C.stream);
+        }
         if (ce == cudaSuccess) ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
         if (ce == cudaSuccess) ce = L.attn_hc.inject(C, C.x_hc, C.o_out, C.hc_inj_buf, M);
         if (ce == cudaSuccess) ce = L.mlp_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
@@ -150,7 +155,7 @@ struct GenericEngine::Impl {
               C.x, C.mlp_out, C.x, int64_t(M) * H, 1.0f, L.norms.layer_scalar, C.stream);
         }
       }
-      if (ce == cudaSuccess && tap_active) {
+      if (ce == cudaSuccess && tap_active && !C.hc_active) {
         ce = C.drafter->on_layer_output(li + 1, C.x, M, start_pos, H, C.stream);
       }
       if (ce != cudaSuccess) return ce;
@@ -199,9 +204,11 @@ struct GenericEngine::Impl {
 
   cudaError_t run_head_batch(int M, int32_t* h_preds_out) {
     auto& C = *ctx;
-    // Runs final_norm for all M rows into `h` (reused to seed companion drafter hidden state).
-    cudaError_t ce = cuda::generic_rmsnorm_bf16(
-        C.x, C.final_norm, nullptr, C.h, M, C.mc.hidden_size, C.mc.norm_eps, C.stream);
+    // Runs final norm / final HC mix for all M rows into `h` (reused to seed companion drafter).
+    cudaError_t ce = C.hc_active
+        ? C.final_hc.mix_in(C, C.x_hc, C.h, nullptr, M)
+        : cuda::generic_rmsnorm_bf16(
+              C.x, C.final_norm, nullptr, C.h, M, C.mc.hidden_size, C.mc.norm_eps, C.stream);
     if (ce == cudaSuccess) {
       if (C.has_untied_head) {
         ce = run_linear(C, C.lm_head_proj, C.h, C.logits_bf16_batch, M);
@@ -228,6 +235,17 @@ struct GenericEngine::Impl {
     return ce;
   }
 
+  cudaError_t commit_spec_state(int n_commit, int start_pos) {
+    auto& C = *ctx;
+    if (!C.has_stateful_layers || n_commit <= 0) return cudaSuccess;
+    for (auto& L : C.layers) {
+      cudaError_t ce = L.ple.commit_verify(C, n_commit);
+      if (ce == cudaSuccess) ce = L.seq_mixer.commit_verify(C, n_commit, start_pos);
+      if (ce != cudaSuccess) return ce;
+    }
+    return cudaSuccess;
+  }
+
   cudaError_t forward_verify_batch(const int32_t* host_toks, int M, int start_pos, int32_t* h_preds_out) {
     cudaError_t ce = cudaSuccess;
     if (ctx->embed_tokens != nullptr) {
@@ -237,8 +255,19 @@ struct GenericEngine::Impl {
       ce = gather_embed_host(host_toks, M);
     }
     if (ce != cudaSuccess) return ce;
-    ce = run_layers(0, ctx->mc.num_layers, M, start_pos, nullptr);
+    ctx->in_spec_verify = ctx->has_stateful_layers;
+    ce = prepare_ple_host(host_toks, M);
+    if (ce == cudaSuccess) ce = run_layers(0, ctx->mc.num_layers, M, start_pos, nullptr);
+    ctx->in_spec_verify = false;
     if (ce != cudaSuccess) return ce;
+    if (ctx->hc_active && !ctx->in_graph_capture && ctx->drafter && ctx->drafter->needs_layer_taps()) {
+      // Only needed if a future drafter requests tap_id == num_layers.
+      ce = ctx->final_hc.mix_in(*ctx, ctx->x_hc, ctx->h, nullptr, M);
+      if (ce == cudaSuccess) {
+        ce = ctx->drafter->on_layer_output(ctx->mc.num_layers, ctx->h, M, start_pos, ctx->mc.hidden_size, ctx->stream);
+      }
+      if (ce != cudaSuccess) return ce;
+    }
     return run_head_batch(M, h_preds_out);
   }
 
@@ -358,6 +387,7 @@ struct GenericEngine::Impl {
   TargetDraftContext make_draft_context() const {
     TargetDraftContext tc;
     tc.mc = &ctx->mc;
+    tc.rctx = ctx.get();
     tc.stream = ctx->stream;
     tc.use_i8_kv = ctx->use_i8_kv;
     tc.d_toks = ctx->d_toks;
@@ -507,6 +537,14 @@ int32_t GenericEngine::generate(
       int n_acc = 0;
       while (n_acc < k_step && v_preds[n_acc] == draft_toks[n_acc]) ++n_acc;
       total_accepted += (n_acc + 1);
+      const int commit_start = pos;
+      if (C.has_stateful_layers) {
+        ce = I->commit_spec_state(n_acc + 1, commit_start);
+        if (ce != cudaSuccess) {
+          set_err(err_buf, err_cap, std::string("GenericEngine state commit error: ") + cudaGetErrorString(ce));
+          return -1;
+        }
+      }
 
       bool stopped = false;
       for (int i = 0; i < n_acc; ++i) {
@@ -525,7 +563,6 @@ int32_t GenericEngine::generate(
         }
         next_tok = bonus;
       }
-      const int commit_start = pos;
       pos += (n_acc + 1);
       if (stopped) break;
       ce = C.drafter->on_verify_commit(

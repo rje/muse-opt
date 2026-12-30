@@ -42,6 +42,7 @@ struct PleNgramModule {
   std::vector<ShardView> shards;
   float fp8_lut[256] = {};
   std::vector<int32_t> prev_tokens;
+  std::vector<int32_t> verify_toks;
   __nv_bfloat16* h_ple_pin = nullptr;
 
   // GPU-resident PLE projections, norms, conv weight, and O(1) conv state.
@@ -52,6 +53,7 @@ struct PleNgramModule {
   __nv_bfloat16* norm_conv = nullptr;
   __nv_bfloat16* conv1d_w = nullptr;     // [hc*H, conv_k]
   __nv_bfloat16* conv_state = nullptr;   // [conv_state_len, hc*H]
+  __nv_bfloat16* verify_conv_in = nullptr;  // [kMaxVerifyM, hc*H] (spec verify rollback)
 
   bool load(
       const WeightArchive& ar,
@@ -89,6 +91,10 @@ struct PleNgramModule {
       const int32_t* host_toks,
       int M,
       __nv_bfloat16* x_hc);
+
+  cudaError_t commit_verify(
+      RuntimeContext& ctx,
+      int n_commit);
 };
 
 }  // namespace smiddy::runtime

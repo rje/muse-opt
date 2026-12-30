@@ -3507,7 +3507,8 @@ cudaError_t generic_causal_conv1d_bf16(
     int K_conv,
     int dilation,
     bool apply_silu,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool update_state) {
   if (M <= 0 || C <= 0 || K_conv <= 0 || dilation <= 0) return cudaErrorInvalidValue;
   int state_len = (K_conv - 1) * dilation;
   int threads = 256;
@@ -3515,10 +3516,26 @@ cudaError_t generic_causal_conv1d_bf16(
   dim3 grid_eval(blocks_c, M);
   generic_causal_conv1d_eval_kernel<<<grid_eval, threads, 0, stream>>>(
       x, w, conv_state, y, M, C, K_conv, dilation, state_len, apply_silu);
-  if (conv_state != nullptr && state_len > 0) {
+  if (update_state && conv_state != nullptr && state_len > 0) {
     generic_causal_conv1d_state_update_kernel<<<blocks_c, threads, 0, stream>>>(
         x, conv_state, M, C, state_len);
   }
+  return cudaGetLastError();
+}
+
+cudaError_t generic_causal_conv1d_state_update_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* conv_state,
+    int M,
+    int C,
+    int state_len,
+    cudaStream_t stream) {
+  if (M <= 0 || C <= 0 || state_len < 0) return cudaErrorInvalidValue;
+  if (conv_state == nullptr || state_len == 0) return cudaSuccess;
+  int threads = 256;
+  int blocks_c = (C + threads - 1) / threads;
+  generic_causal_conv1d_state_update_kernel<<<blocks_c, threads, 0, stream>>>(
+      x, conv_state, M, C, state_len);
   return cudaGetLastError();
 }
 
@@ -3536,7 +3553,8 @@ __global__ void generic_gated_delta_rule_bf16_kernel(
     int n_k_heads,
     int n_v_heads,
     int dk,
-    int dv) {
+    int dv,
+    bool update_state) {
   const int hv = blockIdx.x;
   const int v0 = blockIdx.y * 8;
   const int hk = hv / (n_v_heads / n_k_heads);
@@ -3643,7 +3661,7 @@ __global__ void generic_gated_delta_rule_bf16_kernel(
       for (int j = 0; j < 8; ++j) s_red[j][wid] = y_part[j];
     }
     __syncthreads();
-    if (k < 8) {
+    if (out != nullptr && k < 8) {
       float yt = 0.0f;
       for (int w = 0; w < nwarps; ++w) yt += s_red[k][w];
       out[(static_cast<size_t>(t) * n_v_heads + hv) * dv + v0 + k] = __float2bfloat16_rn(yt);
@@ -3652,9 +3670,11 @@ __global__ void generic_gated_delta_rule_bf16_kernel(
   }
 
   // Write updated state back once.
-  #pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    S_state[s_base + j] = s[j];
+  if (update_state) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      S_state[s_base + j] = s[j];
+    }
   }
 }
 
@@ -3926,12 +3946,13 @@ cudaError_t generic_gated_delta_rule_bf16(
     int dk,
     int dv,
     cudaStream_t stream,
-    float* chunk_scratch) {
+    float* chunk_scratch,
+    bool update_state) {
   if (M <= 0 || n_k_heads <= 0 || n_v_heads <= 0 || (n_v_heads % n_k_heads) != 0 ||
       dk <= 0 || dk > 256 || (dk % 32) != 0 || dv <= 0 || (dv % 8) != 0) {
     return cudaErrorInvalidValue;
   }
-  if (M >= 64 && dk == 128 && dv == 128 && chunk_scratch != nullptr) {
+  if (M >= 64 && dk == 128 && dv == 128 && chunk_scratch != nullptr && update_state && out != nullptr) {
     constexpr int kSubM = 256;
     const int key_dim = n_k_heads * 128;
     const int val_dim = n_v_heads * 128;
@@ -3965,7 +3986,177 @@ cudaError_t generic_gated_delta_rule_bf16(
   dim3 grid(n_v_heads, dv / 8);
   dim3 block(dk);
   generic_gated_delta_rule_bf16_kernel<<<grid, block, 0, stream>>>(
-      qkv, a, b, A_log, dt_bias, S_state, out, M, n_k_heads, n_v_heads, dk, dv);
+      qkv, a, b, A_log, dt_bias, S_state, out, M, n_k_heads, n_v_heads, dk, dv, update_state);
+  return cudaGetLastError();
+}
+
+// ==================== DFlash2 Generic Primitives ====================
+
+__global__ void generic_dflash_grouped_conv_apply_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ base_kernel,
+    const __nv_bfloat16* __restrict__ coeff,
+    int side,
+    __nv_bfloat16* __restrict__ out,
+    int H,
+    int group_size,
+    int num_groups,
+    int proj_out) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  const int m = blockIdx.y;
+  if (col >= H) return;
+  const int group = col / group_size;
+  const size_t side_base = static_cast<size_t>(side) * 2ULL;
+  const float bk0 = __bfloat162float(base_kernel[(side_base + 0) * H + col]);
+  const float bk1 = __bfloat162float(base_kernel[(side_base + 1) * H + col]);
+  const __nv_bfloat16* cm = coeff + static_cast<size_t>(m) * proj_out;
+  const float cm0 = __bfloat162float(cm[(side * 2 + 0) * num_groups + group]);
+  const float cm1 = __bfloat162float(cm[(side * 2 + 1) * num_groups + group]);
+  const float x0 = __bfloat162float(x[static_cast<size_t>(m) * H + col]);
+  const float x1 = (m > 0) ? __bfloat162float(x[static_cast<size_t>(m - 1) * H + col]) : 0.0f;
+  out[static_cast<size_t>(m) * H + col] = __float2bfloat16_rn((bk0 + cm0) * x0 + (bk1 + cm1) * x1);
+}
+
+cudaError_t generic_dflash_grouped_conv_apply_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* coeff,
+    int side,
+    __nv_bfloat16* out,
+    int M,
+    int H,
+    int group_size,
+    cudaStream_t stream) {
+  if (!x || !base_kernel || !coeff || !out || M <= 0 || H <= 0 ||
+      group_size <= 0 || (H % group_size) != 0 || (side != 0 && side != 1)) {
+    return cudaErrorInvalidValue;
+  }
+  const int num_groups = H / group_size;
+  const int proj_out = 4 * num_groups;
+  constexpr int threads = 256;
+  dim3 grid((H + threads - 1) / threads, M);
+  generic_dflash_grouped_conv_apply_bf16_kernel<<<grid, threads, 0, stream>>>(
+      x, base_kernel, coeff, side, out, H, group_size, num_groups, proj_out);
+  return cudaGetLastError();
+}
+
+template <int MAX_K>
+__global__ void generic_topk_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    int V,
+    int K,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids,
+    float scale) {
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const __nv_bfloat16* row = logits + static_cast<size_t>(m) * V;
+
+  float lv[MAX_K];
+  int32_t li[MAX_K];
+  #pragma unroll
+  for (int i = 0; i < MAX_K; ++i) {
+    lv[i] = -INFINITY;
+    li[i] = 0x7fffffff;
+  }
+  float min_v = -INFINITY;
+  int32_t min_i = 0x7fffffff;
+
+  for (int idx = tid; idx < V; idx += 256) {
+    float v = __bfloat162float(row[idx]);
+    if (v > min_v || (v == min_v && idx < min_i)) {
+      int pos = K - 1;
+      while (pos > 0 && (v > lv[pos - 1] || (v == lv[pos - 1] && idx < li[pos - 1]))) {
+        lv[pos] = lv[pos - 1];
+        li[pos] = li[pos - 1];
+        --pos;
+      }
+      lv[pos] = v;
+      li[pos] = idx;
+      min_v = lv[K - 1];
+      min_i = li[K - 1];
+    }
+  }
+
+  __shared__ float s_val[256];
+  __shared__ int32_t s_id[256];
+  __shared__ int32_t s_src[256];
+  int cur = 0;
+  s_val[tid] = lv[0];
+  s_id[tid] = li[0];
+  s_src[tid] = tid;
+  __syncthreads();
+
+  for (int r = 0; r < K; ++r) {
+    float bv = s_val[tid];
+    int32_t bi = s_id[tid];
+    int32_t bs = s_src[tid];
+    __shared__ float w_val[8];
+    __shared__ int32_t w_id[8];
+    __shared__ int32_t w_src[8];
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+      int32_t os = __shfl_down_sync(0xffffffffu, bs, off);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov; bi = oi; bs = os;
+      }
+    }
+    if (lane == 0) {
+      w_val[wid] = bv;
+      w_id[wid] = bi;
+      w_src[wid] = bs;
+    }
+    __syncthreads();
+    __shared__ int32_t win_tid;
+    if (tid == 0) {
+      float gv = w_val[0];
+      int32_t gi = w_id[0];
+      int32_t gs = w_src[0];
+      for (int w = 1; w < 8; ++w) {
+        if (w_val[w] > gv || (w_val[w] == gv && w_id[w] < gi)) {
+          gv = w_val[w]; gi = w_id[w]; gs = w_src[w];
+        }
+      }
+      out_vals[static_cast<size_t>(m) * K + r] = gv * scale;
+      out_ids[static_cast<size_t>(m) * K + r] = gi;
+      win_tid = gs;
+    }
+    __syncthreads();
+    if (tid == win_tid) {
+      ++cur;
+      if (cur < K) {
+        s_val[tid] = lv[cur];
+        s_id[tid] = li[cur];
+      } else {
+        s_val[tid] = -INFINITY;
+        s_id[tid] = 0x7fffffff;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+cudaError_t generic_topk_rows_bf16(
+    const __nv_bfloat16* logits,
+    int M,
+    int V,
+    int K,
+    float* out_vals,
+    int32_t* out_ids,
+    float scale,
+    cudaStream_t stream) {
+  if (!logits || !out_vals || !out_ids || M <= 0 || V <= 0 || K <= 0 || K > 32 || K > V) {
+    return cudaErrorInvalidValue;
+  }
+  if (K <= 16) {
+    generic_topk_rows_bf16_kernel<16><<<M, 256, 0, stream>>>(logits, V, K, out_vals, out_ids, scale);
+  } else {
+    generic_topk_rows_bf16_kernel<32><<<M, 256, 0, stream>>>(logits, V, K, out_vals, out_ids, scale);
+  }
   return cudaGetLastError();
 }
 

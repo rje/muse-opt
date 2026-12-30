@@ -488,7 +488,82 @@ def main() -> int:
         print(f"[Qwen4] offload=2   ({gen_n} tok): {got2} (prefill={st2.prefill_s*1000:.2f}ms decode={st2.decode_s*1000:.2f}ms)")
         assert got0 == ref_out, f"Qwen4 offload=0 mismatch: ref={ref_out} got={got0}"
         assert got2 == ref_out, f"Qwen4 offload=2 mismatch: ref={ref_out} got={got2}"
-        print("PASS: Qwen4 hybrid MoE E2E parity (12/12 GDN + PLE FP8 + HC + QSA sparse + shared expert, resident + offloaded!)")
+
+        # Sprint 4C-2C: attach a synthetic DFlash2DraftModel companion (conv + candidate selector + target lm_head)
+        # and verify exact 12/12 parity across speculative verify/reject stateful rollback (GDN + PLE + QSA)!
+        asst_dir = Path(str(tmp) + "-assistant")
+        asst_dir.mkdir(parents=True, exist_ok=True)
+        dt = {}
+        def df_bf16(name, t):
+            dt[name] = t.to(torch.bfloat16).contiguous()
+        sel_rank = 32
+        sel_topk = 8
+        conv_grp = 16
+        conv_out = 4 * (H // conv_grp)
+        df_bf16("fc.weight", torch.randn(H, H) * 0.05)
+        df_bf16("hidden_norm.weight", torch.ones(H))
+        df_bf16("norm.weight", torch.ones(H))
+        df_bf16("candidate_selector.hidden_projection.weight", torch.randn(sel_rank, H) * 0.05)
+        df_bf16("candidate_selector.predecessor_codebook", torch.randn(VOCAB, sel_rank) * 0.05)
+        df_bf16("candidate_selector.successor_codebook", torch.randn(VOCAB, sel_rank) * 0.05)
+        lp = "layers.0"
+        df_bf16(f"{lp}.input_layernorm.weight", torch.ones(H))
+        df_bf16(f"{lp}.post_attention_layernorm.weight", torch.ones(H))
+        df_bf16(f"{lp}.self_attn.q_proj.weight", torch.randn(HQ * 64, H) * 0.05)
+        df_bf16(f"{lp}.self_attn.k_proj.weight", torch.randn(HKV * 64, H) * 0.05)
+        df_bf16(f"{lp}.self_attn.v_proj.weight", torch.randn(HKV * 64, H) * 0.05)
+        df_bf16(f"{lp}.self_attn.o_proj.weight", torch.randn(H, HQ * 64) * 0.05)
+        df_bf16(f"{lp}.self_attn.q_norm.weight", torch.ones(64))
+        df_bf16(f"{lp}.self_attn.k_norm.weight", torch.ones(64))
+        df_bf16(f"{lp}.mlp.gate_proj.weight", torch.randn(H, H) * 0.05)
+        df_bf16(f"{lp}.mlp.up_proj.weight", torch.randn(H, H) * 0.05)
+        df_bf16(f"{lp}.mlp.down_proj.weight", torch.randn(H, H) * 0.05)
+        base_k = torch.zeros(2, 2, H)
+        base_k[:, 0] = 1.0
+        df_bf16(f"{lp}.attention_conv.base_kernel", base_k)
+        df_bf16(f"{lp}.attention_conv.kernel_projection.weight", torch.randn(conv_out, H) * 0.02)
+        df_bf16(f"{lp}.mlp_conv.base_kernel", base_k)
+        df_bf16(f"{lp}.mlp_conv.kernel_projection.weight", torch.randn(conv_out, H) * 0.02)
+        save_file(dt, str(asst_dir / "model.safetensors"), metadata={"format": "pt"})
+        (asst_dir / "config.json").write_text(json.dumps({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": H,
+            "intermediate_size": H,
+            "num_hidden_layers": 1,
+            "num_attention_heads": HQ,
+            "num_key_value_heads": HKV,
+            "head_dim": 64,
+            "vocab_size": VOCAB,
+            "rms_norm_eps": EPS,
+            "is_causal": True,
+            "layer_types": ["sliding_attention"],
+            "sliding_window": 32,
+            "rope_theta": THETA,
+            "has_embed_tokens": False,
+            "dflash_config": {
+                "block_size": 4,
+                "target_layer_ids": [0],
+                "mask_token_id": 126,
+                "conv_kernel_size": 2,
+                "conv_group_size": conv_grp,
+                "selector_rank": sel_rank,
+                "selector_top_k": sel_topk,
+                "output_multiplier": 1.0,
+            },
+        }, indent=2))
+        try:
+            gots0, sts0 = v.run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=0)
+            gots2, sts2 = v.run_smiddy(lib, tmp, prompt, gen_n, offload_mlps=2)
+            print(f"[Qwen4+DFlash2] offload=0 ({gen_n} tok): {gots0} (steps={sts0.draft_steps} avg_acc={sts0.avg_accept:.2f})")
+            print(f"[Qwen4+DFlash2] offload=2 ({gen_n} tok): {gots2} (steps={sts2.draft_steps} avg_acc={sts2.avg_accept:.2f})")
+            assert sts0.draft_steps > 0 and sts2.draft_steps > 0, "DFlash2 drafter was not activated!"
+            assert gots0 == ref_out, f"Qwen4+DFlash2 offload=0 mismatch: ref={ref_out} got={gots0}"
+            assert gots2 == ref_out, f"Qwen4+DFlash2 offload=2 mismatch: ref={ref_out} got={gots2}"
+        finally:
+            shutil.rmtree(asst_dir, ignore_errors=True)
+
+        print("PASS: Qwen4 hybrid MoE E2E parity (12/12 GDN + PLE FP8 + HC + QSA sparse + shared expert + DFlash2 rollback, resident + offloaded!)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

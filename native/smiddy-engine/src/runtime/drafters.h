@@ -8,9 +8,11 @@
 namespace smiddy::runtime {
 
 struct CompiledLayer;
+struct RuntimeContext;
 
 struct TargetDraftContext {
   const ModelConfig* mc = nullptr;
+  RuntimeContext* rctx = nullptr;
   cudaStream_t stream = nullptr;
   bool use_i8_kv = false;
   int32_t* d_toks = nullptr;
@@ -20,6 +22,10 @@ struct TargetDraftContext {
   const std::vector<CompiledLayer>* layers = nullptr;
 
   KvLayerView kv_layer(int li) const;
+  cudaError_t run_target_lm_head(
+      const __nv_bfloat16* h_in,
+      __nv_bfloat16* logits_out,
+      int M) const;
 };
 
 class IDrafter {

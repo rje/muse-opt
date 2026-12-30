@@ -688,6 +688,45 @@ std::unique_ptr<RuntimeContext> build_runtime(
       max_ctx, I->chunk_m,
       I->stream, &resident_bytes, err_buf, err_cap);
 
+  // Allocate exact stateful verify rollback buffers (~4.7 MB for Qwen4) only when a drafter is active.
+  if (I->drafter && I->drafter->enabled() && I->has_stateful_layers) {
+    const size_t vm = static_cast<size_t>(RuntimeContext::kMaxVerifyM);
+    for (int li = 0; li < mc.num_layers; ++li) {
+      auto& L = I->layers[li];
+      if (L.seq_mixer.kind == SequenceMixer::Kind::GatedDeltaNet) {
+        auto& gdn = L.seq_mixer.gdn;
+        const size_t qkv_d = size_t(2 * gdn.n_k_heads * gdn.dk + gdn.n_v_heads * gdn.dv);
+        const size_t qkv_b = vm * qkv_d * sizeof(__nv_bfloat16);
+        const size_t ab_b = vm * size_t(gdn.n_v_heads) * sizeof(__nv_bfloat16);
+        if (cudaMalloc(&gdn.verify_qkv, qkv_b) != cudaSuccess ||
+            cudaMalloc(&gdn.verify_a, ab_b) != cudaSuccess ||
+            cudaMalloc(&gdn.verify_b, ab_b) != cudaSuccess) {
+          set_err(err_buf, err_cap, "GDN: OOM allocating verify rollback buffers");
+          return nullptr;
+        }
+        resident_bytes += qkv_b + 2ULL * ab_b;
+      } else if (L.seq_mixer.attn.qsa.enabled) {
+        auto& qsa = L.seq_mixer.attn.qsa;
+        const size_t tail_b = size_t(qsa.compress_ratio) * size_t(qsa.head_dim) * sizeof(__nv_bfloat16);
+        const size_t vk_b = vm * size_t(qsa.head_dim) * sizeof(__nv_bfloat16);
+        if (cudaMalloc(&qsa.idx_k_tail_saved, tail_b) != cudaSuccess ||
+            cudaMalloc(&qsa.verify_k_buf, vk_b) != cudaSuccess) {
+          set_err(err_buf, err_cap, "QSA: OOM allocating verify rollback buffers");
+          return nullptr;
+        }
+        resident_bytes += tail_b + vk_b;
+      }
+      if (L.ple.enabled) {
+        const size_t vci_b = vm * size_t(L.ple.hc_count) * size_t(L.ple.H) * sizeof(__nv_bfloat16);
+        if (cudaMalloc(&L.ple.verify_conv_in, vci_b) != cudaSuccess) {
+          set_err(err_buf, err_cap, "PLE: OOM allocating verify rollback buffer");
+          return nullptr;
+        }
+        resident_bytes += vci_b;
+      }
+    }
+  }
+
   // ==================== PASS B: MoE expert slabs & dense MLPs ====================
   for (int li = 0; li < mc.num_layers; ++li) {
     auto& L = I->layers[li];

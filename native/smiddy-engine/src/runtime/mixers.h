@@ -23,9 +23,12 @@ struct QsaIndexer {
   float* inv_freq = nullptr;
   __nv_bfloat16* idx_k_tail = nullptr;   // [compress_ratio, head_dim]
   __nv_bfloat16* idx_k_cache = nullptr;  // [max_groups, head_dim]
+  __nv_bfloat16* idx_k_tail_saved = nullptr;  // [compress_ratio, head_dim] (spec verify rollback)
+  __nv_bfloat16* verify_k_buf = nullptr;      // [kMaxVerifyM, head_dim]
 
   void free_all();
   void reset_state(cudaStream_t st);
+  cudaError_t commit_verify(RuntimeContext& ctx, int n_commit, int start_pos) const;
 };
 
 struct AttentionMixer {
@@ -55,6 +58,10 @@ struct AttentionMixer {
       int M,
       int start_pos,
       const int32_t* d_pos_opt) const;
+  cudaError_t commit_verify(
+      RuntimeContext& ctx,
+      int n_commit,
+      int start_pos) const;
 };
 
 struct GatedDeltaNetMixer {
@@ -78,6 +85,10 @@ struct GatedDeltaNetMixer {
   // O(1) recurrent state (constant across arbitrary context length!).
   __nv_bfloat16* conv_state = nullptr; // [conv_k - 1, qkv_dim]
   float* S_state = nullptr;            // [n_v_heads, dk, dv] F32
+  // Speculative verify replay buffers (allocated only when a drafter is loaded).
+  __nv_bfloat16* verify_qkv = nullptr; // [kMaxVerifyM, qkv_dim]
+  __nv_bfloat16* verify_a = nullptr;   // [kMaxVerifyM, n_v_heads]
+  __nv_bfloat16* verify_b = nullptr;   // [kMaxVerifyM, n_v_heads]
 
   void free_all();
   void reset_state(cudaStream_t st);
@@ -85,6 +96,7 @@ struct GatedDeltaNetMixer {
   bool has_offloaded_dense_weights() const;
 
   cudaError_t run(RuntimeContext& ctx, int M) const;
+  cudaError_t commit_verify(RuntimeContext& ctx, int n_commit) const;
 };
 
 struct SequenceMixer {
@@ -107,6 +119,10 @@ struct SequenceMixer {
       int M,
       int start_pos,
       const int32_t* d_pos_opt) const;
+  cudaError_t commit_verify(
+      RuntimeContext& ctx,
+      int n_commit,
+      int start_pos) const;
 };
 
 }  // namespace smiddy::runtime

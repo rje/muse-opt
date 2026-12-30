@@ -439,7 +439,7 @@ cudaError_t generic_hc_inject_bf16(
     cudaStream_t stream);
 
 // Causal depthwise Conv1D with optional dilation & SiLU activation (shared by GatedDeltaNet & PLE).
-// x, y: [M, C] BF16; w: [C, K_conv] BF16; conv_state: [(K_conv-1)*dilation, C] BF16 (updated in-place).
+// x, y: [M, C] BF16; w: [C, K_conv] BF16; conv_state: [(K_conv-1)*dilation, C] BF16 (updated in-place when update_state=true).
 cudaError_t generic_causal_conv1d_bf16(
     const __nv_bfloat16* x,
     const __nv_bfloat16* w,
@@ -450,11 +450,21 @@ cudaError_t generic_causal_conv1d_bf16(
     int K_conv,
     int dilation,
     bool apply_silu,
+    cudaStream_t stream,
+    bool update_state = true);
+
+// Advances causal Conv1D state with the last state_len rows of [conv_state; x] without recomputing output.
+cudaError_t generic_causal_conv1d_state_update_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* conv_state,
+    int M,
+    int C,
+    int state_len,
     cudaStream_t stream);
 
 // GatedDeltaNet exact FP32 recurrent rule (L2-norm Q/K + scaling + decay + delta update).
 // qkv: [M, 2*n_k*dk + n_v*dv] BF16, a/b: [M, n_v] BF16, A_log/dt_bias: [n_v] F32,
-// S_state: [n_v, dk, dv] F32 (updated in-place), out: [M, n_v * dv] BF16.
+// S_state: [n_v, dk, dv] F32 (updated in-place when update_state=true), out: [M, n_v * dv] BF16 (may be nullptr).
 cudaError_t generic_gated_delta_rule_bf16(
     const __nv_bfloat16* qkv,
     const __nv_bfloat16* a,
@@ -469,7 +479,33 @@ cudaError_t generic_gated_delta_rule_bf16(
     int dk,
     int dv,
     cudaStream_t stream,
-    float* chunk_scratch = nullptr);
+    float* chunk_scratch = nullptr,
+    bool update_state = true);
+
+// DFlash2 grouped dynamic 2-tap depthwise convolution across a draft block (runtime H & group_size).
+// out must NOT alias x because row m reads x[m - 1].
+cudaError_t generic_dflash_grouped_conv_apply_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* coeff,
+    int side,
+    __nv_bfloat16* out,
+    int M,
+    int H,
+    int group_size,
+    cudaStream_t stream);
+
+// Exact single-pass per-row top-K selection over BF16 logits [M, V] (1 <= K <= 32, descending,
+// deterministic lower-index tie-break). Multiplies returned FP32 values by `scale`.
+cudaError_t generic_topk_rows_bf16(
+    const __nv_bfloat16* logits,
+    int M,
+    int V,
+    int K,
+    float* out_vals,
+    int32_t* out_ids,
+    float scale,
+    cudaStream_t stream);
 
 // Gated RMSNorm (plain w, NOT 1+w): y = rmsnorm(x) * w * (use_sigmoid ? sigmoid(z) : silu(z)).
 cudaError_t generic_rmsnorm_gated_bf16(

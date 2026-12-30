@@ -52,6 +52,7 @@ struct RuntimeContext {
   bool cpu_offload_moe = false;
   bool use_tied_i8_lm_head = false;
   bool in_graph_capture = false;
+  bool in_spec_verify = false;
 
   std::unique_ptr<cpu::CpuThreadPool> cpu_pool;
   uint16_t* h_cpu_in = nullptr;
