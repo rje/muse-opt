@@ -175,6 +175,7 @@ struct RuntimeContext {
   uint64_t lru_misses = 0;
   cudaEvent_t cache_evict_ev = nullptr;
   cudaEvent_t router_done_ev = nullptr;
+  cudaEvent_t shared_done_ev = nullptr;
   cudaEvent_t lru_promote_ev = nullptr;
   int32_t* d_exp_to_slot = nullptr;
   int32_t* h_exp_to_slot_pin = nullptr;
@@ -365,6 +366,7 @@ struct RuntimeContext {
     f(w4a4_mid_sc);
     if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
     if (router_done_ev) { cudaEventDestroy(router_done_ev); router_done_ev = nullptr; }
+    if (shared_done_ev) { cudaEventDestroy(shared_done_ev); shared_done_ev = nullptr; }
     if (lru_promote_ev) { cudaEventDestroy(lru_promote_ev); lru_promote_ev = nullptr; }
     f(d_exp_to_slot);
     if (h_exp_to_slot_pin) { cudaFreeHost(h_exp_to_slot_pin); h_exp_to_slot_pin = nullptr; }

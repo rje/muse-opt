@@ -1128,7 +1128,68 @@ cudaError_t RoutedMoeMlp::run(
       ctx.d_moe_batch_meta != nullptr && !ctx.exp_dma_ev.empty() && ce == cudaSuccess) {
     std::chrono::steady_clock::time_point _tp0;
     if (do_sp) _tp0 = std::chrono::steady_clock::now();
-    if (!do_sp && ctx.router_done_ev != nullptr) {
+    static const bool moe_verify_w4a4 =
+        (std::getenv("SMIDDY_MOE_VERIFY_W4A4") &&
+         std::string(std::getenv("SMIDDY_MOE_VERIFY_W4A4")) == "1");
+    static const bool async_shared_env =
+        !(std::getenv("SMIDDY_MOE_ASYNC_SHARED") &&
+          std::string(std::getenv("SMIDDY_MOE_ASYNC_SHARED")) == "0");
+    static const bool fuse_shared_q_async =
+        !(std::getenv("SMIDDY_FUSE_SHARED_QUANT") &&
+          std::string(std::getenv("SMIDDY_FUSE_SHARED_QUANT")) == "0");
+    bool shared_disjoint_async = false;
+    if (shared_overlap != nullptr && !(shared_ran_out && *shared_ran_out) &&
+        !shared_overlap->has_fused_gate_up) {
+      const int s_ffn = (shared_overlap->ffn_dim_override > 0)
+                            ? shared_overlap->ffn_dim_override
+                            : ctx.mc.ffn_dim;
+      const auto& sg = shared_overlap->gate_proj;
+      const auto& su = shared_overlap->up_proj;
+      const auto& sd = shared_overlap->down_proj;
+      const bool gu_ok =
+          sg.is_nvfp4 && su.is_nvfp4 && !sg.offloaded && !su.offloaded && !sd.offloaded &&
+          sg.bias == nullptr && su.bias == nullptr &&
+          sg.N == su.N && sg.K == su.K && sg.N == s_ffn &&
+          (sg.N % 64) == 0 && sg.N <= 512 && sg.K >= 2048 && (sg.K % 64) == 0;
+      const bool sd_splitk =
+          (sd.N <= 512 && sd.K >= 2048 && (sd.N % 64) == 0 && (sd.K % 64) == 0);
+      shared_disjoint_async =
+          gu_ok && fuse_shared_q_async && can_w4a4_linear(ctx, sd, M) &&
+          sd.K == s_ffn && (s_ffn & 15) == 0 && !sd_splitk;
+    }
+    const bool use_async_shared =
+        async_shared_env && !do_sp && !ctx.in_graph_capture && !moe_verify_w4a4 &&
+        shared_disjoint_async && ctx.aux_stream != nullptr &&
+        ctx.router_done_ev != nullptr && ctx.shared_done_ev != nullptr;
+    bool shared_async_pending = false;
+    auto join_shared_async = [&]() -> cudaError_t {
+      if (!shared_async_pending) return cudaSuccess;
+      shared_async_pending = false;
+      return cudaStreamWaitEvent(ctx.stream, ctx.shared_done_ev, 0);
+    };
+    struct SharedAsyncGuard {
+      bool& pending;
+      RuntimeContext& c;
+      ~SharedAsyncGuard() {
+        if (pending && c.shared_done_ev != nullptr) {
+          cudaStreamWaitEvent(c.stream, c.shared_done_ev, 0);
+          pending = false;
+        }
+      }
+    } shared_guard{shared_async_pending, ctx};
+    if (use_async_shared) {
+      ce = cudaEventRecord(ctx.router_done_ev, ctx.stream);
+      if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ctx.aux_stream, ctx.router_done_ev, 0);
+      if (ce == cudaSuccess) {
+        cudaStream_t saved_stream = ctx.stream;
+        ctx.stream = ctx.aux_stream;
+        ce = run_shared_now();
+        ctx.stream = saved_stream;
+      }
+      if (ce == cudaSuccess) ce = cudaEventRecord(ctx.shared_done_ev, ctx.aux_stream);
+      if (ce == cudaSuccess) shared_async_pending = true;
+      if (ce == cudaSuccess) ce = cudaEventSynchronize(ctx.router_done_ev);
+    } else if (!do_sp && ctx.router_done_ev != nullptr) {
       ce = cudaEventRecord(ctx.router_done_ev, ctx.stream);
       if (ce == cudaSuccess) ce = run_shared_now();
       if (ce == cudaSuccess) ce = cudaEventSynchronize(ctx.router_done_ev);
@@ -1370,9 +1431,6 @@ cudaError_t RoutedMoeMlp::run(
           }
           int n_miss_tiles = total_tiles - n_hit_tiles;
           const bool use_w4a4b_v = moe.is_w4a4;
-          static const bool moe_verify_w4a4 =
-              (std::getenv("SMIDDY_MOE_VERIFY_W4A4") &&
-               std::string(std::getenv("SMIDDY_MOE_VERIFY_W4A4")) == "1");
           const bool use_w4a4_verify_hits =
               moe_verify_w4a4 && moe.is_w4a4 && n_hit > 0 && n_hit_tiles >= 6 &&
               ctx.w4a4_a_fp4 != nullptr && ctx.w4a4_a_sc != nullptr &&
@@ -1517,6 +1575,7 @@ cudaError_t RoutedMoeMlp::run(
           if (ce == cudaSuccess) {
             if (shared_overlap != nullptr && shared_added_out != nullptr) {
               ce = run_shared_now();
+              if (ce == cudaSuccess) ce = join_shared_async();
               if (ce == cudaSuccess) {
                 SubopScope _s(sp.moe_reduce, ctx.stream, do_sp, ctx.device_id);
                 const __nv_bfloat16* sg_ptr =
@@ -1527,11 +1586,15 @@ cudaError_t RoutedMoeMlp::run(
                 if (ce == cudaSuccess) *shared_added_out = true;
               }
             } else {
-              SubopScope _s(sp.moe_reduce, ctx.stream, do_sp, ctx.device_id);
-              ce = cuda::generic_moe_reduce_weighted_bf16(
-                  ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+              ce = join_shared_async();
+              if (ce == cudaSuccess) {
+                SubopScope _s(sp.moe_reduce, ctx.stream, do_sp, ctx.device_id);
+                ce = cuda::generic_moe_reduce_weighted_bf16(
+                    ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+              }
             }
           }
+          if (ce == cudaSuccess) ce = join_shared_async();
           for (int pi = 0; pi < n_pinned; ++pi) ctx.lru_slot_pin[pinned_slots[pi]] = 0;
           return ce;
         }
@@ -1655,6 +1718,9 @@ cudaError_t RoutedMoeMlp::run(
                   1, d_cs + n_hit, nullptr, d_out + n_hit);
             }
           }
+        }
+        if (ce == cudaSuccess) {
+          ce = join_shared_async();
         }
         if (ce == cudaSuccess) {
           ce = cuda::generic_moe_reduce_weighted_bf16(

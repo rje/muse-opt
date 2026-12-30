@@ -1436,7 +1436,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
         size_t cache_bytes = slots * static_cast<size_t>(max_exp_packed_stride);
         if (cudaMalloc(&I->d_exp_cache, cache_bytes) == cudaSuccess &&
             cudaEventCreateWithFlags(&I->cache_evict_ev, cudaEventDisableTiming) == cudaSuccess &&
-            cudaEventCreateWithFlags(&I->router_done_ev, cudaEventDisableTiming) == cudaSuccess) {
+            cudaEventCreateWithFlags(&I->router_done_ev, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&I->shared_done_ev, cudaEventDisableTiming) == cudaSuccess) {
           const int ev_count = I->max_top_k * (has_drafter ? RuntimeContext::kMaxVerifyM : 1);
           I->exp_dma_ev.assign(ev_count, nullptr);
           bool ev_ok = true;

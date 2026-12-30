@@ -7140,6 +7140,123 @@ void test_sprint_6x() {
   }
 }
 
+void test_sprint_6y() {
+  std::mt19937 rng(6025);
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+  std::uniform_real_distribution<float> dist_a(-0.5f, 0.5f);
+  constexpr int M = 200;  // 3 full chunks (64) + 1 tail chunk (8)
+  constexpr int NK = 4, NV = 8, D = 128;
+  const int key_dim = NK * D;
+  const int val_dim = NV * D;
+  const int qkv_stride = 2 * key_dim + val_dim;
+
+  std::vector<__nv_bfloat16> h_qkv(static_cast<size_t>(M) * qkv_stride);
+  std::vector<__nv_bfloat16> h_a(static_cast<size_t>(M) * NV);
+  std::vector<__nv_bfloat16> h_b(static_cast<size_t>(M) * NV);
+  std::vector<float> h_Alog(NV), h_dtb(NV), h_S0(static_cast<size_t>(NV) * D * D);
+  for (auto& v : h_qkv) v = __float2bfloat16_rn(dist(rng));
+  for (auto& v : h_a) v = __float2bfloat16_rn(dist_a(rng));
+  for (auto& v : h_b) v = __float2bfloat16_rn(dist_a(rng));
+  for (int i = 0; i < NV; ++i) {
+    h_Alog[i] = -2.0f + 0.1f * i;
+    h_dtb[i] = 0.05f * (i - 3);
+  }
+  for (auto& v : h_S0) v = dist(rng) * 0.1f;
+
+  __nv_bfloat16 *dqkv = nullptr, *da = nullptr, *db = nullptr;
+  __nv_bfloat16 *dout_ref = nullptr, *dout_fast = nullptr;
+  float *dAlog = nullptr, *ddtb = nullptr, *dS_ref = nullptr, *dS_fast = nullptr, *dscr = nullptr;
+  const size_t t_stride = static_cast<size_t>(512) * NV * D;
+  const size_t scr_bf16 = t_stride * 5 + static_cast<size_t>(8) * NV * 64 * 64;
+  const size_t scr_bytes = scr_bf16 * sizeof(__nv_bfloat16) + static_cast<size_t>(512) * NV * sizeof(float);
+
+  check_cuda(cudaMalloc(&dqkv, h_qkv.size() * 2), "6y_qkv");
+  check_cuda(cudaMalloc(&da, h_a.size() * 2), "6y_a");
+  check_cuda(cudaMalloc(&db, h_b.size() * 2), "6y_b");
+  check_cuda(cudaMalloc(&dAlog, h_Alog.size() * 4), "6y_A");
+  check_cuda(cudaMalloc(&ddtb, h_dtb.size() * 4), "6y_dt");
+  check_cuda(cudaMalloc(&dS_ref, h_S0.size() * 4), "6y_Sr");
+  check_cuda(cudaMalloc(&dS_fast, h_S0.size() * 4), "6y_Sf");
+  check_cuda(cudaMalloc(&dout_ref, static_cast<size_t>(M) * val_dim * 2), "6y_or");
+  check_cuda(cudaMalloc(&dout_fast, static_cast<size_t>(M) * val_dim * 2), "6y_of");
+  check_cuda(cudaMalloc(&dscr, scr_bytes), "6y_scr");
+
+  check_cuda(cudaMemcpy(dqkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice), "6y_cqkv");
+  check_cuda(cudaMemcpy(da, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice), "6y_ca");
+  check_cuda(cudaMemcpy(db, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice), "6y_cb");
+  check_cuda(cudaMemcpy(dAlog, h_Alog.data(), h_Alog.size() * 4, cudaMemcpyHostToDevice), "6y_cA");
+  check_cuda(cudaMemcpy(ddtb, h_dtb.data(), h_dtb.size() * 4, cudaMemcpyHostToDevice), "6y_cdt");
+  check_cuda(cudaMemcpy(dS_ref, h_S0.data(), h_S0.size() * 4, cudaMemcpyHostToDevice), "6y_cSr");
+  check_cuda(cudaMemcpy(dS_fast, h_S0.data(), h_S0.size() * 4, cudaMemcpyHostToDevice), "6y_cSf");
+
+  // Reference: sequential M=1 step-by-step.
+  for (int t = 0; t < M; ++t) {
+    check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+        dqkv + static_cast<size_t>(t) * qkv_stride,
+        da + static_cast<size_t>(t) * NV,
+        db + static_cast<size_t>(t) * NV,
+        dAlog, ddtb, dS_ref,
+        dout_ref + static_cast<size_t>(t) * val_dim,
+        1, NK, NV, D, D, 0, nullptr, true, NV), "6y_ref");
+  }
+  // Test: chunked FAST_PIPE=true (default).
+  setenv("SMIDDY_GDN_STATE_FAST", "1", 1);
+  check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+      dqkv, da, db, dAlog, ddtb, dS_fast, dout_fast,
+      M, NK, NV, D, D, 0, dscr, true, NV), "6y_fast");
+  check_cuda(cudaDeviceSynchronize(), "6y_sync");
+
+  std::vector<__nv_bfloat16> h_or(static_cast<size_t>(M) * val_dim), h_of(h_or.size());
+  std::vector<float> h_Sr(h_S0.size()), h_Sf(h_S0.size());
+  check_cuda(cudaMemcpy(h_or.data(), dout_ref, h_or.size() * 2, cudaMemcpyDeviceToHost), "6y_cor");
+  check_cuda(cudaMemcpy(h_of.data(), dout_fast, h_of.size() * 2, cudaMemcpyDeviceToHost), "6y_cof");
+  check_cuda(cudaMemcpy(h_Sr.data(), dS_ref, h_Sr.size() * 4, cudaMemcpyDeviceToHost), "6y_cSrd");
+  check_cuda(cudaMemcpy(h_Sf.data(), dS_fast, h_Sf.size() * 4, cudaMemcpyDeviceToHost), "6y_cSfd");
+
+  float max_o = 0.0f, max_s = 0.0f;
+  for (size_t i = 0; i < h_or.size(); ++i) {
+    max_o = std::max(max_o, std::fabs(__bfloat162float(h_or[i]) - __bfloat162float(h_of[i])));
+  }
+  for (size_t i = 0; i < h_Sr.size(); ++i) {
+    max_s = std::max(max_s, std::fabs(h_Sr[i] - h_Sf[i]));
+  }
+  check_close("sprint_6y_gdn_state_fast_out", max_o, 0.0f, 0.05f);
+  check_close("sprint_6y_gdn_state_fast_state", max_s, 0.0f, 0.05f);
+
+  // Exact bit parity between FAST_PIPE=0 and FAST_PIPE=1.
+  float* dS_base = nullptr;
+  __nv_bfloat16* dout_base = nullptr;
+  check_cuda(cudaMalloc(&dS_base, h_S0.size() * 4), "6y_Sb");
+  check_cuda(cudaMalloc(&dout_base, static_cast<size_t>(M) * val_dim * 2), "6y_ob");
+  check_cuda(cudaMemcpy(dS_base, h_S0.data(), h_S0.size() * 4, cudaMemcpyHostToDevice), "6y_cSb");
+  setenv("SMIDDY_GDN_STATE_FAST", "0", 1);
+  check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+      dqkv, da, db, dAlog, ddtb, dS_base, dout_base,
+      M, NK, NV, D, D, 0, dscr, true, NV), "6y_base");
+  check_cuda(cudaDeviceSynchronize(), "6y_sync2");
+  setenv("SMIDDY_GDN_STATE_FAST", "1", 1);
+
+  std::vector<__nv_bfloat16> h_ob(h_or.size());
+  std::vector<float> h_Sb(h_S0.size());
+  check_cuda(cudaMemcpy(h_ob.data(), dout_base, h_ob.size() * 2, cudaMemcpyDeviceToHost), "6y_cob");
+  check_cuda(cudaMemcpy(h_Sb.data(), dS_base, h_Sb.size() * 4, cudaMemcpyDeviceToHost), "6y_cSbd");
+  float max_ob = 0.0f, max_sb = 0.0f;
+  for (size_t i = 0; i < h_ob.size(); ++i) {
+    max_ob = std::max(max_ob, std::fabs(__bfloat162float(h_ob[i]) - __bfloat162float(h_of[i])));
+  }
+  for (size_t i = 0; i < h_Sb.size(); ++i) {
+    max_sb = std::max(max_sb, std::fabs(h_Sb[i] - h_Sf[i]));
+  }
+  check_close("sprint_6y_gdn_state_fast_vs_base_out_exact", max_ob, 0.0f, 0.0f);
+  check_close("sprint_6y_gdn_state_fast_vs_base_state_exact", max_sb, 0.0f, 0.0f);
+  std::printf("  sprint_6y_gdn_state_fast: max_o=%.6f max_s=%.6f vs_base_o=%.6f vs_base_s=%.6f\n",
+              max_o, max_s, max_ob, max_sb);
+
+  cudaFree(dqkv); cudaFree(da); cudaFree(db); cudaFree(dAlog); cudaFree(ddtb);
+  cudaFree(dS_ref); cudaFree(dS_fast); cudaFree(dS_base);
+  cudaFree(dout_ref); cudaFree(dout_fast); cudaFree(dout_base); cudaFree(dscr);
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -7258,6 +7375,8 @@ int main() {
   test_sprint_6w();
   // Sprint 6X: HC skip_norm_buf (inv_rms recompute) + sparse Q4 D=256 TK32 hfma2 prefill
   test_sprint_6x();
+  // Sprint 6Y: GDN chunk_state_out cp.async + smem P_chunk parity (full + tail chunks)
+  test_sprint_6y();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }
