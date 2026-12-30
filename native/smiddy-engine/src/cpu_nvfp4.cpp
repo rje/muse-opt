@@ -206,6 +206,158 @@ inline float nvfp4_dot_row_scalar(
   return acc * half_w_pts;
 }
 
+inline void nvfp4_dot_row_batch_scalar(
+    const float* __restrict__ x,
+    int M,
+    const uint8_t* __restrict__ b_row,
+    const uint8_t* __restrict__ s_row,
+    const float* __restrict__ lut,
+    float half_w_pts,
+    int K,
+    float* out_m) {
+  for (int m = 0; m < M; ++m) {
+    out_m[m] = nvfp4_dot_row_scalar(x + static_cast<size_t>(m) * K, b_row, s_row, lut, half_w_pts, K);
+  }
+}
+
+#if SMIDDY_CPU_AVX2
+inline void nvfp4_dot_row_batch_avx2(
+    const float* __restrict__ x,
+    int M,
+    const uint8_t* __restrict__ b_row,
+    const uint8_t* __restrict__ s_row,
+    const float* __restrict__ lut,
+    float half_w_pts,
+    int K,
+    float* out_m) {
+  const __m128i v_lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kFp4X2));
+  const __m128i v_mask = _mm_set1_epi8(0x0F);
+  __m256 acc[9];
+  for (int m = 0; m < M; ++m) acc[m] = _mm256_setzero_ps();
+  const int n_blk = K >> 4;
+  for (int blk = 0; blk < n_blk; ++blk) {
+    float sc = lut[s_row[blk]];
+    if (sc == 0.0f) continue;
+    __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(b_row + (blk << 3)));
+    __m128i lo = _mm_and_si128(raw, v_mask);
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), v_mask);
+    __m128i q8 = _mm_shuffle_epi8(v_lut, _mm_unpacklo_epi8(lo, hi));
+    __m256 v_sc = _mm256_set1_ps(sc);
+    __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8)), v_sc);
+    __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q8, 8))), v_sc);
+    const int k0 = blk << 4;
+    for (int m = 0; m < M; ++m) {
+      const float* xp = x + static_cast<size_t>(m) * K + k0;
+      acc[m] = _mm256_fmadd_ps(_mm256_loadu_ps(xp), w0, acc[m]);
+      acc[m] = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 8), w1, acc[m]);
+    }
+  }
+  for (int m = 0; m < M; ++m) {
+    out_m[m] = hsum_m256(acc[m]) * half_w_pts;
+  }
+}
+
+inline void nvfp4_dot_pair_batch_avx2(
+    const float* __restrict__ x,
+    int M,
+    const uint8_t* __restrict__ b0,
+    const uint8_t* __restrict__ s0,
+    float half_pts0,
+    const uint8_t* __restrict__ b1,
+    const uint8_t* __restrict__ s1,
+    float half_pts1,
+    const float* __restrict__ lut,
+    int K,
+    float* out0,
+    float* out1) {
+  const __m128i v_lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kFp4X2));
+  const __m128i v_mask = _mm_set1_epi8(0x0F);
+  __m256 acc0[9];
+  __m256 acc1[9];
+  for (int m = 0; m < M; ++m) {
+    acc0[m] = _mm256_setzero_ps();
+    acc1[m] = _mm256_setzero_ps();
+  }
+  const int n_blk = K >> 4;
+  for (int blk = 0; blk < n_blk; ++blk) {
+    const int k0 = blk << 4;
+    float sc0 = lut[s0[blk]];
+    if (sc0 != 0.0f) {
+      __m128i raw0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(b0 + (blk << 3)));
+      __m128i q0 = _mm_shuffle_epi8(v_lut, _mm_unpacklo_epi8(_mm_and_si128(raw0, v_mask), _mm_and_si128(_mm_srli_epi16(raw0, 4), v_mask)));
+      __m256 v_sc0 = _mm256_set1_ps(sc0);
+      __m256 w00 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), v_sc0);
+      __m256 w01 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), v_sc0);
+      for (int m = 0; m < M; ++m) {
+        const float* xp = x + static_cast<size_t>(m) * K + k0;
+        acc0[m] = _mm256_fmadd_ps(_mm256_loadu_ps(xp), w00, acc0[m]);
+        acc0[m] = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 8), w01, acc0[m]);
+      }
+    }
+    float sc1 = lut[s1[blk]];
+    if (sc1 != 0.0f) {
+      __m128i raw1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(b1 + (blk << 3)));
+      __m128i q1 = _mm_shuffle_epi8(v_lut, _mm_unpacklo_epi8(_mm_and_si128(raw1, v_mask), _mm_and_si128(_mm_srli_epi16(raw1, 4), v_mask)));
+      __m256 v_sc1 = _mm256_set1_ps(sc1);
+      __m256 w10 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), v_sc1);
+      __m256 w11 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), v_sc1);
+      for (int m = 0; m < M; ++m) {
+        const float* xp = x + static_cast<size_t>(m) * K + k0;
+        acc1[m] = _mm256_fmadd_ps(_mm256_loadu_ps(xp), w10, acc1[m]);
+        acc1[m] = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 8), w11, acc1[m]);
+      }
+    }
+  }
+  for (int m = 0; m < M; ++m) {
+    out0[m] = hsum_m256(acc0[m]) * half_pts0;
+    out1[m] = hsum_m256(acc1[m]) * half_pts1;
+  }
+}
+#endif
+
+inline void nvfp4_dot_row_batch(
+    const float* __restrict__ x,
+    int M,
+    const uint8_t* __restrict__ b_row,
+    const uint8_t* __restrict__ s_row,
+    const float* __restrict__ lut,
+    float half_w_pts,
+    int K,
+    float* out_m) {
+#if SMIDDY_CPU_AVX2
+  if ((K & 15) == 0 && M <= 9) {
+    nvfp4_dot_row_batch_avx2(x, M, b_row, s_row, lut, half_w_pts, K, out_m);
+    return;
+  }
+#endif
+  nvfp4_dot_row_batch_scalar(x, M, b_row, s_row, lut, half_w_pts, K, out_m);
+}
+
+inline void nvfp4_dot_pair_batch(
+    const float* __restrict__ x,
+    int M,
+    const uint8_t* __restrict__ b0,
+    const uint8_t* __restrict__ s0,
+    float half_pts0,
+    const uint8_t* __restrict__ b1,
+    const uint8_t* __restrict__ s1,
+    float half_pts1,
+    const float* __restrict__ lut,
+    int K,
+    float* out0,
+    float* out1) {
+#if SMIDDY_CPU_AVX2
+  if ((K & 15) == 0 && M <= 9) {
+    nvfp4_dot_pair_batch_avx2(x, M, b0, s0, half_pts0, b1, s1, half_pts1, lut, K, out0, out1);
+    return;
+  }
+#endif
+  for (int m = 0; m < M; ++m) {
+    out0[m] = nvfp4_dot_row_scalar(x + static_cast<size_t>(m) * K, b0, s0, lut, half_pts0, K);
+    out1[m] = nvfp4_dot_row_scalar(x + static_cast<size_t>(m) * K, b1, s1, lut, half_pts1, K);
+  }
+}
+
 inline float nvfp4_dot_row(
     const float* __restrict__ x,
     const uint8_t* __restrict__ b_row,
@@ -380,6 +532,97 @@ void nvfp4_gemv_f32(
   pool.parallel_for(N, grain, [&](int r0, int r1) {
     for (int r = r0; r < r1; ++r) {
       y_f32[r] = nvfp4_dot_row(x_f32, b_raw + r * b_stride, s_raw + r * s_stride, lut, half_pts, K);
+    }
+  });
+}
+
+void nvfp4_gemv_batch_f32(
+    CpuThreadPool& pool,
+    const float* x_f32,
+    int M,
+    const uint8_t* b_raw,
+    const uint8_t* s_raw,
+    float w_pts,
+    float* y_f32,
+    int N,
+    int K) {
+  if (M <= 1) {
+    if (M == 1) nvfp4_gemv_f32(pool, x_f32, b_raw, s_raw, w_pts, y_f32, N, K);
+    return;
+  }
+  const float* lut = fp8_lut().v;
+  const size_t b_stride = static_cast<size_t>(K >> 1);
+  const size_t s_stride = static_cast<size_t>((K + 15) >> 4);
+  const float half_pts = 0.5f * w_pts;
+  const int grain = std::max(1, N / (pool.num_threads() * 4));
+  pool.parallel_for(N, grain, [&](int r0, int r1) {
+    float tmp[9];
+    for (int r = r0; r < r1; ++r) {
+      nvfp4_dot_row_batch(x_f32, M, b_raw + r * b_stride, s_raw + r * s_stride, lut, half_pts, K, tmp);
+      for (int m = 0; m < M; ++m) {
+        y_f32[static_cast<size_t>(m) * N + r] = tmp[m];
+      }
+    }
+  });
+}
+
+void nvfp4_dense_mlp_batch_f32(
+    CpuThreadPool& pool,
+    const float* x_f32,
+    int M,
+    const uint8_t* gate_b,
+    const uint8_t* gate_s,
+    float gate_pts,
+    const uint8_t* up_b,
+    const uint8_t* up_s,
+    float up_pts,
+    const uint8_t* down_b,
+    const uint8_t* down_s,
+    float down_pts,
+    float* mid_f32,
+    float* y_f32,
+    int H,
+    int FFN,
+    bool use_geglu) {
+  if (M <= 1) {
+    if (M == 1) {
+      nvfp4_dense_mlp_f32(pool, x_f32, gate_b, gate_s, gate_pts, up_b, up_s, up_pts,
+                          down_b, down_s, down_pts, mid_f32, y_f32, H, FFN, use_geglu);
+    }
+    return;
+  }
+  const float* lut = fp8_lut().v;
+  const size_t h_b_stride = static_cast<size_t>(H >> 1);
+  const size_t h_s_stride = static_cast<size_t>((H + 15) >> 4);
+  const size_t f_b_stride = static_cast<size_t>(FFN >> 1);
+  const size_t f_s_stride = static_cast<size_t>((FFN + 15) >> 4);
+  const float g_half = 0.5f * gate_pts;
+  const float u_half = 0.5f * up_pts;
+  const float d_half = 0.5f * down_pts;
+
+  const int g_grain = std::max(1, FFN / (pool.num_threads() * 4));
+  pool.parallel_for(FFN, g_grain, [&](int r0, int r1) {
+    float g[9], u[9];
+    for (int r = r0; r < r1; ++r) {
+      nvfp4_dot_pair_batch(
+          x_f32, M,
+          gate_b + r * h_b_stride, gate_s + r * h_s_stride, g_half,
+          up_b + r * h_b_stride, up_s + r * h_s_stride, u_half,
+          lut, H, g, u);
+      for (int m = 0; m < M; ++m) {
+        mid_f32[static_cast<size_t>(m) * FFN + r] = act_f32(g[m], u[m], use_geglu);
+      }
+    }
+  });
+
+  const int d_grain = std::max(1, H / (pool.num_threads() * 4));
+  pool.parallel_for(H, d_grain, [&](int r0, int r1) {
+    float tmp[9];
+    for (int r = r0; r < r1; ++r) {
+      nvfp4_dot_row_batch(mid_f32, M, down_b + r * f_b_stride, down_s + r * f_s_stride, lut, d_half, FFN, tmp);
+      for (int m = 0; m < M; ++m) {
+        y_f32[static_cast<size_t>(m) * H + r] = tmp[m];
+      }
     }
   });
 }

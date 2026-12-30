@@ -421,7 +421,7 @@ void test_qk_rope_and_sdpa(int M, int Hq, int Hkv, int D, int window, bool k_eq_
       }
     }
     // Check V cache write (unscaled v_norm on k_src if k_eq_v, else v_src)
-    int slot = ring ? (pos % window) : pos;
+    int slot = ring ? (pos % cache_cap) : pos;
     for (int h = 0; h < Hkv; ++h) {
       const auto& vsrc = k_eq_v ? hk : hv;
       double sq = 0.0;
@@ -449,7 +449,7 @@ void test_qk_rope_and_sdpa(int M, int Hq, int Hkv, int D, int window, bool k_eq_
       std::vector<double> scores(qpos - ks + 1);
       double mx = -1e30;
       for (int p = ks; p <= qpos; ++p) {
-        int slot = ring ? (p % window) : p;
+        int slot = ring ? (p % cache_cap) : p;
         double dot = 0.0;
         for (int d = 0; d < D; ++d) {
           dot += double(b2f(hqo[(m * Hq + h) * D + d])) * double(attn_scale) * double(b2f(hkc[(slot * Hkv + hkv) * D + d]));
@@ -462,7 +462,7 @@ void test_qk_rope_and_sdpa(int M, int Hq, int Hkv, int D, int window, bool k_eq_
       for (int d = 0; d < D; ++d) {
         double acc = 0.0;
         for (int p = ks; p <= qpos; ++p) {
-          int slot = ring ? (p % window) : p;
+          int slot = ring ? (p % cache_cap) : p;
           acc += (scores[p - ks] / l) * double(b2f(hvc[(slot * Hkv + hkv) * D + d]));
         }
         attn_err = std::fmax(attn_err, std::fabs(b2f(hao[(m * Hq + h) * D + d]) - static_cast<float>(acc)));
@@ -672,6 +672,103 @@ void test_i8_gemv_case(int M, int N, int K, const char* tag) {
   ++g_checks;
 }
 
+void test_q_norm_rope(int M, int Hq, int D, int start_pos, const char* tag) {
+  std::vector<__nv_bfloat16> hq(size_t(M) * Hq * D), hqn(D), ho_ref(hq.size()), ho_got(hq.size());
+  std::vector<__nv_bfloat16> hk(size_t(M) * D, f2b(0.0f));
+  std::vector<float> hinv(D / 2);
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(static_cast<int>(i) + 11) * 1.2f);
+  for (int d = 0; d < D; ++d) hqn[d] = f2b(0.5f + std::fabs(deterministic_rand(d + 71)));
+  for (int j = 0; j < D / 2; ++j) hinv[j] = (j < D / 8) ? (1.0f / std::pow(1e6f, 2.0f * j / D)) : 0.0f;
+
+  __nv_bfloat16 *dq = nullptr, *dk = nullptr, *dqn = nullptr, *do_ref = nullptr, *do_got = nullptr, *dkc = nullptr, *dvc = nullptr;
+  float* dinv = nullptr;
+  check_cuda(cudaMalloc(&dq, hq.size() * 2), "qnr dq");
+  check_cuda(cudaMalloc(&dk, hk.size() * 2), "qnr dk");
+  check_cuda(cudaMalloc(&dqn, D * 2), "qnr dqn");
+  check_cuda(cudaMalloc(&dinv, (D / 2) * 4), "qnr inv");
+  check_cuda(cudaMalloc(&do_ref, hq.size() * 2), "qnr ref");
+  check_cuda(cudaMalloc(&do_got, hq.size() * 2), "qnr got");
+  check_cuda(cudaMalloc(&dkc, size_t(start_pos + M + 8) * D * 2), "qnr kc");
+  check_cuda(cudaMalloc(&dvc, size_t(start_pos + M + 8) * D * 2), "qnr vc");
+  check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "h2d q");
+  check_cuda(cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice), "h2d k");
+  check_cuda(cudaMemcpy(dqn, hqn.data(), D * 2, cudaMemcpyHostToDevice), "h2d qn");
+  check_cuda(cudaMemcpy(dinv, hinv.data(), (D / 2) * 4, cudaMemcpyHostToDevice), "h2d inv");
+
+  check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+      dq, dk, nullptr, dqn, nullptr, nullptr, nullptr, dinv,
+      do_ref, dkc, dvc, M, Hq, 1, D, start_pos, start_pos + M + 8, 0, false, false, true, 1e-6f, nullptr), "qnr ref call");
+  check_cuda(smiddy::cuda::generic_q_norm_rope_bf16(
+      dq, dqn, dinv, do_got, M, Hq, D, start_pos, 1e-6f, nullptr), "qnr got call");
+  check_cuda(cudaMemcpy(ho_ref.data(), do_ref, hq.size() * 2, cudaMemcpyDeviceToHost), "d2h ref");
+  check_cuda(cudaMemcpy(ho_got.data(), do_got, hq.size() * 2, cudaMemcpyDeviceToHost), "d2h got");
+  float max_err = 0.0f;
+  for (size_t i = 0; i < ho_ref.size(); ++i) {
+    max_err = std::fmax(max_err, std::fabs(b2f(ho_ref[i]) - b2f(ho_got[i])));
+  }
+  check_close(tag, max_err, 0.0f, 1e-5f);
+  std::printf("  [OK] %s: max_err=%.6f\n", tag, max_err);
+  cudaFree(dq); cudaFree(dk); cudaFree(dqn); cudaFree(dinv);
+  cudaFree(do_ref); cudaFree(do_got); cudaFree(dkc); cudaFree(dvc);
+  ++g_checks;
+}
+
+void test_ring_slack_rollback() {
+  const int Hq = 4, Hkv = 2, D = 128, W = 16, CAP = W + 16;
+  const int total_pos = W + 5;
+  std::vector<__nv_bfloat16> hq(size_t(total_pos + 3) * Hq * D);
+  std::vector<__nv_bfloat16> hk(size_t(total_pos + 3) * Hkv * D);
+  std::vector<__nv_bfloat16> hv(size_t(total_pos + 3) * Hkv * D);
+  std::vector<__nv_bfloat16> hqn(D, f2b(1.0f));
+  std::vector<float> hinv(D / 2, 0.0f);
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(static_cast<int>(i) + 3));
+  for (size_t i = 0; i < hk.size(); ++i) hk[i] = f2b(deterministic_rand(static_cast<int>(i) + 19));
+  for (size_t i = 0; i < hv.size(); ++i) hv[i] = f2b(deterministic_rand(static_cast<int>(i) + 37));
+
+  __nv_bfloat16 *dq, *dk, *dv, *dqn, *dqo, *dkc, *dvc, *da_before, *da_after;
+  float* dinv;
+  check_cuda(cudaMalloc(&dq, hq.size() * 2), "rs dq");
+  check_cuda(cudaMalloc(&dk, hk.size() * 2), "rs dk");
+  check_cuda(cudaMalloc(&dv, hv.size() * 2), "rs dv");
+  check_cuda(cudaMalloc(&dqn, D * 2), "rs dqn");
+  check_cuda(cudaMalloc(&dinv, (D / 2) * 4), "rs inv");
+  check_cuda(cudaMalloc(&dqo, hq.size() * 2), "rs dqo");
+  check_cuda(cudaMalloc(&dkc, size_t(CAP) * Hkv * D * 2), "rs kc");
+  check_cuda(cudaMalloc(&dvc, size_t(CAP) * Hkv * D * 2), "rs vc");
+  check_cuda(cudaMalloc(&da_before, size_t(Hq) * D * 2), "rs ab");
+  check_cuda(cudaMalloc(&da_after, size_t(Hq) * D * 2), "rs aa");
+  check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "rs h2d q");
+  check_cuda(cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice), "rs h2d k");
+  check_cuda(cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice), "rs h2d v");
+  check_cuda(cudaMemcpy(dqn, hqn.data(), D * 2, cudaMemcpyHostToDevice), "rs h2d qn");
+  check_cuda(cudaMemcpy(dinv, hinv.data(), (D / 2) * 4, cudaMemcpyHostToDevice), "rs h2d inv");
+
+  // Write valid history [0..total_pos), query at total_pos-1.
+  check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+      dq, dk, dv, dqn, nullptr, dqn, nullptr, dinv,
+      dqo, dkc, dvc, total_pos, Hq, Hkv, D, 0, CAP, W, true, false, false, 1e-6f, nullptr), "rs write1");
+  check_cuda(smiddy::cuda::generic_sdpa_bf16(
+      dqo + size_t(total_pos - 1) * Hq * D, dkc, dvc, da_before, 1, Hq, Hkv, D, total_pos - 1, CAP, W, true, 1.0f / std::sqrt(float(D)), nullptr), "rs sdpa1");
+  // Speculatively write 3 rejected tokens at [total_pos..total_pos+3), which must NOT overwrite [total_pos-W..total_pos).
+  check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+      dq + size_t(total_pos) * Hq * D, dk + size_t(total_pos) * Hkv * D, dv + size_t(total_pos) * Hkv * D,
+      dqn, nullptr, dqn, nullptr, dinv,
+      dqo + size_t(total_pos) * Hq * D, dkc, dvc, 3, Hq, Hkv, D, total_pos, CAP, W, true, false, false, 1e-6f, nullptr), "rs write2");
+  check_cuda(smiddy::cuda::generic_sdpa_bf16(
+      dqo + size_t(total_pos - 1) * Hq * D, dkc, dvc, da_after, 1, Hq, Hkv, D, total_pos - 1, CAP, W, true, 1.0f / std::sqrt(float(D)), nullptr), "rs sdpa2");
+
+  std::vector<__nv_bfloat16> hab(Hq * D), haa(Hq * D);
+  check_cuda(cudaMemcpy(hab.data(), da_before, hab.size() * 2, cudaMemcpyDeviceToHost), "rs d2h b");
+  check_cuda(cudaMemcpy(haa.data(), da_after, haa.size() * 2, cudaMemcpyDeviceToHost), "rs d2h a");
+  float max_err = 0.0f;
+  for (size_t i = 0; i < hab.size(); ++i) max_err = std::fmax(max_err, std::fabs(b2f(hab[i]) - b2f(haa[i])));
+  check_close("ring_slack_rollback", max_err, 0.0f, 1e-5f);
+  std::printf("  [OK] ring_slack_rollback: max_err=%.6f\n", max_err);
+  cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dqn); cudaFree(dinv);
+  cudaFree(dqo); cudaFree(dkc); cudaFree(dvc); cudaFree(da_before); cudaFree(da_after);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -685,6 +782,11 @@ int main() {
   test_i8_gemv_case(1, 4096, 5376, "i8_gemv_m1_r4");
   test_i8_gemv_case(1, 1029, 2048, "i8_gemv_m1_r4_odd");
   test_i8_gemv_case(2, 259, 515, "i8_gemv_m2_scalar");
+  test_i8_gemv_case(4, 4096, 5376, "i8_gemv_m4_smallm");
+  test_i8_gemv_case(7, 1029, 2048, "i8_gemv_m7_smallm_odd");
+  test_q_norm_rope(1, 32, 256, 37, "q_norm_rope_d256");
+  test_q_norm_rope(3, 32, 512, 129, "q_norm_rope_d512_prop");
+  test_ring_slack_rollback();
   test_argmax_bf16();
   test_d_pos_opt();
   test_fusion_helpers();

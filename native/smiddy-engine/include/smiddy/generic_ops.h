@@ -47,8 +47,22 @@ cudaError_t generic_bf16_linear(
     int K,
     cudaStream_t stream);
 
-// Symmetric per-row INT8 linear (for compact tied lm_head on memory-constrained GPUs):
+// Lightweight Q-only RMSNorm + RoPE (no K/V or KV write) for KV-sharing assistant layers.
+cudaError_t generic_q_norm_rope_bf16(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* q_norm_bf16,
+    const float* inv_freq,
+    __nv_bfloat16* q_out,
+    int M,
+    int Hq,
+    int D,
+    int start_pos,
+    float eps,
+    cudaStream_t stream);
+
+// Symmetric per-row INT8 linear (for compact tied lm_head and INT8 assistant projections):
 //   y[m, n] = (sum_k x[m, k] * float(w[n, k])) * row_scale[n]
+// Supports vectorized M=1..9 multi-row/batch paths and scalar fallback for larger M.
 cudaError_t generic_i8_gemv_bf16(
     const __nv_bfloat16* x,
     const int8_t* w,

@@ -62,12 +62,48 @@ void nvfp4_gemv_f32(
     int N,
     int K);
 
+// Batched NVFP4 GEMM for small speculative verify batches (1 <= M <= 9):
+//   x_f32: [M, K] row-major, y_f32: [M, N] row-major.
+// Dequantizes each weight block ONCE across all M tokens.
+void nvfp4_gemv_batch_f32(
+    CpuThreadPool& pool,
+    const float* x_f32,
+    int M,
+    const uint8_t* b_raw,
+    const uint8_t* s_raw,
+    float w_pts,
+    float* y_f32,
+    int N,
+    int K);
+
 // Fused dense MLP on CPU for offloaded NVFP4 layers (single PCIe round-trip per layer):
 //   mid[n] = act(dot(gate[n], x)) * dot(up[n], x)
 //   y[h]   = dot(down[h], mid)
 void nvfp4_dense_mlp_f32(
     CpuThreadPool& pool,
     const float* x_f32,
+    const uint8_t* gate_b,
+    const uint8_t* gate_s,
+    float gate_pts,
+    const uint8_t* up_b,
+    const uint8_t* up_s,
+    float up_pts,
+    const uint8_t* down_b,
+    const uint8_t* down_s,
+    float down_pts,
+    float* mid_f32,
+    float* y_f32,
+    int H,
+    int FFN,
+    bool use_geglu);
+
+// Batched fused dense MLP on CPU (1 <= M <= 9) for speculative verify:
+// reads gate/up/down weights from DRAM ONCE for all M tokens!
+// `mid_f32` must hold at least `M * FFN` floats.
+void nvfp4_dense_mlp_batch_f32(
+    CpuThreadPool& pool,
+    const float* x_f32,
+    int M,
     const uint8_t* gate_b,
     const uint8_t* gate_s,
     float gate_pts,
