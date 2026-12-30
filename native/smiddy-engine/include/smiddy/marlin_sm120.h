@@ -238,9 +238,11 @@ cudaError_t marlin_w4a16_linear_f16(
     cudaStream_t stream,
     int s_base = -1);
 
-// 6c. Zero-sync batched MoE W4A16 M=1 decode kernel: reads expert id from `d_expert_ids[blockIdx.z]`.
-// Eliminates host-device synchronization for GPU-resident MoE layers across sm_86/sm_89/sm_120a.
-// Output layout: `out[top_k, N]`. If `in_batched`, reads `a_bf16[slot, K]`, else broadcasts `a_bf16[0, K]`.
+// 6c. Zero-sync batched MoE W4A16 decode kernel: reads expert id from `d_expert_ids[blockIdx.z]`.
+// Eliminates host-device synchronization for GPU-resident & LRU-cached MoE layers across sm_86/sm_89/sm_120a.
+// Output layout: `out[out_row, N]`. If `d_row_ids` is set, reads `a_bf16[d_row_ids[slot], K]`,
+// else if `in_batched`, reads `a_bf16[slot / input_div, K]`, else broadcasts `a_bf16[0, K]`.
+// If `d_cache_slots` is set, indexes B/S slabs by `d_cache_slots[slot]` while keeping `w_pts_all[e]`.
 // `s_base >= 0` selects lossless 6-bit packed `s_pack` (`u = q6 + s_base`).
 cudaError_t marlin_w4a16_moe_decode(
     const __nv_bfloat16* a_bf16,
@@ -256,6 +258,10 @@ cudaError_t marlin_w4a16_moe_decode(
     int N,
     int K,
     cudaStream_t stream,
-    int s_base = -1);
+    int s_base = -1,
+    int input_div = 1,
+    const int32_t* d_cache_slots = nullptr,
+    const int32_t* d_row_ids = nullptr,
+    const int32_t* d_out_slots = nullptr);
 
 }  // namespace smiddy::cuda

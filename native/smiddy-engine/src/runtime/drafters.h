@@ -31,6 +31,34 @@ class IDrafter {
   virtual int max_verify_m() const = 0;
   virtual uint64_t vram_bytes() const = 0;
   virtual const char* dtype_label() const = 0;
+  virtual void on_generate_begin(int n_prompt, cudaStream_t stream) {
+    (void)n_prompt; (void)stream;
+  }
+  virtual bool needs_layer_taps() const { return false; }
+  virtual cudaError_t on_layer_output(
+      int tap_id,
+      const __nv_bfloat16* d_x,
+      int M,
+      int start_pos,
+      int hidden_size,
+      cudaStream_t stream) {
+    (void)tap_id; (void)d_x; (void)M; (void)start_pos; (void)hidden_size; (void)stream;
+    return cudaSuccess;
+  }
+  virtual cudaError_t on_prefill_chunk_done(
+      int M, int start_pos, cudaStream_t stream) {
+    (void)M; (void)start_pos; (void)stream;
+    return cudaSuccess;
+  }
+  virtual cudaError_t on_verify_commit(
+      int n_committed,
+      int start_pos,
+      const __nv_bfloat16* d_h_last_accepted,
+      int hidden_size,
+      cudaStream_t stream) {
+    (void)n_committed; (void)start_pos;
+    return seed_hidden(d_h_last_accepted, hidden_size, stream);
+  }
   virtual cudaError_t seed_hidden(
       const __nv_bfloat16* d_h, int hidden_size, cudaStream_t stream) = 0;
   virtual cudaError_t draft_tokens(
@@ -41,12 +69,14 @@ class IDrafter {
       int32_t* draft_toks_out) = 0;
 };
 
-// Companion drafter factory (Gemma 4 MTP assistant today; DFlash / Qwen4 MTP register here).
+// Companion drafter factory (Gemma 4 MTP assistant & DFlash drafters register here).
 std::unique_ptr<IDrafter> try_load_companion_drafter(
     const char* model_path,
     const ModelConfig& mc,
     const std::vector<CompiledLayer>& layers,
     int max_verify_m,
+    int max_ctx,
+    int chunk_m,
     cudaStream_t stream,
     uint64_t* resident_bytes,
     char* err_buf,

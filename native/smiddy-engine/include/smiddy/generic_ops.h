@@ -60,6 +60,44 @@ cudaError_t generic_q_norm_rope_bf16(
     float eps,
     cudaStream_t stream);
 
+// K-only RMSNorm + HF rotate_half RoPE + V copy into BF16 ring/linear KV cache (DFlash context ingest).
+cudaError_t generic_kv_norm_rope_write_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* k_norm_bf16,
+    const float* inv_freq,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int M,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    bool ring_mode,
+    float eps,
+    cudaStream_t stream);
+
+// DFlash dual-source SDPA: attends over committed context KV [0..ctx_len-1] (sliding/ring optional)
+// concatenated with current block noise KV [0..M-1] (causal or bidirectional within block).
+cudaError_t generic_dflash_sdpa_bf16(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_ctx,
+    const __nv_bfloat16* v_ctx,
+    const __nv_bfloat16* k_noise,
+    const __nv_bfloat16* v_noise,
+    __nv_bfloat16* out,
+    int M,
+    int Hq,
+    int Hkv,
+    int D,
+    int ctx_len,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    bool block_causal,
+    float scale,
+    cudaStream_t stream);
+
 // Symmetric per-row INT8 linear (for compact tied lm_head and INT8 assistant projections):
 //   y[m, n] = (sum_k x[m, k] * float(w[n, k])) * row_scale[n]
 // Supports vectorized M=1..9 multi-row/batch paths and scalar fallback for larger M.
@@ -107,14 +145,15 @@ cudaError_t generic_geglu_concat_bf16(
     int F,
     cudaStream_t stream);
 
-// Reduce top_k expert outputs: out[h] = sum_{k=0..top_k-1} topk_weights[k] * exp_out[k * H + h].
+// Reduce top_k expert outputs: out[m, h] = sum_{k=0..top_k-1} topk_weights[m, k] * exp_out[(m*top_k + k) * H + h].
 cudaError_t generic_moe_reduce_weighted_bf16(
     const __nv_bfloat16* exp_out,
     const float* topk_weights,
     __nv_bfloat16* out,
     int top_k,
     int H,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int M = 1);
 
 // Split concatenated [M, q_dim + 2*kv_dim] BF16 QKV buffer into contiguous q, k, v buffers.
 cudaError_t generic_split_qkv_bf16(

@@ -138,6 +138,9 @@ struct RuntimeContext {
   __nv_bfloat16* exp_out_buf = nullptr;
   int32_t* h_topk_ids_pin = nullptr;
   float* h_topk_weights_pin = nullptr;
+  int moe_batch_meta_cap = 0;  // max_slots = kMaxVerifyM * max_top_k
+  int32_t* d_moe_batch_meta = nullptr;
+  int32_t* h_moe_batch_meta_pin = nullptr;
 
   int max_q_dim = 0;
   int max_kv_dim = 0;
@@ -184,6 +187,8 @@ struct RuntimeContext {
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (h_topk_ids_pin) cudaFreeHost(h_topk_ids_pin);
     if (h_topk_weights_pin) cudaFreeHost(h_topk_weights_pin);
+    if (h_moe_batch_meta_pin) cudaFreeHost(h_moe_batch_meta_pin);
+    f(d_moe_batch_meta);
     f(x); f(h); f(qkv_buf); f(q_buf); f(q_rope); f(k_buf); f(v_buf);
     f(attn_out); f(o_out); f(gate_buf); f(up_buf); f(mid_buf); f(mlp_out);
     f(logits_bf16); f(logits_bf16_batch); f(logits_f32); f(d_toks); f(d_argmax); f(d_argmax_batch);

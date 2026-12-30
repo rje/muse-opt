@@ -89,6 +89,46 @@ inline double j_get_num(const std::string& s, const std::string& key, double def
   return (endp != s.c_str() + p) ? v : def;
 }
 
+inline bool j_get_bool(const std::string& s, const std::string& key, bool def) {
+  std::string pat = "\"" + key + "\"";
+  size_t p = s.find(pat);
+  if (p == std::string::npos) return def;
+  p = s.find(':', p + pat.size());
+  if (p == std::string::npos) return def;
+  p = s.find_first_not_of(" \t\r\n", p + 1);
+  if (p == std::string::npos) return def;
+  if (s.compare(p, 4, "true") == 0) return true;
+  if (s.compare(p, 5, "false") == 0) return false;
+  return def;
+}
+
+inline std::vector<int> j_get_int_list(const std::string& s, const std::string& key) {
+  std::vector<int> out;
+  std::string pat = "\"" + key + "\"";
+  size_t p = s.find(pat);
+  if (p == std::string::npos) return out;
+  p = s.find(':', p + pat.size());
+  if (p == std::string::npos) return out;
+  p = s.find('[', p + 1);
+  if (p == std::string::npos) return out;
+  size_t e = s.find(']', p + 1);
+  if (e == std::string::npos) return out;
+  const char* cur = s.c_str() + p + 1;
+  const char* end = s.c_str() + e;
+  while (cur < end) {
+    while (cur < end && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n' || *cur == ',')) {
+      ++cur;
+    }
+    if (cur >= end) break;
+    char* nextp = nullptr;
+    long v = std::strtol(cur, &nextp, 10);
+    if (nextp == cur) break;
+    out.push_back(static_cast<int>(v));
+    cur = nextp;
+  }
+  return out;
+}
+
 inline std::vector<std::string> j_get_str_list(const std::string& s, const std::string& key) {
   std::vector<std::string> out;
   std::string pat = "\"" + key + "\"";

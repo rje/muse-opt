@@ -915,6 +915,182 @@ void test_sdpa_longctx_ref(
   ++g_checks;
 }
 
+void test_dflash_kv_write_ring() {
+  constexpr int M = 8, Hkv = 4, D = 128, start_pos = 2044, cache_cap = 2048;
+  constexpr bool ring_mode = true;
+  constexpr float eps = 1e-6f;
+  std::vector<__nv_bfloat16> hk(M * Hkv * D), hv(M * Hkv * D), hkn(D);
+  std::vector<__nv_bfloat16> hkc(cache_cap * Hkv * D, f2b(0.0f)), hvc(cache_cap * Hkv * D, f2b(0.0f));
+  std::vector<float> hinv(D / 2, 0.0f);
+  for (size_t i = 0; i < hk.size(); ++i) {
+    hk[i] = f2b(deterministic_rand(static_cast<int>(i) + 101));
+    hv[i] = f2b(deterministic_rand(static_cast<int>(i) + 202));
+  }
+  for (int d = 0; d < D; ++d) hkn[d] = f2b(0.7f + 0.3f * deterministic_rand(d + 303));
+  for (int j = 0; j < D / 2; ++j) hinv[j] = 1.0f / std::pow(1e6f, (2.0f * j) / float(D));
+
+  __nv_bfloat16 *dk, *dv, *dkn, *dkc, *dvc;
+  float* dinv;
+  check_cuda(cudaMalloc(&dk, hk.size() * 2), "dk");
+  check_cuda(cudaMalloc(&dv, hv.size() * 2), "dv");
+  check_cuda(cudaMalloc(&dkn, D * 2), "dkn");
+  check_cuda(cudaMalloc(&dinv, (D / 2) * 4), "dinv");
+  check_cuda(cudaMalloc(&dkc, hkc.size() * 2), "dkc");
+  check_cuda(cudaMalloc(&dvc, hvc.size() * 2), "dvc");
+  check_cuda(cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice), "h2d dk");
+  check_cuda(cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice), "h2d dv");
+  check_cuda(cudaMemcpy(dkn, hkn.data(), D * 2, cudaMemcpyHostToDevice), "h2d dkn");
+  check_cuda(cudaMemcpy(dinv, hinv.data(), (D / 2) * 4, cudaMemcpyHostToDevice), "h2d dinv");
+  check_cuda(cudaMemset(dkc, 0, hkc.size() * 2), "zero dkc");
+  check_cuda(cudaMemset(dvc, 0, hvc.size() * 2), "zero dvc");
+
+  check_cuda(smiddy::cuda::generic_kv_norm_rope_write_bf16(
+      dk, dv, dkn, dinv, dkc, dvc, M, Hkv, D, start_pos, cache_cap, ring_mode, eps, nullptr),
+      "dflash_kv_write_ring");
+  check_cuda(cudaMemcpy(hkc.data(), dkc, hkc.size() * 2, cudaMemcpyDeviceToHost), "d2h dkc");
+  check_cuda(cudaMemcpy(hvc.data(), dvc, hvc.size() * 2, cudaMemcpyDeviceToHost), "d2h dvc");
+
+  float max_err = 0.0f;
+  for (int m = 0; m < M; ++m) {
+    int pos = start_pos + m;
+    int slot = pos % cache_cap;
+    for (int h = 0; h < Hkv; ++h) {
+      std::vector<double> tmp(D);
+      double sq = 0.0;
+      for (int d = 0; d < D; ++d) {
+        double v = b2f(hk[(m * Hkv + h) * D + d]);
+        tmp[d] = v;
+        sq += v * v;
+      }
+      double inv = 1.0 / std::sqrt(sq / D + eps);
+      for (int d = 0; d < D; ++d) tmp[d] *= inv * b2f(hkn[d]);
+      for (int j = 0; j < D / 2; ++j) {
+        double ang = double(pos) * double(hinv[j]);
+        double c = std::cos(ang), s = std::sin(ang);
+        float r0 = static_cast<float>(tmp[j] * c - tmp[j + D / 2] * s);
+        float r1 = static_cast<float>(tmp[j + D / 2] * c + tmp[j] * s);
+        size_t o = (size_t(slot) * Hkv + h) * D;
+        max_err = std::fmax(max_err, std::fabs(b2f(hkc[o + j]) - r0));
+        max_err = std::fmax(max_err, std::fabs(b2f(hkc[o + j + D / 2]) - r1));
+      }
+      for (int d = 0; d < D; ++d) {
+        size_t o = (size_t(slot) * Hkv + h) * D + d;
+        float vref = b2f(hv[(m * Hkv + h) * D + d]);
+        max_err = std::fmax(max_err, std::fabs(b2f(hvc[o]) - vref));
+      }
+    }
+  }
+  if (max_err > 2e-2f) {
+    std::fprintf(stderr, "FAIL dflash_kv_write_ring: max_err=%.5f\n", max_err);
+    std::exit(1);
+  }
+  std::printf("  [OK] dflash_kv_write_ring: max_err=%.5f\n", max_err);
+  cudaFree(dk); cudaFree(dv); cudaFree(dkn); cudaFree(dinv); cudaFree(dkc); cudaFree(dvc);
+  ++g_checks;
+}
+
+void test_dflash_sdpa_case(
+    int M, int Hq, int Hkv, int D, int ctx_len, int cache_cap,
+    int window_size, bool ring_mode, bool block_causal, const char* tag) {
+  float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  std::vector<__nv_bfloat16> hq(M * Hq * D);
+  std::vector<__nv_bfloat16> hkc(cache_cap * Hkv * D), hvc(cache_cap * Hkv * D);
+  std::vector<__nv_bfloat16> hkn(M * Hkv * D), hvn(M * Hkv * D), hout(M * Hq * D);
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(static_cast<int>(i) + 17) * 0.8f);
+  for (size_t i = 0; i < hkc.size(); ++i) {
+    hkc[i] = f2b(deterministic_rand(static_cast<int>(i) + 31) * 0.4f);
+    hvc[i] = f2b(deterministic_rand(static_cast<int>(i) + 47) * 0.4f);
+  }
+  for (size_t i = 0; i < hkn.size(); ++i) {
+    hkn[i] = f2b(deterministic_rand(static_cast<int>(i) + 59) * 0.5f);
+    hvn[i] = f2b(deterministic_rand(static_cast<int>(i) + 73) * 0.5f);
+  }
+  __nv_bfloat16 *dq, *dkc, *dvc, *dkn, *dvn, *dout;
+  check_cuda(cudaMalloc(&dq, hq.size() * 2), "dq");
+  check_cuda(cudaMalloc(&dkc, hkc.size() * 2), "dkc");
+  check_cuda(cudaMalloc(&dvc, hvc.size() * 2), "dvc");
+  check_cuda(cudaMalloc(&dkn, hkn.size() * 2), "dkn");
+  check_cuda(cudaMalloc(&dvn, hvn.size() * 2), "dvn");
+  check_cuda(cudaMalloc(&dout, hout.size() * 2), "dout");
+  check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "h2d dq");
+  check_cuda(cudaMemcpy(dkc, hkc.data(), hkc.size() * 2, cudaMemcpyHostToDevice), "h2d dkc");
+  check_cuda(cudaMemcpy(dvc, hvc.data(), hvc.size() * 2, cudaMemcpyHostToDevice), "h2d dvc");
+  check_cuda(cudaMemcpy(dkn, hkn.data(), hkn.size() * 2, cudaMemcpyHostToDevice), "h2d dkn");
+  check_cuda(cudaMemcpy(dvn, hvn.data(), hvn.size() * 2, cudaMemcpyHostToDevice), "h2d dvn");
+
+  check_cuda(smiddy::cuda::generic_dflash_sdpa_bf16(
+      dq, dkc, dvc, dkn, dvn, dout, M, Hq, Hkv, D, ctx_len, cache_cap,
+      window_size, ring_mode, block_causal, scale, nullptr), tag);
+  check_cuda(cudaMemcpy(hout.data(), dout, hout.size() * 2, cudaMemcpyDeviceToHost), "d2h dout");
+
+  float max_err = 0.0f;
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  for (int m = 0; m < M; ++m) {
+    int q_pos = ctx_len + m;
+    int t_start = (window_size > 0) ? std::max(0, q_pos - window_size + 1) : 0;
+    int ctx_n = std::max(0, ctx_len - t_start);
+    int noise_n = block_causal ? (m + 1) : M;
+    int total_k = ctx_n + noise_n;
+    for (int h = 0; h < Hq; ++h) {
+      int kv_h = h / (Hq / Hkv);
+      std::vector<double> sc(total_k);
+      double max_s = -1e30;
+      for (int idx = 0; idx < total_k; ++idx) {
+        const __nv_bfloat16* kr;
+        if (idx < ctx_n) {
+          int t = t_start + idx;
+          int slot = ring_mode ? (t % cache_cap) : t;
+          kr = hkc.data() + (size_t(slot) * Hkv + kv_h) * D;
+        } else {
+          int j = idx - ctx_n;
+          kr = hkn.data() + (size_t(j) * Hkv + kv_h) * D;
+        }
+        double dprod = 0.0;
+        for (int d = 0; d < D; ++d) {
+          dprod += double(b2f(hq[(size_t(m) * Hq + h) * D + d])) * double(b2f(kr[d]));
+        }
+        sc[idx] = dprod * double(scale);
+        if (sc[idx] > max_s) max_s = sc[idx];
+      }
+      double sum_p = 0.0;
+      for (int idx = 0; idx < total_k; ++idx) {
+        sc[idx] = std::exp(sc[idx] - max_s);
+        sum_p += sc[idx];
+      }
+      double inv_p = 1.0 / sum_p;
+      for (int d = 0; d < D; ++d) {
+        double acc = 0.0;
+        for (int idx = 0; idx < total_k; ++idx) {
+          const __nv_bfloat16* vr;
+          if (idx < ctx_n) {
+            int t = t_start + idx;
+            int slot = ring_mode ? (t % cache_cap) : t;
+            vr = hvc.data() + (size_t(slot) * Hkv + kv_h) * D;
+          } else {
+            int j = idx - ctx_n;
+            vr = hvn.data() + (size_t(j) * Hkv + kv_h) * D;
+          }
+          acc += sc[idx] * inv_p * double(b2f(vr[d]));
+        }
+        float ref = static_cast<float>(acc);
+        float got = b2f(hout[(size_t(m) * Hq + h) * D + d]);
+        max_err = std::fmax(max_err, std::fabs(got - ref));
+        dot += double(got) * double(ref);
+        na += double(got) * double(got);
+        nb += double(ref) * double(ref);
+      }
+    }
+  }
+  double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+  if (max_err > 5e-3f || cos_sim < 0.9999) {
+    std::fprintf(stderr, "FAIL %s: max_err=%.5f cos=%.6f\n", tag, max_err, cos_sim);
+    std::exit(1);
+  }
+  std::printf("  [OK] %s: max_err=%.5f cos=%.6f\n", tag, max_err, cos_sim);
+  cudaFree(dq); cudaFree(dkc); cudaFree(dvc); cudaFree(dkn); cudaFree(dvn); cudaFree(dout);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -925,6 +1101,8 @@ int main() {
   test_bf16_linear();
   test_bf16_linear_case(1, 2048, 6144, "bf16_gemv_m1_r2");
   test_bf16_linear_case(1, 4103, 2048, "bf16_gemv_m1_r4_odd");
+  test_bf16_linear_case(4, 4096, 2048, "bf16_gemv_m4_smallm");
+  test_bf16_linear_case(8, 4103, 2048, "bf16_gemv_m8_smallm_odd");
   test_i8_gemv_case(1, 4096, 5376, "i8_gemv_m1_r4");
   test_i8_gemv_case(1, 1029, 2048, "i8_gemv_m1_r4_odd");
   test_i8_gemv_case(2, 259, 515, "i8_gemv_m2_scalar");
@@ -955,6 +1133,10 @@ int main() {
   test_sdpa_longctx_ref(64, 32, 16, 256, 300, 256, 128, true, true, false, 1.0f, "mma_i8_d256_ring_m64");
   test_sdpa_longctx_ref(37, 32, 4, 512, 100, 256, 0, false, true, false, 1.0f, "mma_i8_d512_m37");
   test_sdpa_longctx_ref(37, 32, 4, 512, 100, 256, 0, false, false, false, 1.0f, "mma_bf16_d512_m37");
+  // Sprint 4B: DFlash dual-source attention & ring KV write parity
+  test_dflash_kv_write_ring();
+  test_dflash_sdpa_case(8, 32, 4, 128, 2100, 2048, 2048, true, true, "dflash_sdpa_sliding_causal");
+  test_dflash_sdpa_case(8, 32, 4, 128, 128, 256, 0, false, false, "dflash_sdpa_full_noncausal");
   test_residual_and_softcap();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;

@@ -86,6 +86,11 @@ struct GenericEngine::Impl {
     }
 
     const int H = C.mc.hidden_size;
+    const bool tap_active = (!C.in_graph_capture && C.drafter && C.drafter->needs_layer_taps());
+    if (tap_active && li_begin == 0) {
+      ce = C.drafter->on_layer_output(0, C.x, M, start_pos, H, C.stream);
+      if (ce != cudaSuccess) return ce;
+    }
     for (int li = li_begin; li < li_end; ++li) {
       const auto& L = C.layers[li];
       ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.input_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
@@ -116,6 +121,9 @@ struct GenericEngine::Impl {
       if (ce == cudaSuccess) {
         ce = cuda::generic_residual_add_scale_bf16(
             C.x, C.mlp_out, C.x, int64_t(M) * H, 1.0f, L.norms.layer_scalar, C.stream);
+      }
+      if (ce == cudaSuccess && tap_active) {
+        ce = C.drafter->on_layer_output(li + 1, C.x, M, start_pos, H, C.stream);
       }
       if (ce != cudaSuccess) return ce;
     }
@@ -359,11 +367,18 @@ int32_t GenericEngine::generate(
   std::mt19937_64 rng((sample && sample->seed != 0) ? sample->seed : 0x9e3779b97f4a7c15ULL);
 
   const bool is_sampling = (sample && sample->temperature > 0.0f);
+  const bool want_spec = (C.drafter && C.drafter->enabled() && !is_sampling && max_new_tokens > 1);
+  if (want_spec) {
+    C.drafter->on_generate_begin(n_prompt, C.stream);
+  }
   int pos = 0;
   while (pos < n_prompt) {
     int ch = std::min(RuntimeContext::kChunkM, n_prompt - pos);
     bool last = (pos + ch == n_prompt);
     cudaError_t ce = I->forward_chunk(prompt_ids + pos, ch, pos, last, /*greedy_fast=*/!is_sampling);
+    if (ce == cudaSuccess && want_spec) {
+      ce = C.drafter->on_prefill_chunk_done(ch, pos, C.stream);
+    }
     if (ce != cudaSuccess) {
       set_err(err_buf, err_cap, std::string("GenericEngine prefill error: ") + cudaGetErrorString(ce));
       return -1;
@@ -462,9 +477,11 @@ int32_t GenericEngine::generate(
         }
         next_tok = bonus;
       }
+      const int commit_start = pos;
       pos += (n_acc + 1);
       if (stopped) break;
-      ce = C.drafter->seed_hidden(
+      ce = C.drafter->on_verify_commit(
+          n_acc + 1, commit_start,
           C.h + static_cast<size_t>(n_acc) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
       if (ce != cudaSuccess) {
         set_err(err_buf, err_cap, std::string("GenericEngine hidden copy error: ") + cudaGetErrorString(ce));

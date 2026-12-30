@@ -384,6 +384,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   // ==================== COMPANION DRAFTER (reserved before Pass B) ====================
   I->drafter = try_load_companion_drafter(
       cfg->ptd_path, mc, I->layers, RuntimeContext::kMaxVerifyM,
+      max_ctx, RuntimeContext::kChunkM,
       I->stream, &resident_bytes, err_buf, err_cap);
 
   // ==================== PASS B: MoE expert slabs & dense MLPs ====================
@@ -532,6 +533,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
   }
   if (I->max_E > 0) {
     size_t n_assign = cm * static_cast<size_t>(I->max_top_k);
+    I->moe_batch_meta_cap = RuntimeContext::kMaxVerifyM * I->max_top_k;
+    size_t meta_bytes = static_cast<size_t>(I->moe_batch_meta_cap) * 4ULL * sizeof(int32_t);
     if (!alloc_b(I->router_logits_bf16, cm * I->max_E) ||
         cudaMalloc(&I->d_topk_ids, n_assign * 4) != cudaSuccess ||
         cudaMalloc(&I->d_topk_weights, n_assign * 4) != cudaSuccess ||
@@ -539,6 +542,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMalloc(&I->d_exp_weights, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_topk_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_topk_weights_pin, n_assign * 4) != cudaSuccess ||
+        cudaMalloc(&I->d_moe_batch_meta, meta_bytes) != cudaSuccess ||
+        cudaMallocHost(&I->h_moe_batch_meta_pin, meta_bytes) != cudaSuccess ||
         !alloc_b(I->exp_in_buf, cm * mc.hidden_size) ||
         !alloc_b(I->exp_out_buf, std::max<size_t>(cm * mc.hidden_size, tk_sz * mc.hidden_size))) {
       set_err(err_buf, err_cap, "GenericEngine: OOM allocating MoE scratch buffers");
@@ -600,9 +605,10 @@ std::unique_ptr<RuntimeContext> build_runtime(
         size_t cache_bytes = slots * static_cast<size_t>(max_exp_packed_stride);
         if (cudaMalloc(&I->d_exp_cache, cache_bytes) == cudaSuccess &&
             cudaEventCreateWithFlags(&I->cache_evict_ev, cudaEventDisableTiming) == cudaSuccess) {
-          I->exp_dma_ev.assign(I->max_top_k, nullptr);
+          const int ev_count = I->max_top_k * (has_drafter ? RuntimeContext::kMaxVerifyM : 1);
+          I->exp_dma_ev.assign(ev_count, nullptr);
           bool ev_ok = true;
-          for (int k = 0; k < I->max_top_k; ++k) {
+          for (int k = 0; k < ev_count; ++k) {
             if (cudaEventCreateWithFlags(&I->exp_dma_ev[k], cudaEventDisableTiming) != cudaSuccess) {
               ev_ok = false;
               break;

@@ -2727,7 +2727,11 @@ marlin_w4a16_moe_decode_kernel(
     __nv_bfloat16* __restrict__ C_out,
     int N,
     int K,
-    uint32_t s_base4 = 0) {
+    uint32_t s_base4 = 0,
+    int input_div = 1,
+    const int32_t* __restrict__ d_cache_slots = nullptr,
+    const int32_t* __restrict__ d_row_ids = nullptr,
+    const int32_t* __restrict__ d_out_slots = nullptr) {
   constexpr int M_TILES = 1;
   constexpr int WARPS = 4;
   constexpr int N_REPS = 1;
@@ -2746,11 +2750,14 @@ marlin_w4a16_moe_decode_kernel(
 
   int slot = blockIdx.z;
   int e = d_expert_ids[slot];
-  const __nv_bfloat16* A_slot = in_batched ? (A_bf16 + static_cast<size_t>(slot) * K) : A_bf16;
-  const uint4* B_slot = B_pack_all + static_cast<size_t>(e) * b_stride_u4;
-  const uint4* S_slot = S_pack_all + static_cast<size_t>(e) * s_stride_u4;
+  int bs_idx = d_cache_slots ? d_cache_slots[slot] : e;
+  int in_row = d_row_ids ? d_row_ids[slot] : (in_batched ? (slot / input_div) : 0);
+  int out_row = d_out_slots ? d_out_slots[slot] : slot;
+  const __nv_bfloat16* A_slot = A_bf16 + static_cast<size_t>(in_row) * K;
+  const uint4* B_slot = B_pack_all + static_cast<size_t>(bs_idx) * b_stride_u4;
+  const uint4* S_slot = S_pack_all + static_cast<size_t>(bs_idx) * s_stride_u4;
   const float* wp_slot = w_pts_all ? (w_pts_all + e) : nullptr;
-  __nv_bfloat16* C_slot = C_out + static_cast<size_t>(slot) * N;
+  __nv_bfloat16* C_slot = C_out + static_cast<size_t>(out_row) * N;
 
   int warp_id = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -2922,9 +2929,13 @@ cudaError_t marlin_w4a16_moe_decode(
     int N,
     int K,
     cudaStream_t stream,
-    int s_base) {
+    int s_base,
+    int input_div,
+    const int32_t* d_cache_slots,
+    const int32_t* d_row_ids,
+    const int32_t* d_out_slots) {
   if (!a_bf16 || !b_pack_all || !s_pack_all || !d_expert_ids || !out ||
-      top_k <= 0 || (N % 64) != 0 || (K % 64) != 0) {
+      top_k <= 0 || input_div <= 0 || (N % 64) != 0 || (K % 64) != 0) {
     return cudaErrorInvalidValue;
   }
   int dev = 0;
@@ -2940,25 +2951,28 @@ cudaError_t marlin_w4a16_moe_decode(
   auto dispatch = [&]<bool S6>() -> cudaError_t {
     constexpr int SVC = S6 ? 3 : 4;
     size_t smem = 2ULL * (((16 * 64) / 8) + 4 * 32 + 4 * SVC) * sizeof(uint4);
-    if (total_tiles < 128 && k_tiles >= 8 && total_tiles <= 512) {
+    if (top_k <= 16 && total_tiles < 128 && k_tiles >= 8 && total_tiles <= 512) {
       ensure_max_smem(marlin_w4a16_moe_decode_kernel<4, true, S6>, smem);
       return launch_marlin_kernel(
           marlin_w4a16_moe_decode_kernel<4, true, S6>, dim3(gn, 4, top_k), dim3(128), smem, stream,
           a_bf16, b_pack_all, s_pack_all, w_pts_all, d_expert_ids,
-          b_stride_u4, s_stride_u4, in_batched, sc->workspace, sc->locks, out, N, K, s_base4);
+          b_stride_u4, s_stride_u4, in_batched, sc->workspace, sc->locks, out, N, K, s_base4,
+          input_div, d_cache_slots, d_row_ids, d_out_slots);
     }
-    if (total_tiles <= 256 && k_tiles >= 4) {
+    if (top_k <= 16 && total_tiles <= 256 && k_tiles >= 4) {
       ensure_max_smem(marlin_w4a16_moe_decode_kernel<2, true, S6>, smem);
       return launch_marlin_kernel(
           marlin_w4a16_moe_decode_kernel<2, true, S6>, dim3(gn, 2, top_k), dim3(128), smem, stream,
           a_bf16, b_pack_all, s_pack_all, w_pts_all, d_expert_ids,
-          b_stride_u4, s_stride_u4, in_batched, sc->workspace, sc->locks, out, N, K, s_base4);
+          b_stride_u4, s_stride_u4, in_batched, sc->workspace, sc->locks, out, N, K, s_base4,
+          input_div, d_cache_slots, d_row_ids, d_out_slots);
     }
     ensure_max_smem(marlin_w4a16_moe_decode_kernel<1, true, S6>, smem);
     return launch_marlin_kernel(
         marlin_w4a16_moe_decode_kernel<1, true, S6>, dim3(gn, 1, top_k), dim3(128), smem, stream,
         a_bf16, b_pack_all, s_pack_all, w_pts_all, d_expert_ids,
-        b_stride_u4, s_stride_u4, in_batched, sc->workspace, sc->locks, out, N, K, s_base4);
+        b_stride_u4, s_stride_u4, in_batched, sc->workspace, sc->locks, out, N, K, s_base4,
+        input_div, d_cache_slots, d_row_ids, d_out_slots);
   };
   return (s_base >= 0) ? dispatch.template operator()<true>() : dispatch.template operator()<false>();
 }
