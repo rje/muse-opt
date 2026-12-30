@@ -202,6 +202,17 @@ CONFIGS: list[dict[str, Any]] = [
         "args_fn": lambda tier, ctx: basalt_glimmer_args(tier, ctx, spec=0),
     },
     {
+        "id": "basalt_glimmer15_stq30",
+        "engine": "basalt",
+        "family": "glimmer_1_5",
+        "tok_family": "glimmer",
+        "tiers": ["32k", "128k"],
+        "pack": f"{BASALT_MODELS}/Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt",
+        "args_fn": lambda tier, ctx: [
+            "--kv", "int8", "--spec", "16", "--vram-reserve-mib", "300", "--max-context", str(ctx)
+        ],
+    },
+    {
         "id": "smiddy_glimmer10_draft",
         "engine": "smiddy",
         "family": "glimmer_1_0",
