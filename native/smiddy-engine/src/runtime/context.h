@@ -37,6 +37,7 @@ struct RuntimeContext {
   static constexpr int kDefaultChunkM = 256;
   static constexpr int kMoeGroupedSubM = 256;
   static constexpr int kMaxVerifyM = 9;
+  static constexpr int kMissLogCap = 256;
   static constexpr int kQsaBatch = 64;
   int qsa_batch = kQsaBatch;
   int chunk_m = kDefaultChunkM;
@@ -107,6 +108,10 @@ struct RuntimeContext {
   bool use_prefix_decode_graph = false;
   bool use_verify_graph = true;
   bool use_layer_pre_moe_graph = false;
+  bool use_gpu_moe_graph = false;
+  bool in_gpu_moe_verify = false;
+  bool d_exp_to_slot_dirty = false;
+  bool lru_promote_pending = false;
   bool decode_warmed_up = false;
   int32_t* h_decode_meta_pin = nullptr;  // [tok_id, pos]
   int32_t* h_verify_pos_pin = nullptr;   // [start_pos]
@@ -163,6 +168,14 @@ struct RuntimeContext {
   uint64_t lru_misses = 0;
   cudaEvent_t cache_evict_ev = nullptr;
   cudaEvent_t router_done_ev = nullptr;
+  cudaEvent_t lru_promote_ev = nullptr;
+  int32_t* d_exp_to_slot = nullptr;
+  int32_t* h_exp_to_slot_pin = nullptr;
+  int32_t* d_moe_n_tiles = nullptr;
+  int32_t* d_miss_log = nullptr;
+  int32_t* d_miss_log_cnt = nullptr;
+  int32_t* h_miss_log_pin = nullptr;
+  int32_t* h_miss_log_cnt_pin = nullptr;
   std::vector<cudaEvent_t> exp_dma_ev;
 
   // Pre-allocated Warm Pool Prefill CPU scratch (zero heap allocs per layer).
@@ -339,6 +352,14 @@ struct RuntimeContext {
     f(w4a4_mid_sc);
     if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
     if (router_done_ev) { cudaEventDestroy(router_done_ev); router_done_ev = nullptr; }
+    if (lru_promote_ev) { cudaEventDestroy(lru_promote_ev); lru_promote_ev = nullptr; }
+    f(d_exp_to_slot);
+    if (h_exp_to_slot_pin) { cudaFreeHost(h_exp_to_slot_pin); h_exp_to_slot_pin = nullptr; }
+    f(d_moe_n_tiles);
+    f(d_miss_log);
+    f(d_miss_log_cnt);
+    if (h_miss_log_pin) { cudaFreeHost(h_miss_log_pin); h_miss_log_pin = nullptr; }
+    if (h_miss_log_cnt_pin) { cudaFreeHost(h_miss_log_cnt_pin); h_miss_log_cnt_pin = nullptr; }
     for (auto ev : exp_dma_ev) { if (ev) cudaEventDestroy(ev); }
     exp_dma_ev.clear();
     if (h_embed_pin) { cudaFreeHost(h_embed_pin); h_embed_pin = nullptr; }

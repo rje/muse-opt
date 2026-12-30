@@ -1121,22 +1121,7 @@ class DFlashDrafter final : public IDrafter {
         const size_t fl = (a - al) + eti->nbytes;
         madvise(reinterpret_cast<void*>(al), fl, MADV_RANDOM);
         if (!(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0")) {
-          const uint8_t* p = reinterpret_cast<const uint8_t*>(al);
-          const size_t total_pages = (fl + static_cast<size_t>(pg) - 1ULL) / static_cast<size_t>(pg);
-          std::vector<std::thread> ths;
-          ths.reserve(4);
-          for (int t = 0; t < 4; ++t) {
-            ths.emplace_back([p, total_pages, pg, fl, t]() {
-              volatile uint8_t sink = 0;
-              const size_t p0 = (total_pages * static_cast<size_t>(t)) / 4;
-              const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / 4;
-              const size_t end = std::min(fl, p1 * static_cast<size_t>(pg));
-              for (size_t off = p0 * static_cast<size_t>(pg); off < end; off += static_cast<size_t>(pg)) {
-                sink = static_cast<uint8_t>(sink + p[off]);
-              }
-            });
-          }
-          for (auto& th : ths) th.join();
+          madvise(reinterpret_cast<void*>(al), fl, MADV_WILLNEED);
         }
       }
 #endif
@@ -1211,22 +1196,13 @@ class DFlashDrafter final : public IDrafter {
             const size_t fl = (a - al) + cb_bytes;
             madvise(reinterpret_cast<void*>(al), fl, MADV_RANDOM);
             if (prewarm) {
-              const uint8_t* bp = reinterpret_cast<const uint8_t*>(al);
-              const size_t total_pages = (fl + static_cast<size_t>(pg) - 1ULL) / static_cast<size_t>(pg);
-              std::vector<std::thread> ths;
-              ths.reserve(4);
-              for (int t = 0; t < 4; ++t) {
-                ths.emplace_back([bp, total_pages, pg, fl, t]() {
-                  volatile uint8_t sink = 0;
-                  const size_t p0 = (total_pages * static_cast<size_t>(t)) / 4;
-                  const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / 4;
-                  const size_t end = std::min(fl, p1 * static_cast<size_t>(pg));
-                  for (size_t off = p0 * static_cast<size_t>(pg); off < end; off += static_cast<size_t>(pg)) {
-                    sink = static_cast<uint8_t>(sink + bp[off]);
-                  }
-                });
+#ifdef MADV_POPULATE_READ
+              if (madvise(reinterpret_cast<void*>(al), fl, MADV_POPULATE_READ) != 0) {
+                madvise(reinterpret_cast<void*>(al), fl, MADV_WILLNEED);
               }
-              for (auto& th : ths) th.join();
+#else
+              madvise(reinterpret_cast<void*>(al), fl, MADV_WILLNEED);
+#endif
             }
           };
           adv(D->pred_cb_mmap_);

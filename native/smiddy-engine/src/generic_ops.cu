@@ -9529,7 +9529,13 @@ __global__ void generic_marlin_w4a16_moe_grouped_bf16_kernel(
     int N,
     int K,
     uint32_t s_base4,
-    const int32_t* __restrict__ d_tile_exp_ids) {
+    const int32_t* __restrict__ d_tile_exp_ids,
+    const int32_t* __restrict__ d_n_tiles_opt,
+    const uint4* __restrict__ b_host_all,
+    const uint4* __restrict__ s_host_all,
+    size_t host_b_stride_u4,
+    size_t host_s_stride_u4) {
+  if (d_n_tiles_opt && static_cast<int>(blockIdx.z) >= d_n_tiles_opt[0]) return;
   constexpr int STAGES = 2;
   constexpr int M_MAX = M_TILES * 16;
   constexpr int BN_WARPS = 4;
@@ -9547,10 +9553,16 @@ __global__ void generic_marlin_w4a16_moe_grouped_bf16_kernel(
   int e = d_tile_meta[tile_idx * 3 + 0];
   int pos_start = d_tile_meta[tile_idx * 3 + 1];
   int row_count = d_tile_meta[tile_idx * 3 + 2];
-  int w_e = d_tile_exp_ids ? d_tile_exp_ids[tile_idx] : e;
+  const bool is_host = (e < 0) && (b_host_all != nullptr) && (s_host_all != nullptr);
+  const int real_e = (e < 0) ? (-1 - e) : e;
+  int w_e = d_tile_exp_ids ? d_tile_exp_ids[tile_idx] : real_e;
 
-  const uint4* B_slot = B_pack_all + static_cast<size_t>(e) * b_stride_u4;
-  const uint4* S_slot = S_pack_all + static_cast<size_t>(e) * s_stride_u4;
+  const uint4* B_slot = is_host
+      ? (b_host_all + static_cast<size_t>(real_e) * host_b_stride_u4)
+      : (B_pack_all + static_cast<size_t>(real_e) * b_stride_u4);
+  const uint4* S_slot = is_host
+      ? (s_host_all + static_cast<size_t>(real_e) * host_s_stride_u4)
+      : (S_pack_all + static_cast<size_t>(real_e) * s_stride_u4);
   const float g_sc = (w_pts_all ? w_pts_all[w_e] : 1.0f) * 256.0f;
 
   int warp_id = threadIdx.x >> 5;
@@ -9596,9 +9608,14 @@ __global__ void generic_marlin_w4a16_moe_grouped_bf16_kernel(
 
     const uint4* gB = B_slot + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * 32;
     int b_idx = warp_id * 32 + lane;
-    g_cp_async_16B_L2(dstB + b_idx, gB + b_idx);
     const uint4* gS = S_slot + (static_cast<size_t>(kt) * n_chunks + n_tile_idx * BN_WARPS) * SV_PER_CHUNK;
-    if (threadIdx.x < S_VEC_STG) g_cp_async_16B_L2(dstS + threadIdx.x, gS + threadIdx.x);
+    if (!is_host) {
+      g_cp_async_16B_L2(dstB + b_idx, gB + b_idx);
+      if (threadIdx.x < S_VEC_STG) g_cp_async_16B_L2(dstS + threadIdx.x, gS + threadIdx.x);
+    } else {
+      dstB[b_idx] = gB[b_idx];
+      if (threadIdx.x < S_VEC_STG) dstS[threadIdx.x] = gS[threadIdx.x];
+    }
   };
 
   float acc[M_TILES][2][4];
@@ -9770,7 +9787,12 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     int s_base,
     int tile_m,
     const int32_t* d_tile_exp_ids,
-    bool force_fp32acc) {
+    bool force_fp32acc,
+    const int32_t* d_n_tiles_opt,
+    const uint4* b_host_all,
+    const uint4* s_host_all,
+    size_t host_b_stride_u4,
+    size_t host_s_stride_u4) {
   if (!a_bf16 || !b_pack_all || !s_pack_all || !d_tile_meta || !c_out ||
       n_tiles <= 0 || (N % 64) != 0 || (K % 64) != 0 || (tile_m != 16 && tile_m != 32)) {
     return (n_tiles == 0) ? cudaSuccess : cudaErrorInvalidValue;
@@ -9785,7 +9807,8 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     size_t smem = 2ULL * (a_vec + 128ULL + s_vec) * sizeof(uint4);
     generic_marlin_w4a16_moe_grouped_bf16_kernel<S6B, F16A, MT><<<dim3(gn, 1, n_tiles), 128, smem, stream>>>(
         a_bf16, b_pack_all, s_pack_all, w_pts_all, d_tile_meta, b_stride_u4, s_stride_u4,
-        d_in_rows, d_out_rows, c_out, N, K, s_base4, d_tile_exp_ids);
+        d_in_rows, d_out_rows, c_out, N, K, s_base4, d_tile_exp_ids,
+        d_n_tiles_opt, b_host_all, s_host_all, host_b_stride_u4, host_s_stride_u4);
   };
   if (tile_m == 32) {
     if (use_s6b) {
@@ -10665,7 +10688,12 @@ cudaError_t generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
     int s_base,
     int tile_m,
     const int32_t* d_tile_exp_ids,
-    bool force_fp32acc) {
+    bool force_fp32acc,
+    const int32_t* d_n_tiles_opt,
+    const uint4* b_host_all,
+    const uint4* s_host_all,
+    size_t host_b_stride_u4,
+    size_t host_s_stride_u4) {
   if (!a_bf16 || !b_pack_all || !s_pack_all || !d_tile_meta || !c_out ||
       n_tiles <= 0 || (N % 64) != 0 || (K % 64) != 0 || (tile_m != 16 && tile_m != 32)) {
     return (n_tiles == 0) ? cudaSuccess : cudaErrorInvalidValue;
@@ -10680,7 +10708,8 @@ cudaError_t generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
     size_t smem = 2ULL * (a_vec + 128ULL + s_vec) * sizeof(uint4);
     generic_marlin_w4a16_moe_grouped_bf16_kernel<S6B, F16A, MT, true><<<dim3(gn, 1, n_tiles), 128, smem, stream>>>(
         a_bf16, b_pack_all, s_pack_all, w_pts_all, d_tile_meta, b_stride_u4, s_stride_u4,
-        d_in_rows, d_out_rows, c_out, N, K, s_base4, d_tile_exp_ids);
+        d_in_rows, d_out_rows, c_out, N, K, s_base4, d_tile_exp_ids,
+        d_n_tiles_opt, b_host_all, s_host_all, host_b_stride_u4, host_s_stride_u4);
   };
   if (tile_m == 32) {
     if (use_s6b) {
@@ -13052,6 +13081,112 @@ cudaError_t generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
       else launch.template operator()<false, false, false, true>();
     }
   }
+  return cudaGetLastError();
+}
+
+__global__ void generic_moe_gpu_pack_verify_kernel(
+    const int32_t* __restrict__ d_topk_ids,
+    const int32_t* __restrict__ d_exp_to_slot_layer,
+    int n_assign,
+    int top_k,
+    int layer_idx,
+    int32_t* __restrict__ d_exp_row_ids,
+    int32_t* __restrict__ d_exp_slot_ids,
+    int32_t* __restrict__ d_tile_meta,
+    int32_t* __restrict__ d_tile_exp_ids,
+    int32_t* __restrict__ d_n_tiles,
+    int32_t* __restrict__ d_miss_log,
+    int32_t* __restrict__ d_miss_log_cnt,
+    int miss_log_cap) {
+  if (threadIdx.x != 0) return;
+  __shared__ int32_t g_e[128];
+  __shared__ int32_t g_cs[128];
+  __shared__ int32_t g_cnt[128];
+  __shared__ int32_t g_off[128];
+  __shared__ int32_t g_cur[128];
+  __shared__ int32_t a_grp[128];
+
+  int n_uniq = 0;
+  for (int a = 0; a < n_assign; ++a) {
+    int e = d_topk_ids[a];
+    int found = -1;
+    for (int g = 0; g < n_uniq; ++g) {
+      if (g_e[g] == e) { found = g; break; }
+    }
+    if (found < 0) {
+      found = n_uniq++;
+      int cs = d_exp_to_slot_layer[e];
+      g_e[found] = e;
+      g_cs[found] = cs;
+      g_cnt[found] = 0;
+      if (cs < 0 && d_miss_log != nullptr && d_miss_log_cnt != nullptr) {
+        int li_pos = atomicAdd(d_miss_log_cnt, 1);
+        if (li_pos < miss_log_cap) {
+          d_miss_log[li_pos] = (layer_idx << 16) | (e & 0xFFFF);
+        }
+      }
+    }
+    a_grp[a] = found;
+    g_cnt[found] += 1;
+  }
+
+  int running = 0;
+  for (int g = 0; g < n_uniq; ++g) {
+    g_off[g] = running;
+    g_cur[g] = running;
+    running += g_cnt[g];
+  }
+
+  for (int a = 0; a < n_assign; ++a) {
+    int g = a_grp[a];
+    int pos = g_cur[g]++;
+    d_exp_row_ids[pos] = a / top_k;
+    d_exp_slot_ids[pos] = a;
+  }
+
+  int n_tiles = 0;
+  for (int g = 0; g < n_uniq; ++g) {
+    int off = g_off[g];
+    int cnt = g_cnt[g];
+    int e = g_e[g];
+    int cs = g_cs[g];
+    int meta_e = (cs >= 0) ? cs : (-1 - e);
+    for (int p0 = 0; p0 < cnt; p0 += 16) {
+      int tc = (cnt - p0 < 16) ? (cnt - p0) : 16;
+      d_tile_meta[n_tiles * 3 + 0] = meta_e;
+      d_tile_meta[n_tiles * 3 + 1] = off + p0;
+      d_tile_meta[n_tiles * 3 + 2] = tc;
+      d_tile_exp_ids[n_tiles] = e;
+      ++n_tiles;
+    }
+  }
+  *d_n_tiles = n_tiles;
+}
+
+cudaError_t generic_moe_gpu_pack_verify(
+    const int32_t* d_topk_ids,
+    const int32_t* d_exp_to_slot_layer,
+    int n_assign,
+    int top_k,
+    int layer_idx,
+    int32_t* d_exp_row_ids,
+    int32_t* d_exp_slot_ids,
+    int32_t* d_tile_meta,
+    int32_t* d_tile_exp_ids,
+    int32_t* d_n_tiles,
+    int32_t* d_miss_log,
+    int32_t* d_miss_log_cnt,
+    int miss_log_cap,
+    cudaStream_t stream) {
+  if (!d_topk_ids || !d_exp_to_slot_layer || !d_exp_row_ids || !d_exp_slot_ids ||
+      !d_tile_meta || !d_tile_exp_ids || !d_n_tiles ||
+      n_assign <= 0 || n_assign > 128 || top_k <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  generic_moe_gpu_pack_verify_kernel<<<1, 32, 0, stream>>>(
+      d_topk_ids, d_exp_to_slot_layer, n_assign, top_k, layer_idx,
+      d_exp_row_ids, d_exp_slot_ids, d_tile_meta, d_tile_exp_ids, d_n_tiles,
+      d_miss_log, d_miss_log_cnt, miss_log_cap);
   return cudaGetLastError();
 }
 

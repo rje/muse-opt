@@ -279,6 +279,7 @@ struct MoEBlock {
   uint8_t* h_down_b = nullptr;
   uint8_t* h_down_s = nullptr;
   uint8_t* h_exp_packed = nullptr;
+  uint8_t* d_exp_packed_host = nullptr;  // mapped device alias of h_exp_packed (never cudaFree)
   __nv_bfloat16* h_gate_bf16 = nullptr;
   __nv_bfloat16* h_up_bf16 = nullptr;
   __nv_bfloat16* h_down_bf16 = nullptr;
@@ -304,6 +305,7 @@ struct MoEBlock {
     fd(gate_bf16); fd(up_bf16); fd(down_bf16);
     fh(h_gate_b); fh(h_gate_s); fh(h_up_b); fh(h_up_s); fh(h_down_b); fh(h_down_s);
     fh(h_exp_packed);
+    d_exp_packed_host = nullptr;
     fh(h_gate_bf16); fh(h_up_bf16); fh(h_down_bf16);
   }
 };

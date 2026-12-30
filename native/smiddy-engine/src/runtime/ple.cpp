@@ -213,44 +213,44 @@ bool PleNgramModule::load(
     if (allow_prewarm && mem_avail > total_ple_bytes + (4ULL << 30)) {
       prefault_worker = std::make_unique<PrefaultWorker>();
       PrefaultWorker* pw = prefault_worker.get();
-      const int hw = static_cast<int>(std::thread::hardware_concurrency());
-      const int nt = std::min<int>(8, std::max<int>(1, hw > 1 ? hw / 2 : 1));
-      pw->ths.reserve(nt);
-      if (ranges.size() >= static_cast<size_t>(nt)) {
-        for (int t = 0; t < nt; ++t) {
-          pw->ths.emplace_back([pw, ranges, t, nt]() {
-            volatile uint8_t sink = 0;
-            size_t pages = 0;
-            for (size_t ri = static_cast<size_t>(t); ri < ranges.size(); ri += static_cast<size_t>(nt)) {
-              const uint8_t* base = ranges[ri].first;
-              const size_t len = ranges[ri].second;
-              for (size_t off = 0; off < len; off += 4096) {
-                if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
-                sink = static_cast<uint8_t>(sink + base[off]);
-                ++pages;
-              }
+      pw->ths.emplace_back([pw, ranges]() {
+#ifdef __linux__
+        long pg = sysconf(_SC_PAGESIZE);
+        if (pg <= 0) pg = 4096;
+        const size_t pg_mask = static_cast<size_t>(pg) - 1ULL;
+        constexpr size_t kChunkBytes = 64ULL * 1024ULL * 1024ULL;
+#ifdef MADV_POPULATE_READ
+        for (const auto& [base, len] : ranges) {
+          if (pw->stop.load(std::memory_order_relaxed)) return;
+          uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+          uintptr_t aligned = addr & ~static_cast<uintptr_t>(pg_mask);
+          size_t full_len = (addr - aligned) + len;
+          for (size_t off = 0; off < full_len; off += kChunkBytes) {
+            if (pw->stop.load(std::memory_order_relaxed)) return;
+            size_t clen = std::min<size_t>(kChunkBytes, full_len - off);
+            if (madvise(reinterpret_cast<void*>(aligned + off), clen, MADV_POPULATE_READ) != 0) {
+              madvise(reinterpret_cast<void*>(aligned + off), clen, MADV_WILLNEED);
             }
-          });
+          }
         }
-      } else {
-        for (int t = 0; t < nt; ++t) {
-          pw->ths.emplace_back([pw, ranges, t, nt]() {
-            volatile uint8_t sink = 0;
-            size_t pages = 0;
-            for (const auto& [base, len] : ranges) {
-              const size_t total_pages = (len + 4095ULL) / 4096ULL;
-              const size_t p0 = (total_pages * static_cast<size_t>(t)) / static_cast<size_t>(nt);
-              const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / static_cast<size_t>(nt);
-              const size_t end = std::min<size_t>(len, p1 * static_cast<size_t>(4096));
-              for (size_t off = p0 * 4096ULL; off < end; off += 4096ULL) {
-                if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
-                sink = static_cast<uint8_t>(sink + base[off]);
-                ++pages;
-              }
-            }
-          });
+#else
+        (void)pg_mask;
+        (void)kChunkBytes;
+        volatile uint8_t sink = 0;
+        size_t pages = 0;
+        for (const auto& [base, len] : ranges) {
+          for (size_t off = 0; off < len; off += 4096ULL) {
+            if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
+            sink = static_cast<uint8_t>(sink + base[off]);
+            ++pages;
+          }
         }
-      }
+#endif
+#else
+        (void)pw;
+        (void)ranges;
+#endif
+      });
     }
   }
 

@@ -830,7 +830,12 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     int s_base = -1,
     int tile_m = 16,
     const int32_t* d_tile_exp_ids = nullptr,
-    bool force_fp32acc = false);
+    bool force_fp32acc = false,
+    const int32_t* d_n_tiles_opt = nullptr,
+    const uint4* b_host_all = nullptr,
+    const uint4* s_host_all = nullptr,
+    size_t host_b_stride_u4 = 0,
+    size_t host_s_stride_u4 = 0);
 
 // Native sm_120a W4A4 (mxf4nvf4 m16n8k64) grouped MoE projection.
 // Requires cc == 120 (returns cudaErrorNotSupported on earlier arches),
@@ -899,7 +904,12 @@ cudaError_t generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
     int s_base = -1,
     int tile_m = 16,
     const int32_t* d_tile_exp_ids = nullptr,
-    bool force_fp32acc = false);
+    bool force_fp32acc = false,
+    const int32_t* d_n_tiles_opt = nullptr,
+    const uint4* b_host_all = nullptr,
+    const uint4* s_host_all = nullptr,
+    size_t host_b_stride_u4 = 0,
+    size_t host_s_stride_u4 = 0);
 
 cudaError_t generic_marlin_w4a4b_w4a16_moe_decode_bf16(
     const __nv_bfloat16* a_bf16,
@@ -1059,5 +1069,24 @@ cudaError_t generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
     cudaStream_t stream,
     int g_s_base = -1,
     int u_s_base = -1);
+
+// Sprint 6P: Zero-sync GPU MoE verify packer (groups n_assign <= 128 on device).
+// Writes cache slot >= 0 for VRAM hits or (-1 - e) for mapped-host misses in d_tile_meta[t*3+0],
+// logs unique missed (layer_idx << 16) | (e & 0xFFFF) into d_miss_log up to miss_log_cap.
+cudaError_t generic_moe_gpu_pack_verify(
+    const int32_t* d_topk_ids,
+    const int32_t* d_exp_to_slot_layer,
+    int n_assign,
+    int top_k,
+    int layer_idx,
+    int32_t* d_exp_row_ids,
+    int32_t* d_exp_slot_ids,
+    int32_t* d_tile_meta,
+    int32_t* d_tile_exp_ids,
+    int32_t* d_n_tiles,
+    int32_t* d_miss_log,
+    int32_t* d_miss_log_cnt,
+    int miss_log_cap,
+    cudaStream_t stream);
 
 }  // namespace smiddy::cuda

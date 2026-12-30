@@ -305,7 +305,7 @@ struct GenericEngine::Impl {
     const int H = C.mc.hidden_size;
     auto& Lc = last();
     const bool tap_active =
-        ((!C.in_graph_capture || C.in_spec_verify) && Lc.drafter && Lc.drafter->needs_layer_taps() &&
+        ((!C.in_graph_capture || C.in_spec_verify || C.in_gpu_moe_verify) && Lc.drafter && Lc.drafter->needs_layer_taps() &&
          (!is_multi_gpu() || C.is_last_stage || !C.in_graph_capture));
     static const bool prof_layers =
         (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
@@ -570,7 +570,7 @@ struct GenericEngine::Impl {
         ? C.final_hc.mix_in(C, C.x_hc, C.h, nullptr, M)
         : cuda::generic_rmsnorm_bf16(
               C.x, C.final_norm, nullptr, C.h, M, C.mc.hidden_size, C.mc.norm_eps, C.stream);
-    if (ce == cudaSuccess && C.hc_active && (!C.in_graph_capture || C.in_spec_verify) &&
+    if (ce == cudaSuccess && C.hc_active && (!C.in_graph_capture || C.in_spec_verify || C.in_gpu_moe_verify) &&
         C.drafter && C.drafter->needs_layer_taps()) {
       ce = C.drafter->on_layer_output(
           C.mc.num_layers, C.h, M, start_pos, C.mc.hidden_size, C.stream);
@@ -804,6 +804,15 @@ struct GenericEngine::Impl {
     return ce;
   }
 
+  cudaError_t wait_lru_promote(RuntimeContext& C, bool host_sync = false) {
+    if (!C.lru_promote_pending || !C.lru_promote_ev) return cudaSuccess;
+    cudaError_t e = host_sync
+        ? cudaEventSynchronize(C.lru_promote_ev)
+        : cudaStreamWaitEvent(C.stream, C.lru_promote_ev, 0);
+    if (e == cudaSuccess) C.lru_promote_pending = false;
+    return e;
+  }
+
   cudaError_t forward_verify_batch(const int32_t* host_toks, int M, int start_pos, int32_t* h_preds_out) {
     if (is_multi_gpu()) return forward_verify_batch_multi(host_toks, M, start_pos, h_preds_out);
     auto& C = first();
@@ -811,16 +820,24 @@ struct GenericEngine::Impl {
         (C.qsa_budget > 0 && start_pos < C.qsa_budget && start_pos + M > C.qsa_budget);
     static const bool prof_layers_v =
         (std::getenv("SMIDDY_PROFILE_LAYERS") && std::string(std::getenv("SMIDDY_PROFILE_LAYERS")) == "1");
+    const bool can_gpu_moe_graph =
+        C.use_gpu_moe_graph && C.expert_pool_mode && !prof_layers_v && !runtime::subop_prof().enabled_subops() &&
+        C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
+        !cross_qsa_boundary && C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr &&
+        C.d_exp_to_slot != nullptr && C.d_miss_log != nullptr && C.d_miss_log_cnt != nullptr;
     const bool can_layer_graph =
+        !can_gpu_moe_graph &&
         C.use_layer_pre_moe_graph && C.expert_pool_mode && !prof_layers_v && !runtime::subop_prof().enabled_subops() &&
         C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
         !cross_qsa_boundary && C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr;
     const bool can_graph =
         C.use_verify_graph && M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
         !cross_qsa_boundary &&
-        (C.use_full_decode_graph || C.use_prefix_decode_graph || can_layer_graph) &&
+        (C.use_full_decode_graph || C.use_prefix_decode_graph || can_gpu_moe_graph || can_layer_graph) &&
         C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr;
     if (!can_graph || !C.verify_warmed_up[M]) {
+      cudaError_t we = wait_lru_promote(C, /*host_sync=*/false);
+      if (we != cudaSuccess) return we;
       cudaError_t ce = forward_verify_eager(host_toks, M, start_pos, h_preds_out);
       if (ce == cudaSuccess && can_graph) C.verify_warmed_up[M] = true;
       return ce;
@@ -830,9 +847,19 @@ struct GenericEngine::Impl {
     const bool do_step = sp_step.enabled_step();
     std::chrono::steady_clock::time_point _st0, _st1;
     if (do_step) _st0 = std::chrono::steady_clock::now();
+    cudaError_t ce = wait_lru_promote(C, /*host_sync=*/(can_gpu_moe_graph && C.d_exp_to_slot_dirty));
+    if (ce == cudaSuccess && can_gpu_moe_graph && C.d_exp_to_slot_dirty) {
+      const size_t e2s_bytes = C.exp_to_slot.size() * sizeof(int32_t);
+      std::memcpy(C.h_exp_to_slot_pin, C.exp_to_slot.data(), e2s_bytes);
+      ce = cudaMemcpyAsync(C.d_exp_to_slot, C.h_exp_to_slot_pin, e2s_bytes,
+                           cudaMemcpyHostToDevice, C.stream);
+      if (ce == cudaSuccess) C.d_exp_to_slot_dirty = false;
+    }
     *C.h_verify_pos_pin = start_pos;
-    cudaError_t ce = cudaMemcpyAsync(C.d_verify_pos, C.h_verify_pos_pin, sizeof(int32_t),
-                                     cudaMemcpyHostToDevice, C.stream);
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(C.d_verify_pos, C.h_verify_pos_pin, sizeof(int32_t),
+                           cudaMemcpyHostToDevice, C.stream);
+    }
     if (ce == cudaSuccess) {
       if (C.embed_tokens != nullptr) {
         ce = cudaMemcpyAsync(C.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, C.stream);
@@ -852,6 +879,115 @@ struct GenericEngine::Impl {
     }
 
     const bool sparse_regime = (C.qsa_budget > 0 && start_pos >= C.qsa_budget);
+    if (can_gpu_moe_graph && !C.use_full_decode_graph) {
+      cudaGraphExec_t& slot = sparse_regime ? C.verify_graph_sparse[M] : C.verify_graph[M];
+      if (!slot) {
+        cudaGraph_t g = nullptr;
+        C.in_graph_capture = true;
+        C.in_gpu_moe_verify = true;
+        ce = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+          ce = cudaMemsetAsync(C.d_miss_log_cnt, 0, sizeof(int32_t), C.stream);
+        }
+        if (ce == cudaSuccess) ce = run_embed_if_gpu(C, M);
+        if (ce == cudaSuccess) ce = run_stage_layers(0, C, 0, C.mc.num_layers, M, start_pos, C.d_verify_pos);
+        if (ce == cudaSuccess) ce = run_head_batch_gpu(M, start_pos);
+        cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
+        C.in_gpu_moe_verify = false;
+        C.in_graph_capture = false;
+        if (ce == cudaSuccess) ce = ec;
+        if (ce == cudaSuccess && g != nullptr) {
+          ce = cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0);
+          cudaGraphDestroy(g);
+        } else if (g != nullptr) {
+          cudaGraphDestroy(g);
+        }
+        if (ce != cudaSuccess || !slot) {
+          std::fprintf(stderr, "[smiddy] warn: gpu-moe verify CUDA graph capture failed (M=%d: %s); falling back to eager\n",
+                       M, cudaGetErrorString(ce));
+          cudaGetLastError();
+          slot = nullptr;
+          C.use_gpu_moe_graph = false;
+          C.in_spec_verify = false;
+          return forward_verify_eager(host_toks, M, start_pos, h_preds_out);
+        }
+      }
+      ce = cudaGraphLaunch(slot, C.stream);
+      C.in_spec_verify = false;
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(h_preds_out, C.d_argmax_batch, static_cast<size_t>(M) * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, C.stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(C.h_miss_log_cnt_pin, C.d_miss_log_cnt, sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, C.stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(C.h_miss_log_pin, C.d_miss_log,
+                             static_cast<size_t>(RuntimeContext::kMissLogCap) * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, C.stream);
+      }
+      if (ce == cudaSuccess) ce = cudaStreamSynchronize(C.stream);
+      if (do_step) {
+        sp_step.step_layers_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _st1).count();
+      }
+      if (ce == cudaSuccess && C.lru_cap > 0 && C.dma_stream != nullptr && C.lru_promote_ev != nullptr) {
+        const int n_log = std::min(RuntimeContext::kMissLogCap, std::max(0, *C.h_miss_log_cnt_pin));
+        if (n_log > 0) {
+          constexpr int kMaxPromote = 8;
+          int n_promoted = 0;
+          C.lru_misses += static_cast<uint64_t>(n_log);
+          for (int i = 0; i < n_log && n_promoted < kMaxPromote && ce == cudaSuccess; ++i) {
+            const uint32_t packed = static_cast<uint32_t>(C.h_miss_log_pin[i]);
+            const int li = static_cast<int>(packed >> 16);
+            const int e = static_cast<int>(packed & 0xFFFFu);
+            if (li < 0 || li >= C.mc.num_layers) continue;
+            const auto& moe = C.layers[li].ffn.moe.moe;
+            if (!moe.enabled || !moe.offloaded || !moe.fused_gate_up || !moe.h_exp_packed) continue;
+            if (e < 0 || e >= moe.E) continue;
+            const size_t idx = static_cast<size_t>(li) * moe.E + e;
+            if (idx >= C.exp_to_slot.size() || C.exp_to_slot[idx] >= 0) continue;
+            int victim = C.lru_pop_victim();
+            if (victim < 0 || victim >= C.lru_cap) break;
+            int old_l = C.slot_layer[victim];
+            int old_e = C.slot_exp[victim];
+            if (old_l >= 0 && old_e >= 0) {
+              const int old_E = C.layers[old_l].ffn.moe.moe.E;
+              const size_t old_idx = static_cast<size_t>(old_l) * old_E + old_e;
+              if (old_idx < C.exp_to_slot.size()) {
+                C.exp_to_slot[old_idx] = -1;
+                C.h_exp_to_slot_pin[old_idx] = -1;
+              }
+            }
+            C.slot_layer[victim] = li;
+            C.slot_exp[victim] = e;
+            C.slot_last_use[victim] = ++C.lru_clock;
+            C.exp_to_slot[idx] = victim;
+            C.h_exp_to_slot_pin[idx] = victim;
+            uint8_t* dst = C.d_exp_cache + static_cast<size_t>(victim) * C.exp_cache_stride;
+            ce = cudaMemcpyAsync(
+                dst,
+                moe.h_exp_packed + static_cast<size_t>(e) * moe.exp_packed_stride,
+                moe.exp_packed_stride,
+                cudaMemcpyHostToDevice,
+                C.dma_stream);
+            ++n_promoted;
+          }
+          if (n_promoted > 0 && ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(
+                C.d_exp_to_slot, C.h_exp_to_slot_pin,
+                C.exp_to_slot.size() * sizeof(int32_t),
+                cudaMemcpyHostToDevice, C.dma_stream);
+            if (ce == cudaSuccess) ce = cudaEventRecord(C.lru_promote_ev, C.dma_stream);
+            if (ce == cudaSuccess) {
+              C.lru_promote_pending = true;
+              C.d_exp_to_slot_dirty = false;
+            }
+          }
+        }
+      }
+      return ce;
+    }
     if (can_layer_graph && !C.use_full_decode_graph) {
       auto& gvec = sparse_regime ? C.layer_pre_moe_graph_sparse[M] : C.layer_pre_moe_graph[M];
       if (static_cast<int>(gvec.size()) != C.mc.num_layers) {
@@ -1051,7 +1187,8 @@ struct GenericEngine::Impl {
   cudaError_t forward_chunk(const int32_t* host_toks, int M, int start_pos, bool need_logits, bool greedy_fast = false) {
     auto& F = first();
     cudaSetDevice(F.device_id);
-    cudaError_t ce = cudaSuccess;
+    cudaError_t ce = wait_lru_promote(F, /*host_sync=*/false);
+    if (ce != cudaSuccess) return ce;
     if (F.embed_tokens != nullptr) {
       ce = cudaMemcpyAsync(F.d_toks, host_toks, size_t(M) * 4, cudaMemcpyHostToDevice, F.stream);
       if (ce == cudaSuccess) ce = run_embed_if_gpu(F, M);
@@ -1069,6 +1206,8 @@ struct GenericEngine::Impl {
   cudaError_t forward_decode_fast(int32_t tok, int32_t pos) {
     if (is_multi_gpu()) return forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
     auto& C = first();
+    cudaError_t we = wait_lru_promote(C, /*host_sync=*/false);
+    if (we != cudaSuccess) return we;
     if (!C.decode_warmed_up || (!C.use_full_decode_graph && !C.use_prefix_decode_graph)) {
       cudaError_t ce = forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
       if (ce == cudaSuccess) C.decode_warmed_up = true;

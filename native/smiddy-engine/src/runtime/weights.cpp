@@ -870,10 +870,34 @@ bool load_moe_block(
         out.off_dn_b = align256(out.off_gu_s + out.gu_s_bytes);
         out.off_dn_s = align256(out.off_dn_b + out.dn_b_bytes);
         out.exp_packed_stride = align256(out.off_dn_s + out.dn_s_bytes);
-        if (cudaMallocHost(&out.h_exp_packed, uint64_t(E) * out.exp_packed_stride) != cudaSuccess) {
-          out.free_all();
-          set_err(err_buf, err_cap, "OOM allocating packed pinned host MoE slab for " + layer_pfx);
-          return false;
+        const size_t packed_bytes = static_cast<size_t>(E) * out.exp_packed_stride;
+        int can_map_host = 0;
+        int cur_dev = 0;
+        cudaGetDevice(&cur_dev);
+        cudaDeviceGetAttribute(&can_map_host, cudaDevAttrCanMapHostMemory, cur_dev);
+        bool mapped_ok = false;
+        if (can_map_host) {
+          if (cudaHostAlloc(&out.h_exp_packed, packed_bytes, cudaHostAllocMapped) == cudaSuccess) {
+            if (cudaHostGetDevicePointer(&out.d_exp_packed_host, out.h_exp_packed, 0) == cudaSuccess &&
+                out.d_exp_packed_host != nullptr) {
+              mapped_ok = true;
+            } else {
+              cudaGetLastError();
+              out.d_exp_packed_host = nullptr;
+              mapped_ok = true;  // h_exp_packed is still valid pinned memory
+            }
+          } else {
+            cudaGetLastError();
+            out.h_exp_packed = nullptr;
+            out.d_exp_packed_host = nullptr;
+          }
+        }
+        if (!mapped_ok) {
+          if (cudaMallocHost(&out.h_exp_packed, packed_bytes) != cudaSuccess) {
+            out.free_all();
+            set_err(err_buf, err_cap, "OOM allocating packed pinned host MoE slab for " + layer_pfx);
+            return false;
+          }
         }
       } else {
         if (cudaMalloc(&out.gate_up_b, uint64_t(E) * out.gu_b_bytes) != cudaSuccess ||

@@ -52,23 +52,7 @@ inline void advise_embed_random(const void* ptr, size_t bytes) {
       !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
   const uint64_t mem_avail = read_mem_available_bytes_mb();
   if (allow_prewarm && mem_avail > bytes + (4ULL << 30)) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(aligned);
-    const size_t total_pages = (full_len + static_cast<size_t>(pg) - 1ULL) / static_cast<size_t>(pg);
-    constexpr int nt = 4;
-    std::vector<std::thread> ths;
-    ths.reserve(nt);
-    for (int t = 0; t < nt; ++t) {
-      ths.emplace_back([p, total_pages, pg, full_len, t]() {
-        volatile uint8_t sink = 0;
-        const size_t p0 = (total_pages * static_cast<size_t>(t)) / nt;
-        const size_t p1 = (total_pages * static_cast<size_t>(t + 1)) / nt;
-        const size_t end = std::min(full_len, p1 * static_cast<size_t>(pg));
-        for (size_t off = p0 * static_cast<size_t>(pg); off < end; off += static_cast<size_t>(pg)) {
-          sink = static_cast<uint8_t>(sink + p[off]);
-        }
-      });
-    }
-    for (auto& th : ths) th.join();
+    madvise(reinterpret_cast<void*>(aligned), full_len, MADV_WILLNEED);
   }
 #else
   (void)ptr; (void)bytes;
@@ -403,7 +387,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     bool want_quant_tied = false;
     if (lm_mode == "i8" || lm_mode == "nvfp4") {
       want_quant_tied = true;
-    } else if (lm_mode != "bf16" && embed_bf16_bytes >= (1ULL << 30)) {
+    } else if (lm_mode != "bf16" && embed_bf16_bytes >= (256ULL << 20)) {
       uint64_t text_bytes = 0;
       for (const auto& te : archive.entries()) {
         if (te.name.find("vision") != std::string::npos ||
@@ -505,10 +489,53 @@ std::unique_ptr<RuntimeContext> build_runtime(
   if (I->is_last_stage && !mc.tie_word_embeddings &&
       (archive.find("lm_head.weight") != nullptr || archive.find("lm_head.weight_scale_2") != nullptr)) {
     I->has_untied_head = true;
-    if (!load_linear_proj(
-            archive, "lm_head", mc.vocab_size, mc.hidden_size, false, base_reserve_bytes + remaining_kv_bytes,
-            &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-            I->stream, I->lm_head_proj, err_buf, err_cap)) {
+    const TensorInfo* lti = archive.find("lm_head.weight");
+    const uint8_t* raw_ptr = lti ? archive.data_ptr(*lti) : nullptr;
+    const size_t elems = size_t(mc.vocab_size) * size_t(mc.hidden_size);
+    const bool is_bf16 = (lti && lti->dtype == "BF16" && lti->nbytes == elems * 2);
+    const bool is_f32 = (lti && lti->dtype == "F32" && lti->nbytes == elems * 4);
+    const bool has_s2 = (archive.find("lm_head.weight_scale_2") != nullptr);
+    std::string lm_mode = "auto";
+    if (const char* ue = std::getenv("SMIDDY_UNTIED_LM_HEAD_DTYPE")) {
+      lm_mode = ue;
+    } else if (const char* te = std::getenv("SMIDDY_TIED_LM_HEAD_DTYPE")) {
+      lm_mode = te;
+    }
+    bool want_quant_untied = false;
+    if (!has_s2 && raw_ptr && (is_bf16 || is_f32) &&
+        ((mc.vocab_size % 64) == 0) && ((mc.hidden_size % 64) == 0)) {
+      if (lm_mode == "nvfp4") {
+        want_quant_untied = true;
+      } else if (lm_mode != "bf16" && uint64_t(elems) * 2ULL >= (256ULL << 20)) {
+        uint64_t text_bytes = 0;
+        for (const auto& te : archive.entries()) {
+          if (te.name.find("vision") != std::string::npos ||
+              te.name.find(".visual.") != std::string::npos ||
+              te.name.rfind("mtp.", 0) == 0 ||
+              te.name.find("ngram_embedding") != std::string::npos) {
+            continue;
+          }
+          text_bytes += te.nbytes;
+        }
+        size_t cur_free = 0, cur_total = 0;
+        if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess) {
+          uint64_t budget = (cur_free > base_reserve_bytes + remaining_kv_bytes)
+                                ? (uint64_t(cur_free) - base_reserve_bytes - remaining_kv_bytes)
+                                : 0ULL;
+          if (text_bytes > budget) want_quant_untied = true;
+        }
+      }
+    }
+    if (want_quant_untied) {
+      if (!load_quantized_nvfp4_proj_raw(
+              raw_ptr, is_f32, mc.vocab_size, mc.hidden_size,
+              I->stream, I->lm_head_proj, &resident_bytes, err_buf, err_cap)) {
+        return nullptr;
+      }
+    } else if (!load_linear_proj(
+                   archive, "lm_head", mc.vocab_size, mc.hidden_size, false, base_reserve_bytes + remaining_kv_bytes,
+                   &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                   I->stream, I->lm_head_proj, err_buf, err_cap)) {
       return nullptr;
     }
     if (I->lm_head_proj.is_nvfp4 && I->lm_head_proj.s_base >= 0) ++s6b_lin;
@@ -1428,6 +1455,68 @@ std::unique_ptr<RuntimeContext> build_runtime(
                 }
               }
             }
+            const char* gmg_env = std::getenv("SMIDDY_GPU_MOE_GRAPH");
+            const bool gmg_force_on = (gmg_env && std::string(gmg_env) == "1");
+            const bool gmg_force_off = (gmg_env && std::string(gmg_env) == "0");
+            const bool gmg_auto_ok =
+                (total_off_exp > 0) &&
+                (static_cast<double>(I->lru_cap) >= 0.99 * static_cast<double>(total_off_exp));
+            bool gpu_moe_ok =
+                !multi_gpu_stage &&
+                I->use_verify_graph && I->expert_pool_mode &&
+                I->lru_cap >= 16 && I->d_exp_cache != nullptr &&
+                I->max_top_k > 0 && I->max_top_k * RuntimeContext::kMaxVerifyM <= 128 &&
+                I->moe_tile_meta_cap >= I->max_top_k * RuntimeContext::kMaxVerifyM &&
+                !I->lm_head_proj.offloaded &&
+                offloaded_moe_layers > 0 &&
+                !gmg_force_off && (gmg_force_on || gmg_auto_ok);
+            for (int li = I->li_begin; li < I->li_end && gpu_moe_ok; ++li) {
+              const auto& L = I->layers[li];
+              if (L.seq_mixer.has_offloaded_dense_weights() ||
+                  L.ffn.has_offloaded_dense_weights() ||
+                  L.ffn.has_sync_moe() ||
+                  L.ple.key_proj.offloaded || L.ple.value_proj.offloaded) {
+                gpu_moe_ok = false;
+                break;
+              }
+              if (L.ffn.moe.enabled() && L.ffn.moe.moe.offloaded) {
+                const auto& m = L.ffn.moe.moe;
+                if (!m.is_nvfp4 || !m.fused_gate_up || m.d_exp_packed_host == nullptr ||
+                    m.h_exp_packed == nullptr || (m.H % 64) != 0 || (m.moe_ffn % 64) != 0) {
+                  gpu_moe_ok = false;
+                  break;
+                }
+              }
+            }
+            if (gpu_moe_ok) {
+              const size_t e2s_bytes = I->exp_to_slot.size() * sizeof(int32_t);
+              if (cudaMalloc(&I->d_exp_to_slot, e2s_bytes) == cudaSuccess &&
+                  cudaMallocHost(&I->h_exp_to_slot_pin, e2s_bytes) == cudaSuccess &&
+                  cudaMalloc(&I->d_moe_n_tiles, sizeof(int32_t)) == cudaSuccess &&
+                  cudaMalloc(&I->d_miss_log, static_cast<size_t>(RuntimeContext::kMissLogCap) * sizeof(int32_t)) == cudaSuccess &&
+                  cudaMalloc(&I->d_miss_log_cnt, sizeof(int32_t)) == cudaSuccess &&
+                  cudaMallocHost(&I->h_miss_log_pin, static_cast<size_t>(RuntimeContext::kMissLogCap) * sizeof(int32_t)) == cudaSuccess &&
+                  cudaMallocHost(&I->h_miss_log_cnt_pin, sizeof(int32_t)) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&I->lru_promote_ev, cudaEventDisableTiming) == cudaSuccess) {
+                std::memcpy(I->h_exp_to_slot_pin, I->exp_to_slot.data(), e2s_bytes);
+                if (cudaMemcpyAsync(I->d_exp_to_slot, I->h_exp_to_slot_pin, e2s_bytes,
+                                    cudaMemcpyHostToDevice, I->stream) == cudaSuccess) {
+                  I->d_exp_to_slot_dirty = false;
+                  I->use_gpu_moe_graph = true;
+                }
+              }
+              if (!I->use_gpu_moe_graph) {
+                cudaGetLastError();
+                if (I->d_exp_to_slot) { cudaFree(I->d_exp_to_slot); I->d_exp_to_slot = nullptr; }
+                if (I->h_exp_to_slot_pin) { cudaFreeHost(I->h_exp_to_slot_pin); I->h_exp_to_slot_pin = nullptr; }
+                if (I->d_moe_n_tiles) { cudaFree(I->d_moe_n_tiles); I->d_moe_n_tiles = nullptr; }
+                if (I->d_miss_log) { cudaFree(I->d_miss_log); I->d_miss_log = nullptr; }
+                if (I->d_miss_log_cnt) { cudaFree(I->d_miss_log_cnt); I->d_miss_log_cnt = nullptr; }
+                if (I->h_miss_log_pin) { cudaFreeHost(I->h_miss_log_pin); I->h_miss_log_pin = nullptr; }
+                if (I->h_miss_log_cnt_pin) { cudaFreeHost(I->h_miss_log_cnt_pin); I->h_miss_log_cnt_pin = nullptr; }
+                if (I->lru_promote_ev) { cudaEventDestroy(I->lru_promote_ev); I->lru_promote_ev = nullptr; }
+              }
+            }
           } else {
             cudaFree(I->d_exp_cache);
             I->d_exp_cache = nullptr;
@@ -1489,11 +1578,13 @@ std::unique_ptr<RuntimeContext> build_runtime(
                "resident=%.2f GB, offloaded=%.2f GB, kv=%.2f GB, headroom=%.0f MiB, chunk_m=%d, "
                "fused_qkv=%d, fused_dense_gu=%d, fused_moe_gu=%d, moe_res=%d, moe_off=%d, "
                "s6b_lin=%d, s6b_moe_gu=%d, s6b_moe_dn=%d, embed_mmap=%d, dense_async_dma=%d, "
-               "cpu_offload_gemv=%d cpu_offload_moe=%d (threads=%d), decode_graph=%s(%d/%d), "
+               "cpu_offload_gemv=%d cpu_offload_moe=%d (threads=%d), decode_graph=%s(%d/%d), gpu_moe_graph=%d, "
                "exp_lru_slots=%d (lru=%d, slab=%d, pool=%d, %.0f MiB), draft=%s(K=%d, dtype=%s, vram=%.2fGB)\n",
                mc.model_type.c_str(), I->device_id, I->li_begin, I->li_end, mc.num_layers, base_pfx.c_str(), mc.hidden_act.c_str(),
                I->kv_mode == 2 ? "q4" : (I->kv_mode == 1 ? "i8" : "bf16"),
-               I->use_tied_nvfp4_lm_head ? "nvfp4" : (I->use_tied_i8_lm_head ? "i8" : "bf16"),
+               (I->use_tied_nvfp4_lm_head || (I->has_untied_head && I->lm_head_proj.is_nvfp4))
+                   ? "nvfp4"
+                   : (I->use_tied_i8_lm_head ? "i8" : "bf16"),
                static_cast<double>(resident_bytes) / 1e9,
                static_cast<double>(offloaded_bytes) / 1e9,
                static_cast<double>(total_kv_bytes) / 1e9,
@@ -1509,6 +1600,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
                I->cpu_pool ? I->cpu_pool->num_threads() : 0,
                I->use_full_decode_graph ? "full" : (I->use_prefix_decode_graph ? "prefix" : "off"),
                I->first_offload_layer - I->li_begin, I->li_end - I->li_begin,
+               I->use_gpu_moe_graph ? 1 : 0,
                I->exp_cache_slots, I->lru_cap, I->prefill_slab_slots, I->expert_pool_mode ? 1 : 0,
                static_cast<double>(I->exp_cache_slots) * static_cast<double>(I->exp_cache_stride) / (1024.0 * 1024.0),
                has_drafter ? I->drafter->name() : "off",

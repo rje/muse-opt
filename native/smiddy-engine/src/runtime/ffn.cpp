@@ -451,6 +451,89 @@ cudaError_t RoutedMoeMlp::run(
     return ce;
   }
 
+  if (ctx.in_gpu_moe_verify && ce == cudaSuccess &&
+      M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
+      n_assign <= 128 && moe.is_nvfp4 && moe.offloaded && moe.fused_gate_up &&
+      moe.d_exp_packed_host != nullptr && ctx.d_exp_cache != nullptr &&
+      ctx.d_exp_to_slot != nullptr && ctx.d_moe_n_tiles != nullptr &&
+      ctx.d_miss_log != nullptr && ctx.d_miss_log_cnt != nullptr) {
+    const int32_t* d_e2s_layer = ctx.d_exp_to_slot + static_cast<size_t>(li) * moe.E;
+    ce = cuda::generic_moe_gpu_pack_verify(
+        ctx.d_topk_ids, d_e2s_layer, n_assign, tk, li,
+        ctx.d_exp_row_ids, ctx.d_exp_slot_ids,
+        ctx.d_moe_tile_meta, ctx.d_moe_tile_exp_ids, ctx.d_moe_n_tiles,
+        ctx.d_miss_log, ctx.d_miss_log_cnt, RuntimeContext::kMissLogCap,
+        ctx.stream);
+    if (ce == cudaSuccess) ce = run_shared_now();
+    const size_t stride_u4 = ctx.exp_cache_stride / 16;
+    const size_t host_stride_u4 = moe.exp_packed_stride / 16;
+    const bool use_w4a4b_g = moe.is_w4a4;
+    if (ce == cudaSuccess) {
+      if (use_w4a4b_g) {
+        ce = cuda::generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
+            ctx.h,
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_b),
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_s),
+            moe.gate_up_s2, ctx.d_moe_tile_meta, n_assign, stride_u4, stride_u4,
+            ctx.d_exp_row_ids, nullptr, ctx.gate_buf, 2 * moe.moe_ffn, moe.H,
+            ctx.stream, moe.gu_s_base, 16, ctx.d_moe_tile_exp_ids, /*force_fp32acc=*/true,
+            ctx.d_moe_n_tiles,
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_gu_b),
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_gu_s),
+            host_stride_u4, host_stride_u4);
+      } else {
+        ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+            ctx.h,
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_b),
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_s),
+            moe.gate_up_s2, ctx.d_moe_tile_meta, n_assign, stride_u4, stride_u4,
+            ctx.d_exp_row_ids, nullptr, ctx.gate_buf, 2 * moe.moe_ffn, moe.H,
+            ctx.stream, moe.gu_s_base, 16, ctx.d_moe_tile_exp_ids, /*force_fp32acc=*/true,
+            ctx.d_moe_n_tiles,
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_gu_b),
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_gu_s),
+            host_stride_u4, host_stride_u4);
+      }
+    }
+    if (ce == cudaSuccess) {
+      ce = ctx.use_geglu
+          ? cuda::generic_geglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, n_assign, moe.moe_ffn, ctx.stream)
+          : cuda::generic_swiglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, n_assign, moe.moe_ffn, ctx.stream);
+    }
+    if (ce == cudaSuccess) {
+      if (use_w4a4b_g) {
+        ce = cuda::generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
+            ctx.mid_buf,
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_b),
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_s),
+            moe.down_s2, ctx.d_moe_tile_meta, n_assign, stride_u4, stride_u4,
+            nullptr, ctx.d_exp_slot_ids, ctx.exp_out_buf, moe.H, moe.moe_ffn,
+            ctx.stream, moe.dn_s_base, 16, ctx.d_moe_tile_exp_ids, /*force_fp32acc=*/true,
+            ctx.d_moe_n_tiles,
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_dn_b),
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_dn_s),
+            host_stride_u4, host_stride_u4);
+      } else {
+        ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+            ctx.mid_buf,
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_b),
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_s),
+            moe.down_s2, ctx.d_moe_tile_meta, n_assign, stride_u4, stride_u4,
+            nullptr, ctx.d_exp_slot_ids, ctx.exp_out_buf, moe.H, moe.moe_ffn,
+            ctx.stream, moe.dn_s_base, 16, ctx.d_moe_tile_exp_ids, /*force_fp32acc=*/true,
+            ctx.d_moe_n_tiles,
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_dn_b),
+            reinterpret_cast<const uint4*>(moe.d_exp_packed_host + moe.off_dn_s),
+            host_stride_u4, host_stride_u4);
+      }
+    }
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_moe_reduce_weighted_bf16(
+          ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, M);
+    }
+    return ce;
+  }
+
   static const bool use_gpu_wp_pack_env =
       !(std::getenv("SMIDDY_WP_GPU_PACK") && std::string(std::getenv("SMIDDY_WP_GPU_PACK")) == "0");
   const bool can_gpu_wp_pack =
@@ -520,6 +603,7 @@ cudaError_t RoutedMoeMlp::run(
             ctx.slot_last_use[empty_s] = ++ctx.lru_clock;
             ctx.lru_touch(empty_s);
             ctx.exp_to_slot[base_e + e_id] = empty_s;
+            ctx.d_exp_to_slot_dirty = true;
             ctx.lru_use_slot[k] = empty_s;
             ctx.lru_slot_pin[empty_s] = 1;
             action[k] = 1;
@@ -689,6 +773,7 @@ cudaError_t RoutedMoeMlp::run(
             ctx.slot_exp[victim] = e_id;
             ctx.slot_last_use[victim] = ++ctx.lru_clock;
             ctx.exp_to_slot[base_e + e_id] = victim;
+            ctx.d_exp_to_slot_dirty = true;
             ctx.lru_use_slot[k] = victim;
             ctx.lru_slot_pin[victim] = 1;
           }
@@ -1015,6 +1100,7 @@ cudaError_t RoutedMoeMlp::run(
           ctx.slot_exp[victim] = e_id;
           ctx.slot_last_use[victim] = ++ctx.lru_clock;
           ctx.exp_to_slot[base_e + e_id] = victim;
+          ctx.d_exp_to_slot_dirty = true;
           ctx.lru_slot_pin[victim] = 1;
           pinned_slots[n_pinned++] = victim;
           uniq_miss_slot[ui] = victim;
@@ -2256,6 +2342,7 @@ cudaError_t RoutedMoeMlp::run(
     if (ce == cudaSuccess) ce = cudaStreamSynchronize(ctx.stream);
     if (ce == cudaSuccess) {
       std::fill(ctx.exp_to_slot.begin(), ctx.exp_to_slot.end(), -1);
+      ctx.d_exp_to_slot_dirty = true;
       std::fill(ctx.slot_layer.begin(), ctx.slot_layer.end(), -1);
       std::fill(ctx.slot_exp.begin(), ctx.slot_exp.end(), -1);
       std::fill(ctx.slot_last_use.begin(), ctx.slot_last_use.end(), 0ULL);
@@ -2699,6 +2786,7 @@ cudaError_t RoutedMoeMlp::run(
               ctx.slot_exp[victim] = e_id;
               ctx.slot_last_use[victim] = ++ctx.lru_clock;
               ctx.exp_to_slot[base_e + e_id] = victim;
+              ctx.d_exp_to_slot_dirty = true;
               ctx.lru_slot_pin[victim] = 1;
               group_slot[gi] = victim;
             }
