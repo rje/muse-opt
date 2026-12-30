@@ -1193,6 +1193,28 @@ cudaError_t generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
     uint8_t* out_fp4 = nullptr,
     uint8_t* out_sc = nullptr);
 
+// Sprint 6W: Native sm_120a W4A4 (mxf4nvf4 m16n8k64) fused Split-K gate+up GEMM + SwiGLU/GeGLU
+// with on-the-fly NVFP4 A quantization and optional fused NVFP4 output pack.
+// Requires cc == 120, M <= 16, N <= 512, (N % 64) == 0, K >= 2048, (K % 64) == 0.
+cudaError_t generic_marlin_w4a4_gate_up_act_splitk_bf16(
+    const __nv_bfloat16* a_bf16,
+    const uint4* g_b_pack,
+    const uint4* g_s_pack,
+    const float* g_w_pts,
+    const uint4* u_b_pack,
+    const uint4* u_s_pack,
+    const float* u_w_pts,
+    __nv_bfloat16* mid_out,
+    int M,
+    int N,
+    int K,
+    bool use_geglu,
+    cudaStream_t stream,
+    int g_s_base = -1,
+    int u_s_base = -1,
+    uint8_t* out_fp4 = nullptr,
+    uint8_t* out_sc = nullptr);
+
 // Sprint 6P: Zero-sync GPU MoE verify packer (groups n_assign <= 128 on device).
 // Writes cache slot >= 0 for VRAM hits or (-1 - e) for mapped-host misses in d_tile_meta[t*3+0],
 // logs unique missed (layer_idx << 16) | (e & 0xFFFF) into d_miss_log up to miss_log_cap.

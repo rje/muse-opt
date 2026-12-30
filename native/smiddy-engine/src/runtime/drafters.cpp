@@ -4,6 +4,7 @@
 #include "runtime/weights.h"
 #include "smiddy/generic_ops.h"
 #include "smiddy/marlin_sm120.h"
+#include "smiddy/ops_sm120.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1203,6 +1204,27 @@ class DFlashDrafter final : public IDrafter {
     D->use_ingest_graph_ =
         D->use_draft_graph_ &&
         !(std::getenv("SMIDDY_DFLASH_INGEST_GRAPH") && std::string(std::getenv("SMIDDY_DFLASH_INGEST_GRAPH")) == "0");
+    {
+      int dev = 0, maj = 0, min = 0;
+      const bool is_sm120 =
+          (cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+           maj * 10 + min == 120);
+      const bool allow_w4a4 =
+          !(std::getenv("SMIDDY_W4A4") && std::string(std::getenv("SMIDDY_W4A4")) == "0");
+      const char* df_w4a4_env = std::getenv("SMIDDY_DFLASH_W4A4");
+      const bool want_df_w4a4 = (df_w4a4_env && df_w4a4_env[0] != '\0')
+          ? (std::string(df_w4a4_env) != "0")
+          : D->is_dflash2_;  // Keep DFlash v1 (e.g. Qwen3) on W4A16; W4A4 hurt its acceptance 2x.
+      D->use_w4a4_ = (D->quant_mode_ == 2 && is_sm120 && allow_w4a4 && want_df_w4a4);
+    }
+    struct LocalW4A4Guard {
+      bool prev_;
+      explicit LocalW4A4Guard(bool on) : prev_(get_w4a4_build_mode()) { set_w4a4_build_mode(on); }
+      ~LocalW4A4Guard() { set_w4a4_build_mode(prev_); }
+    };
+    LocalW4A4Guard df_w4a4_guard(D->use_w4a4_);
     D->tap_id_to_slot_.assign(mc.num_layers + 1, -1);
     for (int s = 0; s < D->n_taps_; ++s) {
       D->tap_id_to_slot_[aux_ids[s]] = s;
@@ -1427,6 +1449,24 @@ class DFlashDrafter final : public IDrafter {
         cudaMalloc(&D->d_ingest_pos_, sizeof(int32_t)) == cudaSuccess &&
         cudaMallocHost(&D->h_ingest_pos_pin_, sizeof(int32_t)) == cudaSuccess &&
         cudaMallocHost(&D->h_embed_pin_, blk * H * sizeof(__nv_bfloat16)) == cudaSuccess) {
+      if (D->use_w4a4_) {
+        const size_t cap_k = static_cast<size_t>(std::max<int>(fc_in, std::max<int>(H, F)));
+        const size_t cap_m = static_cast<size_t>(std::max<int>(kIngestMaxBatch, D->block_size_));
+        const size_t cap_elems = cap_m * cap_k;
+        const size_t fp4_b = (cap_elems + 1) / 2;
+        const size_t sc_b = (cap_elems + 15) / 16;
+        if (cudaMalloc(&D->w4a4_a_fp4_, fp4_b) == cudaSuccess &&
+            cudaMalloc(&D->w4a4_a_sc_, sc_b) == cudaSuccess) {
+          D->w4a4_a_cap_elems_ = cap_elems;
+          avram += fp4_b + sc_b;
+        } else {
+          cudaGetLastError();
+          if (D->w4a4_a_fp4_) { cudaFree(D->w4a4_a_fp4_); D->w4a4_a_fp4_ = nullptr; }
+          if (D->w4a4_a_sc_) { cudaFree(D->w4a4_a_sc_); D->w4a4_a_sc_ = nullptr; }
+          D->w4a4_a_cap_elems_ = 0;
+          D->use_w4a4_ = false;
+        }
+      }
       D->vram_bytes_ = avram;
       D->enabled_ = true;
       *resident_bytes += avram;
@@ -1444,6 +1484,42 @@ class DFlashDrafter final : public IDrafter {
   }
 
  private:
+  cudaError_t run_dflash_proj(
+      const AsstProj& p, const __nv_bfloat16* in, __nv_bfloat16* out, int M, cudaStream_t st) const {
+    if (use_w4a4_ && p.is_nvfp4 && p.nvfp4.is_w4a4 &&
+        w4a4_a_fp4_ != nullptr && w4a4_a_sc_ != nullptr &&
+        static_cast<size_t>(M) * p.K <= w4a4_a_cap_elems_ &&
+        (p.K % 64) == 0 && (p.N % 64) == 0) {
+      cudaError_t ce = cuda::quant_bf16_to_nvfp4(
+          in, nullptr, w4a4_a_fp4_, w4a4_a_sc_, M, p.K, st);
+      if (ce != cudaSuccess) return ce;
+      if (M >= 1 && M <= 16 && p.N <= 512 && p.K >= 2048) {
+        ce = cuda::generic_marlin_w4a4_smalln_splitk_bf16(
+            w4a4_a_fp4_, w4a4_a_sc_,
+            reinterpret_cast<const uint4*>(p.nvfp4.b),
+            reinterpret_cast<const uint4*>(p.nvfp4.s),
+            p.nvfp4.w_pts, out, M, p.N, p.K, st, p.nvfp4.s_base);
+        if (ce != cudaErrorNotSupported) return ce;
+      }
+      if (M >= 1 && M <= 16 && p.K <= 512 && p.N >= 2048) {
+        ce = cuda::generic_marlin_w4a4_decode_nosplit_bf16(
+            w4a4_a_fp4_, w4a4_a_sc_,
+            reinterpret_cast<const uint4*>(p.nvfp4.b),
+            reinterpret_cast<const uint4*>(p.nvfp4.s),
+            p.nvfp4.w_pts, out, M, p.N, p.K, st, p.nvfp4.s_base);
+        if (ce != cudaErrorNotSupported) return ce;
+      }
+      if ((p.N % 128) == 0) {
+        return cuda::marlin_w4a4_linear(
+            w4a4_a_fp4_, w4a4_a_sc_, nullptr,
+            reinterpret_cast<const uint4*>(p.nvfp4.b),
+            reinterpret_cast<const uint4*>(p.nvfp4.s),
+            p.nvfp4.w_pts, false, out, M, p.N, p.K, st, p.nvfp4.s_base);
+      }
+    }
+    return run_asst_proj(p, in, out, M, st);
+  }
+
   cudaError_t run_draft_body_gpu(
       TargetDraftContext& tctx,
       int blk,
@@ -1472,7 +1548,7 @@ class DFlashDrafter final : public IDrafter {
       }
       const __nv_bfloat16* attn_in = h_;
       if (ce == cudaSuccess && L.has_conv) {
-        ce = run_asst_proj(L.attn_conv_proj, h_, conv_coeff_, blk, stream);
+        ce = run_dflash_proj(L.attn_conv_proj, h_, conv_coeff_, blk, stream);
         if (ce == cudaSuccess) {
           ce = cuda::generic_dflash_grouped_conv_apply_bf16(
               h_, L.attn_conv_base, conv_coeff_, /*side=*/0, conv_tmp_,
@@ -1480,26 +1556,57 @@ class DFlashDrafter final : public IDrafter {
         }
         attn_in = conv_tmp_;
       }
-      if (ce == cudaSuccess) ce = run_asst_proj(L.q_proj, attn_in, q_, blk, stream);
-      if (ce == cudaSuccess) {
-        if (L.kv_proj.N > 0) {
-          ce = run_asst_proj(L.kv_proj, attn_in, kv_tmp_, blk, stream);
-          if (ce == cudaSuccess) {
+      bool did_dual_qkv = false;
+      if (ce == cudaSuccess && use_w4a4_ && blk <= 16 && L.kv_proj.N > 0 &&
+          L.q_proj.is_nvfp4 && L.q_proj.nvfp4.is_w4a4 &&
+          L.kv_proj.is_nvfp4 && L.kv_proj.nvfp4.is_w4a4 &&
+          w4a4_a_fp4_ != nullptr && w4a4_a_sc_ != nullptr &&
+          static_cast<size_t>(blk) * H <= w4a4_a_cap_elems_ &&
+          (H % 64) == 0 && (L.q_proj.N % 64) == 0 && (L.kv_proj.N % 64) == 0) {
+        ce = cuda::quant_bf16_to_nvfp4(attn_in, nullptr, w4a4_a_fp4_, w4a4_a_sc_, blk, H, stream);
+        if (ce == cudaSuccess) {
+          cudaError_t de = cuda::generic_marlin_w4a4_decode_dual_bf16(
+              w4a4_a_fp4_, w4a4_a_sc_,
+              reinterpret_cast<const uint4*>(L.q_proj.nvfp4.b),
+              reinterpret_cast<const uint4*>(L.q_proj.nvfp4.s),
+              L.q_proj.nvfp4.w_pts, q_, L.q_proj.N, L.q_proj.nvfp4.s_base,
+              reinterpret_cast<const uint4*>(L.kv_proj.nvfp4.b),
+              reinterpret_cast<const uint4*>(L.kv_proj.nvfp4.s),
+              L.kv_proj.nvfp4.w_pts, kv_tmp_, L.kv_proj.N, L.kv_proj.nvfp4.s_base,
+              blk, H, stream);
+          if (de == cudaSuccess) {
+            did_dual_qkv = true;
             ce = cuda::generic_dflash_qkv_norm_rope_bf16(
                 q_, kv_tmp_, L.q_norm, L.k_norm, inv_freq_,
                 q_rope_, k_noise_rope_, v_noise_,
                 blk, Hq, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+          } else if (de != cudaErrorNotSupported) {
+            ce = de;
           }
-        } else {
-          ce = run_asst_proj(L.k_proj, attn_in, k_noise_, blk, stream);
-          if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, attn_in, v_noise_, blk, stream);
-          if (ce == cudaSuccess) {
-            ce = cuda::generic_q_norm_rope_bf16(
-                q_, L.q_norm, inv_freq_, q_rope_, blk, Hq, D, kv_len, norm_eps_, stream, d_kv_len_opt);
-          }
-          if (ce == cudaSuccess) {
-            ce = cuda::generic_q_norm_rope_bf16(
-                k_noise_, L.k_norm, inv_freq_, k_noise_rope_, blk, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+        }
+      }
+      if (!did_dual_qkv) {
+        if (ce == cudaSuccess) ce = run_dflash_proj(L.q_proj, attn_in, q_, blk, stream);
+        if (ce == cudaSuccess) {
+          if (L.kv_proj.N > 0) {
+            ce = run_dflash_proj(L.kv_proj, attn_in, kv_tmp_, blk, stream);
+            if (ce == cudaSuccess) {
+              ce = cuda::generic_dflash_qkv_norm_rope_bf16(
+                  q_, kv_tmp_, L.q_norm, L.k_norm, inv_freq_,
+                  q_rope_, k_noise_rope_, v_noise_,
+                  blk, Hq, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+            }
+          } else {
+            ce = run_dflash_proj(L.k_proj, attn_in, k_noise_, blk, stream);
+            if (ce == cudaSuccess) ce = run_dflash_proj(L.v_proj, attn_in, v_noise_, blk, stream);
+            if (ce == cudaSuccess) {
+              ce = cuda::generic_q_norm_rope_bf16(
+                  q_, L.q_norm, inv_freq_, q_rope_, blk, Hq, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+            }
+            if (ce == cudaSuccess) {
+              ce = cuda::generic_q_norm_rope_bf16(
+                  k_noise_, L.k_norm, inv_freq_, k_noise_rope_, blk, Hkv, D, kv_len, norm_eps_, stream, d_kv_len_opt);
+            }
           }
         }
       }
@@ -1508,7 +1615,7 @@ class DFlashDrafter final : public IDrafter {
             q_rope_, L.k_cache, L.v_cache, k_noise_rope_, v_noise_, attn_out_,
             blk, Hq, Hkv, D, kv_len, L.cache_cap, L.window_size, L.ring_mode, L.block_causal, attn_scale, stream, d_kv_len_opt);
       }
-      if (ce == cudaSuccess) ce = run_asst_proj(L.o_proj, attn_out_, o_out_, blk, stream);
+      if (ce == cudaSuccess) ce = run_dflash_proj(L.o_proj, attn_out_, o_out_, blk, stream);
       if (ce == cudaSuccess && L.has_conv) {
         ce = cuda::generic_dflash_conv_res_norm_bf16(
             o_out_, L.attn_conv_base, conv_coeff_, x_, L.post_attn_ln, h_,
@@ -1521,7 +1628,7 @@ class DFlashDrafter final : public IDrafter {
       }
       const __nv_bfloat16* mlp_in = h_;
       if (ce == cudaSuccess && L.has_conv) {
-        ce = run_asst_proj(L.mlp_conv_proj, h_, conv_coeff_, blk, stream);
+        ce = run_dflash_proj(L.mlp_conv_proj, h_, conv_coeff_, blk, stream);
         if (ce == cudaSuccess) {
           ce = cuda::generic_dflash_grouped_conv_apply_bf16(
               h_, L.mlp_conv_base, conv_coeff_, /*side=*/0, conv_tmp_,
@@ -1529,9 +1636,9 @@ class DFlashDrafter final : public IDrafter {
         }
         mlp_in = conv_tmp_;
       }
-      if (ce == cudaSuccess) ce = run_asst_proj(L.gate_up_proj, mlp_in, gate_up_, blk, stream);
+      if (ce == cudaSuccess) ce = run_dflash_proj(L.gate_up_proj, mlp_in, gate_up_, blk, stream);
       if (ce == cudaSuccess) ce = cuda::generic_swiglu_concat_bf16(gate_up_, mid_, blk, F, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(L.down_proj, mid_, mlp_out_, blk, stream);
+      if (ce == cudaSuccess) ce = run_dflash_proj(L.down_proj, mid_, mlp_out_, blk, stream);
       if (ce == cudaSuccess && L.has_conv) {
         const __nv_bfloat16* next_ln = (li + 1 < layers_.size()) ? layers_[li + 1].input_ln : nullptr;
         ce = cuda::generic_dflash_conv_res_norm_bf16(
@@ -1591,20 +1698,20 @@ class DFlashDrafter final : public IDrafter {
     const int D = head_dim_;
     const int fc_in = n_taps_ * target_hidden_size_;
     const __nv_bfloat16* src = tap_concat_ + static_cast<size_t>(row_offset) * fc_in;
-    cudaError_t ce = run_asst_proj(fc_, src, fc_out_, b, stream);
+    cudaError_t ce = run_dflash_proj(fc_, src, fc_out_, b, stream);
     if (ce == cudaSuccess) {
       ce = cuda::generic_rmsnorm_bf16(fc_out_, hidden_norm_, nullptr, fc_out_, b, H, norm_eps_, stream);
     }
     for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
       const auto& L = layers_[li];
       if (L.kv_proj.N > 0) {
-        ce = run_asst_proj(L.kv_proj, fc_out_, kv_tmp_, b, stream);
+        ce = run_dflash_proj(L.kv_proj, fc_out_, kv_tmp_, b, stream);
         if (ce == cudaSuccess) {
           ce = cuda::generic_split_2d_bf16(kv_tmp_, k_ctx_tmp_, v_ctx_tmp_, b, Hkv * D, Hkv * D, stream);
         }
       } else {
-        ce = run_asst_proj(L.k_proj, fc_out_, k_ctx_tmp_, b, stream);
-        if (ce == cudaSuccess) ce = run_asst_proj(L.v_proj, fc_out_, v_ctx_tmp_, b, stream);
+        ce = run_dflash_proj(L.k_proj, fc_out_, k_ctx_tmp_, b, stream);
+        if (ce == cudaSuccess) ce = run_dflash_proj(L.v_proj, fc_out_, v_ctx_tmp_, b, stream);
       }
       if (ce == cudaSuccess) {
         ce = cuda::generic_kv_norm_rope_write_bf16(
@@ -1640,6 +1747,9 @@ class DFlashDrafter final : public IDrafter {
     if (h_kv_len_pin_) { cudaFreeHost(h_kv_len_pin_); h_kv_len_pin_ = nullptr; }
     f(d_mask_emb_);
     mask_emb_ready_ = false;
+    f(w4a4_a_fp4_);
+    f(w4a4_a_sc_);
+    w4a4_a_cap_elems_ = 0;
     fc_.free_all();
     lm_head_.free_all();
     sel_hidden_proj_.free_all();
@@ -1682,6 +1792,10 @@ class DFlashDrafter final : public IDrafter {
   int32_t* h_kv_len_pin_ = nullptr;
   __nv_bfloat16* d_mask_emb_ = nullptr;
   bool mask_emb_ready_ = false;
+  bool use_w4a4_ = false;
+  uint8_t* w4a4_a_fp4_ = nullptr;
+  uint8_t* w4a4_a_sc_ = nullptr;
+  size_t w4a4_a_cap_elems_ = 0;
   bool use_draft_vocab_ = false;
   bool use_target_lm_head_ = false;
   bool has_selector_ = false;

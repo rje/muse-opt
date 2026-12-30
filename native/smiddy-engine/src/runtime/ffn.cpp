@@ -168,26 +168,48 @@ cudaError_t DenseMlp::run(
       static const bool fuse_shared_q =
           !(std::getenv("SMIDDY_FUSE_SHARED_QUANT") &&
             std::string(std::getenv("SMIDDY_FUSE_SHARED_QUANT")) == "0");
+      static const bool shared_gu_w4a4 =
+          !(std::getenv("SMIDDY_SHARED_GU_W4A4") &&
+            std::string(std::getenv("SMIDDY_SHARED_GU_W4A4")) == "0");
       const bool down_uses_splitk =
           (M >= 1 && M <= 16 && down_proj.N <= 512 && down_proj.K >= 2048 &&
            (down_proj.N % 64) == 0 && (down_proj.K % 64) == 0);
       const bool do_fq =
           fuse_shared_q && can_w4a4_linear(ctx, down_proj, M) &&
           down_proj.K == ffn_d && (ffn_d & 15) == 0 && !down_uses_splitk;
-      ce = cuda::generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
-          ctx.h,
-          reinterpret_cast<const uint4*>(gate_proj.b),
-          reinterpret_cast<const uint4*>(gate_proj.s),
-          gate_proj.w_pts,
-          reinterpret_cast<const uint4*>(up_proj.b),
-          reinterpret_cast<const uint4*>(up_proj.s),
-          up_proj.w_pts,
-          do_fq ? nullptr : ctx.mid_buf,
-          M, gate_proj.N, gate_proj.K,
-          gate_proj.is_w4a4, up_proj.is_w4a4, ctx.use_geglu,
-          ctx.stream, gate_proj.s_base, up_proj.s_base,
-          do_fq ? ctx.w4a4_a_fp4 : nullptr,
-          do_fq ? ctx.w4a4_a_sc : nullptr);
+      const bool try_gu_w4a4 =
+          shared_gu_w4a4 && gate_proj.is_w4a4 && up_proj.is_w4a4;
+      if (try_gu_w4a4) {
+        ce = cuda::generic_marlin_w4a4_gate_up_act_splitk_bf16(
+            ctx.h,
+            reinterpret_cast<const uint4*>(gate_proj.b),
+            reinterpret_cast<const uint4*>(gate_proj.s),
+            gate_proj.w_pts,
+            reinterpret_cast<const uint4*>(up_proj.b),
+            reinterpret_cast<const uint4*>(up_proj.s),
+            up_proj.w_pts,
+            do_fq ? nullptr : ctx.mid_buf,
+            M, gate_proj.N, gate_proj.K,
+            ctx.use_geglu, ctx.stream, gate_proj.s_base, up_proj.s_base,
+            do_fq ? ctx.w4a4_a_fp4 : nullptr,
+            do_fq ? ctx.w4a4_a_sc : nullptr);
+      }
+      if (!try_gu_w4a4 || ce == cudaErrorNotSupported) {
+        ce = cuda::generic_marlin_w4a4b_w4a16_gate_up_act_splitk_bf16(
+            ctx.h,
+            reinterpret_cast<const uint4*>(gate_proj.b),
+            reinterpret_cast<const uint4*>(gate_proj.s),
+            gate_proj.w_pts,
+            reinterpret_cast<const uint4*>(up_proj.b),
+            reinterpret_cast<const uint4*>(up_proj.s),
+            up_proj.w_pts,
+            do_fq ? nullptr : ctx.mid_buf,
+            M, gate_proj.N, gate_proj.K,
+            gate_proj.is_w4a4, up_proj.is_w4a4, ctx.use_geglu,
+            ctx.stream, gate_proj.s_base, up_proj.s_base,
+            do_fq ? ctx.w4a4_a_fp4 : nullptr,
+            do_fq ? ctx.w4a4_a_sc : nullptr);
+      }
       if (ce == cudaSuccess) {
         ce = do_fq
             ? run_linear_w4a4_prequant(ctx, down_proj, ctx.mid_buf, dst_out, M, /*input_is_quantized=*/true)

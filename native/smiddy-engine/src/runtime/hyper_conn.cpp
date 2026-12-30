@@ -105,7 +105,7 @@ bool GatedResidual::has_offloaded_weights() const {
 
 namespace {
 
-cudaError_t run_hc_mix_in_impl(
+cudaError_t run_hc_mix_in_slice(
     const GatedResidual& gr,
     RuntimeContext& ctx,
     __nv_bfloat16* x_hc,
@@ -251,6 +251,40 @@ cudaError_t run_hc_mix_in_impl(
     }
   }
   return ce;
+}
+
+cudaError_t run_hc_mix_in_impl(
+    const GatedResidual& gr,
+    RuntimeContext& ctx,
+    __nv_bfloat16* x_hc,
+    const __nv_bfloat16* prev_sub_out,
+    const __nv_bfloat16* prev_inj_logits,
+    __nv_bfloat16* out_h,
+    __nv_bfloat16* inj_out_opt,
+    int M) {
+  static const int tile_m = []() {
+    const char* env = std::getenv("SMIDDY_HC_TILE_M");
+    if (!env || env[0] == '\0') return 0;
+    int v = std::atoi(env);
+    return (v >= 0) ? v : 0;
+  }();
+  if (tile_m > 0 && M > tile_m && gr.hc_count == 4 && (gr.H % 64) == 0 && gr.H <= 4096) {
+    const int hcH = gr.hc_count * gr.H;
+    cudaError_t ce = cudaSuccess;
+    for (int m0 = 0; m0 < M && ce == cudaSuccess; m0 += tile_m) {
+      int mb = std::min(tile_m, M - m0);
+      ce = run_hc_mix_in_slice(
+          gr, ctx,
+          x_hc + static_cast<size_t>(m0) * hcH,
+          prev_sub_out ? (prev_sub_out + static_cast<size_t>(m0) * gr.H) : nullptr,
+          prev_inj_logits ? (prev_inj_logits + static_cast<size_t>(m0) * gr.hc_count) : nullptr,
+          out_h + static_cast<size_t>(m0) * gr.H,
+          inj_out_opt ? (inj_out_opt + static_cast<size_t>(m0) * gr.block_inject.N) : nullptr,
+          mb);
+    }
+    return ce;
+  }
+  return run_hc_mix_in_slice(gr, ctx, x_hc, prev_sub_out, prev_inj_logits, out_h, inj_out_opt, M);
 }
 
 }  // namespace

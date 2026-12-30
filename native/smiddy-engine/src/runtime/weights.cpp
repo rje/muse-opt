@@ -1369,13 +1369,19 @@ inline bool w4a4_nosplit_sm120_dev(int dev) {
 }
 
 inline bool use_w4a4_decode_nosplit(const RuntimeContext& ctx, const LinearProj& proj, int M) {
-  static const bool enabled =
+  static const bool enabled_all =
       (std::getenv("SMIDDY_W4A4_DECODE_NOSPLIT") &&
        std::string(std::getenv("SMIDDY_W4A4_DECODE_NOSPLIT")) == "1");
-  return enabled && !proj.offloaded && M >= 1 && M <= 16 &&
-         proj.N >= 1024 && proj.N <= 16384 &&
-         (proj.N % 64) == 0 && (proj.K % 64) == 0 &&
-         w4a4_nosplit_sm120_dev(ctx.device_id);
+  static const bool enabled_smallk =
+      !(std::getenv("SMIDDY_W4A4_DECODE_NOSPLIT_SMALLK") &&
+        std::string(std::getenv("SMIDDY_W4A4_DECODE_NOSPLIT_SMALLK")) == "0");
+  if (proj.offloaded || M < 1 || M > 16 ||
+      (proj.N % 64) != 0 || (proj.K % 64) != 0 ||
+      !w4a4_nosplit_sm120_dev(ctx.device_id)) {
+    return false;
+  }
+  if (enabled_smallk && proj.K <= 512 && proj.N >= 2048) return true;
+  return enabled_all && proj.N >= 1024 && proj.N <= 16384;
 }
 }  // namespace
 
