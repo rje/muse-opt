@@ -51,7 +51,7 @@ inline void advise_embed_random(const void* ptr, size_t bytes) {
   const bool allow_prewarm =
       !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
   const uint64_t mem_avail = read_mem_available_bytes_mb();
-  if (allow_prewarm && mem_avail > bytes + (4ULL << 30)) {
+  if (allow_prewarm && mem_avail > bytes + (10ULL << 30)) {
     madvise(reinterpret_cast<void*>(aligned), full_len, MADV_WILLNEED);
   }
 #else

@@ -295,6 +295,63 @@ void WeightArchive::close() noexcept {
   metadata_.clear();
 }
 
+void WeightArchive::advise_dontneed(
+    const std::vector<std::pair<const void*, size_t>>& keep_ranges) const noexcept {
+#ifdef __linux__
+  auto drop = [&keep_ranges](const uint8_t* p, size_t n) {
+    if (!p || n == 0) return;
+    long pg_l = sysconf(_SC_PAGESIZE);
+    if (pg_l <= 0) return;
+    const uintptr_t pg = static_cast<uintptr_t>(pg_l);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t end = base + n;
+    const uintptr_t pg_mask = pg - uintptr_t{1};
+    const uintptr_t base_al = base & ~pg_mask;
+    const uintptr_t end_al = end & ~pg_mask;
+    if (end_al <= base_al) return;
+
+    std::vector<std::pair<uintptr_t, uintptr_t>> keeps;
+    for (const auto& kr : keep_ranges) {
+      if (!kr.first || kr.second == 0) continue;
+      const uintptr_t ka = reinterpret_cast<uintptr_t>(kr.first);
+      const uintptr_t kb = ka + kr.second;
+      if (kb <= base || ka >= end) continue;
+      const uintptr_t ks = std::max(base_al, std::max(ka, base) & ~pg_mask);
+      const uintptr_t ke = std::min(end_al, (std::min(kb, end) + pg_mask) & ~pg_mask);
+      if (ke > ks) keeps.emplace_back(ks, ke);
+    }
+    std::sort(keeps.begin(), keeps.end());
+    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+    for (const auto& iv : keeps) {
+      if (!merged.empty() && iv.first <= merged.back().second) {
+        merged.back().second = std::max(merged.back().second, iv.second);
+      } else {
+        merged.push_back(iv);
+      }
+    }
+    uintptr_t cur = base_al;
+    for (const auto& iv : merged) {
+      if (iv.first > cur) {
+        madvise(reinterpret_cast<void*>(cur), iv.first - cur, MADV_DONTNEED);
+      }
+      cur = std::max(cur, iv.second);
+    }
+    if (end_al > cur) {
+      madvise(reinterpret_cast<void*>(cur), end_al - cur, MADV_DONTNEED);
+    }
+  };
+  if (format_ == ArchiveFormat::Ptd) {
+    drop(ptd_.raw_data(), static_cast<size_t>(ptd_.file_size()));
+  } else if (format_ == ArchiveFormat::Safetensors || format_ == ArchiveFormat::SafetensorsDir) {
+    for (const auto& s : st_shards_) {
+      drop(s.data(), s.size());
+    }
+  }
+#else
+  (void)keep_ranges;
+#endif
+}
+
 static std::string read_text_file_opt(const std::filesystem::path& p) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(p, ec)) return {};

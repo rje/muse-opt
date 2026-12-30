@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace smiddy {
@@ -36,6 +37,8 @@ class WeightArchive {
  public:
   bool open(const std::string& path, std::string* err = nullptr);
   void close() noexcept;
+  void advise_dontneed(
+      const std::vector<std::pair<const void*, size_t>>& keep_ranges = {}) const noexcept;
 
   bool is_open() const noexcept { return format_ != ArchiveFormat::None; }
   ArchiveFormat format() const noexcept { return format_; }

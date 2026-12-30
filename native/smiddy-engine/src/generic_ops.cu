@@ -17446,69 +17446,111 @@ __global__ void generic_moe_gpu_pack_verify_kernel(
     int32_t* __restrict__ d_miss_log,
     int32_t* __restrict__ d_miss_log_cnt,
     int miss_log_cap) {
-  if (threadIdx.x != 0) return;
-  __shared__ int32_t g_e[128];
-  __shared__ int32_t g_cs[128];
-  __shared__ int32_t g_cnt[128];
-  __shared__ int32_t g_off[128];
-  __shared__ int32_t g_cur[128];
-  __shared__ int32_t a_grp[128];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
 
-  int n_uniq = 0;
-  for (int a = 0; a < n_assign; ++a) {
-    int e = d_topk_ids[a];
-    int found = -1;
-    for (int g = 0; g < n_uniq; ++g) {
-      if (g_e[g] == e) { found = g; break; }
-    }
-    if (found < 0) {
-      found = n_uniq++;
-      int cs = d_exp_to_slot_layer ? d_exp_to_slot_layer[e] : e;
-      g_e[found] = e;
-      g_cs[found] = cs;
-      g_cnt[found] = 0;
-      if (cs < 0 && d_miss_log != nullptr && d_miss_log_cnt != nullptr) {
-        int li_pos = atomicAdd(d_miss_log_cnt, 1);
-        if (li_pos < miss_log_cap) {
-          d_miss_log[li_pos] = (layer_idx << 16) | (e & 0xFFFF);
+  __shared__ uint32_t s_keys[128];
+  __shared__ int32_t s_grp_off[128];
+  __shared__ int32_t s_grp_e[128];
+  __shared__ int32_t w_sum[4];
+  __shared__ int32_t w_sum2[4];
+  __shared__ int32_t s_n_uniq;
+
+  // Pack (expert_id << 8 | assign_idx) so bitonic sort groups by expert and keeps
+  // original assignment order inside each expert group. Padding slots sort last.
+  s_keys[tid] = (tid < n_assign)
+      ? ((static_cast<uint32_t>(d_topk_ids[tid]) << 8) | static_cast<uint32_t>(tid))
+      : 0xFFFFFFFFu;
+  __syncthreads();
+
+  for (int k = 2; k <= 128; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      int ixj = tid ^ j;
+      if (ixj > tid) {
+        uint32_t a = s_keys[tid];
+        uint32_t b = s_keys[ixj];
+        bool asc = ((tid & k) == 0);
+        if ((asc && a > b) || (!asc && a < b)) {
+          s_keys[tid] = b;
+          s_keys[ixj] = a;
         }
       }
+      __syncthreads();
     }
-    a_grp[a] = found;
-    g_cnt[found] += 1;
   }
 
-  int running = 0;
-  for (int g = 0; g < n_uniq; ++g) {
-    g_off[g] = running;
-    g_cur[g] = running;
-    running += g_cnt[g];
+  uint32_t key = s_keys[tid];
+  uint32_t prev_key = (tid > 0) ? s_keys[tid - 1] : 0xFFFFFFFFu;
+  int e_here = static_cast<int>(key >> 8);
+  if (tid < n_assign) {
+    int a = static_cast<int>(key & 0xFFu);
+    d_exp_row_ids[tid] = a / top_k;
+    d_exp_slot_ids[tid] = a;
   }
 
-  for (int a = 0; a < n_assign; ++a) {
-    int g = a_grp[a];
-    int pos = g_cur[g]++;
-    d_exp_row_ids[pos] = a / top_k;
-    d_exp_slot_ids[pos] = a;
+  int is_start = (tid < n_assign && (tid == 0 || e_here != static_cast<int>(prev_key >> 8))) ? 1 : 0;
+  unsigned mask = __ballot_sync(0xFFFFFFFFu, is_start != 0);
+  int prefix_in_warp = __popc(mask & ((1u << lane) - 1u));
+  if (lane == 31) w_sum[warp] = __popc(mask);
+  __syncthreads();
+
+  int warp_off = 0;
+  for (int w = 0; w < warp; ++w) warp_off += w_sum[w];
+  if (is_start) {
+    int g = warp_off + prefix_in_warp;
+    s_grp_off[g] = tid;
+    s_grp_e[g] = e_here;
+  }
+  if (tid == 0) {
+    s_n_uniq = w_sum[0] + w_sum[1] + w_sum[2] + w_sum[3];
+  }
+  __syncthreads();
+
+  int n_uniq = s_n_uniq;
+  int cnt = 0;
+  int nt = 0;
+  if (tid < n_uniq) {
+    cnt = ((tid + 1 < n_uniq) ? s_grp_off[tid + 1] : n_assign) - s_grp_off[tid];
+    nt = (cnt + 15) >> 4;
   }
 
-  int n_tiles = 0;
-  for (int g = 0; g < n_uniq; ++g) {
-    int off = g_off[g];
-    int cnt = g_cnt[g];
-    int e = g_e[g];
-    int cs = g_cs[g];
+  int val = nt;
+  #pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    int up = __shfl_up_sync(0xFFFFFFFFu, val, d);
+    if (lane >= d) val += up;
+  }
+  if (lane == 31) w_sum2[warp] = val;
+  __syncthreads();
+
+  int t_warp_off = 0;
+  for (int w = 0; w < warp; ++w) t_warp_off += w_sum2[w];
+  int t0 = t_warp_off + val - nt;
+
+  if (tid < n_uniq) {
+    int off = s_grp_off[tid];
+    int e = s_grp_e[tid];
+    int cs = d_exp_to_slot_layer ? d_exp_to_slot_layer[e] : e;
+    if (cs < 0 && d_miss_log != nullptr && d_miss_log_cnt != nullptr) {
+      int li_pos = atomicAdd(d_miss_log_cnt, 1);
+      if (li_pos < miss_log_cap) {
+        d_miss_log[li_pos] = (layer_idx << 16) | (e & 0xFFFF);
+      }
+    }
     int meta_e = (cs >= 0) ? cs : (-1 - e);
-    for (int p0 = 0; p0 < cnt; p0 += 16) {
+    for (int p = 0; p < nt; ++p) {
+      int p0 = p << 4;
       int tc = (cnt - p0 < 16) ? (cnt - p0) : 16;
-      d_tile_meta[n_tiles * 3 + 0] = meta_e;
-      d_tile_meta[n_tiles * 3 + 1] = off + p0;
-      d_tile_meta[n_tiles * 3 + 2] = tc;
-      d_tile_exp_ids[n_tiles] = e;
-      ++n_tiles;
+      d_tile_meta[(t0 + p) * 3 + 0] = meta_e;
+      d_tile_meta[(t0 + p) * 3 + 1] = off + p0;
+      d_tile_meta[(t0 + p) * 3 + 2] = tc;
+      d_tile_exp_ids[t0 + p] = e;
     }
   }
-  *d_n_tiles = n_tiles;
+  if (tid == 0) {
+    *d_n_tiles = w_sum2[0] + w_sum2[1] + w_sum2[2] + w_sum2[3];
+  }
 }
 
 cudaError_t generic_moe_gpu_pack_verify(
@@ -17531,7 +17573,7 @@ cudaError_t generic_moe_gpu_pack_verify(
       n_assign <= 0 || n_assign > 128 || top_k <= 0) {
     return cudaErrorInvalidValue;
   }
-  generic_moe_gpu_pack_verify_kernel<<<1, 32, 0, stream>>>(
+  generic_moe_gpu_pack_verify_kernel<<<1, 128, 0, stream>>>(
       d_topk_ids, d_exp_to_slot_layer, n_assign, top_k, layer_idx,
       d_exp_row_ids, d_exp_slot_ids, d_tile_meta, d_tile_exp_ids, d_n_tiles,
       d_miss_log, d_miss_log_cnt, miss_log_cap);

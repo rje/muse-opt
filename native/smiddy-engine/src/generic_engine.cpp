@@ -1531,6 +1531,28 @@ GenericEngine* GenericEngine::create(
     li += counts[s];
   }
 
+  {
+    std::vector<std::pair<const void*, size_t>> keep_ranges;
+    for (const auto& st_ptr : I->stages) {
+      const auto& S = *st_ptr;
+      if (S.h_embed_mmap) {
+        keep_ranges.emplace_back(S.h_embed_mmap, static_cast<size_t>(mc.vocab_size) * mc.hidden_size * 2ULL);
+      }
+      if (S.h_embed_mmap_f32) {
+        keep_ranges.emplace_back(S.h_embed_mmap_f32, static_cast<size_t>(mc.vocab_size) * mc.hidden_size * 4ULL);
+      }
+      for (int l = S.li_begin; l < S.li_end; ++l) {
+        const auto& ple = S.layers[l].ple;
+        if (!ple.enabled) continue;
+        for (const auto& sv : ple.shards) {
+          size_t esz = sv.is_fp8 ? 1ULL : 2ULL;
+          keep_ranges.emplace_back(sv.data, static_cast<size_t>(sv.rows) * ple.head_dim * esz);
+        }
+      }
+    }
+    I->archive.advise_dontneed(keep_ranges);
+  }
+
   if (ng > 1) {
     I->p2p_next.assign(ng, false);
     I->p2p_to_last.assign(ng, false);

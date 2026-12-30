@@ -43,6 +43,7 @@ class PtdArchive {
 
   bool is_open() const noexcept { return file_.is_open(); }
   uint64_t file_size() const noexcept { return file_.size(); }
+  const uint8_t* raw_data() const noexcept { return file_.is_open() ? file_.data() : nullptr; }
   const PtdHeader& header() const noexcept { return header_; }
   const std::vector<PtdSegment>& segments() const noexcept { return segments_; }
   const std::vector<PtdEntry>& entries() const noexcept { return entries_; }

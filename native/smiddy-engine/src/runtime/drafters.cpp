@@ -603,6 +603,7 @@ class Gemma4MtpDrafter final : public IDrafter {
       A->vram_bytes_ = avram;
       A->enabled_ = true;
       *resident_bytes += avram;
+      A->archive_.advise_dontneed();
       if (err_buf && err_cap) err_buf[0] = '\0';
       return A;
     }
@@ -1121,6 +1122,14 @@ class DFlashDrafter final : public IDrafter {
                    asst_dir.c_str());
       return nullptr;
     }
+    if (const char* ts_env = std::getenv("SMIDDY_DFLASH_TAP_SHIFT")) {
+      const int shift = std::atoi(ts_env);
+      if (shift != 0) {
+        for (int& id : aux_ids) {
+          id = std::max(0, std::min(mc.num_layers, id + shift));
+        }
+      }
+    }
     for (int id : aux_ids) {
       if (id < 0 || id > mc.num_layers) {
         std::fprintf(stderr, "[smiddy] warn: DFlash %s tap layer %d out of [0, %d]\n",
@@ -1161,7 +1170,6 @@ class DFlashDrafter final : public IDrafter {
     D->norm_eps_ = static_cast<float>(j_get_num(tc, "rms_norm_eps", 1e-6));
     D->sliding_window_ = static_cast<int>(j_get_num(tc, "sliding_window", 0.0));
     D->sliding_window_non_causal_ = j_get_bool(acfg, "sliding_window_non_causal", false);
-    const bool cfg_is_causal = j_get_bool(tc, "is_causal", true);
     D->sample_from_anchor_ = j_get_bool(acfg, "sample_from_anchor", false);
     D->mask_token_id_ = static_cast<int32_t>(
         j_get_num(dcfg, "mask_token_id", j_get_num(acfg, "mask_token_id", -1)));
@@ -1171,6 +1179,11 @@ class DFlashDrafter final : public IDrafter {
     D->selector_top_k_ = static_cast<int>(j_get_num(dcfg, "selector_top_k", 0));
     D->output_multiplier_ = static_cast<float>(j_get_num(dcfg, "output_multiplier", 1.0));
     D->is_dflash2_ = (D->conv_kernel_size_ > 0 || D->selector_rank_ > 0);
+    // DFlash2 sets is_causal=true explicitly; DFlash v1 omits it and uses non-causal draft blocks.
+    bool cfg_is_causal = j_get_bool(tc, "is_causal", D->is_dflash2_);
+    if (const char* ce = std::getenv("SMIDDY_DFLASH_CAUSAL")) {
+      cfg_is_causal = (std::string(ce) != "0");
+    }
     if (D->conv_kernel_size_ != 0 && D->conv_kernel_size_ != 2) {
       std::fprintf(stderr, "[smiddy] warn: DFlash2 %s unsupported conv_kernel_size=%d\n",
                    asst_dir.c_str(), D->conv_kernel_size_);
@@ -1202,7 +1215,7 @@ class DFlashDrafter final : public IDrafter {
     D->chunk_m_ = chunk_m;
     D->draft_k_ = D->sample_from_anchor_ ? D->block_size_ : (D->block_size_ - 1);
     if (mc.num_experts >= 32) {
-      const int moe_k_cap = D->is_dflash2_ ? 7 : 2;
+      const int moe_k_cap = 7;
       if (D->draft_k_ > moe_k_cap) D->draft_k_ = moe_k_cap;
     }
     if (const char* dk = std::getenv("SMIDDY_DRAFT_K")) {
@@ -1482,6 +1495,19 @@ class DFlashDrafter final : public IDrafter {
       D->vram_bytes_ = avram;
       D->enabled_ = true;
       *resident_bytes += avram;
+      {
+        std::vector<std::pair<const void*, size_t>> keep_ranges;
+        if (D->h_embed_mmap_) {
+          keep_ranges.emplace_back(D->h_embed_mmap_, static_cast<size_t>(D->target_vocab_size_) * D->hidden_size_ * 2ULL);
+        }
+        if (D->pred_cb_mmap_) {
+          keep_ranges.emplace_back(D->pred_cb_mmap_, static_cast<size_t>(D->target_vocab_size_) * D->selector_rank_ * 2ULL);
+        }
+        if (D->succ_cb_mmap_) {
+          keep_ranges.emplace_back(D->succ_cb_mmap_, static_cast<size_t>(D->target_vocab_size_) * D->selector_rank_ * 2ULL);
+        }
+        D->archive_.advise_dontneed(keep_ranges);
+      }
       if (err_buf && err_cap) err_buf[0] = '\0';
       int dev = 0;
       cudaGetDevice(&dev);

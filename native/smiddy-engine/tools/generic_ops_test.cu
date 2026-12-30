@@ -7682,6 +7682,127 @@ void test_sprint_8a() {
   cudaFree(dids); cudaFree(drow); cudaFree(dslot); cudaFree(dmeta); cudaFree(dteid); cudaFree(dnt);
 }
 
+void test_sprint_8b_pack_verify_parallel() {
+  auto check_case = [](const char* label, const std::vector<int32_t>& ids, int top_k,
+                       const std::vector<int32_t>& e2s, bool use_e2s, int layer_idx) {
+    const int n_assign = static_cast<int>(ids.size());
+    int32_t *d_ids = nullptr, *d_e2s = nullptr, *d_row = nullptr, *d_slot = nullptr;
+    int32_t *d_meta = nullptr, *d_teid = nullptr, *d_nt = nullptr, *d_mlog = nullptr, *d_mcnt = nullptr;
+    check_cuda(cudaMalloc(&d_ids, n_assign * 4), "8b_ids");
+    if (use_e2s) check_cuda(cudaMalloc(&d_e2s, e2s.size() * 4), "8b_e2s");
+    check_cuda(cudaMalloc(&d_row, n_assign * 4), "8b_row");
+    check_cuda(cudaMalloc(&d_slot, n_assign * 4), "8b_slot");
+    check_cuda(cudaMalloc(&d_meta, n_assign * 3 * 4), "8b_meta");
+    check_cuda(cudaMalloc(&d_teid, n_assign * 4), "8b_teid");
+    check_cuda(cudaMalloc(&d_nt, 4), "8b_nt");
+    check_cuda(cudaMalloc(&d_mlog, 128 * 4), "8b_mlog");
+    check_cuda(cudaMalloc(&d_mcnt, 4), "8b_mcnt");
+    check_cuda(cudaMemcpy(d_ids, ids.data(), n_assign * 4, cudaMemcpyHostToDevice), "8b_cids");
+    if (use_e2s) check_cuda(cudaMemcpy(d_e2s, e2s.data(), e2s.size() * 4, cudaMemcpyHostToDevice), "8b_ce2s");
+    check_cuda(cudaMemset(d_mcnt, 0, 4), "8b_zmc");
+    check_cuda(smiddy::cuda::generic_moe_gpu_pack_verify(
+        d_ids, use_e2s ? d_e2s : nullptr, n_assign, top_k, layer_idx,
+        d_row, d_slot, d_meta, d_teid, d_nt,
+        use_e2s ? d_mlog : nullptr, use_e2s ? d_mcnt : nullptr, 128, 0), "8b_run");
+    check_cuda(cudaDeviceSynchronize(), "8b_sy");
+
+    int32_t nt = -1, mcnt = 0;
+    std::vector<int32_t> h_row(n_assign), h_slot(n_assign), h_meta(n_assign * 3), h_teid(n_assign), h_mlog(128);
+    check_cuda(cudaMemcpy(&nt, d_nt, 4, cudaMemcpyDeviceToHost), "8b_gnt");
+    check_cuda(cudaMemcpy(h_row.data(), d_row, n_assign * 4, cudaMemcpyDeviceToHost), "8b_gr");
+    check_cuda(cudaMemcpy(h_slot.data(), d_slot, n_assign * 4, cudaMemcpyDeviceToHost), "8b_gs");
+    check_cuda(cudaMemcpy(h_meta.data(), d_meta, n_assign * 3 * 4, cudaMemcpyDeviceToHost), "8b_gm");
+    check_cuda(cudaMemcpy(h_teid.data(), d_teid, n_assign * 4, cudaMemcpyDeviceToHost), "8b_gt");
+    if (use_e2s) {
+      check_cuda(cudaMemcpy(&mcnt, d_mcnt, 4, cudaMemcpyDeviceToHost), "8b_gmc");
+      check_cuda(cudaMemcpy(h_mlog.data(), d_mlog, 128 * 4, cudaMemcpyDeviceToHost), "8b_gml");
+    }
+
+    // Validate every assignment appears once with exact (row, slot, expert, cache_slot)
+    std::vector<int> seen(n_assign, 0);
+    int total_tc = 0;
+    std::vector<int32_t> uniq_miss_ref;
+    {
+      std::vector<int32_t> sorted_e = ids;
+      std::sort(sorted_e.begin(), sorted_e.end());
+      sorted_e.erase(std::unique(sorted_e.begin(), sorted_e.end()), sorted_e.end());
+      for (int32_t e : sorted_e) {
+        if (use_e2s && e2s[e] < 0) uniq_miss_ref.push_back((layer_idx << 16) | (e & 0xFFFF));
+      }
+      int exp_tiles = 0;
+      for (int32_t e : sorted_e) {
+        int c = static_cast<int>(std::count(ids.begin(), ids.end(), e));
+        exp_tiles += (c + 15) / 16;
+      }
+      if (nt != exp_tiles) {
+        std::fprintf(stderr, "FAIL %s: nt=%d ref=%d\n", label, nt, exp_tiles);
+        std::exit(1);
+      }
+    }
+    for (int t = 0; t < nt; ++t) {
+      int32_t meta_e = h_meta[t * 3 + 0];
+      int32_t off = h_meta[t * 3 + 1];
+      int32_t tc = h_meta[t * 3 + 2];
+      int32_t e = h_teid[t];
+      int32_t cs = use_e2s ? e2s[e] : e;
+      int32_t exp_meta_e = (cs >= 0) ? cs : (-1 - e);
+      if (meta_e != exp_meta_e || tc <= 0 || tc > 16 || off < 0 || off + tc > n_assign) {
+        std::fprintf(stderr, "FAIL %s: bad tile %d meta=(%d,%d,%d) e=%d exp_meta=%d\n",
+                     label, t, meta_e, off, tc, e, exp_meta_e);
+        std::exit(1);
+      }
+      total_tc += tc;
+      for (int p = 0; p < tc; ++p) {
+        int32_t a = h_slot[off + p];
+        int32_t r = h_row[off + p];
+        if (a < 0 || a >= n_assign || r != a / top_k || ids[a] != e || seen[a]++) {
+          std::fprintf(stderr, "FAIL %s: bad assign tile=%d p=%d a=%d r=%d id=%d e=%d\n",
+                       label, t, p, a, r, (a >= 0 && a < n_assign) ? ids[a] : -1, e);
+          std::exit(1);
+        }
+      }
+    }
+    if (total_tc != n_assign) {
+      std::fprintf(stderr, "FAIL %s: total_tc=%d n_assign=%d\n", label, total_tc, n_assign);
+      std::exit(1);
+    }
+    if (use_e2s) {
+      std::vector<int32_t> got_miss(h_mlog.begin(), h_mlog.begin() + mcnt);
+      std::sort(got_miss.begin(), got_miss.end());
+      if (got_miss != uniq_miss_ref) {
+        std::fprintf(stderr, "FAIL %s: miss_cnt=%d ref=%zu\n", label, mcnt, uniq_miss_ref.size());
+        std::exit(1);
+      }
+    }
+    std::printf("  [OK] %s: n_assign=%d n_tiles=%d misses=%d\n", label, n_assign, nt, mcnt);
+    ++g_checks;
+    cudaFree(d_ids); if (d_e2s) cudaFree(d_e2s);
+    cudaFree(d_row); cudaFree(d_slot); cudaFree(d_meta); cudaFree(d_teid); cudaFree(d_nt);
+    cudaFree(d_mlog); cudaFree(d_mcnt);
+  };
+
+  // Case 1: n_assign=64 (M=8, top_k=8) with misses & duplicates
+  {
+    std::vector<int32_t> ids(64), e2s(128, -1);
+    for (int i = 0; i < 64; ++i) ids[i] = (i * 7 + (i / 8) * 3) % 23;
+    for (int e = 0; e < 23; ++e) if (e % 3 != 0) e2s[e] = 100 + e;
+    check_case("sprint_8b_pack_64_misses", ids, 8, e2s, true, 5);
+  }
+  // Case 2: n_assign=128 with expert 7 occurring 20 times (>16 tile split) + resident identity
+  {
+    std::vector<int32_t> ids(128), e2s;
+    for (int i = 0; i < 20; ++i) ids[i * 5 % 128] = 7;
+    for (int i = 0; i < 128; ++i) {
+      if (ids[i] != 7) ids[i] = 10 + (i * 11) % 37;
+    }
+    // Force exact count=20 of expert 7
+    ids.assign(128, 0);
+    for (int i = 0; i < 20; ++i) ids[i * 6] = 7;
+    for (int i = 0; i < 128; ++i) if (ids[i] != 7) ids[i] = 10 + (i * 13) % 41;
+    check_case("sprint_8b_pack_128_split20_res", ids, 8, e2s, false, 12);
+  }
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -7812,6 +7933,8 @@ int main() {
   test_sprint_7c();
   // Sprint 8A: Ada sm_89 W4A8 quant+linear + 24GB resident GPU-only grouped MoE verify
   test_sprint_8a();
+  // Sprint 8B: parallel 128-thread bitonic sort + warp-ballot scan gpu_pack_verify
+  test_sprint_8b_pack_verify_parallel();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }
