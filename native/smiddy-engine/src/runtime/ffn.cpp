@@ -2016,9 +2016,14 @@ cudaError_t RoutedMoeMlp::run(
         if (ce == cudaSuccess && !slabs.empty()) {
           ce = prefetch_cold(0, 0);
         }
-      } else if (ce == cudaSuccess && slabs.empty() && next_prefill_li >= 0) {
-        // 100% of this layer's cold experts fit in pf_slot -> immediately prefetch layer li+1 into pf_slot^1!
-        ce = start_prefill_cold_prefetch(ctx, next_prefill_li, pf_slot ^ 1);
+      } else if (ce == cudaSuccess) {
+        if (!slabs.empty()) {
+          // Metadata H2D burst is already queued; overlap overflow slab 0 DMA with res_sbs + pf_sbs!
+          ce = prefetch_cold(0, pf_slot ^ 1);
+        } else if (next_prefill_li >= 0) {
+          // 100% of this layer's cold experts fit in pf_slot -> immediately prefetch layer li+1 into pf_slot^1!
+          ce = start_prefill_cold_prefetch(ctx, next_prefill_li, pf_slot ^ 1);
+        }
       }
 
       if (do_sp) {
@@ -2061,7 +2066,6 @@ cudaError_t RoutedMoeMlp::run(
       if (!slabs.empty() && ce == cudaSuccess) {
         SubopScope _s(sp.moe_ovf, ctx.stream, do_sp, ctx.device_id);
         const int base_slot = use_pf ? (pf_slot ^ 1) : 0;
-        if (use_pf) ce = prefetch_cold(0, base_slot);
         for (size_t si = 0; si < slabs.size() && ce == cudaSuccess; ++si) {
           int slot = base_slot ^ static_cast<int>(si & 1);
           if (si + 1 < slabs.size()) {
