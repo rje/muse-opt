@@ -1254,6 +1254,23 @@ struct GenericEngine::Impl {
   uint8_t* d_exp_b[2][3] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
   uint8_t* d_exp_s[2][3] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
 
+  // Hot-Expert LRU GPU cache for offloaded fused NVFP4 MoE layers.
+  uint8_t* d_exp_cache = nullptr;
+  size_t exp_cache_stride = 0;
+  int exp_cache_slots = 0;
+  std::vector<int32_t> exp_to_slot;
+  std::vector<int32_t> slot_layer;
+  std::vector<int32_t> slot_exp;
+  std::vector<uint64_t> slot_last_use;
+  std::vector<int32_t> lru_use_slot;
+  std::vector<uint8_t> lru_need_dma;
+  std::vector<uint8_t> lru_slot_pin;
+  uint64_t lru_clock = 0;
+  uint64_t lru_hits = 0;
+  uint64_t lru_misses = 0;
+  cudaEvent_t cache_evict_ev = nullptr;
+  std::vector<cudaEvent_t> exp_dma_ev;
+
   // Scratch buffers sized for kChunkM
   static constexpr int kChunkM = 256;
   __nv_bfloat16* x = nullptr;
@@ -1298,6 +1315,17 @@ struct GenericEngine::Impl {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
     if (res_prefix_graph) { cudaGraphExecDestroy(res_prefix_graph); res_prefix_graph = nullptr; }
+    if (lru_hits + lru_misses > 0) {
+      std::fprintf(stderr, "[smiddy] MoE LRU cache stats: hits=%llu misses=%llu (hit_rate=%.1f%%, slots=%d)\n",
+                   static_cast<unsigned long long>(lru_hits),
+                   static_cast<unsigned long long>(lru_misses),
+                   100.0 * static_cast<double>(lru_hits) / static_cast<double>(lru_hits + lru_misses),
+                   exp_cache_slots);
+    }
+    f(d_exp_cache);
+    if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
+    for (auto ev : exp_dma_ev) { if (ev) cudaEventDestroy(ev); }
+    exp_dma_ev.clear();
     if (h_embed_pin) { cudaFreeHost(h_embed_pin); h_embed_pin = nullptr; }
     if (h_decode_meta_pin) { cudaFreeHost(h_decode_meta_pin); h_decode_meta_pin = nullptr; }
     f(embed_tokens);
@@ -1596,52 +1624,156 @@ struct GenericEngine::Impl {
             // Fast zero-alloc single-token decode path with double-buffered async expert DMA.
             ce = cudaStreamSynchronize(stream);
             if (ce == cudaSuccess && L.moe.is_nvfp4 && L.moe.offloaded && dma_stream != nullptr && L.moe.fused_gate_up) {
-              // 1-copy packed per-expert DMA + fused gate_up GEMV!
-              auto prefetch_packed = [&](int e_id, int slot) -> cudaError_t {
-                size_t es = static_cast<size_t>(e_id);
-                cudaError_t pe = cudaStreamWaitEvent(dma_stream, dma_done_ev[slot], 0);
-                if (pe == cudaSuccess) {
-                  pe = cudaMemcpyAsync(
-                      d_exp_packed[slot],
-                      L.moe.h_exp_packed + es * L.moe.exp_packed_stride,
-                      L.moe.exp_packed_stride,
-                      cudaMemcpyHostToDevice,
-                      dma_stream);
+              if (exp_cache_slots >= tk && !exp_dma_ev.empty()) {
+                // Hot-Expert LRU GPU cache: touch all hits first, overlap miss DMAs behind hit compute!
+                const int base_e = li * L.moe.E;
+                bool any_miss = false;
+                for (int k = 0; k < tk; ++k) {
+                  int e_id = h_topk_ids_pin[k];
+                  int s = exp_to_slot[base_e + e_id];
+                  if (s >= 0) {
+                    slot_last_use[s] = ++lru_clock;
+                    lru_use_slot[k] = s;
+                    lru_need_dma[k] = 0;
+                    lru_slot_pin[s] = 1;
+                    ++lru_hits;
+                  } else {
+                    lru_use_slot[k] = -1;
+                    lru_need_dma[k] = 1;
+                    any_miss = true;
+                    ++lru_misses;
+                  }
                 }
-                if (pe == cudaSuccess) pe = cudaEventRecord(dma_ready_ev[slot], dma_stream);
-                return pe;
-              };
-              ce = prefetch_packed(h_topk_ids_pin[0], 0);
-              for (int k = 0; k < tk && ce == cudaSuccess; ++k) {
-                int slot = k & 1;
-                if (k + 1 < tk) {
-                  ce = prefetch_packed(h_topk_ids_pin[k + 1], (k + 1) & 1);
+                if (any_miss) {
+                  for (int k = 0; k < tk; ++k) {
+                    if (!lru_need_dma[k]) continue;
+                    int victim = -1;
+                    uint64_t best_ts = UINT64_MAX;
+                    for (int s = 0; s < exp_cache_slots; ++s) {
+                      if (lru_slot_pin[s]) continue;
+                      if (slot_last_use[s] < best_ts) {
+                        best_ts = slot_last_use[s];
+                        victim = s;
+                      }
+                    }
+                    int old_l = slot_layer[victim];
+                    int old_e = slot_exp[victim];
+                    if (old_l >= 0 && old_e >= 0) {
+                      exp_to_slot[old_l * L.moe.E + old_e] = -1;
+                    }
+                    int e_id = h_topk_ids_pin[k];
+                    slot_layer[victim] = li;
+                    slot_exp[victim] = e_id;
+                    slot_last_use[victim] = ++lru_clock;
+                    exp_to_slot[base_e + e_id] = victim;
+                    lru_use_slot[k] = victim;
+                    lru_slot_pin[victim] = 1;
+                  }
+                  // Ensure all prior GPU reads on `stream` finish before overwriting evicted slots.
+                  ce = cudaEventRecord(cache_evict_ev, stream);
+                  if (ce == cudaSuccess) ce = cudaStreamWaitEvent(dma_stream, cache_evict_ev, 0);
+                  for (int k = 0; k < tk && ce == cudaSuccess; ++k) {
+                    if (!lru_need_dma[k]) continue;
+                    size_t es = static_cast<size_t>(h_topk_ids_pin[k]);
+                    uint8_t* dst = d_exp_cache + static_cast<size_t>(lru_use_slot[k]) * exp_cache_stride;
+                    ce = cudaMemcpyAsync(
+                        dst,
+                        L.moe.h_exp_packed + es * L.moe.exp_packed_stride,
+                        L.moe.exp_packed_stride,
+                        cudaMemcpyHostToDevice,
+                        dma_stream);
+                    if (ce == cudaSuccess) ce = cudaEventRecord(exp_dma_ev[k], dma_stream);
+                  }
                 }
-                if (ce == cudaSuccess) ce = cudaStreamWaitEvent(stream, dma_ready_ev[slot], 0);
-                size_t es = static_cast<size_t>(h_topk_ids_pin[k]);
-                const uint8_t* rec = d_exp_packed[slot];
-                if (ce == cudaSuccess) {
-                  ce = cuda::marlin_w4a16_linear(
+                auto run_cached_exp = [&](int k, bool overwrite) -> cudaError_t {
+                  size_t es = static_cast<size_t>(h_topk_ids_pin[k]);
+                  const uint8_t* rec = d_exp_cache + static_cast<size_t>(lru_use_slot[k]) * exp_cache_stride;
+                  cudaError_t re = cuda::marlin_w4a16_linear(
                       h,
                       reinterpret_cast<const uint4*>(rec + L.moe.off_gu_b),
                       reinterpret_cast<const uint4*>(rec + L.moe.off_gu_s),
                       L.moe.gate_up_s2 + es, false, gate_buf, 1, 2 * L.moe.moe_ffn, L.moe.H, stream, L.moe.gu_s_base);
+                  if (re == cudaSuccess) {
+                    re = use_geglu
+                        ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, 1, L.moe.moe_ffn, stream)
+                        : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, 1, L.moe.moe_ffn, stream);
+                  }
+                  if (re == cudaSuccess) {
+                    re = cuda::marlin_w4a16_linear(
+                        mid_buf,
+                        reinterpret_cast<const uint4*>(rec + L.moe.off_dn_b),
+                        reinterpret_cast<const uint4*>(rec + L.moe.off_dn_s),
+                        L.moe.down_s2 + es, false, exp_out_buf, 1, L.moe.H, L.moe.moe_ffn, stream, L.moe.dn_s_base);
+                  }
+                  if (re == cudaSuccess) {
+                    re = cuda::generic_weighted_add_bf16(exp_out_buf, h_topk_weights_pin[k], mlp_out, mc.hidden_size, overwrite, stream);
+                  }
+                  return re;
+                };
+                // Execute hits first (overlapping miss DMAs behind hit compute!), then misses.
+                bool first_accum = true;
+                for (int k = 0; k < tk && ce == cudaSuccess; ++k) {
+                  if (lru_need_dma[k]) continue;
+                  ce = run_cached_exp(k, first_accum);
+                  first_accum = false;
                 }
-                if (ce == cudaSuccess) {
-                  ce = use_geglu
-                      ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, 1, L.moe.moe_ffn, stream)
-                      : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, 1, L.moe.moe_ffn, stream);
+                for (int k = 0; k < tk && ce == cudaSuccess; ++k) {
+                  if (!lru_need_dma[k]) continue;
+                  ce = cudaStreamWaitEvent(stream, exp_dma_ev[k], 0);
+                  if (ce == cudaSuccess) ce = run_cached_exp(k, first_accum);
+                  first_accum = false;
                 }
-                if (ce == cudaSuccess) {
-                  ce = cuda::marlin_w4a16_linear(
-                      mid_buf,
-                      reinterpret_cast<const uint4*>(rec + L.moe.off_dn_b),
-                      reinterpret_cast<const uint4*>(rec + L.moe.off_dn_s),
-                      L.moe.down_s2 + es, false, exp_out_buf, 1, L.moe.H, L.moe.moe_ffn, stream, L.moe.dn_s_base);
+                for (int k = 0; k < tk; ++k) {
+                  lru_slot_pin[lru_use_slot[k]] = 0;
                 }
-                if (ce == cudaSuccess) ce = cudaEventRecord(dma_done_ev[slot], stream);
-                if (ce == cudaSuccess) {
-                  ce = cuda::generic_weighted_add_bf16(exp_out_buf, h_topk_weights_pin[k], mlp_out, mc.hidden_size, k == 0, stream);
+              } else {
+                // 1-copy packed per-expert DMA + fused gate_up GEMV!
+                auto prefetch_packed = [&](int e_id, int slot) -> cudaError_t {
+                  size_t es = static_cast<size_t>(e_id);
+                  cudaError_t pe = cudaStreamWaitEvent(dma_stream, dma_done_ev[slot], 0);
+                  if (pe == cudaSuccess) {
+                    pe = cudaMemcpyAsync(
+                        d_exp_packed[slot],
+                        L.moe.h_exp_packed + es * L.moe.exp_packed_stride,
+                        L.moe.exp_packed_stride,
+                        cudaMemcpyHostToDevice,
+                        dma_stream);
+                  }
+                  if (pe == cudaSuccess) pe = cudaEventRecord(dma_ready_ev[slot], dma_stream);
+                  return pe;
+                };
+                ce = prefetch_packed(h_topk_ids_pin[0], 0);
+                for (int k = 0; k < tk && ce == cudaSuccess; ++k) {
+                  int slot = k & 1;
+                  if (k + 1 < tk) {
+                    ce = prefetch_packed(h_topk_ids_pin[k + 1], (k + 1) & 1);
+                  }
+                  if (ce == cudaSuccess) ce = cudaStreamWaitEvent(stream, dma_ready_ev[slot], 0);
+                  size_t es = static_cast<size_t>(h_topk_ids_pin[k]);
+                  const uint8_t* rec = d_exp_packed[slot];
+                  if (ce == cudaSuccess) {
+                    ce = cuda::marlin_w4a16_linear(
+                        h,
+                        reinterpret_cast<const uint4*>(rec + L.moe.off_gu_b),
+                        reinterpret_cast<const uint4*>(rec + L.moe.off_gu_s),
+                        L.moe.gate_up_s2 + es, false, gate_buf, 1, 2 * L.moe.moe_ffn, L.moe.H, stream, L.moe.gu_s_base);
+                  }
+                  if (ce == cudaSuccess) {
+                    ce = use_geglu
+                        ? cuda::generic_geglu_concat_bf16(gate_buf, mid_buf, 1, L.moe.moe_ffn, stream)
+                        : cuda::generic_swiglu_concat_bf16(gate_buf, mid_buf, 1, L.moe.moe_ffn, stream);
+                  }
+                  if (ce == cudaSuccess) {
+                    ce = cuda::marlin_w4a16_linear(
+                        mid_buf,
+                        reinterpret_cast<const uint4*>(rec + L.moe.off_dn_b),
+                        reinterpret_cast<const uint4*>(rec + L.moe.off_dn_s),
+                        L.moe.down_s2 + es, false, exp_out_buf, 1, L.moe.H, L.moe.moe_ffn, stream, L.moe.dn_s_base);
+                  }
+                  if (ce == cudaSuccess) ce = cudaEventRecord(dma_done_ev[slot], stream);
+                  if (ce == cudaSuccess) {
+                    ce = cuda::generic_weighted_add_bf16(exp_out_buf, h_topk_weights_pin[k], mlp_out, mc.hidden_size, k == 0, stream);
+                  }
                 }
               }
             } else if (ce == cudaSuccess && L.moe.is_nvfp4 && L.moe.offloaded && dma_stream != nullptr && d_exp_b[0][0] != nullptr) {
@@ -2369,12 +2501,60 @@ GenericEngine* GenericEngine::create(
     I->use_prefix_decode_graph = true;
   }
 
+  // Optional Hot-Expert LRU GPU cache for offloaded fused NVFP4 MoE layers (uses spare VRAM above headroom).
+  if (offloaded_moe_layers > 0 && max_exp_packed_stride > 0 && I->dma_stream != nullptr) {
+    size_t free_now = 0, total_now = 0;
+    if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
+      uint64_t guard = headroom_bytes + 64ULL * 1024 * 1024;
+      uint64_t cache_budget = (free_now > guard) ? (static_cast<uint64_t>(free_now) - guard) : 0ULL;
+      size_t total_off_exp = static_cast<size_t>(offloaded_moe_layers) * static_cast<size_t>(I->max_E);
+      size_t slots = std::min<size_t>(cache_budget / max_exp_packed_stride, total_off_exp);
+      if (slots >= 16 && slots >= static_cast<size_t>(I->max_top_k)) {
+        size_t cache_bytes = slots * static_cast<size_t>(max_exp_packed_stride);
+        if (cudaMalloc(&I->d_exp_cache, cache_bytes) == cudaSuccess &&
+            cudaEventCreateWithFlags(&I->cache_evict_ev, cudaEventDisableTiming) == cudaSuccess) {
+          I->exp_dma_ev.assign(I->max_top_k, nullptr);
+          bool ev_ok = true;
+          for (int k = 0; k < I->max_top_k; ++k) {
+            if (cudaEventCreateWithFlags(&I->exp_dma_ev[k], cudaEventDisableTiming) != cudaSuccess) {
+              ev_ok = false;
+              break;
+            }
+          }
+          if (ev_ok) {
+            I->exp_cache_stride = static_cast<size_t>(max_exp_packed_stride);
+            I->exp_cache_slots = static_cast<int>(slots);
+            I->exp_to_slot.assign(static_cast<size_t>(mc.num_layers) * I->max_E, -1);
+            I->slot_layer.assign(slots, -1);
+            I->slot_exp.assign(slots, -1);
+            I->slot_last_use.assign(slots, 0);
+            I->lru_use_slot.assign(I->max_top_k, -1);
+            I->lru_need_dma.assign(I->max_top_k, 0);
+            I->lru_slot_pin.assign(slots, 0);
+          } else {
+            cudaFree(I->d_exp_cache);
+            I->d_exp_cache = nullptr;
+            cudaEventDestroy(I->cache_evict_ev);
+            I->cache_evict_ev = nullptr;
+            for (auto ev : I->exp_dma_ev) { if (ev) cudaEventDestroy(ev); }
+            I->exp_dma_ev.clear();
+          }
+        } else {
+          if (I->d_exp_cache) { cudaFree(I->d_exp_cache); I->d_exp_cache = nullptr; }
+          if (I->cache_evict_ev) { cudaEventDestroy(I->cache_evict_ev); I->cache_evict_ev = nullptr; }
+          cudaGetLastError();
+        }
+      }
+    }
+  }
+
   cudaStreamSynchronize(I->stream);
   std::fprintf(stderr,
                "[smiddy] GenericEngine loaded model_type=%s (%dL, prefix=%s, act=%s): "
                "resident=%.2f GB, offloaded=%.2f GB, kv=%.2f GB, headroom=%.0f MiB, "
                "fused_qkv=%d, fused_dense_gu=%d, fused_moe_gu=%d, moe_res=%d, moe_off=%d, "
-               "s6b_lin=%d, s6b_moe_gu=%d, s6b_moe_dn=%d, embed_mmap=%d, decode_graph=%s(%d/%d)\n",
+               "s6b_lin=%d, s6b_moe_gu=%d, s6b_moe_dn=%d, embed_mmap=%d, decode_graph=%s(%d/%d), "
+               "exp_lru_slots=%d (%.0f MiB)\n",
                mc.model_type.c_str(), mc.num_layers, base_pfx.c_str(), mc.hidden_act.c_str(),
                static_cast<double>(resident_bytes) / 1e9,
                static_cast<double>(offloaded_bytes) / 1e9,
@@ -2385,7 +2565,9 @@ GenericEngine* GenericEngine::create(
                s6b_lin, s6b_moe_gu, s6b_moe_dn,
                embed_mmap ? 1 : 0,
                I->use_full_decode_graph ? "full" : (I->use_prefix_decode_graph ? "prefix" : "off"),
-               I->first_offload_layer, mc.num_layers);
+               I->first_offload_layer, mc.num_layers,
+               I->exp_cache_slots,
+               static_cast<double>(I->exp_cache_slots) * static_cast<double>(I->exp_cache_stride) / (1024.0 * 1024.0));
   return ge;
 }
 

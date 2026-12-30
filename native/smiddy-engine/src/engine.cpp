@@ -784,6 +784,8 @@ static bool load_modelopt_nvfp4_concat(
   uint64_t q_off = 0, s_off = 0;
   float shared_s2 = 0.0f;
   float shared_is = 0.0f;
+  uint8_t s_min = 255;
+  uint8_t s_max = 0;
 
   auto ck = [&](cudaError_t e, const char* what) -> bool {
     if (e != cudaSuccess) {
@@ -802,6 +804,11 @@ static bool load_modelopt_nvfp4_concat(
     if (!qh) { set_err(err_buf, err_cap, err); return false; }
     const uint8_t* sh = ar.require_tensor(p + ".weight_scale", si, &err);
     if (!sh) { set_err(err_buf, err_cap, err); return false; }
+    for (uint64_t bi = 0; bi < si; ++bi) {
+      uint8_t sv = sh[bi];
+      if (sv < s_min) s_min = sv;
+      if (sv > s_max) s_max = sv;
+    }
     const uint8_t* s2h = ar.require_tensor(p + ".weight_scale_2", 4, &err);
     if (!s2h) { set_err(err_buf, err_cap, err); return false; }
     float s2 = 0.0f;
@@ -859,12 +866,11 @@ static bool load_modelopt_nvfp4_concat(
   int s_base = -1;
   uint64_t s_use = s_dst;
   bool use_s6b = false;
-  if (try_s6b && prefixes.size() == 1 && (s_dst % 64) == 0) {
-    const uint8_t* sh0 = ar.require_tensor(prefixes[0] + ".weight_scale", s_off, &err);
-    if (sh0 && marlin_can_pack_s6b_raw(sh0, s_off, &s_base, /*ignore_zeros=*/(q_dst > q_off))) {
-      use_s6b = true;
-      s_use = (s_dst / 4) * 3;
-    }
+  if (try_s6b && (s_dst % 64) == 0 && s_min <= s_max &&
+      (static_cast<int>(s_max) - static_cast<int>(s_min)) < 64) {
+    s_base = std::min<int>(static_cast<int>(s_min), 192);
+    use_s6b = true;
+    s_use = (s_dst / 4) * 3;
   }
 
   ml.b_bytes = q_dst;
