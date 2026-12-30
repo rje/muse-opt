@@ -284,7 +284,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
         ctx.cpu_offload_moe && ctx.cpu_pool != nullptr && !moe.h_raw_gate_b.empty() &&
         ctx.h_cpu_in != nullptr && ctx.h_cpu_out != nullptr) {
       const bool has_lru = (ctx.dma_stream != nullptr && moe.fused_gate_up &&
-                            ctx.exp_cache_slots >= tk && !ctx.exp_dma_ev.empty());
+                            ctx.lru_cap >= tk && !ctx.exp_dma_ev.empty());
       const int base_e = li * moe.E;
       int action[64];
       bool any_cpu = false;
@@ -296,6 +296,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
           int s = ctx.exp_to_slot[base_e + e_id];
           if (s >= 0) {
             ctx.slot_last_use[s] = ++ctx.lru_clock;
+            ctx.lru_touch(s);
             ctx.lru_use_slot[k] = s;
             ctx.lru_slot_pin[s] = 1;
             action[k] = 0;
@@ -303,13 +304,14 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
             continue;
           }
           int empty_s = -1;
-          for (int sc = 0; sc < ctx.exp_cache_slots; ++sc) {
+          for (int sc = 0; sc < ctx.lru_cap; ++sc) {
             if (ctx.slot_layer[sc] < 0 && !ctx.lru_slot_pin[sc]) { empty_s = sc; break; }
           }
           if (empty_s >= 0) {
             ctx.slot_layer[empty_s] = li;
             ctx.slot_exp[empty_s] = e_id;
             ctx.slot_last_use[empty_s] = ++ctx.lru_clock;
+            ctx.lru_touch(empty_s);
             ctx.exp_to_slot[base_e + e_id] = empty_s;
             ctx.lru_use_slot[k] = empty_s;
             ctx.lru_slot_pin[empty_s] = 1;
@@ -425,7 +427,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
     }
 
     if (ce == cudaSuccess && moe.is_nvfp4 && moe.offloaded && ctx.dma_stream != nullptr && moe.fused_gate_up) {
-      if (ctx.exp_cache_slots >= tk && !ctx.exp_dma_ev.empty()) {
+      if (ctx.lru_cap >= tk && !ctx.exp_dma_ev.empty()) {
         const int base_e = li * moe.E;
         bool any_miss = false;
         for (int k = 0; k < tk; ++k) {
@@ -433,6 +435,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
           int s = ctx.exp_to_slot[base_e + e_id];
           if (s >= 0) {
             ctx.slot_last_use[s] = ++ctx.lru_clock;
+            ctx.lru_touch(s);
             ctx.lru_use_slot[k] = s;
             ctx.lru_need_dma[k] = 0;
             ctx.lru_slot_pin[s] = 1;
@@ -447,15 +450,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
         if (any_miss) {
           for (int k = 0; k < tk; ++k) {
             if (!ctx.lru_need_dma[k]) continue;
-            int victim = -1;
-            uint64_t best_ts = UINT64_MAX;
-            for (int s = 0; s < ctx.exp_cache_slots; ++s) {
-              if (ctx.lru_slot_pin[s]) continue;
-              if (ctx.slot_last_use[s] < best_ts) {
-                best_ts = ctx.slot_last_use[s];
-                victim = s;
-              }
-            }
+            int victim = ctx.lru_pop_victim();
             int old_l = ctx.slot_layer[victim];
             int old_e = ctx.slot_exp[victim];
             if (old_l >= 0 && old_e >= 0) {
@@ -661,7 +656,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
   // Fast batched verify path for offloaded LRU-cached fused NVFP4 MoE layers (M = 2..9).
   if (M >= 2 && M <= RuntimeContext::kMaxVerifyM && n_assign <= ctx.moe_batch_meta_cap &&
       n_assign <= ctx.chunk_m && moe.is_nvfp4 && moe.offloaded && moe.fused_gate_up &&
-      ctx.dma_stream != nullptr && ctx.exp_cache_slots >= 16 &&
+      ctx.dma_stream != nullptr && ctx.lru_cap >= 16 &&
       ctx.d_moe_batch_meta != nullptr && !ctx.exp_dma_ev.empty() && ce == cudaSuccess) {
     ce = cudaStreamSynchronize(ctx.stream);
     if (ce == cudaSuccess) {
@@ -692,6 +687,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
             pinned_slots.push_back(s);
           }
           ctx.slot_last_use[s] = ++ctx.lru_clock;
+          ctx.lru_touch(s);
           hits.push_back({e, s, m, a});
           ++ctx.lru_hits;
         } else {
@@ -711,19 +707,11 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
       n_miss = static_cast<int>(misses.size());
       const int n_umiss = static_cast<int>(uniq_miss_e.size());
 
-      if (static_cast<int>(pinned_slots.size()) + n_umiss <= ctx.exp_cache_slots &&
+      if (static_cast<int>(pinned_slots.size()) + n_umiss <= ctx.lru_cap &&
           n_umiss <= static_cast<int>(ctx.exp_dma_ev.size())) {
         // Assign one LRU victim slot per unique missing expert.
         for (int ui = 0; ui < n_umiss; ++ui) {
-          int victim = -1;
-          uint64_t best_ts = UINT64_MAX;
-          for (int s = 0; s < ctx.exp_cache_slots; ++s) {
-            if (ctx.lru_slot_pin[s]) continue;
-            if (ctx.slot_last_use[s] < best_ts) {
-              best_ts = ctx.slot_last_use[s];
-              victim = s;
-            }
-          }
+          int victim = ctx.lru_pop_victim();
           int old_l = ctx.slot_layer[victim];
           int old_e = ctx.slot_exp[victim];
           if (old_l >= 0 && old_e >= 0) {
@@ -762,7 +750,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
         }
 
         static const bool use_grouped_verify =
-            (std::getenv("SMIDDY_MOE_GROUPED_VERIFY") && std::string(std::getenv("SMIDDY_MOE_GROUPED_VERIFY")) == "1");
+            !(std::getenv("SMIDDY_MOE_GROUPED_VERIFY") && std::string(std::getenv("SMIDDY_MOE_GROUPED_VERIFY")) == "0");
         const size_t stride_u4 = ctx.exp_cache_stride / 16;
         if (use_grouped_verify && (moe.H % 64) == 0 && (moe.moe_ffn % 64) == 0 &&
             ctx.d_moe_tile_meta != nullptr && ctx.d_moe_tile_exp_ids != nullptr &&
@@ -1102,6 +1090,372 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
     }
   }
 
+  // Warm Pool Prefill path: execute persistent LRU-resident experts directly from
+  // d_exp_cache [0, lru_cap) while overlapping compact cold-expert DMA in reserved
+  // ping-pong slab slots [lru_cap, exp_cache_slots). Zero LRU eviction during prefill!
+  if (ce == cudaSuccess &&
+      M > RuntimeContext::kMaxVerifyM &&
+      moe.is_nvfp4 && moe.offloaded && moe.fused_gate_up &&
+      ctx.d_exp_cache != nullptr && ctx.prefill_slab_slots >= 2 && ctx.lru_cap >= 1 &&
+      ctx.exp_cache_stride >= moe.exp_packed_stride &&
+      ctx.dma_stream != nullptr &&
+      ctx.h_exp_row_ids_pin != nullptr && ctx.d_exp_slot_ids != nullptr &&
+      ctx.h_exp_weights_pin != nullptr &&
+      ctx.d_moe_tile_meta != nullptr && ctx.d_moe_tile_exp_ids != nullptr &&
+      ctx.d_red_meta != nullptr &&
+      (moe.H % 64) == 0 && (moe.moe_ffn % 64) == 0) {
+    ce = cudaMemsetAsync(ctx.mlp_out, 0, size_t(M) * ctx.mc.hidden_size * sizeof(__nv_bfloat16), ctx.stream);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(ctx.stream);
+    if (ce == cudaSuccess) {
+      const int base_e = li * moe.E;
+      struct ResAssign { int32_t cs; int32_t e; int32_t m; float w; };
+      struct ColdAssign { int32_t e; int32_t m; float w; };
+      std::vector<ResAssign> res_a;
+      std::vector<ColdAssign> cold_a;
+      res_a.reserve(n_assign);
+      cold_a.reserve(n_assign);
+      std::vector<uint8_t> hit_seen(moe.E, 0);
+      for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < tk; ++k) {
+          int idx = m * tk + k;
+          int e = ctx.h_topk_ids_pin[idx];
+          float w = ctx.h_topk_weights_pin[idx];
+          int cs = ctx.exp_to_slot[base_e + e];
+          if (cs >= 0 && cs < ctx.lru_cap) {
+            if (!hit_seen[e]) {
+              hit_seen[e] = 1;
+              ctx.slot_last_use[cs] = ++ctx.lru_clock;
+              ctx.lru_touch(cs);
+            }
+            res_a.push_back({cs, e, m, w});
+            ++ctx.lru_hits;
+          } else {
+            cold_a.push_back({e, m, w});
+            ++ctx.lru_misses;
+          }
+        }
+      }
+      std::sort(res_a.begin(), res_a.end(), [](const ResAssign& a, const ResAssign& b) {
+        return (a.cs != b.cs) ? (a.cs < b.cs) : (a.m < b.m);
+      });
+      std::sort(cold_a.begin(), cold_a.end(), [](const ColdAssign& a, const ColdAssign& b) {
+        return (a.e != b.e) ? (a.e < b.e) : (a.m < b.m);
+      });
+
+      const int slab_B = std::max(1, std::min(moe.E, ctx.prefill_slab_slots / 2));
+      const int max_sub_rows = std::max<int>(ctx.chunk_m, RuntimeContext::kMoeGroupedSubM * tk);
+      constexpr int kTileM = 32;
+
+      struct SubBatchW {
+        int b_begin;
+        int batch_n;
+        int tile_off;
+        int n_tiles;
+        int red_meta_off;
+        int n_red_groups;
+      };
+      struct ColdSlabW {
+        std::vector<int32_t> eids;
+        int sb_begin;
+        int sb_end;
+      };
+      std::vector<SubBatchW> res_sbs;
+      std::vector<SubBatchW> cold_sbs;
+      std::vector<ColdSlabW> slabs;
+      std::vector<int32_t> bucket_head(M, -1);
+      std::vector<int32_t> bucket_next(std::min(n_assign, max_sub_rows), -1);
+      std::vector<int32_t> touched_m;
+      touched_m.reserve(std::min(M, max_sub_rows));
+
+      int total_tiles = 0;
+      int total_red_groups = 0;
+      const int n_res = static_cast<int>(res_a.size());
+      const int n_cold = static_cast<int>(cold_a.size());
+
+      // Pack resident batches into [0, n_res).
+      int rb = 0;
+      while (rb < n_res) {
+        int r_end = std::min(n_res, rb + max_sub_rows);
+        if (r_end < n_res) {
+          int clean = r_end;
+          while (clean > rb && res_a[clean].cs == res_a[clean - 1].cs) --clean;
+          if (clean > rb) r_end = clean;
+        }
+        int batch_n = r_end - rb;
+        int tile_off = total_tiles;
+        int red_meta_off = total_red_groups;
+        touched_m.clear();
+        for (int r = 0; r < batch_n; ++r) {
+          int m = res_a[rb + r].m;
+          ctx.h_exp_row_ids_pin[rb + r] = m;
+          if (bucket_head[m] < 0) touched_m.push_back(m);
+          bucket_next[r] = bucket_head[m];
+          bucket_head[m] = r;
+        }
+        int rp = 0;
+        while (rp < batch_n) {
+          int cs = res_a[rb + rp].cs;
+          int e_abs = res_a[rb + rp].e;
+          int rend = rp + 1;
+          while (rend < batch_n && res_a[rb + rend].cs == cs) ++rend;
+          for (int p0 = rp; p0 < rend; p0 += kTileM) {
+            int tc = std::min(kTileM, rend - p0);
+            ctx.h_moe_tile_meta_pin[total_tiles * 3 + 0] = cs;
+            ctx.h_moe_tile_meta_pin[total_tiles * 3 + 1] = p0;
+            ctx.h_moe_tile_meta_pin[total_tiles * 3 + 2] = tc;
+            ctx.h_moe_tile_exp_ids_pin[total_tiles] = e_abs;
+            ++total_tiles;
+          }
+          rp = rend;
+        }
+        int rel_off = 0;
+        for (int m : touched_m) {
+          int r = bucket_head[m];
+          bucket_head[m] = -1;
+          int m_start = rel_off;
+          while (r >= 0) {
+            ctx.h_exp_slot_ids_pin[rb + rel_off] = r;
+            ctx.h_exp_weights_pin[rb + rel_off] = res_a[rb + r].w;
+            ++rel_off;
+            r = bucket_next[r];
+          }
+          ctx.h_red_meta_pin[total_red_groups * 3 + 0] = m;
+          ctx.h_red_meta_pin[total_red_groups * 3 + 1] = m_start;
+          ctx.h_red_meta_pin[total_red_groups * 3 + 2] = rel_off - m_start;
+          ++total_red_groups;
+        }
+        res_sbs.push_back({rb, batch_n, tile_off, total_tiles - tile_off,
+                           red_meta_off, total_red_groups - red_meta_off});
+        rb = r_end;
+      }
+
+      // Pack compact cold slabs (unique cold experts only) into [n_res, n_assign).
+      int cp = 0;
+      while (cp < n_cold) {
+        ColdSlabW sl;
+        sl.eids.reserve(slab_B);
+        int s_end = cp;
+        while (s_end < n_cold) {
+          int e = cold_a[s_end].e;
+          if (sl.eids.empty() || sl.eids.back() != e) {
+            if (static_cast<int>(sl.eids.size()) >= slab_B) break;
+            sl.eids.push_back(e);
+          }
+          ++s_end;
+        }
+        sl.sb_begin = static_cast<int>(cold_sbs.size());
+        // Map each expert inside this slab to its compact slot [0, sl.eids.size()).
+        int b_begin = cp;
+        int eid_cursor = 0;
+        while (b_begin < s_end) {
+          int b_end = std::min(s_end, b_begin + max_sub_rows);
+          if (b_end < s_end) {
+            int clean = b_end;
+            while (clean > b_begin && cold_a[clean].e == cold_a[clean - 1].e) --clean;
+            if (clean > b_begin) b_end = clean;
+          }
+          int batch_n = b_end - b_begin;
+          int base_off = n_res + b_begin;
+          int tile_off = total_tiles;
+          int red_meta_off = total_red_groups;
+          touched_m.clear();
+          for (int r = 0; r < batch_n; ++r) {
+            int m = cold_a[b_begin + r].m;
+            ctx.h_exp_row_ids_pin[base_off + r] = m;
+            if (bucket_head[m] < 0) touched_m.push_back(m);
+            bucket_next[r] = bucket_head[m];
+            bucket_head[m] = r;
+          }
+          int rp = 0;
+          while (rp < batch_n) {
+            int e_abs = cold_a[b_begin + rp].e;
+            while (eid_cursor < static_cast<int>(sl.eids.size()) && sl.eids[eid_cursor] < e_abs) ++eid_cursor;
+            int local_idx = eid_cursor;
+            int rend = rp + 1;
+            while (rend < batch_n && cold_a[b_begin + rend].e == e_abs) ++rend;
+            for (int p0 = rp; p0 < rend; p0 += kTileM) {
+              int tc = std::min(kTileM, rend - p0);
+              ctx.h_moe_tile_meta_pin[total_tiles * 3 + 0] = local_idx;
+              ctx.h_moe_tile_meta_pin[total_tiles * 3 + 1] = p0;
+              ctx.h_moe_tile_meta_pin[total_tiles * 3 + 2] = tc;
+              ctx.h_moe_tile_exp_ids_pin[total_tiles] = e_abs;
+              ++total_tiles;
+            }
+            rp = rend;
+          }
+          int rel_off = 0;
+          for (int m : touched_m) {
+            int r = bucket_head[m];
+            bucket_head[m] = -1;
+            int m_start = rel_off;
+            while (r >= 0) {
+              ctx.h_exp_slot_ids_pin[base_off + rel_off] = r;
+              ctx.h_exp_weights_pin[base_off + rel_off] = cold_a[b_begin + r].w;
+              ++rel_off;
+              r = bucket_next[r];
+            }
+            ctx.h_red_meta_pin[total_red_groups * 3 + 0] = m;
+            ctx.h_red_meta_pin[total_red_groups * 3 + 1] = m_start;
+            ctx.h_red_meta_pin[total_red_groups * 3 + 2] = rel_off - m_start;
+            ++total_red_groups;
+          }
+          cold_sbs.push_back({base_off, batch_n, tile_off, total_tiles - tile_off,
+                              red_meta_off, total_red_groups - red_meta_off});
+          b_begin = b_end;
+        }
+        sl.sb_end = static_cast<int>(cold_sbs.size());
+        slabs.push_back(std::move(sl));
+        cp = s_end;
+      }
+
+      ce = cudaMemcpyAsync(ctx.d_exp_row_ids, ctx.h_exp_row_ids_pin, size_t(n_assign) * 4, cudaMemcpyHostToDevice, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(ctx.d_exp_slot_ids, ctx.h_exp_slot_ids_pin, size_t(n_assign) * 4, cudaMemcpyHostToDevice, ctx.stream);
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(ctx.d_exp_weights, ctx.h_exp_weights_pin, size_t(n_assign) * 4, cudaMemcpyHostToDevice, ctx.stream);
+      }
+      if (ce == cudaSuccess && total_tiles > 0) {
+        ce = cudaMemcpyAsync(ctx.d_moe_tile_meta, ctx.h_moe_tile_meta_pin, size_t(total_tiles) * 3 * 4, cudaMemcpyHostToDevice, ctx.stream);
+      }
+      if (ce == cudaSuccess && total_tiles > 0) {
+        ce = cudaMemcpyAsync(ctx.d_moe_tile_exp_ids, ctx.h_moe_tile_exp_ids_pin, size_t(total_tiles) * 4, cudaMemcpyHostToDevice, ctx.stream);
+      }
+      if (ce == cudaSuccess && total_red_groups > 0) {
+        ce = cudaMemcpyAsync(ctx.d_red_meta, ctx.h_red_meta_pin, size_t(total_red_groups) * 3 * 4, cudaMemcpyHostToDevice, ctx.stream);
+      }
+      if (ce == cudaSuccess) ce = cudaEventRecord(ctx.dma_done_ev[0], ctx.stream);
+      if (ce == cudaSuccess) ce = cudaEventRecord(ctx.dma_done_ev[1], ctx.stream);
+
+      const size_t stride_b = moe.exp_packed_stride;
+      const size_t cache_stride_u4 = ctx.exp_cache_stride / 16;
+      uint8_t* slab_base = ctx.d_exp_cache + static_cast<size_t>(ctx.lru_cap) * ctx.exp_cache_stride;
+      const size_t slab_bytes_cap = static_cast<size_t>(slab_B) * ctx.exp_cache_stride;
+
+      auto prefetch_cold = [&](int si, int slot) -> cudaError_t {
+        const auto& sl = slabs[si];
+        uint8_t* dst_base = slab_base + static_cast<size_t>(slot) * slab_bytes_cap;
+        cudaError_t pe = cudaStreamWaitEvent(ctx.dma_stream, ctx.dma_done_ev[slot], 0);
+        for (size_t i = 0; i < sl.eids.size() && pe == cudaSuccess; ++i) {
+          pe = cudaMemcpyAsync(
+              dst_base + i * ctx.exp_cache_stride,
+              moe.h_exp_packed + static_cast<size_t>(sl.eids[i]) * stride_b,
+              stride_b,
+              cudaMemcpyHostToDevice,
+              ctx.dma_stream);
+        }
+        if (pe == cudaSuccess) pe = cudaEventRecord(ctx.dma_ready_ev[slot], ctx.dma_stream);
+        return pe;
+      };
+
+      // Kick off cold slab 0 DMA immediately so it overlaps behind ALL resident compute!
+      if (ce == cudaSuccess && !slabs.empty()) {
+        ce = prefetch_cold(0, 0);
+      }
+
+      // Run all persistent LRU-resident batches directly from d_exp_cache [0, lru_cap).
+      for (const auto& sb : res_sbs) {
+        if (ce != cudaSuccess) break;
+        ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+            ctx.h,
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_b),
+            reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_gu_s),
+            moe.gate_up_s2,
+            ctx.d_moe_tile_meta + sb.tile_off * 3,
+            sb.n_tiles,
+            cache_stride_u4, cache_stride_u4,
+            ctx.d_exp_row_ids + sb.b_begin, nullptr,
+            ctx.gate_buf, 2 * moe.moe_ffn, moe.H, ctx.stream, moe.gu_s_base, kTileM,
+            ctx.d_moe_tile_exp_ids + sb.tile_off);
+        if (ce == cudaSuccess) {
+          ce = ctx.use_geglu
+              ? cuda::generic_geglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, sb.batch_n, moe.moe_ffn, ctx.stream)
+              : cuda::generic_swiglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, sb.batch_n, moe.moe_ffn, ctx.stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+              ctx.mid_buf,
+              reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_b),
+              reinterpret_cast<const uint4*>(ctx.d_exp_cache + moe.off_dn_s),
+              moe.down_s2,
+              ctx.d_moe_tile_meta + sb.tile_off * 3,
+              sb.n_tiles,
+              cache_stride_u4, cache_stride_u4,
+              nullptr, nullptr,
+              ctx.exp_out_buf, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base, kTileM,
+              ctx.d_moe_tile_exp_ids + sb.tile_off);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_moe_segmented_add_bf16(
+              ctx.exp_out_buf,
+              ctx.d_red_meta + sb.red_meta_off * 3,
+              ctx.d_exp_slot_ids + sb.b_begin,
+              ctx.d_exp_weights + sb.b_begin,
+              ctx.mlp_out,
+              sb.n_red_groups,
+              moe.H,
+              ctx.stream);
+        }
+      }
+
+      // Run compact cold slabs ping-ponging inside [lru_cap, exp_cache_slots).
+      for (size_t si = 0; si < slabs.size() && ce == cudaSuccess; ++si) {
+        int slot = static_cast<int>(si & 1);
+        if (si + 1 < slabs.size()) {
+          ce = prefetch_cold(static_cast<int>(si + 1), static_cast<int>((si + 1) & 1));
+        }
+        if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ctx.stream, ctx.dma_ready_ev[slot], 0);
+        const auto& sl = slabs[si];
+        const uint8_t* slab_ptr = slab_base + static_cast<size_t>(slot) * slab_bytes_cap;
+        for (int sbi = sl.sb_begin; sbi < sl.sb_end && ce == cudaSuccess; ++sbi) {
+          const auto& sb = cold_sbs[sbi];
+          ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+              ctx.h,
+              reinterpret_cast<const uint4*>(slab_ptr + moe.off_gu_b),
+              reinterpret_cast<const uint4*>(slab_ptr + moe.off_gu_s),
+              moe.gate_up_s2,
+              ctx.d_moe_tile_meta + sb.tile_off * 3,
+              sb.n_tiles,
+              cache_stride_u4, cache_stride_u4,
+              ctx.d_exp_row_ids + sb.b_begin, nullptr,
+              ctx.gate_buf, 2 * moe.moe_ffn, moe.H, ctx.stream, moe.gu_s_base, kTileM,
+              ctx.d_moe_tile_exp_ids + sb.tile_off);
+          if (ce == cudaSuccess) {
+            ce = ctx.use_geglu
+                ? cuda::generic_geglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, sb.batch_n, moe.moe_ffn, ctx.stream)
+                : cuda::generic_swiglu_concat_bf16(ctx.gate_buf, ctx.mid_buf, sb.batch_n, moe.moe_ffn, ctx.stream);
+          }
+          if (ce == cudaSuccess) {
+            ce = cuda::generic_marlin_w4a16_moe_grouped_bf16(
+                ctx.mid_buf,
+                reinterpret_cast<const uint4*>(slab_ptr + moe.off_dn_b),
+                reinterpret_cast<const uint4*>(slab_ptr + moe.off_dn_s),
+                moe.down_s2,
+                ctx.d_moe_tile_meta + sb.tile_off * 3,
+                sb.n_tiles,
+                cache_stride_u4, cache_stride_u4,
+                nullptr, nullptr,
+                ctx.exp_out_buf, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base, kTileM,
+                ctx.d_moe_tile_exp_ids + sb.tile_off);
+          }
+          if (ce == cudaSuccess) {
+            ce = cuda::generic_moe_segmented_add_bf16(
+                ctx.exp_out_buf,
+                ctx.d_red_meta + sb.red_meta_off * 3,
+                ctx.d_exp_slot_ids + sb.b_begin,
+                ctx.d_exp_weights + sb.b_begin,
+                ctx.mlp_out,
+                sb.n_red_groups,
+                moe.H,
+                ctx.stream);
+          }
+        }
+        if (ce == cudaSuccess) ce = cudaEventRecord(ctx.dma_done_ev[slot], ctx.stream);
+      }
+      return ce;
+    }
+  }
+
   // Prefill offloaded MoE path: double-buffered ping-pong expert slabs inside d_exp_cache
   // + grouped Marlin W4A16 (tile_m=32, f16acc) + deterministic segmented reduction.
   if (ce == cudaSuccess &&
@@ -1121,6 +1475,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
       std::fill(ctx.slot_layer.begin(), ctx.slot_layer.end(), -1);
       std::fill(ctx.slot_exp.begin(), ctx.slot_exp.end(), -1);
       std::fill(ctx.slot_last_use.begin(), ctx.slot_last_use.end(), 0ULL);
+      ctx.lru_init(ctx.lru_cap);
 
       struct AssignS { int32_t e; int32_t m; float w; };
       std::vector<AssignS> assigns(n_assign);
@@ -1407,7 +1762,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
 
     if (moe.is_nvfp4 && moe.offloaded && moe.fused_gate_up && ctx.dma_stream != nullptr && !groups.empty()) {
       const int base_e = li * moe.E;
-      if (ctx.exp_cache_slots >= 16 && !ctx.exp_dma_ev.empty()) {
+      if (ctx.lru_cap >= 16 && !ctx.exp_dma_ev.empty()) {
         std::vector<int> hit_idx;
         std::vector<int> miss_idx;
         std::vector<int> group_slot(groups.size(), -1);
@@ -1417,6 +1772,7 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
           int s = ctx.exp_to_slot[base_e + groups[gi].e];
           if (s >= 0) {
             ctx.slot_last_use[s] = ++ctx.lru_clock;
+            ctx.lru_touch(s);
             ctx.lru_slot_pin[s] = 1;
             group_slot[gi] = s;
             hit_idx.push_back(static_cast<int>(gi));
@@ -1427,19 +1783,11 @@ cudaError_t RoutedMoeMlp::run(RuntimeContext& ctx, int li, int M) const {
           }
         }
         if (M <= RuntimeContext::kMaxVerifyM &&
-            static_cast<int>(groups.size()) <= ctx.exp_cache_slots &&
+            static_cast<int>(groups.size()) <= ctx.lru_cap &&
             miss_idx.size() <= ctx.exp_dma_ev.size()) {
           if (!miss_idx.empty()) {
             for (int gi : miss_idx) {
-              int victim = -1;
-              uint64_t best_ts = UINT64_MAX;
-              for (int s = 0; s < ctx.exp_cache_slots; ++s) {
-                if (ctx.lru_slot_pin[s]) continue;
-                if (ctx.slot_last_use[s] < best_ts) {
-                  best_ts = ctx.slot_last_use[s];
-                  victim = s;
-                }
-              }
+              int victim = ctx.lru_pop_victim();
               int old_l = ctx.slot_layer[victim];
               int old_e = ctx.slot_exp[victim];
               if (old_l >= 0 && old_e >= 0) {

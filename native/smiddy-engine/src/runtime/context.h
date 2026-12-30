@@ -127,13 +127,20 @@ struct RuntimeContext {
   uint8_t* d_exp_s[2][3] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
 
   // Hot-Expert LRU GPU cache for offloaded fused NVFP4 MoE layers.
+  bool expert_pool_mode = false;
   uint8_t* d_exp_cache = nullptr;
   size_t exp_cache_stride = 0;
   int exp_cache_slots = 0;
+  int lru_cap = 0;             // persistent LRU slots [0, lru_cap)
+  int prefill_slab_slots = 0;  // ping-pong cold-expert staging [lru_cap, exp_cache_slots)
   std::vector<int32_t> exp_to_slot;
   std::vector<int32_t> slot_layer;
   std::vector<int32_t> slot_exp;
   std::vector<uint64_t> slot_last_use;
+  std::vector<int32_t> lru_prev;
+  std::vector<int32_t> lru_next;
+  int32_t lru_head = -1;       // MRU
+  int32_t lru_tail = -1;       // LRU
   std::vector<int32_t> lru_use_slot;
   std::vector<uint8_t> lru_need_dma;
   std::vector<uint8_t> lru_slot_pin;
@@ -142,6 +149,45 @@ struct RuntimeContext {
   uint64_t lru_misses = 0;
   cudaEvent_t cache_evict_ev = nullptr;
   std::vector<cudaEvent_t> exp_dma_ev;
+
+  void lru_init(int cap) {
+    lru_cap = cap;
+    lru_prev.assign(cap, -1);
+    lru_next.assign(cap, -1);
+    if (cap <= 0) {
+      lru_head = -1;
+      lru_tail = -1;
+      return;
+    }
+    lru_head = 0;
+    lru_tail = cap - 1;
+    for (int i = 0; i < cap; ++i) {
+      lru_prev[i] = (i > 0) ? (i - 1) : -1;
+      lru_next[i] = (i + 1 < cap) ? (i + 1) : -1;
+    }
+  }
+
+  void lru_touch(int s) {
+    if (s < 0 || s >= lru_cap || s == lru_head) return;
+    int p = lru_prev[s];
+    int n = lru_next[s];
+    if (p >= 0) lru_next[p] = n;
+    if (n >= 0) lru_prev[n] = p;
+    else lru_tail = p;
+    lru_prev[s] = -1;
+    lru_next[s] = lru_head;
+    if (lru_head >= 0) lru_prev[lru_head] = s;
+    lru_head = s;
+  }
+
+  int lru_pop_victim() {
+    int s = lru_tail;
+    while (s >= 0 && lru_slot_pin[s]) {
+      s = lru_prev[s];
+    }
+    if (s >= 0) lru_touch(s);
+    return s;
+  }
 
   // Scratch buffers sized for kChunkM.
   __nv_bfloat16* x = nullptr;
@@ -241,11 +287,11 @@ struct RuntimeContext {
       if (verify_prefix_graph_sparse[i]) { cudaGraphExecDestroy(verify_prefix_graph_sparse[i]); verify_prefix_graph_sparse[i] = nullptr; }
     }
     if (lru_hits + lru_misses > 0) {
-      std::fprintf(stderr, "[smiddy] MoE LRU cache stats: hits=%llu misses=%llu (hit_rate=%.1f%%, slots=%d)\n",
+      std::fprintf(stderr, "[smiddy] MoE LRU cache stats: hits=%llu misses=%llu (hit_rate=%.1f%%, slots=%d, lru=%d, slab=%d, pool=%d)\n",
                    static_cast<unsigned long long>(lru_hits),
                    static_cast<unsigned long long>(lru_misses),
                    100.0 * static_cast<double>(lru_hits) / static_cast<double>(lru_hits + lru_misses),
-                   exp_cache_slots);
+                   exp_cache_slots, lru_cap, prefill_slab_slots, expert_pool_mode ? 1 : 0);
     }
     f(d_exp_cache);
     f(w4a4_a_fp4);

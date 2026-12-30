@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -810,12 +811,41 @@ std::unique_ptr<RuntimeContext> build_runtime(
     uint64_t est_moe_layer = uint64_t(mc.num_experts) *
         (uint64_t(moe_ffn_est) * uint64_t(mc.hidden_size) * 3ULL / 2ULL +
          uint64_t(moe_ffn_est) * uint64_t(mc.hidden_size) * 3ULL / 16ULL);
-    size_t fb_free = 0, fb_total = 0;
-    bool need_moe_off = (req_offload_layers > 0);
-    if (!need_moe_off && cudaMemGetInfo(&fb_free, &fb_total) == cudaSuccess) {
-      need_moe_off = (uint64_t(I->li_end - I->li_begin) * est_moe_layer + pass_b_base_reserve > fb_free);
+    int stage_moe_layers = 0;
+    for (int li = I->li_begin; li < I->li_end; ++li) {
+      std::string mp = base_pfx + ".layers." + std::to_string(li) + ".mlp.gate.weight";
+      if (archive.find(mp) != nullptr) ++stage_moe_layers;
     }
-    if (need_moe_off) {
+    size_t fb_free = 0, fb_total = 0;
+    bool all_moe_fit = false;
+    uint64_t est_total_moe = uint64_t(stage_moe_layers) * est_moe_layer;
+    if (cudaMemGetInfo(&fb_free, &fb_total) == cudaSuccess) {
+      all_moe_fit = (est_total_moe + pass_b_base_reserve <= fb_free);
+    }
+    const char* ep_env = std::getenv("SMIDDY_EXPERT_POOL");
+    const bool ep_off = (ep_env && std::string(ep_env) == "0");
+    const bool ep_force = (ep_env && std::string(ep_env) == "1");
+    uint64_t avail_ram = 0;
+    {
+      std::ifstream mi("/proc/meminfo");
+      std::string k;
+      uint64_t v = 0;
+      std::string unit;
+      while (mi >> k >> v >> unit) {
+        if (k == "MemAvailable:") {
+          avail_ram = v * 1024ULL;
+          break;
+        }
+      }
+    }
+    const bool can_fuse_shape = ((moe_ffn_est % 64) == 0) && ((mc.hidden_size % 64) == 0);
+    const bool ram_ok = (avail_ram == 0 || avail_ram > est_total_moe + 4ULL * 1024 * 1024 * 1024);
+    if (!ep_off && can_fuse_shape && stage_moe_layers >= 2 && ram_ok &&
+        !all_moe_fit && (req_offload_layers == 0 || ep_force)) {
+      I->expert_pool_mode = true;
+    }
+    bool need_moe_off = I->expert_pool_mode || (req_offload_layers > 0) || !all_moe_fit;
+    if (need_moe_off && !I->expert_pool_mode) {
       uint64_t lru_res = (init_total >= 14ULL * 1024 * 1024 * 1024)
           ? (512ULL * 1024 * 1024)
           : (256ULL * 1024 * 1024);
@@ -829,7 +859,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   for (int li = I->li_begin; li < I->li_end; ++li) {
     auto& L = I->layers[li];
     std::string p = base_pfx + ".layers." + std::to_string(li);
-    bool force_mlp_offload = (req_offload_layers > 0 && li >= offload_start_layer);
+    bool force_mlp_offload = I->expert_pool_mode || (req_offload_layers > 0 && li >= offload_start_layer);
 
     if (mc.num_experts > 0 && archive.find(p + ".mlp.gate.weight") != nullptr) {
       int moe_ffn = (mc.moe_intermediate_size > 0) ? mc.moe_intermediate_size : mc.ffn_dim;
@@ -1061,7 +1091,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   if (I->max_E > 0) {
     size_t n_assign = cm * static_cast<size_t>(I->max_top_k);
     size_t n_slices = (cm + RuntimeContext::kMoeGroupedSubM - 1) / RuntimeContext::kMoeGroupedSubM;
-    I->moe_tile_meta_cap = static_cast<int>(n_assign + n_slices * static_cast<size_t>(I->max_E));
+    I->moe_tile_meta_cap = static_cast<int>(n_assign + (n_slices + 2) * static_cast<size_t>(I->max_E));
     size_t tile_meta_bytes = static_cast<size_t>(I->moe_tile_meta_cap) * 3ULL * sizeof(int32_t);
     I->moe_batch_meta_cap = RuntimeContext::kMaxVerifyM * I->max_top_k;
     size_t meta_bytes = static_cast<size_t>(I->moe_batch_meta_cap) * 4ULL * sizeof(int32_t);
@@ -1076,8 +1106,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMallocHost(&I->h_exp_row_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_slot_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_weights_pin, n_assign * 4) != cudaSuccess ||
-        cudaMalloc(&I->d_red_meta, n_assign * 3 * sizeof(int32_t)) != cudaSuccess ||
-        cudaMallocHost(&I->h_red_meta_pin, n_assign * 3 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&I->d_red_meta, n_assign * 6 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&I->h_red_meta_pin, n_assign * 6 * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&I->d_moe_tile_meta, tile_meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_tile_meta_pin, tile_meta_bytes) != cudaSuccess ||
         cudaMalloc(&I->d_moe_tile_exp_ids, static_cast<size_t>(I->moe_tile_meta_cap) * sizeof(int32_t)) != cudaSuccess ||
@@ -1171,6 +1201,14 @@ std::unique_ptr<RuntimeContext> build_runtime(
           if (ev_ok) {
             I->exp_cache_stride = static_cast<size_t>(max_exp_packed_stride);
             I->exp_cache_slots = static_cast<int>(slots);
+            int slab_slots = 0;
+            if (I->expert_pool_mode && slots >= 256) {
+              const int slab_min = (I->max_E >= 64) ? 64 : std::max(1, I->max_E / 2);
+              slab_slots = std::min<int>(2 * slab_min, static_cast<int>(slots / 8));
+              if (slab_slots < 2) slab_slots = 0;
+            }
+            I->prefill_slab_slots = slab_slots;
+            const int lru_cap = static_cast<int>(slots) - slab_slots;
             I->exp_to_slot.assign(static_cast<size_t>(mc.num_layers) * I->max_E, -1);
             I->slot_layer.assign(slots, -1);
             I->slot_exp.assign(slots, -1);
@@ -1178,6 +1216,31 @@ std::unique_ptr<RuntimeContext> build_runtime(
             I->lru_use_slot.assign(I->max_top_k, -1);
             I->lru_need_dma.assign(I->max_top_k, 0);
             I->lru_slot_pin.assign(slots, 0);
+            I->lru_init(lru_cap);
+            const bool do_warm = I->expert_pool_mode &&
+                !(std::getenv("SMIDDY_EXPERT_POOL_WARM") && std::string(std::getenv("SMIDDY_EXPERT_POOL_WARM")) == "0");
+            if (do_warm && lru_cap > 0) {
+              int ws = 0;
+              for (int e = 0; e < I->max_E && ws < lru_cap; ++e) {
+                for (int li = I->li_begin; li < I->li_end && ws < lru_cap; ++li) {
+                  const auto& moe = I->layers[li].ffn.moe.moe;
+                  if (!moe.enabled || !moe.offloaded || !moe.fused_gate_up || !moe.h_exp_packed) continue;
+                  if (e >= moe.E) continue;
+                  uint8_t* dst = I->d_exp_cache + static_cast<size_t>(ws) * I->exp_cache_stride;
+                  cudaMemcpyAsync(
+                      dst,
+                      moe.h_exp_packed + static_cast<size_t>(e) * moe.exp_packed_stride,
+                      moe.exp_packed_stride,
+                      cudaMemcpyHostToDevice,
+                      I->stream);
+                  I->exp_to_slot[static_cast<size_t>(li) * moe.E + e] = ws;
+                  I->slot_layer[ws] = li;
+                  I->slot_exp[ws] = e;
+                  I->slot_last_use[ws] = ++I->lru_clock;
+                  ++ws;
+                }
+              }
+            }
           } else {
             cudaFree(I->d_exp_cache);
             I->d_exp_cache = nullptr;
@@ -1202,7 +1265,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     } else if (moe_cpu_env && std::string(moe_cpu_env) == "0") {
       I->cpu_offload_moe = false;
     } else {
-      I->cpu_offload_moe = I->cpu_offload_gemv && (I->exp_cache_slots < I->max_top_k);
+      I->cpu_offload_moe = I->cpu_offload_gemv && (I->lru_cap < I->max_top_k);
     }
   }
   bool has_offloaded_dense = I->lm_head_proj.offloaded;
@@ -1240,7 +1303,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
                "fused_qkv=%d, fused_dense_gu=%d, fused_moe_gu=%d, moe_res=%d, moe_off=%d, "
                "s6b_lin=%d, s6b_moe_gu=%d, s6b_moe_dn=%d, embed_mmap=%d, dense_async_dma=%d, "
                "cpu_offload_gemv=%d cpu_offload_moe=%d (threads=%d), decode_graph=%s(%d/%d), "
-               "exp_lru_slots=%d (%.0f MiB), draft=%s(K=%d, dtype=%s, vram=%.2fGB)\n",
+               "exp_lru_slots=%d (lru=%d, slab=%d, pool=%d, %.0f MiB), draft=%s(K=%d, dtype=%s, vram=%.2fGB)\n",
                mc.model_type.c_str(), I->device_id, I->li_begin, I->li_end, mc.num_layers, base_pfx.c_str(), mc.hidden_act.c_str(),
                I->kv_mode == 2 ? "q4" : (I->kv_mode == 1 ? "i8" : "bf16"),
                I->use_tied_nvfp4_lm_head ? "nvfp4" : (I->use_tied_i8_lm_head ? "i8" : "bf16"),
@@ -1259,7 +1322,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
                I->cpu_pool ? I->cpu_pool->num_threads() : 0,
                I->use_full_decode_graph ? "full" : (I->use_prefix_decode_graph ? "prefix" : "off"),
                I->first_offload_layer - I->li_begin, I->li_end - I->li_begin,
-               I->exp_cache_slots,
+               I->exp_cache_slots, I->lru_cap, I->prefill_slab_slots, I->expert_pool_mode ? 1 : 0,
                static_cast<double>(I->exp_cache_slots) * static_cast<double>(I->exp_cache_stride) / (1024.0 * 1024.0),
                has_drafter ? I->drafter->name() : "off",
                has_drafter ? I->drafter->draft_k() : 0,
