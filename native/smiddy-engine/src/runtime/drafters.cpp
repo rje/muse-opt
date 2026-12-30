@@ -510,7 +510,7 @@ class Gemma4MtpDrafter final : public IDrafter {
     A->partial_rotary_factor_ = static_cast<float>(j_get_num(rp_full, "partial_rotary_factor", 0.25));
     int num_al = static_cast<int>(j_get_num(tc, "num_hidden_layers", 4));
     auto ltypes = j_get_str_list(tc, "layer_types");
-    A->draft_k_ = 4;
+    A->draft_k_ = std::min(8, max_verify_m - 1);
     if (const char* dk = std::getenv("SMIDDY_DRAFT_K")) {
       int kv = std::atoi(dk);
       if (kv >= 1 && kv <= max_verify_m - 1) A->draft_k_ = kv;

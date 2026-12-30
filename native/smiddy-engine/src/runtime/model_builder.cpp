@@ -159,7 +159,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   } else if (mc.num_experts > 0 && mc.hidden_size <= 2048) {
     I->chunk_m = (init_total >= 14ULL * 1024 * 1024 * 1024) ? 4096 : 1024;
   } else if (mc.num_experts == 0 && mc.hidden_size <= 5376) {
-    I->chunk_m = (init_total >= 20ULL * 1024 * 1024 * 1024) ? 512 : RuntimeContext::kDefaultChunkM;
+    I->chunk_m = (init_total >= 14ULL * 1024 * 1024 * 1024) ? 1024 : RuntimeContext::kDefaultChunkM;
   } else {
     I->chunk_m = RuntimeContext::kDefaultChunkM;
   }

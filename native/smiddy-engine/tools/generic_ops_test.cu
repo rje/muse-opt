@@ -7474,6 +7474,83 @@ void test_sprint_7b() {
   }
 }
 
+void test_sprint_7c() {
+  std::mt19937 rng(7003);
+  std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+  auto run_q4_d128_case = [&](const char* tag, bool is_prefill, int M, int start_pos, bool ring) {
+    constexpr int Hq = 32, Hkv = 4, D = 128;
+    const int n_sc = D / 32;
+    const int cap = ring ? 2048 : (start_pos + M + 64);
+    const int window = ring ? 1024 : 0;
+    const size_t kv_bytes = static_cast<size_t>(cap) * Hkv * (D / 2);
+    const size_t sc_cnt = static_cast<size_t>(cap) * Hkv * n_sc;
+    std::vector<__nv_bfloat16> hq(static_cast<size_t>(M) * Hq * D);
+    for (auto& v : hq) v = __float2bfloat16_rn(dist(rng));
+    std::vector<uint8_t> hk(kv_bytes), hv(kv_bytes);
+    for (auto& b : hk) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& b : hv) b = static_cast<uint8_t>(rng() & 0xFF);
+    std::vector<uint16_t> hks(sc_cnt), hvs(sc_cnt);
+    for (size_t i = 0; i < sc_cnt; ++i) {
+      __half hh = __float2half(0.02f + 0.01f * static_cast<float>(i % 7));
+      hks[i] = *reinterpret_cast<uint16_t*>(&hh);
+      hvs[i] = *reinterpret_cast<uint16_t*>(&hh);
+    }
+    __nv_bfloat16 *dq = nullptr, *do0 = nullptr, *do1 = nullptr;
+    uint8_t *dk = nullptr, *dv = nullptr;
+    uint16_t *dks = nullptr, *dvs = nullptr;
+    check_cuda(cudaMalloc(&dq, hq.size() * 2), "7c_q");
+    check_cuda(cudaMalloc(&do0, hq.size() * 2), "7c_o0");
+    check_cuda(cudaMalloc(&do1, hq.size() * 2), "7c_o1");
+    check_cuda(cudaMalloc(&dk, hk.size()), "7c_k");
+    check_cuda(cudaMalloc(&dv, hv.size()), "7c_v");
+    check_cuda(cudaMalloc(&dks, hks.size() * 2), "7c_ks");
+    check_cuda(cudaMalloc(&dvs, hvs.size() * 2), "7c_vs");
+    check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "7c_cq");
+    check_cuda(cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice), "7c_ck");
+    check_cuda(cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice), "7c_cv");
+    check_cuda(cudaMemcpy(dks, hks.data(), hks.size() * 2, cudaMemcpyHostToDevice), "7c_cks");
+    check_cuda(cudaMemcpy(dvs, hvs.data(), hvs.size() * 2, cudaMemcpyHostToDevice), "7c_cvs");
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    if (is_prefill) {
+      setenv("SMIDDY_SDPA_PREFILL_GQA_Q4", "0", 1);
+      check_cuda(smiddy::cuda::generic_sdpa_q4(
+          dq, dk, dv, dks, dvs, do0, M, Hq, Hkv, D, start_pos, cap, window, ring, scale, 0, nullptr), "7c_pref0");
+      setenv("SMIDDY_SDPA_PREFILL_GQA_Q4", "1", 1);
+      check_cuda(smiddy::cuda::generic_sdpa_q4(
+          dq, dk, dv, dks, dvs, do1, M, Hq, Hkv, D, start_pos, cap, window, ring, scale, 0, nullptr), "7c_pref1");
+    } else {
+      setenv("SMIDDY_SDPA_DENSE_Q4_4W", "0", 1);
+      check_cuda(smiddy::cuda::generic_sdpa_q4(
+          dq, dk, dv, dks, dvs, do0, M, Hq, Hkv, D, start_pos, cap, window, ring, scale, 0, nullptr), "7c_dec0");
+      setenv("SMIDDY_SDPA_DENSE_Q4_4W", "1", 1);
+      check_cuda(smiddy::cuda::generic_sdpa_q4(
+          dq, dk, dv, dks, dvs, do1, M, Hq, Hkv, D, start_pos, cap, window, ring, scale, 0, nullptr), "7c_dec1");
+    }
+    check_cuda(cudaDeviceSynchronize(), "7c_sync");
+    std::vector<__nv_bfloat16> ho0(hq.size()), ho1(hq.size());
+    check_cuda(cudaMemcpy(ho0.data(), do0, ho0.size() * 2, cudaMemcpyDeviceToHost), "7c_co0");
+    check_cuda(cudaMemcpy(ho1.data(), do1, ho1.size() * 2, cudaMemcpyDeviceToHost), "7c_co1");
+    float max_e = 0.0f;
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    for (size_t i = 0; i < ho0.size(); ++i) {
+      float a = __bfloat162float(ho0[i]), b = __bfloat162float(ho1[i]);
+      max_e = std::max(max_e, std::fabs(a - b));
+      dot += double(a) * double(b); n0 += double(a) * double(a); n1 += double(b) * double(b);
+    }
+    double cos = dot / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+    if (!(max_e <= 5e-3f && cos >= 0.9999)) {
+      std::fprintf(stderr, "FAIL %s: max_err=%.6f cos=%.6f\n", tag, max_e, cos);
+      std::exit(1);
+    }
+    std::printf("  [OK] %s: max_err=%.6f cos=%.6f\n", tag, max_e, cos);
+    ++g_checks;
+    cudaFree(dq); cudaFree(do0); cudaFree(do1);
+    cudaFree(dk); cudaFree(dv); cudaFree(dks); cudaFree(dvs);
+  };
+  run_q4_d128_case("sprint_7c_sdpa_q4_d128_dec4w_m3_lin", false, 3, 1537, false);
+  run_q4_d128_case("sprint_7c_sdpa_q4_d128_dec4w_m6_ring", false, 6, 2048, true);
+}
+
 int main() {
   test_rmsnorm(4, 5376, true, false, "rmsnorm_5376_bf16w");
   test_rmsnorm(4, 256, true, true, "rmsnorm_256_fp32w");
@@ -7600,6 +7677,8 @@ int main() {
   test_sprint_7a();
   // Sprint 7B: GDN chunk WY prep fast kernel (smem Q, resident sK, fused K-scale+V load)
   test_sprint_7b();
+  // Sprint 7C: Qwen3 Q4 D=128 4-warp cooperative decode
+  test_sprint_7c();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }
