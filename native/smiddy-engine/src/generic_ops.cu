@@ -282,11 +282,12 @@ __global__ void generic_qk_norm_rope_kv_write_kernel(
     bool ring_mode,
     bool apply_v_norm,
     bool k_eq_v,
-    float eps) {
+    float eps,
+    const int32_t* __restrict__ d_pos_opt) {
   // Grid: (Hq + Hkv, M). One block per (head, token).
   int m = blockIdx.y;
   int h_idx = blockIdx.x;
-  int pos = start_pos + m;
+  int pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
   int half_d = D >> 1;
 
   extern __shared__ float smem_head[];  // D floats
@@ -483,13 +484,14 @@ __global__ void generic_sdpa_bf16_warp_kernel(
     int cache_cap,
     int window_size,
     bool ring_mode,
-    float scale) {
+    float scale,
+    const int32_t* __restrict__ d_pos_opt) {
   constexpr int D = VEC_PAIRS * 64;
   constexpr int E = 2 * VEC_PAIRS;
   int lane = threadIdx.x;
   int hq = blockIdx.x;
   int m = blockIdx.y;
-  int q_pos = start_pos + m;
+  int q_pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
   int gqa = Hq / Hkv;
   int hkv = hq / gqa;
 
@@ -597,6 +599,38 @@ __global__ void generic_argmax_f32_kernel(
   int32_t best_i = 0;
   for (int i = threadIdx.x; i < V; i += blockDim.x) {
     float v = logits[i];
+    if (v > best_v) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  s_val[threadIdx.x] = best_v;
+  s_idx[threadIdx.x] = best_i;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      if (s_val[threadIdx.x + stride] > s_val[threadIdx.x] ||
+          (s_val[threadIdx.x + stride] == s_val[threadIdx.x] &&
+           s_idx[threadIdx.x + stride] < s_idx[threadIdx.x])) {
+        s_val[threadIdx.x] = s_val[threadIdx.x + stride];
+        s_idx[threadIdx.x] = s_idx[threadIdx.x + stride];
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) *out_id = s_idx[0];
+}
+
+__global__ void generic_argmax_bf16_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    int V,
+    int32_t* __restrict__ out_id) {
+  __shared__ float s_val[256];
+  __shared__ int32_t s_idx[256];
+  float best_v = -INFINITY;
+  int32_t best_i = 0;
+  for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    float v = __bfloat162float(logits[i]);
     if (v > best_v) {
       best_v = v;
       best_i = i;
@@ -847,6 +881,129 @@ __global__ void generic_bf16_gemm_tiled_kernel(
   }
 }
 
+// Zero-dependency BF16 Tensor-Core GEMM (sm_86 / sm_89 / sm_120a):
+//   y[M, N] = x[M, K] @ w[N, K]^T   (FP32 accumulation, 64x64x32 tile, 4 warps = 128 threads)
+__global__ void __launch_bounds__(128)
+generic_bf16_gemm_mma_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int M,
+    int N,
+    int K) {
+  constexpr int BM = 64;
+  constexpr int BN = 64;
+  constexpr int BK = 32;
+  __shared__ alignas(16) __nv_bfloat16 sA[BM][BK];
+  __shared__ alignas(16) __nv_bfloat16 sB[BN][BK];
+
+  int wid = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int group = lane >> 2;
+  int tid = lane & 3;
+  int warp_m = (wid >> 1) * 32;
+  int warp_n = (wid & 1) * 32;
+  int m_base = blockIdx.y * BM;
+  int n_base = blockIdx.x * BN;
+
+  float acc[2][4][4];
+  #pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
+
+  const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+  for (int k0 = 0; k0 < K; k0 += BK) {
+    // 256 uint4s per matrix across 128 threads -> 2 uint4 loads each.
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < (BM * BK) / 8; idx += 128) {
+      int r = idx >> 2;
+      int c8 = (idx & 3) << 3;
+      int gm = m_base + r;
+      int gk = k0 + c8;
+      uint4 v = (gm < M && gk < K)
+                    ? *reinterpret_cast<const uint4*>(x + static_cast<size_t>(gm) * K + gk)
+                    : zero4;
+      *reinterpret_cast<uint4*>(&sA[r][c8]) = v;
+    }
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < (BN * BK) / 8; idx += 128) {
+      int r = idx >> 2;
+      int c8 = (idx & 3) << 3;
+      int gn = n_base + r;
+      int gk = k0 + c8;
+      uint4 v = (gn < N && gk < K)
+                    ? *reinterpret_cast<const uint4*>(w + static_cast<size_t>(gn) * K + gk)
+                    : zero4;
+      *reinterpret_cast<uint4*>(&sB[r][c8]) = v;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      int kc = ks * 16 + tid * 2;
+      uint32_t a_reg[2][4];
+      #pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        int r0 = warp_m + mt * 16 + group;
+        a_reg[mt][0] = *reinterpret_cast<const uint32_t*>(&sA[r0][kc]);
+        a_reg[mt][1] = *reinterpret_cast<const uint32_t*>(&sA[r0 + 8][kc]);
+        a_reg[mt][2] = *reinterpret_cast<const uint32_t*>(&sA[r0][kc + 8]);
+        a_reg[mt][3] = *reinterpret_cast<const uint32_t*>(&sA[r0 + 8][kc + 8]);
+      }
+      #pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        int rn = warp_n + nt * 8 + group;
+        uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[rn][kc]);
+        uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[rn][kc + 8]);
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          asm volatile(
+              "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+              "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+              : "+f"(acc[mt][nt][0]), "+f"(acc[mt][nt][1]),
+                "+f"(acc[mt][nt][2]), "+f"(acc[mt][nt][3])
+              : "r"(a_reg[mt][0]), "r"(a_reg[mt][1]),
+                "r"(a_reg[mt][2]), "r"(a_reg[mt][3]),
+                "r"(b0), "r"(b1));
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const bool vec_store = ((N & 1) == 0) && ((reinterpret_cast<uintptr_t>(y) & 3u) == 0);
+  #pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    int r0 = m_base + warp_m + mt * 16 + group;
+    int r1 = r0 + 8;
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      int c0 = n_base + warp_n + nt * 8 + tid * 2;
+      if (r0 < M) {
+        if (vec_store && c0 + 1 < N) {
+          *reinterpret_cast<__nv_bfloat162*>(y + static_cast<size_t>(r0) * N + c0) =
+              __floats2bfloat162_rn(acc[mt][nt][0], acc[mt][nt][1]);
+        } else {
+          if (c0 < N) y[static_cast<size_t>(r0) * N + c0] = __float2bfloat16_rn(acc[mt][nt][0]);
+          if (c0 + 1 < N) y[static_cast<size_t>(r0) * N + c0 + 1] = __float2bfloat16_rn(acc[mt][nt][1]);
+        }
+      }
+      if (r1 < M) {
+        if (vec_store && c0 + 1 < N) {
+          *reinterpret_cast<__nv_bfloat162*>(y + static_cast<size_t>(r1) * N + c0) =
+              __floats2bfloat162_rn(acc[mt][nt][2], acc[mt][nt][3]);
+        } else {
+          if (c0 < N) y[static_cast<size_t>(r1) * N + c0] = __float2bfloat16_rn(acc[mt][nt][2]);
+          if (c0 + 1 < N) y[static_cast<size_t>(r1) * N + c0 + 1] = __float2bfloat16_rn(acc[mt][nt][3]);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 cudaError_t generic_rmsnorm_bf16(
@@ -897,9 +1054,16 @@ cudaError_t generic_bf16_linear(
       generic_bf16_gemv_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(x, w, y, M, N, K);
     }
   } else {
-    dim3 block(16, 16);
-    dim3 grid((N + 15) / 16, (M + 15) / 16);
-    generic_bf16_gemm_tiled_kernel<<<grid, block, 0, stream>>>(x, w, y, M, N, K);
+    bool aligned16 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0;
+    if ((K & 15) == 0 && aligned16) {
+      dim3 block(128);
+      dim3 grid((N + 63) / 64, (M + 63) / 64);
+      generic_bf16_gemm_mma_kernel<<<grid, block, 0, stream>>>(x, w, y, M, N, K);
+    } else {
+      dim3 block(16, 16);
+      dim3 grid((N + 15) / 16, (M + 15) / 16);
+      generic_bf16_gemm_tiled_kernel<<<grid, block, 0, stream>>>(x, w, y, M, N, K);
+    }
   }
   return cudaGetLastError();
 }
@@ -1048,7 +1212,8 @@ cudaError_t generic_qk_norm_rope_kv_write(
     bool apply_v_norm,
     bool k_eq_v,
     float eps,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   if (M <= 0 || Hq <= 0 || Hkv <= 0 || (D != 64 && D != 128 && D != 256 && D != 512)) {
     return cudaErrorInvalidValue;
   }
@@ -1058,7 +1223,7 @@ cudaError_t generic_qk_norm_rope_kv_write(
   generic_qk_norm_rope_kv_write_kernel<<<grid, threads, smem, stream>>>(
       q_in, k_in, v_in, q_norm_bf16, q_norm_f32, k_norm_bf16, k_norm_f32, inv_freq,
       q_out, k_cache, v_cache, Hq, Hkv, D, start_pos, cache_cap, window_size,
-      ring_mode, apply_v_norm, k_eq_v, eps);
+      ring_mode, apply_v_norm, k_eq_v, eps, d_pos_opt);
   return cudaGetLastError();
 }
 
@@ -1076,21 +1241,22 @@ cudaError_t generic_sdpa_bf16(
     int window_size,
     bool ring_mode,
     float scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   if (M <= 0 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0) return cudaErrorInvalidValue;
   dim3 grid(Hq, M);
   if (D == 64) {
     generic_sdpa_bf16_warp_kernel<1><<<grid, 32, 0, stream>>>(
-        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale);
+        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
   } else if (D == 128) {
     generic_sdpa_bf16_warp_kernel<2><<<grid, 32, 0, stream>>>(
-        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale);
+        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
   } else if (D == 256) {
     generic_sdpa_bf16_warp_kernel<4><<<grid, 32, 0, stream>>>(
-        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale);
+        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
   } else if (D == 512) {
     generic_sdpa_bf16_warp_kernel<8><<<grid, 32, 0, stream>>>(
-        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale);
+        q, k_cache, v_cache, out, Hq, Hkv, start_pos, cache_cap, window_size, ring_mode, scale, d_pos_opt);
   } else {
     return cudaErrorInvalidValue;
   }
@@ -1145,6 +1311,16 @@ cudaError_t generic_argmax_f32(
     cudaStream_t stream) {
   if (vocab_size <= 0) return cudaErrorInvalidValue;
   generic_argmax_f32_kernel<<<1, 256, 0, stream>>>(logits, vocab_size, out_id);
+  return cudaGetLastError();
+}
+
+cudaError_t generic_argmax_bf16(
+    const __nv_bfloat16* logits,
+    int vocab_size,
+    int32_t* out_id,
+    cudaStream_t stream) {
+  if (vocab_size <= 0) return cudaErrorInvalidValue;
+  generic_argmax_bf16_kernel<<<1, 256, 0, stream>>>(logits, vocab_size, out_id);
   return cudaGetLastError();
 }
 

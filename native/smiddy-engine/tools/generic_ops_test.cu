@@ -143,6 +143,110 @@ void test_bf16_linear() {
   test_bf16_linear_case(17, 256, 512, "bf16_linear_tiled_17x256x512");
   test_bf16_linear_case(1, 256, 512, "bf16_linear_vec8_1x256x512");
   test_bf16_linear_case(3, 128, 130, "bf16_linear_scalar_3x128x130");
+  test_bf16_linear_case(64, 64, 64, "bf16_linear_mma_64x64x64");
+  test_bf16_linear_case(19, 71, 48, "bf16_linear_mma_19x71x48_oddN");
+}
+
+void test_argmax_bf16() {
+  int V = 1037;
+  std::vector<__nv_bfloat16> h(V, f2b(-2.0f));
+  // Tie across threads/blocks at indices 173 and 891 -> must return lowest index 173.
+  h[173] = f2b(7.5f);
+  h[891] = f2b(7.5f);
+  h[512] = f2b(7.0f);
+  __nv_bfloat16* d_in = nullptr;
+  int32_t* d_out = nullptr;
+  check_cuda(cudaMalloc(&d_in, V * 2), "argmax_in");
+  check_cuda(cudaMalloc(&d_out, 4), "argmax_out");
+  check_cuda(cudaMemcpy(d_in, h.data(), V * 2, cudaMemcpyHostToDevice), "h2d argmax");
+  check_cuda(smiddy::cuda::generic_argmax_bf16(d_in, V, d_out, nullptr), "argmax_bf16");
+  int32_t got = -1;
+  check_cuda(cudaMemcpy(&got, d_out, 4, cudaMemcpyDeviceToHost), "d2h argmax");
+  if (got != 173) {
+    std::fprintf(stderr, "FAIL argmax_bf16 tie-break: got=%d ref=173\n", got);
+    std::exit(1);
+  }
+  cudaFree(d_in);
+  cudaFree(d_out);
+  ++g_checks;
+}
+
+void test_d_pos_opt() {
+  int M = 1, Hq = 8, Hkv = 2, D = 128, cache_cap = 32, pos = 13;
+  float eps = 1e-6f, scale = 1.0f / std::sqrt(static_cast<float>(D));
+  std::vector<__nv_bfloat16> hq(Hq * D), hk(Hkv * D), hv(Hkv * D), hqn(D), hkn(D);
+  std::vector<__nv_bfloat16> hkc(cache_cap * Hkv * D), hvc(cache_cap * Hkv * D);
+  std::vector<float> hinv(D / 2, 0.0f);
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(static_cast<int>(i) + 101));
+  for (size_t i = 0; i < hk.size(); ++i) hk[i] = f2b(deterministic_rand(static_cast<int>(i) + 202));
+  for (size_t i = 0; i < hv.size(); ++i) hv[i] = f2b(deterministic_rand(static_cast<int>(i) + 303));
+  for (size_t i = 0; i < hkc.size(); ++i) {
+    hkc[i] = f2b(deterministic_rand(static_cast<int>(i) + 404) * 0.25f);
+    hvc[i] = f2b(deterministic_rand(static_cast<int>(i) + 505) * 0.25f);
+  }
+  for (int d = 0; d < D; ++d) { hqn[d] = f2b(1.0f); hkn[d] = f2b(1.0f); }
+  for (int j = 0; j < D / 2; ++j) hinv[j] = 1.0f / std::pow(1e4f, (2.0f * j) / float(D));
+
+  __nv_bfloat16 *dq, *dk, *dv, *dqn, *dkn, *dqo0, *dqo1, *dkc0, *dvc0, *dkc1, *dvc1, *dao0, *dao1;
+  float* dinv;
+  int32_t* dpos;
+  check_cuda(cudaMalloc(&dq, hq.size() * 2), "dq");
+  check_cuda(cudaMalloc(&dk, hk.size() * 2), "dk");
+  check_cuda(cudaMalloc(&dv, hv.size() * 2), "dv");
+  check_cuda(cudaMalloc(&dqn, D * 2), "dqn");
+  check_cuda(cudaMalloc(&dkn, D * 2), "dkn");
+  check_cuda(cudaMalloc(&dinv, (D / 2) * 4), "dinv");
+  check_cuda(cudaMalloc(&dqo0, hq.size() * 2), "dqo0");
+  check_cuda(cudaMalloc(&dqo1, hq.size() * 2), "dqo1");
+  check_cuda(cudaMalloc(&dkc0, hkc.size() * 2), "dkc0");
+  check_cuda(cudaMalloc(&dvc0, hvc.size() * 2), "dvc0");
+  check_cuda(cudaMalloc(&dkc1, hkc.size() * 2), "dkc1");
+  check_cuda(cudaMalloc(&dvc1, hvc.size() * 2), "dvc1");
+  check_cuda(cudaMalloc(&dao0, hq.size() * 2), "dao0");
+  check_cuda(cudaMalloc(&dao1, hq.size() * 2), "dao1");
+  check_cuda(cudaMalloc(&dpos, 4), "dpos");
+
+  check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "h2d dq");
+  check_cuda(cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice), "h2d dk");
+  check_cuda(cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice), "h2d dv");
+  check_cuda(cudaMemcpy(dqn, hqn.data(), D * 2, cudaMemcpyHostToDevice), "h2d dqn");
+  check_cuda(cudaMemcpy(dkn, hkn.data(), D * 2, cudaMemcpyHostToDevice), "h2d dkn");
+  check_cuda(cudaMemcpy(dinv, hinv.data(), (D / 2) * 4, cudaMemcpyHostToDevice), "h2d dinv");
+  check_cuda(cudaMemcpy(dkc0, hkc.data(), hkc.size() * 2, cudaMemcpyHostToDevice), "h2d dkc0");
+  check_cuda(cudaMemcpy(dvc0, hvc.data(), hvc.size() * 2, cudaMemcpyHostToDevice), "h2d dvc0");
+  check_cuda(cudaMemcpy(dkc1, hkc.data(), hkc.size() * 2, cudaMemcpyHostToDevice), "h2d dkc1");
+  check_cuda(cudaMemcpy(dvc1, hvc.data(), hvc.size() * 2, cudaMemcpyHostToDevice), "h2d dvc1");
+  check_cuda(cudaMemcpy(dpos, &pos, 4, cudaMemcpyHostToDevice), "h2d dpos");
+
+  check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+      dq, dk, dv, dqn, nullptr, dkn, nullptr, dinv,
+      dqo0, dkc0, dvc0, M, Hq, Hkv, D, pos, cache_cap, 0, false, false, false, eps, nullptr, nullptr),
+      "qk_host_pos");
+  check_cuda(smiddy::cuda::generic_sdpa_bf16(
+      dqo0, dkc0, dvc0, dao0, M, Hq, Hkv, D, pos, cache_cap, 0, false, scale, nullptr, nullptr),
+      "sdpa_host_pos");
+
+  check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+      dq, dk, dv, dqn, nullptr, dkn, nullptr, dinv,
+      dqo1, dkc1, dvc1, M, Hq, Hkv, D, 0, cache_cap, 0, false, false, false, eps, nullptr, dpos),
+      "qk_dev_pos");
+  check_cuda(smiddy::cuda::generic_sdpa_bf16(
+      dqo1, dkc1, dvc1, dao1, M, Hq, Hkv, D, 0, cache_cap, 0, false, scale, nullptr, dpos),
+      "sdpa_dev_pos");
+
+  std::vector<__nv_bfloat16> o0(hq.size()), o1(hq.size()), q0(hq.size()), q1(hq.size());
+  check_cuda(cudaMemcpy(o0.data(), dao0, o0.size() * 2, cudaMemcpyDeviceToHost), "d2h o0");
+  check_cuda(cudaMemcpy(o1.data(), dao1, o1.size() * 2, cudaMemcpyDeviceToHost), "d2h o1");
+  check_cuda(cudaMemcpy(q0.data(), dqo0, q0.size() * 2, cudaMemcpyDeviceToHost), "d2h q0");
+  check_cuda(cudaMemcpy(q1.data(), dqo1, q1.size() * 2, cudaMemcpyDeviceToHost), "d2h q1");
+  for (size_t i = 0; i < o0.size(); ++i) {
+    check_close("d_pos_opt_q", b2f(q1[i]), b2f(q0[i]), 0.0f);
+    check_close("d_pos_opt_o", b2f(o1[i]), b2f(o0[i]), 0.0f);
+  }
+  cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dqn); cudaFree(dkn); cudaFree(dinv);
+  cudaFree(dqo0); cudaFree(dqo1); cudaFree(dkc0); cudaFree(dvc0); cudaFree(dkc1); cudaFree(dvc1);
+  cudaFree(dao0); cudaFree(dao1); cudaFree(dpos);
+  ++g_checks;
 }
 
 void test_fusion_helpers() {
@@ -415,6 +519,8 @@ int main() {
   test_rmsnorm(4, 512, false, false, "v_norm_512_unscaled");
   test_geglu();
   test_bf16_linear();
+  test_argmax_bf16();
+  test_d_pos_opt();
   test_fusion_helpers();
   test_qk_rope_and_sdpa(1, 32, 16, 256, 16, false, 1.0f, "gemma4_swa_d256_decode");
   test_qk_rope_and_sdpa(17, 32, 16, 256, 32, false, 1.0f, "gemma4_swa_d256_prefill");

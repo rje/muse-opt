@@ -151,7 +151,8 @@ cudaError_t generic_qk_norm_rope_kv_write(
     bool apply_v_norm,
     bool k_eq_v,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // Online-softmax causal GQA SDPA for runtime D in {64, 128, 256, 512}, arbitrary scale
 // (1.0f for Gemma 4, 1/sqrt(D) for standard/Qwen), and optional sliding window.
@@ -170,7 +171,8 @@ cudaError_t generic_sdpa_bf16(
     int window_size,
     bool ring_mode,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // Computes dst[i] = (residual[i] + sublayer[i]) * scale (where scale comes from host_scale
 // unless d_scale != nullptr, which supports Gemma 4 per-layer learned layer_scalar).
@@ -200,6 +202,13 @@ cudaError_t generic_bf16_to_f32(
 // Single-row argmax over FP32 logits [vocab_size] -> device int32 *out_id (lowest index on tie).
 cudaError_t generic_argmax_f32(
     const float* logits,
+    int vocab_size,
+    int32_t* out_id,
+    cudaStream_t stream);
+
+// Single-row argmax directly over BF16 logits [vocab_size] -> device int32 *out_id (lowest index on tie).
+cudaError_t generic_argmax_bf16(
+    const __nv_bfloat16* logits,
     int vocab_size,
     int32_t* out_id,
     cudaStream_t stream);
