@@ -71,6 +71,19 @@ struct PleNgramModule {
   void free_all();
   void reset_state(cudaStream_t st);
 
+  // Hoisted host-side n-gram hash + gather + async H2D into ctx.ple_emb_buf.
+  // Safe to call before CUDA graph capture/launch.
+  cudaError_t prepare_host(
+      RuntimeContext& ctx,
+      const int32_t* host_toks,
+      int M);
+
+  // Pure-GPU gating + dilated causal Conv1D reading ctx.ple_emb_buf (CUDA-graph-capturable).
+  cudaError_t run_gpu(
+      RuntimeContext& ctx,
+      int M,
+      __nv_bfloat16* x_hc);
+
   cudaError_t run(
       RuntimeContext& ctx,
       const int32_t* host_toks,

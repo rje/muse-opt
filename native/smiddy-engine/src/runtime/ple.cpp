@@ -220,11 +220,10 @@ void PleNgramModule::reset_state(cudaStream_t st) {
   }
 }
 
-cudaError_t PleNgramModule::run(
+cudaError_t PleNgramModule::prepare_host(
     RuntimeContext& ctx,
     const int32_t* host_toks,
-    int M,
-    __nv_bfloat16* x_hc) {
+    int M) {
   if (!enabled || !host_toks || M <= 0) return cudaErrorInvalidValue;
 
   // Build token history = [prev_tokens; host_toks] and compute exact hashed n-gram gather on host.
@@ -309,12 +308,19 @@ cudaError_t PleNgramModule::run(
     prev_tokens[i] = hist[hist_len - context_len + i];
   }
 
-  const int hcH = hc_count * H;
-  cudaError_t ce = cudaMemcpyAsync(
+  return cudaMemcpyAsync(
       ctx.ple_emb_buf, h_ple_pin,
       static_cast<size_t>(M) * ple_embed_dim * sizeof(__nv_bfloat16),
       cudaMemcpyHostToDevice, ctx.stream);
-  if (ce == cudaSuccess) ce = run_linear(ctx, key_proj, ctx.ple_emb_buf, ctx.ple_k_buf, M);
+}
+
+cudaError_t PleNgramModule::run_gpu(
+    RuntimeContext& ctx,
+    int M,
+    __nv_bfloat16* x_hc) {
+  if (!enabled || M <= 0) return cudaErrorInvalidValue;
+  const int hcH = hc_count * H;
+  cudaError_t ce = run_linear(ctx, key_proj, ctx.ple_emb_buf, ctx.ple_k_buf, M);
   if (ce == cudaSuccess) {
     ce = cuda::generic_group_rmsnorm_bf16(
         ctx.ple_k_buf, norm_key, ctx.ple_k_buf, M, hcH, H, ctx.mc.norm_eps, true, ctx.stream);
@@ -346,6 +352,16 @@ cudaError_t PleNgramModule::run(
         x_hc, ctx.ple_gv_buf, x_hc, int64_t(M) * hcH, 1.0f, nullptr, ctx.stream);
   }
   return ce;
+}
+
+cudaError_t PleNgramModule::run(
+    RuntimeContext& ctx,
+    const int32_t* host_toks,
+    int M,
+    __nv_bfloat16* x_hc) {
+  cudaError_t ce = prepare_host(ctx, host_toks, M);
+  if (ce != cudaSuccess) return ce;
+  return run_gpu(ctx, M, x_hc);
 }
 
 }  // namespace smiddy::runtime

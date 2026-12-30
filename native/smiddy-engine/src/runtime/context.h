@@ -34,9 +34,11 @@ struct CompiledLayer {
 };
 
 struct RuntimeContext {
-  static constexpr int kChunkM = 256;
+  static constexpr int kDefaultChunkM = 256;
+  static constexpr int kMoeGroupedSubM = 256;
   static constexpr int kMaxVerifyM = 9;
-  static constexpr int kQsaBatch = 16;
+  static constexpr int kQsaBatch = 64;
+  int chunk_m = kDefaultChunkM;
 
   WeightArchive archive;
   ModelConfig mc;
@@ -75,9 +77,12 @@ struct RuntimeContext {
   std::vector<CompiledLayer> layers;
   std::unique_ptr<IDrafter> drafter;
 
-  // Persistent M=1 greedy decode CUDA graph state.
+  // Persistent M=1 greedy decode CUDA graph state (dense + QSA sparse variants).
   cudaGraphExec_t decode_graph = nullptr;
+  cudaGraphExec_t decode_graph_sparse = nullptr;
   cudaGraphExec_t res_prefix_graph = nullptr;
+  cudaGraphExec_t res_prefix_graph_sparse = nullptr;
+  int qsa_budget = 0;
   int first_offload_layer = 0;
   bool use_full_decode_graph = false;
   bool use_prefix_decode_graph = false;
@@ -151,6 +156,7 @@ struct RuntimeContext {
   __nv_bfloat16* exp_out_buf = nullptr;
   int32_t* h_topk_ids_pin = nullptr;
   float* h_topk_weights_pin = nullptr;
+  int32_t* h_exp_row_ids_pin = nullptr;
   int32_t* h_exp_slot_ids_pin = nullptr;
   int moe_tile_meta_cap = 0;   // n_assign_max + max_E (3 int32 per tile)
   int32_t* d_moe_tile_meta = nullptr;
@@ -163,7 +169,9 @@ struct RuntimeContext {
   int max_kv_dim = 0;
   int max_ffn = 0;
 
-  // Qwen4 hybrid MoE scratch buffers (allocated only when enabled by model config).
+  // Qwen4 hybrid MoE scratch buffers (non-overlapping mixer views alias `mixer_scratch`).
+  uint8_t* mixer_scratch = nullptr;
+  float* gdn_chunk_scratch = nullptr;
   __nv_bfloat16* x_hc = nullptr;
   __nv_bfloat16* hc_norm_buf = nullptr;
   __nv_bfloat16* hc_down_buf = nullptr;
@@ -193,7 +201,9 @@ struct RuntimeContext {
   ~RuntimeContext() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
+    if (decode_graph_sparse) { cudaGraphExecDestroy(decode_graph_sparse); decode_graph_sparse = nullptr; }
     if (res_prefix_graph) { cudaGraphExecDestroy(res_prefix_graph); res_prefix_graph = nullptr; }
+    if (res_prefix_graph_sparse) { cudaGraphExecDestroy(res_prefix_graph_sparse); res_prefix_graph_sparse = nullptr; }
     if (lru_hits + lru_misses > 0) {
       std::fprintf(stderr, "[smiddy] MoE LRU cache stats: hits=%llu misses=%llu (hit_rate=%.1f%%, slots=%d)\n",
                    static_cast<unsigned long long>(lru_hits),
@@ -217,10 +227,9 @@ struct RuntimeContext {
     f(final_norm);
     final_hc.free_all();
     for (auto& L : layers) L.free_all();
+    f(mixer_scratch); f(gdn_chunk_scratch);
     f(x_hc); f(hc_norm_buf); f(hc_down_buf); f(hc_up_buf); f(hc_inj_buf);
-    f(q_gate_buf); f(q_gate_out);
-    f(gdn_qkv_buf); f(gdn_conv_out); f(gdn_z_buf); f(gdn_a_buf); f(gdn_b_buf); f(gdn_y_buf);
-    f(ple_emb_buf); f(ple_k_buf); f(ple_q_buf); f(ple_v_buf); f(ple_gv_buf);
+    f(ple_emb_buf);
     f(shared_mlp_out); f(shared_gate_buf);
     f(qsa_qk_buf); f(qsa_q_buf); f(qsa_k_buf); f(qsa_scores_buf); f(qsa_sel_groups);
     f(d_lin_b[0]); f(d_lin_b[1]); f(d_lin_s[0]); f(d_lin_s[1]);
@@ -238,6 +247,7 @@ struct RuntimeContext {
     if (dma_stream) cudaStreamDestroy(dma_stream);
     if (h_topk_ids_pin) cudaFreeHost(h_topk_ids_pin);
     if (h_topk_weights_pin) cudaFreeHost(h_topk_weights_pin);
+    if (h_exp_row_ids_pin) cudaFreeHost(h_exp_row_ids_pin);
     if (h_exp_slot_ids_pin) cudaFreeHost(h_exp_slot_ids_pin);
     if (h_moe_tile_meta_pin) cudaFreeHost(h_moe_tile_meta_pin);
     if (h_moe_batch_meta_pin) cudaFreeHost(h_moe_batch_meta_pin);

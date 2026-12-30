@@ -102,7 +102,7 @@ cudaError_t AttentionMixer::run(
         ctx.mc.use_v_norm, ctx.mc.norm_eps,
         ctx.stream, d_pos_opt, norm_1plus, rotary_dim);
   }
-  const bool use_sparse = qsa.enabled && (start_pos + M > qsa.budget) && (d_pos_opt == nullptr);
+  const bool use_sparse = qsa.enabled && (start_pos + M > qsa.budget);
   if (ce == cudaSuccess && qsa.enabled) {
     int qi_dim = qsa.n_q_heads * qsa.head_dim;
     int ki_dim = qsa.head_dim;
@@ -123,7 +123,7 @@ cudaError_t AttentionMixer::run(
           ctx.qsa_k_buf, qsa.k_layernorm, qsa.inv_freq,
           qsa.idx_k_tail, qsa.idx_k_cache,
           M, start_pos, qsa.head_dim, qsa.rotary_dim, qsa.compress_ratio,
-          qsa.max_groups, ctx.mc.norm_eps, ctx.stream);
+          qsa.max_groups, ctx.mc.norm_eps, ctx.stream, d_pos_opt);
     }
     if (ce == cudaSuccess && use_sparse) {
       for (int r = 0; r < M && ce == cudaSuccess; r += RuntimeContext::kQsaBatch) {
@@ -135,7 +135,7 @@ cudaError_t AttentionMixer::run(
             ctx.qsa_sel_groups + static_cast<size_t>(r) * qsa.group_budget,
             b, start_pos + r, qsa.n_q_heads, qsa.head_dim, qsa.rotary_dim,
             qsa.compress_ratio, qsa.group_budget, qsa.max_groups,
-            ctx.mc.norm_eps, ctx.stream);
+            ctx.mc.norm_eps, ctx.stream, d_pos_opt);
       }
     }
   }
@@ -147,14 +147,14 @@ cudaError_t AttentionMixer::run(
             ctx.qsa_sel_groups, ctx.attn_out,
             M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
             start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
-            scale, ctx.stream);
+            scale, ctx.stream, d_pos_opt);
       } else {
         ce = cuda::generic_sdpa_sparse_bf16(
             ctx.q_rope, kv.k_cache, kv.v_cache,
             ctx.qsa_sel_groups, ctx.attn_out,
             M, ctx.mc.num_heads, kv.kv_heads, kv.head_dim,
             start_pos, kv.cache_cap, qsa.compress_ratio, qsa.group_budget,
-            scale, ctx.stream);
+            scale, ctx.stream, d_pos_opt);
       }
     } else {
       ce = kv.attend(
@@ -222,7 +222,8 @@ cudaError_t GatedDeltaNetMixer::run(RuntimeContext& ctx, int M) const {
   if (ce == cudaSuccess) {
     ce = cuda::generic_gated_delta_rule_bf16(
         ctx.gdn_conv_out, ctx.gdn_a_buf, ctx.gdn_b_buf, A_log, dt_bias,
-        S_state, ctx.gdn_y_buf, M, n_k_heads, n_v_heads, dk, dv, ctx.stream);
+        S_state, ctx.gdn_y_buf, M, n_k_heads, n_v_heads, dk, dv, ctx.stream,
+        ctx.gdn_chunk_scratch);
   }
   if (ce == cudaSuccess) {
     ce = cuda::generic_rmsnorm_gated_bf16(

@@ -49,6 +49,16 @@ std::unique_ptr<RuntimeContext> build_runtime(
     set_err(err_buf, err_cap, "GenericEngine: CUDA stream / Marlin scratch init failed");
     return nullptr;
   }
+  {
+    int cc_major = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+    bool f16acc = true;
+    if (const char* fe = std::getenv("SMIDDY_PREFILL_F16ACC")) f16acc = (std::string(fe) != "0");
+    bool pdl = (cc_major >= 9);
+    if (const char* pe = std::getenv("SMIDDY_PDL")) pdl = (std::string(pe) != "0");
+    cuda::set_marlin_prefill_f16acc_enabled(f16acc);
+    cuda::set_marlin_pdl_enabled(pdl);
+  }
 
   // Auto-detect HF prefix ("model.language_model" for Gemma 4 multimodal checkpoints, else "model").
   const std::string base_pfx =
@@ -57,6 +67,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
           : "model";
 
   int max_ctx = std::max(64, cfg->max_ctx);
+  I->chunk_m = (mc.num_experts > 0 && mc.hidden_size <= 2048) ? 1024 : RuntimeContext::kDefaultChunkM;
+  if (const char* ce_env = std::getenv("SMIDDY_PREFILL_CHUNK_M")) {
+    int cmv = std::atoi(ce_env);
+    if (cmv >= 64) I->chunk_m = std::clamp(cmv, 64, 4096);
+  }
+  I->chunk_m = std::min(I->chunk_m, max_ctx);
   I->layers.resize(mc.num_layers);
   I->hc_active = (mc.hc_count > 1);
   bool has_gdn = false;
@@ -92,8 +108,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
       continue;
     }
     auto& kv = I->layers[li].seq_mixer.attn.kv;
-    kv.configure(mc, li, max_ctx, RuntimeContext::kChunkM, I->use_i8_kv);
-    total_kv_bytes += KvLayerCache::estimate_bytes(mc, li, max_ctx, RuntimeContext::kChunkM, I->use_i8_kv);
+    kv.configure(mc, li, max_ctx, I->chunk_m, I->use_i8_kv);
+    total_kv_bytes += KvLayerCache::estimate_bytes(mc, li, max_ctx, I->chunk_m, I->use_i8_kv);
     max_head_dim = std::max(max_head_dim, kv.head_dim);
     I->max_q_dim = std::max(I->max_q_dim, mc.num_heads * kv.head_dim);
     I->max_kv_dim = std::max(I->max_kv_dim, kv.kv_heads * kv.head_dim);
@@ -135,13 +151,14 @@ std::unique_ptr<RuntimeContext> build_runtime(
     long mb = std::atol(hr_env);
     if (mb > 0) headroom_bytes = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
   }
-  const uint64_t cm_u64 = RuntimeContext::kChunkM;
+  const uint64_t cm_u64 = static_cast<uint64_t>(I->chunk_m);
   const uint64_t tk_u64 = static_cast<uint64_t>(std::max(1, I->max_top_k));
-  const uint64_t moe_n_assign_u64 = (I->max_E > 0) ? (cm_u64 * tk_u64) : 0ULL;
+  const uint64_t moe_sub_assign_u64 =
+      (I->max_E > 0) ? std::max<uint64_t>(cm_u64, static_cast<uint64_t>(RuntimeContext::kMoeGroupedSubM) * tk_u64) : 0ULL;
   const int moe_ffn_est = (mc.moe_intermediate_size > 0) ? mc.moe_intermediate_size : mc.ffn_dim;
-  const uint64_t moe_gu_elems = (I->max_E > 0) ? (moe_n_assign_u64 * 2ULL * uint64_t(moe_ffn_est)) : 0ULL;
-  const uint64_t moe_mid_elems = (I->max_E > 0) ? (moe_n_assign_u64 * uint64_t(moe_ffn_est)) : 0ULL;
-  const uint64_t moe_out_elems = (I->max_E > 0) ? (moe_n_assign_u64 * uint64_t(mc.hidden_size)) : 0ULL;
+  const uint64_t moe_gu_elems = (I->max_E > 0) ? (moe_sub_assign_u64 * 2ULL * uint64_t(moe_ffn_est)) : 0ULL;
+  const uint64_t moe_mid_elems = (I->max_E > 0) ? (moe_sub_assign_u64 * uint64_t(moe_ffn_est)) : 0ULL;
+  const uint64_t moe_out_elems = (I->max_E > 0) ? (moe_sub_assign_u64 * uint64_t(mc.hidden_size)) : 0ULL;
   uint64_t exact_scratch_bytes =
       2ULL * (cm_u64 * mc.hidden_size * 4ULL +
               cm_u64 * (I->max_q_dim + 2ULL * I->max_kv_dim) +
@@ -160,8 +177,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
                               align256(uint64_t(mc.hidden_size) * (moe_ffn_est / 16)) + 1024ULL;
     exact_scratch_bytes +=
         cm_u64 * I->max_E * 2ULL +
-        n_assign_u64 * 20ULL +
-        (n_assign_u64 + uint64_t(I->max_E)) * 12ULL +
+        n_assign_u64 * 24ULL +
+        (n_assign_u64 + uint64_t((I->chunk_m + RuntimeContext::kMoeGroupedSubM - 1) / RuntimeContext::kMoeGroupedSubM) * uint64_t(I->max_E)) * 12ULL +
         2ULL * (cm_u64 * mc.hidden_size + std::max<uint64_t>(std::max<uint64_t>(cm_u64, tk_u64) * mc.hidden_size, moe_out_elems)) +
         2ULL * exp_packed_est;
   }
@@ -174,19 +191,34 @@ std::unique_ptr<RuntimeContext> build_runtime(
   const uint64_t sdpa_scratch_bytes =
       static_cast<uint64_t>(RuntimeContext::kMaxVerifyM) * static_cast<uint64_t>(mc.num_heads) * 32ULL *
       (static_cast<uint64_t>(max_head_dim) * 4ULL + 8ULL);
-  uint64_t qwen4_scratch_bytes = 0;
+  const uint64_t q_gate_bytes = has_attn_og
+      ? (align256(cm_u64 * 2ULL * I->max_q_dim * 2ULL) + align256(cm_u64 * I->max_q_dim * 2ULL))
+      : 0ULL;
+  const uint64_t gdn_bytes = has_gdn
+      ? (align256(cm_u64 * max_gdn_qkv * 2ULL) * 2ULL +
+         align256(cm_u64 * max_gdn_val * 2ULL) * 2ULL +
+         align256(cm_u64 * max_gdn_nv * 2ULL) * 2ULL)
+      : 0ULL;
+  const uint64_t ple_work_bytes = has_ple
+      ? (align256(cm_u64 * uint64_t(mc.hc_count) * mc.hidden_size * 2ULL) * 3ULL +
+         align256(cm_u64 * mc.hidden_size * 2ULL))
+      : 0ULL;
+  const uint64_t mixer_scratch_bytes = std::max({q_gate_bytes, gdn_bytes, ple_work_bytes});
+  const uint64_t gdn_chunk_bytes = has_gdn
+      ? (uint64_t(max_gdn_nv) * 147712ULL * 4ULL)
+      : 0ULL;
+  uint64_t qwen4_scratch_bytes = mixer_scratch_bytes + gdn_chunk_bytes;
   if (I->hc_active) {
     qwen4_scratch_bytes += cm_u64 * uint64_t(mc.hc_count) * mc.hidden_size * 4ULL +
                            cm_u64 * uint64_t(std::max(1, mc.hc_lowrank)) * 2ULL;
   }
-  if (has_gdn) {
-    qwen4_scratch_bytes += cm_u64 * (uint64_t(max_gdn_qkv) * 4ULL + uint64_t(max_gdn_val) * 4ULL);
-  }
   if (has_ple) {
-    qwen4_scratch_bytes += cm_u64 * uint64_t(mc.hc_count) * mc.hidden_size * 6ULL;
+    size_t pdim = size_t(mc.ple_embed_dim > 0 ? mc.ple_embed_dim : mc.hidden_size);
+    qwen4_scratch_bytes += cm_u64 * uint64_t(pdim) * 2ULL;
   }
   if (has_qsa) {
-    qwen4_scratch_bytes += uint64_t(RuntimeContext::kQsaBatch) * uint64_t(max_qsa_groups) * 4ULL;
+    qwen4_scratch_bytes += uint64_t(RuntimeContext::kQsaBatch) * uint64_t(max_qsa_groups) * 4ULL +
+                           cm_u64 * uint64_t(max_qsa_gb) * 4ULL;
   }
   const uint64_t base_reserve_bytes =
       exact_scratch_bytes + sdpa_scratch_bytes + dense_stage_reserve +
@@ -228,7 +260,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
       set_err(err_buf, err_cap, "unexpected dtype/size for untied embed_tokens: " + embed_name);
       return nullptr;
     }
-    if (cudaMallocHost(&I->h_embed_pin, RuntimeContext::kChunkM * size_t(mc.hidden_size) * sizeof(__nv_bfloat16)) != cudaSuccess) {
+    if (cudaMallocHost(&I->h_embed_pin, size_t(I->chunk_m) * size_t(mc.hidden_size) * sizeof(__nv_bfloat16)) != cudaSuccess) {
       set_err(err_buf, err_cap, "GenericEngine: OOM allocating pinned host embed gather buffer");
       return nullptr;
     }
@@ -273,7 +305,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
       }
       if (is_bf16) I->h_embed_mmap = reinterpret_cast<const __nv_bfloat16*>(raw_ptr);
       else I->h_embed_mmap_f32 = reinterpret_cast<const float*>(raw_ptr);
-      if (cudaMallocHost(&I->h_embed_pin, RuntimeContext::kChunkM * size_t(mc.hidden_size) * sizeof(__nv_bfloat16)) != cudaSuccess) {
+      if (cudaMallocHost(&I->h_embed_pin, size_t(I->chunk_m) * size_t(mc.hidden_size) * sizeof(__nv_bfloat16)) != cudaSuccess) {
         set_err(err_buf, err_cap, "GenericEngine: OOM allocating pinned host embed gather buffer");
         return nullptr;
       }
@@ -370,7 +402,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     if (std::find(mc.ple_layer_ids.begin(), mc.ple_layer_ids.end(), li + 1) != mc.ple_layer_ids.end()) {
       I->has_stateful_layers = true;
       if (!L.ple.load(
-              I->archive, p, mc, RuntimeContext::kChunkM, pass_a_res,
+              I->archive, p, mc, I->chunk_m, pass_a_res,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               I->stream, err_buf, err_cap)) {
         return nullptr;
@@ -653,7 +685,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   // ==================== COMPANION DRAFTER (reserved before Pass B) ====================
   I->drafter = try_load_companion_drafter(
       cfg->ptd_path, mc, I->layers, RuntimeContext::kMaxVerifyM,
-      max_ctx, RuntimeContext::kChunkM,
+      max_ctx, I->chunk_m,
       I->stream, &resident_bytes, err_buf, err_cap);
 
   // ==================== PASS B: MoE expert slabs & dense MLPs ====================
@@ -771,15 +803,16 @@ std::unique_ptr<RuntimeContext> build_runtime(
     I->dense_async_dma = false;
   }
 
-  const size_t cm = RuntimeContext::kChunkM;
+  const size_t cm = static_cast<size_t>(I->chunk_m);
   const size_t tk_sz = static_cast<size_t>(std::max(1, I->max_top_k));
   const bool has_drafter = (I->drafter && I->drafter->enabled());
   auto alloc_b = [&](__nv_bfloat16*& p, size_t elems) -> bool {
     return cudaMalloc(&p, elems * sizeof(__nv_bfloat16)) == cudaSuccess;
   };
+  const bool need_qkv_buf = (fused_qkv_layers > 0);
   if (!alloc_b(I->x, cm * mc.hidden_size) ||
       !alloc_b(I->h, cm * mc.hidden_size) ||
-      !alloc_b(I->qkv_buf, cm * (I->max_q_dim + 2 * I->max_kv_dim)) ||
+      (need_qkv_buf && !alloc_b(I->qkv_buf, cm * (I->max_q_dim + 2 * I->max_kv_dim))) ||
       !alloc_b(I->q_buf, cm * I->max_q_dim) ||
       !alloc_b(I->q_rope, cm * I->max_q_dim) ||
       !alloc_b(I->k_buf, cm * I->max_kv_dim) ||
@@ -801,36 +834,57 @@ std::unique_ptr<RuntimeContext> build_runtime(
     return nullptr;
   }
   bool q4_ok = true;
+  if (mixer_scratch_bytes > 0) {
+    q4_ok = (cudaMalloc(&I->mixer_scratch, static_cast<size_t>(mixer_scratch_bytes)) == cudaSuccess);
+    if (q4_ok) {
+      auto bump_bf16 = [](uint8_t* base, size_t& off, size_t elems) {
+        auto* p = reinterpret_cast<__nv_bfloat16*>(base + off);
+        off += align256(elems * sizeof(__nv_bfloat16));
+        return p;
+      };
+      if (has_attn_og) {
+        size_t off = 0;
+        I->q_gate_buf = bump_bf16(I->mixer_scratch, off, cm * 2ULL * I->max_q_dim);
+        I->q_gate_out = bump_bf16(I->mixer_scratch, off, cm * I->max_q_dim);
+      }
+      if (has_gdn) {
+        size_t off = 0;
+        I->gdn_qkv_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_qkv);
+        I->gdn_conv_out = bump_bf16(I->mixer_scratch, off, cm * max_gdn_qkv);
+        I->gdn_z_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_val);
+        I->gdn_y_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_val);
+        I->gdn_a_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_nv);
+        I->gdn_b_buf = bump_bf16(I->mixer_scratch, off, cm * max_gdn_nv);
+      }
+      if (has_ple) {
+        size_t off = 0;
+        size_t hcH = size_t(mc.hc_count) * mc.hidden_size;
+        I->ple_k_buf = bump_bf16(I->mixer_scratch, off, cm * hcH);
+        I->ple_q_buf = bump_bf16(I->mixer_scratch, off, cm * hcH);
+        I->ple_gv_buf = bump_bf16(I->mixer_scratch, off, cm * hcH);
+        I->ple_v_buf = bump_bf16(I->mixer_scratch, off, cm * mc.hidden_size);
+      }
+    }
+  }
+  if (has_gdn && gdn_chunk_bytes > 0) {
+    q4_ok = q4_ok && (cudaMalloc(&I->gdn_chunk_scratch, static_cast<size_t>(gdn_chunk_bytes)) == cudaSuccess);
+  }
   if (I->hc_active) {
     size_t hcH = size_t(mc.hc_count) * mc.hidden_size;
     q4_ok = q4_ok && alloc_b(I->x_hc, cm * hcH) && alloc_b(I->hc_norm_buf, cm * hcH) &&
             alloc_b(I->hc_down_buf, cm * std::max(1, mc.hc_lowrank)) &&
             alloc_b(I->hc_up_buf, cm * hcH) && alloc_b(I->hc_inj_buf, cm * mc.hc_count);
   }
-  if (has_attn_og) {
-    q4_ok = q4_ok && alloc_b(I->q_gate_buf, cm * 2ULL * I->max_q_dim) &&
-            alloc_b(I->q_gate_out, cm * I->max_q_dim);
-  }
-  if (has_gdn) {
-    q4_ok = q4_ok && alloc_b(I->gdn_qkv_buf, cm * max_gdn_qkv) &&
-            alloc_b(I->gdn_conv_out, cm * max_gdn_qkv) &&
-            alloc_b(I->gdn_z_buf, cm * max_gdn_val) &&
-            alloc_b(I->gdn_a_buf, cm * max_gdn_nv) &&
-            alloc_b(I->gdn_b_buf, cm * max_gdn_nv) &&
-            alloc_b(I->gdn_y_buf, cm * max_gdn_val);
-  }
   if (has_ple) {
-    size_t hcH = size_t(mc.hc_count) * mc.hidden_size;
     size_t pdim = size_t(mc.ple_embed_dim > 0 ? mc.ple_embed_dim : mc.hidden_size);
-    q4_ok = q4_ok && alloc_b(I->ple_emb_buf, cm * pdim) &&
-            alloc_b(I->ple_k_buf, cm * hcH) && alloc_b(I->ple_q_buf, cm * hcH) &&
-            alloc_b(I->ple_v_buf, cm * mc.hidden_size) && alloc_b(I->ple_gv_buf, cm * hcH);
+    q4_ok = q4_ok && alloc_b(I->ple_emb_buf, cm * pdim);
   }
   if (has_shared_exp) {
     q4_ok = q4_ok && alloc_b(I->shared_mlp_out, cm * mc.hidden_size) &&
             alloc_b(I->shared_gate_buf, cm);
   }
   if (has_qsa) {
+    I->qsa_budget = mc.indexer_budget;
     q4_ok = q4_ok && alloc_b(I->qsa_qk_buf, cm * (max_qsa_q + max_qsa_k)) &&
             alloc_b(I->qsa_q_buf, cm * max_qsa_q) &&
             alloc_b(I->qsa_k_buf, cm * max_qsa_k) &&
@@ -843,7 +897,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
   }
   if (I->max_E > 0) {
     size_t n_assign = cm * static_cast<size_t>(I->max_top_k);
-    I->moe_tile_meta_cap = static_cast<int>(n_assign) + I->max_E;
+    size_t n_slices = (cm + RuntimeContext::kMoeGroupedSubM - 1) / RuntimeContext::kMoeGroupedSubM;
+    I->moe_tile_meta_cap = static_cast<int>(n_assign + n_slices * static_cast<size_t>(I->max_E));
     size_t tile_meta_bytes = static_cast<size_t>(I->moe_tile_meta_cap) * 3ULL * sizeof(int32_t);
     I->moe_batch_meta_cap = RuntimeContext::kMaxVerifyM * I->max_top_k;
     size_t meta_bytes = static_cast<size_t>(I->moe_batch_meta_cap) * 4ULL * sizeof(int32_t);
@@ -855,6 +910,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMalloc(&I->d_exp_weights, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_topk_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_topk_weights_pin, n_assign * 4) != cudaSuccess ||
+        cudaMallocHost(&I->h_exp_row_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMallocHost(&I->h_exp_slot_ids_pin, n_assign * 4) != cudaSuccess ||
         cudaMalloc(&I->d_moe_tile_meta, tile_meta_bytes) != cudaSuccess ||
         cudaMallocHost(&I->h_moe_tile_meta_pin, tile_meta_bytes) != cudaSuccess ||
@@ -903,10 +959,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
       break;
     }
   }
-  if (I->has_stateful_layers || I->hc_active) {
-    I->use_full_decode_graph = false;
-    I->use_prefix_decode_graph = false;
-  } else if (I->first_offload_layer == mc.num_layers && !I->lm_head_proj.offloaded) {
+  if (I->first_offload_layer == mc.num_layers && !I->lm_head_proj.offloaded) {
     I->use_full_decode_graph = true;
   } else if (I->first_offload_layer >= 4) {
     I->use_prefix_decode_graph = true;

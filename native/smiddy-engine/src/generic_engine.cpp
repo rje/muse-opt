@@ -62,9 +62,19 @@ struct GenericEngine::Impl {
         ctx->mc.vocab_size, ctx->mc.hidden_size, ctx->mc.embed_scale, ctx->stream);
   }
 
+  cudaError_t prepare_ple_host(const int32_t* host_toks, int M) {
+    if (!host_toks || !ctx->hc_active) return cudaSuccess;
+    for (auto& L : ctx->layers) {
+      if (L.ple.enabled) {
+        cudaError_t ce = L.ple.prepare_host(*ctx, host_toks, M);
+        if (ce != cudaSuccess) return ce;
+      }
+    }
+    return cudaSuccess;
+  }
+
   cudaError_t run_layers(
-      int li_begin, int li_end, int M, int start_pos, const int32_t* d_pos_opt,
-      const int32_t* host_toks_opt = nullptr) {
+      int li_begin, int li_end, int M, int start_pos, const int32_t* d_pos_opt) {
     auto& C = *ctx;
     cudaError_t ce = cudaSuccess;
     if (C.hc_active && li_begin == 0) {
@@ -101,7 +111,7 @@ struct GenericEngine::Impl {
       const auto& L = C.layers[li];
       if (C.hc_active) {
         if (L.ple.enabled) {
-          ce = const_cast<runtime::PleNgramModule&>(L.ple).run(C, host_toks_opt, M, C.x_hc);
+          ce = const_cast<runtime::PleNgramModule&>(L.ple).run_gpu(C, M, C.x_hc);
         }
         if (ce == cudaSuccess) ce = L.attn_hc.mix_in(C, C.x_hc, C.h, C.hc_inj_buf, M);
         if (ce == cudaSuccess) ce = L.seq_mixer.run(C, M, start_pos, d_pos_opt);
@@ -241,7 +251,9 @@ struct GenericEngine::Impl {
       ce = gather_embed_host(host_toks, M);
     }
     if (ce != cudaSuccess) return ce;
-    ce = run_layers(0, ctx->mc.num_layers, M, start_pos, nullptr, host_toks);
+    if (ce == cudaSuccess) ce = prepare_ple_host(host_toks, M);
+    if (ce != cudaSuccess) return ce;
+    ce = run_layers(0, ctx->mc.num_layers, M, start_pos, nullptr);
     if (ce != cudaSuccess || !need_logits) return ce;
     return run_head(M, greedy_fast);
   }
@@ -259,11 +271,16 @@ struct GenericEngine::Impl {
     if (ce == cudaSuccess && C.embed_tokens == nullptr) {
       ce = gather_embed_host(&tok, 1);
     }
+    if (ce == cudaSuccess) {
+      ce = prepare_ple_host(&tok, 1);
+    }
     if (ce != cudaSuccess) return ce;
 
     const int32_t* d_pos = C.d_toks + 1;
+    const bool sparse_regime = (C.qsa_budget > 0 && pos >= C.qsa_budget);
     if (C.use_full_decode_graph) {
-      if (!C.decode_graph) {
+      cudaGraphExec_t& slot = sparse_regime ? C.decode_graph_sparse : C.decode_graph;
+      if (!slot) {
         cudaGraph_t g = nullptr;
         C.in_graph_capture = true;
         ce = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
@@ -274,24 +291,25 @@ struct GenericEngine::Impl {
         C.in_graph_capture = false;
         if (ce == cudaSuccess) ce = ec;
         if (ce == cudaSuccess && g != nullptr) {
-          ce = cudaGraphInstantiate(&C.decode_graph, g, nullptr, nullptr, 0);
+          ce = cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0);
           cudaGraphDestroy(g);
         } else if (g != nullptr) {
           cudaGraphDestroy(g);
         }
-        if (ce != cudaSuccess || !C.decode_graph) {
+        if (ce != cudaSuccess || !slot) {
           std::fprintf(stderr, "[smiddy] warn: full decode CUDA graph capture failed (%s); falling back to eager\n",
                        cudaGetErrorString(ce));
           cudaGetLastError();
-          C.decode_graph = nullptr;
+          slot = nullptr;
           C.use_full_decode_graph = false;
           return forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
         }
       }
-      return cudaGraphLaunch(C.decode_graph, C.stream);
+      return cudaGraphLaunch(slot, C.stream);
     }
 
-    if (!C.res_prefix_graph) {
+    cudaGraphExec_t& pslot = sparse_regime ? C.res_prefix_graph_sparse : C.res_prefix_graph;
+    if (!pslot) {
       cudaGraph_t g = nullptr;
       C.in_graph_capture = true;
       ce = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
@@ -301,21 +319,21 @@ struct GenericEngine::Impl {
       C.in_graph_capture = false;
       if (ce == cudaSuccess) ce = ec;
       if (ce == cudaSuccess && g != nullptr) {
-        ce = cudaGraphInstantiate(&C.res_prefix_graph, g, nullptr, nullptr, 0);
+        ce = cudaGraphInstantiate(&pslot, g, nullptr, nullptr, 0);
         cudaGraphDestroy(g);
       } else if (g != nullptr) {
         cudaGraphDestroy(g);
       }
-      if (ce != cudaSuccess || !C.res_prefix_graph) {
+      if (ce != cudaSuccess || !pslot) {
         std::fprintf(stderr, "[smiddy] warn: prefix decode CUDA graph capture failed (%s); falling back to eager\n",
                      cudaGetErrorString(ce));
         cudaGetLastError();
-        C.res_prefix_graph = nullptr;
+        pslot = nullptr;
         C.use_prefix_decode_graph = false;
         return forward_chunk(&tok, 1, pos, true, /*greedy_fast=*/true);
       }
     }
-    ce = cudaGraphLaunch(C.res_prefix_graph, C.stream);
+    ce = cudaGraphLaunch(pslot, C.stream);
     if (ce == cudaSuccess) ce = run_layers(C.first_offload_layer, C.mc.num_layers, 1, pos, nullptr);
     if (ce == cudaSuccess) ce = run_head(1, /*greedy_fast=*/true);
     return ce;
@@ -403,7 +421,7 @@ int32_t GenericEngine::generate(
   }
   int pos = 0;
   while (pos < n_prompt) {
-    int ch = std::min(RuntimeContext::kChunkM, n_prompt - pos);
+    int ch = std::min(C.chunk_m, n_prompt - pos);
     bool last = (pos + ch == n_prompt);
     cudaError_t ce = I->forward_chunk(prompt_ids + pos, ch, pos, last, /*greedy_fast=*/!is_sampling);
     if (ce == cudaSuccess && want_spec) {

@@ -468,7 +468,8 @@ cudaError_t generic_gated_delta_rule_bf16(
     int n_v_heads,
     int dk,
     int dv,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* chunk_scratch = nullptr);
 
 // Gated RMSNorm (plain w, NOT 1+w): y = rmsnorm(x) * w * (use_sigmoid ? sigmoid(z) : silu(z)).
 cudaError_t generic_rmsnorm_gated_bf16(
@@ -539,7 +540,8 @@ cudaError_t generic_qsa_update_keys_bf16(
     int compress_ratio,
     int max_groups,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // QSA Indexer scoring + exact top-k group selection per token.
 // q_idx: [M, n_q_heads, D_idx] BF16 (raw, before q_layernorm & partial RoPE).
@@ -560,7 +562,8 @@ cudaError_t generic_qsa_score_and_topk_bf16(
     int group_budget,
     int max_groups,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // Sparse GQA SDPA attending over selected compressed groups + unfinished tail tokens (BF16 KV).
 cudaError_t generic_sdpa_sparse_bf16(
@@ -578,7 +581,8 @@ cudaError_t generic_sdpa_sparse_bf16(
     int compress_ratio,
     int group_budget,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // Sparse GQA SDPA attending over selected compressed groups + unfinished tail tokens (INT8 KV).
 cudaError_t generic_sdpa_sparse_i8(
@@ -598,7 +602,8 @@ cudaError_t generic_sdpa_sparse_i8(
     int compress_ratio,
     int group_budget,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
 
 // Fused grouped resident NVFP4 MoE projection (M_MAX=16 tiles, 1 launch for all experts).
 // Each tile z in [0, n_tiles) reads {e, pos_start, row_count} from d_tile_meta[z*3..+2].

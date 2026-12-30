@@ -3658,6 +3658,260 @@ __global__ void generic_gated_delta_rule_bf16_kernel(
   }
 }
 
+// ==================== Chunked WY GatedDeltaNet Prefill (C=64, dk=dv=128) ====================
+__global__ void gdn_chunk_wy_prep_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ q_buf,     // [M_sub, n_v_heads, 128]
+    float* __restrict__ k_buf,     // [M_sub, n_v_heads, 128]
+    float* __restrict__ W_buf,     // [M_sub, n_v_heads, 128]
+    float* __restrict__ U_buf,     // [M_sub, n_v_heads, 128]
+    float* __restrict__ P_buf,     // [n_chunks, n_v_heads, 64, 64]
+    float* __restrict__ gc_buf,    // [M_sub, n_v_heads]
+    int M_sub,
+    int n_k_heads,
+    int n_v_heads) {
+  constexpr int D = 128;
+  constexpr int C = 64;
+  const int hv = blockIdx.x;
+  const int chunk_id = blockIdx.y;
+  const int t0 = chunk_id * C;
+  const int L = min(C, M_sub - t0);
+  if (L <= 0) return;
+
+  const int hk = hv / (n_v_heads / n_k_heads);
+  const int k = threadIdx.x;  // 0..127
+  const int lane = k & 31;
+  const int wid = k >> 5;     // 0..3
+  const int key_dim = n_k_heads * D;
+  const int val_dim = n_v_heads * D;
+  const int qkv_stride = 2 * key_dim + val_dim;
+  const float q_scale = rsqrtf(static_cast<float>(D));
+  const float A_exp = expf(A_log[hv]);
+  const float dt_b = dt_bias[hv];
+
+  __shared__ float s_A[64][65];
+  __shared__ float s_gc[64];
+  __shared__ float s_beta[64];
+  __shared__ float s_qk[2][4];
+  __shared__ float s_nrm[2];
+
+  // Pass 1: normalize Q/K, compute cumulative log-decay g_cum and beta.
+  float g_acc = 0.0f;
+  for (int i = 0; i < L; ++i) {
+    const int t = t0 + i;
+    const __nv_bfloat16* row = qkv + static_cast<size_t>(t) * qkv_stride;
+    float qv = __bfloat162float(row[hk * D + k]);
+    float kv = __bfloat162float(row[key_dim + hk * D + k]);
+    float qs = qv * qv;
+    float ks = kv * kv;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      qs += __shfl_down_sync(0xffffffffu, qs, off);
+      ks += __shfl_down_sync(0xffffffffu, ks, off);
+    }
+    if (lane == 0) { s_qk[0][wid] = qs; s_qk[1][wid] = ks; }
+    __syncthreads();
+    if (k == 0) {
+      float qt = s_qk[0][0] + s_qk[0][1] + s_qk[0][2] + s_qk[0][3];
+      float kt = s_qk[1][0] + s_qk[1][1] + s_qk[1][2] + s_qk[1][3];
+      s_nrm[0] = rsqrtf(qt + 1e-6f) * q_scale;
+      s_nrm[1] = rsqrtf(kt + 1e-6f);
+      float gi = -A_exp * qwen4_softplusf(__bfloat162float(a[static_cast<size_t>(t) * n_v_heads + hv]) + dt_b);
+      g_acc += gi;
+      s_gc[i] = g_acc;
+      s_beta[i] = qwen4_sigmoidf(__bfloat162float(b[static_cast<size_t>(t) * n_v_heads + hv]));
+      gc_buf[static_cast<size_t>(t) * n_v_heads + hv] = g_acc;
+    }
+    __syncthreads();
+    size_t out_off = (static_cast<size_t>(t) * n_v_heads + hv) * D + k;
+    q_buf[out_off] = qv * s_nrm[0];
+    k_buf[out_off] = kv * s_nrm[1];
+  }
+
+  // Pass 2: compute strictly-lower A[i,j] in smem and causal P[i,j] in P_buf (4 warps over j).
+  float* P_chunk = P_buf + ((static_cast<size_t>(chunk_id) * n_v_heads + hv) * C) * C;
+  for (int i = 0; i < L; ++i) {
+    const int ti = t0 + i;
+    const float* qi_ptr = q_buf + (static_cast<size_t>(ti) * n_v_heads + hv) * D;
+    const float* ki_ptr = k_buf + (static_cast<size_t>(ti) * n_v_heads + hv) * D;
+    const float gci = s_gc[i];
+    const float bi = s_beta[i];
+    float qd[4], kd[4];
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      int d = lane + u * 32;
+      qd[u] = qi_ptr[d];
+      kd[u] = ki_ptr[d];
+    }
+    for (int j = wid; j <= i; j += 4) {
+      const float* kj_ptr = k_buf + (static_cast<size_t>(t0 + j) * n_v_heads + hv) * D;
+      float dkk = 0.0f, dqk = 0.0f;
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        float kj = kj_ptr[lane + u * 32];
+        dkk = fmaf(kd[u], kj, dkk);
+        dqk = fmaf(qd[u], kj, dqk);
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        dkk += __shfl_down_sync(0xffffffffu, dkk, off);
+        dqk += __shfl_down_sync(0xffffffffu, dqk, off);
+      }
+      if (lane == 0) {
+        float dec = expf(gci - s_gc[j]);
+        P_chunk[i * C + j] = dqk * dec;
+        if (j < i) s_A[i][j] = bi * dec * dkk;
+      }
+    }
+  }
+  __syncthreads();
+
+  // Pass 3: exact forward substitution T = (I + A)^{-1} in-place on strictly-lower s_A.
+  for (int i = 1; i < L; ++i) {
+    float val = 0.0f;
+    if (k < i) {
+      float sum = s_A[i][k];
+      for (int m = k + 1; m < i; ++m) {
+        sum = fmaf(s_A[i][m], s_A[m][k], sum);
+      }
+      val = -sum;
+    }
+    __syncthreads();
+    if (k < i) s_A[i][k] = val;
+    __syncthreads();
+  }
+
+  // Pass 4: compute W = T * (beta * exp(g_cum) * K) and U = T * (beta * V) independently per dim k.
+  float kw[64];
+  for (int j = 0; j < L; ++j) {
+    kw[j] = s_beta[j] * expf(s_gc[j]) * k_buf[(static_cast<size_t>(t0 + j) * n_v_heads + hv) * D + k];
+  }
+  for (int i = 0; i < L; ++i) {
+    float acc = kw[i];
+    for (int j = 0; j < i; ++j) acc = fmaf(s_A[i][j], kw[j], acc);
+    W_buf[(static_cast<size_t>(t0 + i) * n_v_heads + hv) * D + k] = acc;
+  }
+  for (int j = 0; j < L; ++j) {
+    const __nv_bfloat16* row = qkv + static_cast<size_t>(t0 + j) * qkv_stride;
+    kw[j] = s_beta[j] * __bfloat162float(row[2 * key_dim + hv * D + k]);
+  }
+  for (int i = 0; i < L; ++i) {
+    float acc = kw[i];
+    for (int j = 0; j < i; ++j) acc = fmaf(s_A[i][j], kw[j], acc);
+    U_buf[(static_cast<size_t>(t0 + i) * n_v_heads + hv) * D + k] = acc;
+  }
+}
+
+__global__ void gdn_chunk_state_out_kernel(
+    const float* __restrict__ q_buf,
+    const float* __restrict__ k_buf,
+    const float* __restrict__ W_buf,
+    const float* __restrict__ U_buf,
+    const float* __restrict__ P_buf,
+    const float* __restrict__ gc_buf,
+    float* __restrict__ S_state,
+    __nv_bfloat16* __restrict__ out,
+    int M_sub,
+    int n_v_heads,
+    int n_chunks) {
+  constexpr int D = 128;
+  constexpr int C = 64;
+  const int hv = blockIdx.x;
+  const int v0 = blockIdx.y * 8;
+  const int k = threadIdx.x;
+  const int lane = k & 31;
+  const int wid = k >> 5;
+
+  float s[8];
+  size_t s_base = (static_cast<size_t>(hv) * D + k) * D + v0;
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) s[j] = S_state[s_base + j];
+
+  __shared__ float s_vn[64][8];
+  __shared__ float s_oi[64][8];
+  __shared__ float s_gc[64];
+  __shared__ float s_red[2][8][4];  // [0=wS, 1=qS][j][wid]
+
+  for (int c = 0; c < n_chunks; ++c) {
+    const int t0 = c * C;
+    const int L = min(C, M_sub - t0);
+    if (L <= 0) break;
+    if (k < L) s_gc[k] = gc_buf[static_cast<size_t>(t0 + k) * n_v_heads + hv];
+    __syncthreads();
+
+    // 1. Inter-chunk reads: v_new[i] = U[i] - W[i] @ S, out_inter[i] = exp(g_cum[i]) * (Q[i] @ S).
+    for (int i = 0; i < L; ++i) {
+      size_t off = (static_cast<size_t>(t0 + i) * n_v_heads + hv) * D + k;
+      float wi = W_buf[off];
+      float qi = q_buf[off];
+      float wp[8], qp[8];
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        float sv = s[j];
+        float p0 = wi * sv;
+        float p1 = qi * sv;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          p0 += __shfl_down_sync(0xffffffffu, p0, o);
+          p1 += __shfl_down_sync(0xffffffffu, p1, o);
+        }
+        wp[j] = p0;
+        qp[j] = p1;
+      }
+      if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          s_red[0][j][wid] = wp[j];
+          s_red[1][j][wid] = qp[j];
+        }
+      }
+      __syncthreads();
+      if (k < 8) {
+        float ws = s_red[0][k][0] + s_red[0][k][1] + s_red[0][k][2] + s_red[0][k][3];
+        float qs = s_red[1][k][0] + s_red[1][k][1] + s_red[1][k][2] + s_red[1][k][3];
+        s_vn[i][k] = U_buf[(static_cast<size_t>(t0 + i) * n_v_heads + hv) * D + v0 + k] - ws;
+        s_oi[i][k] = expf(s_gc[i]) * qs;
+      }
+      __syncthreads();
+    }
+
+    // 2. Register state update (zero syncs): S = exp(g_last)*S + sum_i exp(g_last-g_i)*k_i*v_new_i^T.
+    const float g_last = s_gc[L - 1];
+    const float d_last = expf(g_last);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) s[j] *= d_last;
+    for (int i = 0; i < L; ++i) {
+      float kd = expf(g_last - s_gc[i]) * k_buf[(static_cast<size_t>(t0 + i) * n_v_heads + hv) * D + k];
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) s[j] = fmaf(kd, s_vn[i][j], s[j]);
+    }
+
+    // 3. Intra-chunk output (1 thread per row k < L, zero syncs).
+    if (k < L) {
+      const float* P_row = P_buf + (((static_cast<size_t>(c) * n_v_heads + hv) * C + k) * C);
+      float acc[8];
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) acc[j] = s_oi[k][j];
+      for (int r = 0; r <= k; ++r) {
+        float p = P_row[r];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = fmaf(p, s_vn[r][j], acc[j]);
+      }
+      __nv_bfloat16* o_dst = out + (static_cast<size_t>(t0 + k) * n_v_heads + hv) * D + v0;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) o_dst[j] = __float2bfloat16_rn(acc[j]);
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) S_state[s_base + j] = s[j];
+}
+
 cudaError_t generic_gated_delta_rule_bf16(
     const __nv_bfloat16* qkv,
     const __nv_bfloat16* a,
@@ -3671,10 +3925,42 @@ cudaError_t generic_gated_delta_rule_bf16(
     int n_v_heads,
     int dk,
     int dv,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    float* chunk_scratch) {
   if (M <= 0 || n_k_heads <= 0 || n_v_heads <= 0 || (n_v_heads % n_k_heads) != 0 ||
       dk <= 0 || dk > 256 || (dk % 32) != 0 || dv <= 0 || (dv % 8) != 0) {
     return cudaErrorInvalidValue;
+  }
+  if (M >= 64 && dk == 128 && dv == 128 && chunk_scratch != nullptr) {
+    constexpr int kSubM = 256;
+    const int key_dim = n_k_heads * 128;
+    const int val_dim = n_v_heads * 128;
+    const int qkv_stride = 2 * key_dim + val_dim;
+    const size_t t_stride = static_cast<size_t>(kSubM) * n_v_heads * 128;
+    float* q_buf = chunk_scratch;
+    float* k_buf = q_buf + t_stride;
+    float* W_buf = k_buf + t_stride;
+    float* U_buf = W_buf + t_stride;
+    float* P_buf = U_buf + t_stride;
+    float* gc_buf = P_buf + static_cast<size_t>(4) * n_v_heads * 64 * 64;
+    for (int m0 = 0; m0 < M; m0 += kSubM) {
+      int m_sub = std::min(kSubM, M - m0);
+      int n_ch = (m_sub + 63) / 64;
+      gdn_chunk_wy_prep_kernel<<<dim3(n_v_heads, n_ch), 128, 0, stream>>>(
+          qkv + static_cast<size_t>(m0) * qkv_stride,
+          a + static_cast<size_t>(m0) * n_v_heads,
+          b + static_cast<size_t>(m0) * n_v_heads,
+          A_log, dt_bias, q_buf, k_buf, W_buf, U_buf, P_buf, gc_buf,
+          m_sub, n_k_heads, n_v_heads);
+      cudaError_t ce = cudaGetLastError();
+      if (ce != cudaSuccess) return ce;
+      gdn_chunk_state_out_kernel<<<dim3(n_v_heads, 16), 128, 0, stream>>>(
+          q_buf, k_buf, W_buf, U_buf, P_buf, gc_buf, S_state,
+          out + static_cast<size_t>(m0) * val_dim, m_sub, n_v_heads, n_ch);
+      ce = cudaGetLastError();
+      if (ce != cudaSuccess) return ce;
+    }
+    return cudaSuccess;
   }
   dim3 grid(n_v_heads, dv / 8);
   dim3 block(dk);
@@ -3865,13 +4151,15 @@ __global__ void generic_qsa_update_keys_bf16_kernel(
     int rotary_dim,
     int compress_ratio,
     int max_groups,
-    float eps) {
+    float eps,
+    const int32_t* __restrict__ d_pos_opt) {
   extern __shared__ float smem_qsa[];  // D_idx floats
   int eff_rot = (rotary_dim > 0 && rotary_dim < D_idx) ? rotary_dim : D_idx;
   int half_r = eff_rot >> 1;
+  int base_pos = d_pos_opt ? *d_pos_opt : start_pos;
 
   for (int m = 0; m < M; ++m) {
-    int pos = start_pos + m;
+    int pos = base_pos + m;
     int t_slot = pos % compress_ratio;
     for (int d = threadIdx.x; d < D_idx; d += blockDim.x) {
       idx_k_tail[static_cast<size_t>(t_slot) * D_idx + d] = k_idx[static_cast<size_t>(m) * D_idx + d];
@@ -3933,13 +4221,14 @@ cudaError_t generic_qsa_update_keys_bf16(
     int compress_ratio,
     int max_groups,
     float eps,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   if (M <= 0 || D_idx <= 0 || compress_ratio <= 0 || max_groups <= 0) return cudaErrorInvalidValue;
   int threads = (D_idx >= 256) ? 128 : 64;
   size_t smem = static_cast<size_t>(D_idx) * sizeof(float);
   generic_qsa_update_keys_bf16_kernel<<<1, threads, smem, stream>>>(
       k_idx, k_norm_w, inv_freq, idx_k_tail, idx_k_cache,
-      M, start_pos, D_idx, rotary_dim, compress_ratio, max_groups, eps);
+      M, start_pos, D_idx, rotary_dim, compress_ratio, max_groups, eps, d_pos_opt);
   return cudaGetLastError();
 }
 
@@ -3958,10 +4247,11 @@ __global__ void generic_qsa_score_bf16_kernel(
     int group_budget,
     int max_groups,
     int per_split,
-    float eps) {
+    float eps,
+    const int32_t* __restrict__ d_pos_opt) {
   int m = blockIdx.x;
   int split = blockIdx.y;
-  int q_pos = start_pos + m;
+  int q_pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
   int n_complete = min(max_groups, (q_pos + 1) / compress_ratio);
   if (n_complete <= group_budget) return;
 
@@ -4079,9 +4369,10 @@ __global__ void generic_qsa_radix_topk_kernel(
     int start_pos,
     int compress_ratio,
     int group_budget,
-    int max_groups) {
+    int max_groups,
+    const int32_t* __restrict__ d_pos_opt) {
   int m = blockIdx.x;
-  int q_pos = start_pos + m;
+  int q_pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
   int n_complete = min(max_groups, (q_pos + 1) / compress_ratio);
   int32_t* sel_row = d_sel_groups + static_cast<size_t>(m) * group_budget;
   if (n_complete <= group_budget) {
@@ -4242,23 +4533,24 @@ cudaError_t generic_qsa_score_and_topk_bf16(
     int group_budget,
     int max_groups,
     float eps,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   if (M <= 0 || n_q_heads <= 0 || D_idx <= 0 || compress_ratio <= 0 ||
       group_budget <= 0 || max_groups <= 0) {
     return cudaErrorInvalidValue;
   }
   int threads = 256;
-  int max_n_complete = std::min(max_groups, (start_pos + M) / compress_ratio);
-  int n_splits = (M <= 8) ? std::min(64, std::max(1, (max_n_complete + 255) / 256)) : 1;
-  int per_split = std::max(1, (max_n_complete + n_splits - 1) / n_splits);
+  int est_groups = d_pos_opt ? max_groups : std::min(max_groups, (start_pos + M) / compress_ratio);
+  int n_splits = (M <= 8) ? std::min(64, std::max(1, (est_groups + 255) / 256)) : 1;
+  int per_split = std::max(1, (est_groups + n_splits - 1) / n_splits);
   size_t smem = static_cast<size_t>(n_q_heads) * D_idx * sizeof(float);
   generic_qsa_score_bf16_kernel<<<dim3(M, n_splits), threads, smem, stream>>>(
       q_idx, q_norm_w, idx_k_cache, inv_freq, d_scores,
-      start_pos, n_q_heads, D_idx, rotary_dim, compress_ratio, group_budget, max_groups, per_split, eps);
+      start_pos, n_q_heads, D_idx, rotary_dim, compress_ratio, group_budget, max_groups, per_split, eps, d_pos_opt);
   cudaError_t ce = cudaGetLastError();
   if (ce != cudaSuccess) return ce;
   generic_qsa_radix_topk_kernel<<<M, threads, 0, stream>>>(
-      d_scores, d_sel_groups, start_pos, compress_ratio, group_budget, max_groups);
+      d_scores, d_sel_groups, start_pos, compress_ratio, group_budget, max_groups, d_pos_opt);
   return cudaGetLastError();
 }
 
@@ -4281,7 +4573,8 @@ __global__ void generic_sdpa_sparse_kernel(
     int cache_cap,
     int compress_ratio,
     int group_budget,
-    float scale) {
+    float scale,
+    const int32_t* __restrict__ d_pos_opt) {
   constexpr int D = VEC_PAIRS * 64;
   constexpr int E = 2 * VEC_PAIRS;
   constexpr int kWarps = 8;
@@ -4290,7 +4583,7 @@ __global__ void generic_sdpa_sparse_kernel(
   int hkv = hq / (Hq / Hkv);
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
-  int q_pos = start_pos + m;
+  int q_pos = (d_pos_opt ? *d_pos_opt : start_pos) + m;
   int n_complete = (q_pos + 1) / compress_ratio;
   int tail_start = n_complete * compress_ratio;
   int tail_n = (q_pos + 1) - tail_start;
@@ -4405,7 +4698,8 @@ static cudaError_t dispatch_sdpa_sparse(
     const int32_t* d_sel_groups,
     __nv_bfloat16* out,
     int M, int Hq, int Hkv, int D, int start_pos, int cache_cap,
-    int compress_ratio, int group_budget, float scale, cudaStream_t stream) {
+    int compress_ratio, int group_budget, float scale, cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   if (M <= 0 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0 || compress_ratio <= 0 || group_budget <= 0) {
     return cudaErrorInvalidValue;
   }
@@ -4415,22 +4709,22 @@ static cudaError_t dispatch_sdpa_sparse(
     case 64:
       generic_sdpa_sparse_kernel<1, IS_I8><<<grid, threads, 0, stream>>>(
           q, k_bf16, v_bf16, k_i8, v_i8, k_sc, v_sc, d_sel_groups, out,
-          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale);
+          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale, d_pos_opt);
       break;
     case 128:
       generic_sdpa_sparse_kernel<2, IS_I8><<<grid, threads, 0, stream>>>(
           q, k_bf16, v_bf16, k_i8, v_i8, k_sc, v_sc, d_sel_groups, out,
-          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale);
+          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale, d_pos_opt);
       break;
     case 256:
       generic_sdpa_sparse_kernel<4, IS_I8><<<grid, threads, 0, stream>>>(
           q, k_bf16, v_bf16, k_i8, v_i8, k_sc, v_sc, d_sel_groups, out,
-          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale);
+          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale, d_pos_opt);
       break;
     case 512:
       generic_sdpa_sparse_kernel<8, IS_I8><<<grid, threads, 0, stream>>>(
           q, k_bf16, v_bf16, k_i8, v_i8, k_sc, v_sc, d_sel_groups, out,
-          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale);
+          Hq, Hkv, start_pos, cache_cap, compress_ratio, group_budget, scale, d_pos_opt);
       break;
     default:
       return cudaErrorInvalidValue;
@@ -4445,10 +4739,11 @@ cudaError_t generic_sdpa_sparse_bf16(
     const int32_t* d_sel_groups,
     __nv_bfloat16* out,
     int M, int Hq, int Hkv, int D, int start_pos, int cache_cap,
-    int compress_ratio, int group_budget, float scale, cudaStream_t stream) {
+    int compress_ratio, int group_budget, float scale, cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   return dispatch_sdpa_sparse<false>(
       q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, d_sel_groups, out,
-      M, Hq, Hkv, D, start_pos, cache_cap, compress_ratio, group_budget, scale, stream);
+      M, Hq, Hkv, D, start_pos, cache_cap, compress_ratio, group_budget, scale, stream, d_pos_opt);
 }
 
 cudaError_t generic_sdpa_sparse_i8(
@@ -4460,10 +4755,11 @@ cudaError_t generic_sdpa_sparse_i8(
     const int32_t* d_sel_groups,
     __nv_bfloat16* out,
     int M, int Hq, int Hkv, int D, int start_pos, int cache_cap,
-    int compress_ratio, int group_budget, float scale, cudaStream_t stream) {
+    int compress_ratio, int group_budget, float scale, cudaStream_t stream,
+    const int32_t* d_pos_opt) {
   return dispatch_sdpa_sparse<true>(
       q, nullptr, nullptr, k_cache, v_cache, k_scale, v_scale, d_sel_groups, out,
-      M, Hq, Hkv, D, start_pos, cache_cap, compress_ratio, group_budget, scale, stream);
+      M, Hq, Hkv, D, start_pos, cache_cap, compress_ratio, group_budget, scale, stream, d_pos_opt);
 }
 
 // Self-contained Marlin W4A16 helpers for grouped resident MoE prefill (sm_86, sm_89, sm_120a).

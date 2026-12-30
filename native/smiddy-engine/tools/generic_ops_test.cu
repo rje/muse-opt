@@ -1643,6 +1643,88 @@ void test_marlin_moe_grouped_prefill() {
   run_mode(20, "marlin_moe_grouped_s6b");
 }
 
+void test_gated_delta_rule_chunked_wy() {
+  constexpr int NK = 2;
+  constexpr int NV = 4;
+  constexpr int DK = 128;
+  constexpr int DV = 128;
+  constexpr int QKV_D = 2 * NK * DK + NV * DV;
+  constexpr int VAL_D = NV * DV;
+  const int cases[3] = {64, 137, 300};
+  size_t scratch_floats = size_t(NV) * 147712ULL;
+  float* d_scratch = nullptr;
+  check_cuda(cudaMalloc(&d_scratch, scratch_floats * 4), "gdn_wy_sc");
+
+  for (int M : cases) {
+    int total_m = M + 1;  // +1 decode step verifying final S_state parity!
+    std::vector<__nv_bfloat16> hqkv(size_t(total_m) * QKV_D), ha(size_t(total_m) * NV), hb(size_t(total_m) * NV);
+    std::vector<float> hA(NV), hdt(NV), hS0(size_t(NV) * DK * DV, 0.0f);
+    for (size_t i = 0; i < hqkv.size(); ++i) hqkv[i] = f2b(deterministic_rand(int(i) + M * 17) * 0.4f);
+    for (size_t i = 0; i < ha.size(); ++i) ha[i] = f2b(deterministic_rand(int(i) + 33) * 1.5f);
+    for (size_t i = 0; i < hb.size(); ++i) hb[i] = f2b(deterministic_rand(int(i) + 77) * 1.5f);
+    for (int h = 0; h < NV; ++h) {
+      hA[h] = -1.2f + 0.3f * h;
+      hdt[h] = -0.5f + 0.25f * h;
+    }
+    for (size_t i = 0; i < hS0.size(); ++i) hS0[i] = deterministic_rand(int(i) + 999) * 0.05f;
+
+    __nv_bfloat16 *dqkv, *da, *db, *do_ref, *do_wy;
+    float *dA, *ddt, *dS_ref, *dS_wy;
+    check_cuda(cudaMalloc(&dqkv, hqkv.size() * 2), "gdn_wy_qkv");
+    check_cuda(cudaMalloc(&da, ha.size() * 2), "gdn_wy_a");
+    check_cuda(cudaMalloc(&db, hb.size() * 2), "gdn_wy_b");
+    check_cuda(cudaMalloc(&dA, hA.size() * 4), "gdn_wy_A");
+    check_cuda(cudaMalloc(&ddt, hdt.size() * 4), "gdn_wy_dt");
+    check_cuda(cudaMalloc(&dS_ref, hS0.size() * 4), "gdn_wy_Sr");
+    check_cuda(cudaMalloc(&dS_wy, hS0.size() * 4), "gdn_wy_Sw");
+    check_cuda(cudaMalloc(&do_ref, size_t(total_m) * VAL_D * 2), "gdn_wy_or");
+    check_cuda(cudaMalloc(&do_wy, size_t(total_m) * VAL_D * 2), "gdn_wy_ow");
+    check_cuda(cudaMemcpy(dqkv, hqkv.data(), hqkv.size() * 2, cudaMemcpyHostToDevice), "gdn_wy_cqkv");
+    check_cuda(cudaMemcpy(da, ha.data(), ha.size() * 2, cudaMemcpyHostToDevice), "gdn_wy_ca");
+    check_cuda(cudaMemcpy(db, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice), "gdn_wy_cb");
+    check_cuda(cudaMemcpy(dA, hA.data(), hA.size() * 4, cudaMemcpyHostToDevice), "gdn_wy_cA");
+    check_cuda(cudaMemcpy(ddt, hdt.data(), hdt.size() * 4, cudaMemcpyHostToDevice), "gdn_wy_cdt");
+    check_cuda(cudaMemcpy(dS_ref, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice), "gdn_wy_cSr");
+    check_cuda(cudaMemcpy(dS_wy, hS0.data(), hS0.size() * 4, cudaMemcpyHostToDevice), "gdn_wy_cSw");
+
+    check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+        dqkv, da, db, dA, ddt, dS_ref, do_ref, M, NK, NV, DK, DV, 0, nullptr), "gdn_wy_ref");
+    check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+        dqkv + size_t(M) * QKV_D, da + size_t(M) * NV, db + size_t(M) * NV,
+        dA, ddt, dS_ref, do_ref + size_t(M) * VAL_D, 1, NK, NV, DK, DV, 0, nullptr), "gdn_wy_ref1");
+
+    check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+        dqkv, da, db, dA, ddt, dS_wy, do_wy, M, NK, NV, DK, DV, 0, d_scratch), "gdn_wy_run");
+    check_cuda(smiddy::cuda::generic_gated_delta_rule_bf16(
+        dqkv + size_t(M) * QKV_D, da + size_t(M) * NV, db + size_t(M) * NV,
+        dA, ddt, dS_wy, do_wy + size_t(M) * VAL_D, 1, NK, NV, DK, DV, 0, nullptr), "gdn_wy_run1");
+    check_cuda(cudaDeviceSynchronize(), "gdn_wy_sync");
+
+    std::vector<__nv_bfloat16> hor(size_t(total_m) * VAL_D), how(size_t(total_m) * VAL_D);
+    std::vector<float> hSr(hS0.size()), hSw(hS0.size());
+    check_cuda(cudaMemcpy(hor.data(), do_ref, hor.size() * 2, cudaMemcpyDeviceToHost), "gdn_wy_ror");
+    check_cuda(cudaMemcpy(how.data(), do_wy, how.size() * 2, cudaMemcpyDeviceToHost), "gdn_wy_row");
+    check_cuda(cudaMemcpy(hSr.data(), dS_ref, hSr.size() * 4, cudaMemcpyDeviceToHost), "gdn_wy_rSr");
+    check_cuda(cudaMemcpy(hSw.data(), dS_wy, hSw.size() * 4, cudaMemcpyDeviceToHost), "gdn_wy_rSw");
+
+    float o_err = 0.0f, s_err = 0.0f;
+    for (size_t i = 0; i < hor.size(); ++i) {
+      o_err = std::fmax(o_err, std::fabs(b2f(hor[i]) - b2f(how[i])));
+    }
+    for (size_t i = 0; i < hSr.size(); ++i) {
+      s_err = std::fmax(s_err, std::fabs(hSr[i] - hSw[i]));
+    }
+    check_close("gdn_chunked_wy_out", o_err, 0.0f, 1.5e-3f);
+    check_close("gdn_chunked_wy_state", s_err, 0.0f, 1.5e-3f);
+    std::printf("  [OK] gated_delta_rule_chunked_wy(M=%d): out_err=%.6f state_err=%.6f\n", M, o_err, s_err);
+
+    cudaFree(dqkv); cudaFree(da); cudaFree(db); cudaFree(dA); cudaFree(ddt);
+    cudaFree(dS_ref); cudaFree(dS_wy); cudaFree(do_ref); cudaFree(do_wy);
+  }
+  cudaFree(d_scratch);
+  ++g_checks;
+}
+
 }  // namespace
 
 int main() {
@@ -1698,6 +1780,7 @@ int main() {
   // Sprint 4C-2A: radix QSA top-k & grouped resident MoE prefill
   test_qsa_radix_topk_large();
   test_marlin_moe_grouped_prefill();
+  test_gated_delta_rule_chunked_wy();
   test_residual_and_softcap();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
