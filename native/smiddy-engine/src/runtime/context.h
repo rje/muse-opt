@@ -115,6 +115,9 @@ struct RuntimeContext {
   uint8_t* w4a4_a_fp4 = nullptr;
   uint8_t* w4a4_a_sc = nullptr;
   size_t w4a4_a_cap_elems = 0;
+  uint8_t* w4a4_mid_fp4 = nullptr;
+  uint8_t* w4a4_mid_sc = nullptr;
+  size_t w4a4_mid_cap_elems = 0;
   uint8_t* d_stage_b = nullptr;
   uint8_t* d_stage_s = nullptr;
   uint8_t* d_lin_b[2] = {nullptr, nullptr};
@@ -303,6 +306,8 @@ struct RuntimeContext {
     f(d_exp_cache);
     f(w4a4_a_fp4);
     f(w4a4_a_sc);
+    f(w4a4_mid_fp4);
+    f(w4a4_mid_sc);
     if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
     for (auto ev : exp_dma_ev) { if (ev) cudaEventDestroy(ev); }
     exp_dma_ev.clear();

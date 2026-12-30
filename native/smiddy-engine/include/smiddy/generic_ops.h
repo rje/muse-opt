@@ -773,4 +773,105 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
     const int32_t* d_tile_exp_ids = nullptr,
     bool force_fp32acc = false);
 
+// Native sm_120a W4A4 (mxf4nvf4 m16n8k64) grouped MoE projection.
+// Requires cc == 120 (returns cudaErrorNotSupported on earlier arches),
+// (N % 64) == 0, (K % 64) == 0, tile_m in {16, 32}.
+cudaError_t generic_marlin_w4a4_moe_grouped_nvfp4(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sc,
+    const uint4* b_pack_all,
+    const uint4* s_pack_all,
+    const float* w_pts_all,
+    const int32_t* d_tile_meta,
+    int n_tiles,
+    size_t b_stride_u4,
+    size_t s_stride_u4,
+    const int32_t* d_in_rows,
+    const int32_t* d_out_rows,
+    __nv_bfloat16* c_out,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1,
+    int tile_m = 32,
+    const int32_t* d_tile_exp_ids = nullptr);
+
+// Native sm_120a W4A4 (mxf4nvf4 m16n8k64) per-slot MoE decode projection (blockIdx.z = slot).
+// Requires cc == 120 (returns cudaErrorNotSupported on earlier arches), (N % 64) == 0, (K % 64) == 0.
+cudaError_t generic_marlin_w4a4_moe_decode_nvfp4(
+    const uint8_t* a_fp4,
+    const uint8_t* a_sc,
+    const uint4* b_pack_all,
+    const uint4* s_pack_all,
+    const float* w_pts_all,
+    const int32_t* d_exp_ids,
+    int n_slots,
+    size_t b_stride_u4,
+    size_t s_stride_u4,
+    bool in_batched,
+    __nv_bfloat16* c_out,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1,
+    int in_div = 1,
+    const int32_t* d_cache_slots = nullptr,
+    const int32_t* d_in_rows = nullptr,
+    const int32_t* d_out_rows = nullptr);
+
+// Dual-mode W4A16 BF16 compute reading MarlinMode::W4A4-packed B_pack/S_pack directly
+// (zero repacking, zero extra VRAM/RAM, exact BF16 activations for decode/verify).
+// Works on sm_86, sm_89, and sm_120a. Requires (N % 64) == 0 && (K % 64) == 0.
+cudaError_t generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
+    const __nv_bfloat16* a_bf16,
+    const uint4* b_pack_all,
+    const uint4* s_pack_all,
+    const float* w_pts_all,
+    const int32_t* d_tile_meta,
+    int n_tiles,
+    size_t b_stride_u4,
+    size_t s_stride_u4,
+    const int32_t* d_in_rows,
+    const int32_t* d_out_rows,
+    __nv_bfloat16* c_out,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1,
+    int tile_m = 16,
+    const int32_t* d_tile_exp_ids = nullptr,
+    bool force_fp32acc = false);
+
+cudaError_t generic_marlin_w4a4b_w4a16_moe_decode_bf16(
+    const __nv_bfloat16* a_bf16,
+    const uint4* b_pack_all,
+    const uint4* s_pack_all,
+    const float* w_pts_all,
+    const int32_t* d_exp_ids,
+    int n_slots,
+    size_t b_stride_u4,
+    size_t s_stride_u4,
+    bool in_batched,
+    __nv_bfloat16* c_out,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1,
+    int in_div = 1,
+    const int32_t* d_cache_slots = nullptr,
+    const int32_t* d_in_rows = nullptr,
+    const int32_t* d_out_rows = nullptr);
+
+cudaError_t generic_marlin_w4a4b_w4a16_linear_bf16(
+    const __nv_bfloat16* a_bf16,
+    const uint4* b_pack,
+    const uint4* s_pack,
+    const float* w_pts,
+    __nv_bfloat16* c_out,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1);
+
 }  // namespace smiddy::cuda

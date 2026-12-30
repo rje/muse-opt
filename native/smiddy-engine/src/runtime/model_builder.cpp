@@ -1083,6 +1083,15 @@ std::unique_ptr<RuntimeContext> build_runtime(
       set_err(err_buf, err_cap, "GenericEngine: OOM allocating W4A4 activation scratch");
       return nullptr;
     }
+    if (I->max_E > 0) {
+      size_t mid_cap = std::max<size_t>(static_cast<size_t>(moe_mid_elems), cm * static_cast<size_t>(I->max_ffn));
+      I->w4a4_mid_cap_elems = (mid_cap + 63ULL) & ~63ULL;
+      if (cudaMalloc(&I->w4a4_mid_fp4, I->w4a4_mid_cap_elems / 2ULL) != cudaSuccess ||
+          cudaMalloc(&I->w4a4_mid_sc, I->w4a4_mid_cap_elems / 16ULL) != cudaSuccess) {
+        set_err(err_buf, err_cap, "GenericEngine: OOM allocating W4A4 MoE mid activation scratch");
+        return nullptr;
+      }
+    }
   }
   if (!q4_ok) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating Qwen4 scratch buffers");

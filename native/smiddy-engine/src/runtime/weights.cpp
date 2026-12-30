@@ -918,6 +918,13 @@ bool load_moe_block(
       }
       std::string err;
       bool ok = true;
+      const char* moe_w4a4_env = std::getenv("SMIDDY_MOE_W4A4");
+      const bool moe_w4a4_off = (moe_w4a4_env && std::string(moe_w4a4_env) == "0");
+      const bool use_moe_w4a4 =
+          get_w4a4_build_mode() && !moe_w4a4_off &&
+          ((2 * moe_ffn) % 64) == 0 && (H % 64) == 0 && (moe_ffn % 64) == 0;
+      const cuda::MarlinMode moe_mm = use_moe_w4a4 ? cuda::MarlinMode::W4A4 : cuda::MarlinMode::W4A16;
+      out.is_w4a4 = use_moe_w4a4;
       for (int e = 0; e < E && ok; ++e) {
         std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e);
         size_t es = static_cast<size_t>(e);
@@ -957,7 +964,7 @@ bool load_moe_block(
         uint8_t* rb = out.offloaded ? db : (out.gate_up_b + es * out.gu_b_bytes);
         uint8_t* rs = out.offloaded ? ds : (out.gate_up_s + es * out.gu_s_bytes);
         uint8_t* rs_repack = (out.gu_s_base >= 0) ? ds_raw : rs;
-        if (ce == cudaSuccess) ce = cuda::marlin_repack_nvfp4(sq, ss, rb, rs_repack, 2 * moe_ffn, H, MarlinMode::W4A16, false, st);
+        if (ce == cudaSuccess) ce = cuda::marlin_repack_nvfp4(sq, ss, rb, rs_repack, 2 * moe_ffn, H, moe_mm, false, st);
         if (ce == cudaSuccess && out.gu_s_base >= 0) {
           ce = cuda::marlin_pack_s6b_device(ds_raw, gu_s_raw, rs, out.gu_s_base, false, st);
         }
@@ -973,7 +980,7 @@ bool load_moe_block(
         rb = out.offloaded ? db : (out.down_b + es * out.dn_b_bytes);
         rs = out.offloaded ? ds : (out.down_s + es * out.dn_s_bytes);
         rs_repack = (out.dn_s_base >= 0) ? ds_raw : rs;
-        if (ce == cudaSuccess) ce = cuda::marlin_repack_nvfp4(sq, ss, rb, rs_repack, H, moe_ffn, MarlinMode::W4A16, false, st);
+        if (ce == cudaSuccess) ce = cuda::marlin_repack_nvfp4(sq, ss, rb, rs_repack, H, moe_ffn, moe_mm, false, st);
         if (ce == cudaSuccess && out.dn_s_base >= 0) {
           ce = cuda::marlin_pack_s6b_device(ds_raw, dn_s_raw, rs, out.dn_s_base, false, st);
         }
@@ -1281,10 +1288,31 @@ cudaError_t run_expert_proj(
       b_ptr = (kind == 3 ? moe.gate_up_b : ((kind == 0) ? moe.gate_b : (kind == 1) ? moe.up_b : moe.down_b)) + e_sz * qb;
       s_ptr = (kind == 3 ? moe.gate_up_s : ((kind == 0) ? moe.gate_s : (kind == 1) ? moe.up_s : moe.down_s)) + e_sz * sb;
     }
+    const int s_base = (kind == 3) ? moe.gu_s_base : ((kind == 0) ? moe.g_s_base : (kind == 1) ? moe.u_s_base : moe.dn_s_base);
+    if (moe.is_w4a4) {
+      if (M <= RuntimeContext::kMaxVerifyM) {
+        return cuda::generic_marlin_w4a4b_w4a16_linear_bf16(
+            in, reinterpret_cast<const uint4*>(b_ptr), reinterpret_cast<const uint4*>(s_ptr),
+            w_pts, out, M, N, K, ctx.stream, s_base);
+      }
+      if (ctx.w4a4_a_fp4 != nullptr && static_cast<size_t>(M) * K <= ctx.w4a4_a_cap_elems) {
+        cudaError_t ce = cuda::quant_bf16_to_nvfp4(
+            in, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, K, ctx.stream);
+        if (ce == cudaSuccess) {
+          ce = cuda::marlin_w4a4_linear(
+              ctx.w4a4_a_fp4, ctx.w4a4_a_sc, nullptr,
+              reinterpret_cast<const uint4*>(b_ptr), reinterpret_cast<const uint4*>(s_ptr),
+              w_pts, false, out, M, N, K, ctx.stream, s_base);
+        }
+        return ce;
+      }
+      return cuda::generic_marlin_w4a4b_w4a16_linear_bf16(
+          in, reinterpret_cast<const uint4*>(b_ptr), reinterpret_cast<const uint4*>(s_ptr),
+          w_pts, out, M, N, K, ctx.stream, s_base);
+    }
     return cuda::marlin_w4a16_linear(
         in, reinterpret_cast<const uint4*>(b_ptr), reinterpret_cast<const uint4*>(s_ptr),
-        w_pts, false, out, M, N, K, ctx.stream,
-        (kind == 3) ? moe.gu_s_base : ((kind == 0) ? moe.g_s_base : (kind == 1) ? moe.u_s_base : moe.dn_s_base));
+        w_pts, false, out, M, N, K, ctx.stream, s_base);
   }
   uint64_t bytes = (kind == 2) ? moe.dn_bf16_bytes : moe.gu_bf16_bytes;
   size_t elem_off = e_sz * (static_cast<size_t>(N) * K);

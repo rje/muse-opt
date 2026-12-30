@@ -225,6 +225,7 @@ struct MoEBlock {
   bool is_nvfp4 = false;
   bool offloaded = false;
   bool fused_gate_up = false;
+  bool is_w4a4 = false;
   int E = 0;
   int top_k = 0;
   int H = 0;
