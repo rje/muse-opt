@@ -13,6 +13,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace smiddy::runtime {
 
@@ -1053,6 +1057,14 @@ class DFlashDrafter final : public IDrafter {
         eti->nbytes == static_cast<size_t>(D->target_vocab_size_) * D->hidden_size_ * 2 &&
         D->archive_.data_ptr(*eti) != nullptr) {
       D->h_embed_mmap_ = reinterpret_cast<const __nv_bfloat16*>(D->archive_.data_ptr(*eti));
+#ifdef __linux__
+      long pg = sysconf(_SC_PAGESIZE);
+      if (pg > 0) {
+        uintptr_t a = reinterpret_cast<uintptr_t>(D->h_embed_mmap_);
+        uintptr_t al = a & ~(static_cast<uintptr_t>(pg) - 1ULL);
+        madvise(reinterpret_cast<void*>(al), (a - al) + eti->nbytes, MADV_RANDOM);
+      }
+#endif
     }
 
     bool ok = true;
@@ -1113,6 +1125,18 @@ class DFlashDrafter final : public IDrafter {
       } else if (ok) {
         D->pred_cb_mmap_ = reinterpret_cast<const __nv_bfloat16*>(D->archive_.data_ptr(*pti));
         D->succ_cb_mmap_ = reinterpret_cast<const __nv_bfloat16*>(D->archive_.data_ptr(*sti));
+#ifdef __linux__
+        long pg = sysconf(_SC_PAGESIZE);
+        if (pg > 0) {
+          auto adv = [pg, cb_bytes](const void* p) {
+            uintptr_t a = reinterpret_cast<uintptr_t>(p);
+            uintptr_t al = a & ~(static_cast<uintptr_t>(pg) - 1ULL);
+            madvise(reinterpret_cast<void*>(al), (a - al) + cb_bytes, MADV_RANDOM);
+          };
+          adv(D->pred_cb_mmap_);
+          adv(D->succ_cb_mmap_);
+        }
+#endif
       }
     }
 

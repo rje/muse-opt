@@ -3518,6 +3518,151 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
   }
 }
 
+template <int VEC_PAIRS>
+__global__ void generic_dflash_sdpa_gqa_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_ctx,
+    const __nv_bfloat16* __restrict__ v_ctx,
+    const __nv_bfloat16* __restrict__ k_noise,
+    const __nv_bfloat16* __restrict__ v_noise,
+    float* __restrict__ part_o,
+    float2* __restrict__ part_ml,
+    __nv_bfloat16* __restrict__ out,
+    int M,
+    int Hq,
+    int Hkv,
+    int num_splits,
+    int ctx_len,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    bool block_causal,
+    float scale,
+    const int32_t* __restrict__ d_pos_opt) {
+  constexpr int D = VEC_PAIRS * 64;
+  constexpr int E = 2 * VEC_PAIRS;
+  constexpr int TILE_K = 16;
+  constexpr int VEC8_PER_ROW = D / 8;
+  constexpr int TOTAL_VEC8 = TILE_K * VEC8_PER_ROW;
+
+  __shared__ __align__(16) __nv_bfloat16 sK[TILE_K][D + 8];
+  __shared__ __align__(16) __nv_bfloat16 sV[TILE_K][D + 8];
+
+  int gqa = Hq / Hkv;
+  int groups_per_kvh = (gqa + 7) / 8;
+  int hkv = blockIdx.x / groups_per_kvh;
+  int h_grp = blockIdx.x - hkv * groups_per_kvh;
+  int split = blockIdx.y;
+  int m = blockIdx.z;
+
+  int wid = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int local_h = h_grp * 8 + wid;
+  bool valid_head = (local_h < gqa) && (hkv * gqa + local_h < Hq);
+  int hq = valid_head ? (hkv * gqa + local_h) : 0;
+  size_t ml_idx = (static_cast<size_t>(m) * Hq + hq) * num_splits + split;
+
+  const int eff_ctx = d_pos_opt ? *d_pos_opt : ctx_len;
+  const int q_pos = eff_ctx + m;
+  const int t_start = (window_size > 0) ? max(0, q_pos - window_size + 1) : 0;
+  const int ctx_n = max(0, eff_ctx - t_start);
+  const int noise_n = block_causal ? (m + 1) : M;
+  const int total_k = ctx_n + noise_n;
+
+  int chunk = (total_k + num_splits - 1) / max(1, num_splits);
+  int k_begin = split * chunk;
+  int k_end = min(total_k, k_begin + chunk);
+
+  if (k_begin >= k_end) {
+    if (valid_head) {
+      if (num_splits > 1) {
+        if (lane == 0) part_ml[ml_idx] = make_float2(-INFINITY, 0.0f);
+      } else {
+        __nv_bfloat16* o_ptr = out + (static_cast<size_t>(m) * Hq + hq) * D;
+        float z[E] = {};
+        store_f32_vec_as_bf16<VEC_PAIRS>(o_ptr, lane, z, 0.0f);
+      }
+    }
+    return;
+  }
+
+  float q_reg[E];
+  if (valid_head) {
+    const __nv_bfloat16* q_ptr = q + (static_cast<size_t>(m) * Hq + hq) * D;
+    load_bf16_vec_as_f32<VEC_PAIRS>(q_ptr, lane, q_reg);
+    #pragma unroll
+    for (int i = 0; i < E; ++i) q_reg[i] *= scale;
+  }
+
+  float m_i = -INFINITY;
+  float l_i = 0.0f;
+  float acc[E];
+  #pragma unroll
+  for (int i = 0; i < E; ++i) acc[i] = 0.0f;
+
+  for (int tile_idx = k_begin; tile_idx < k_end; tile_idx += TILE_K) {
+    int tile_len = min(TILE_K, k_end - tile_idx);
+    int load_cnt = tile_len * VEC8_PER_ROW;
+    for (int idx = threadIdx.x; idx < load_cnt; idx += blockDim.x) {
+      int tk = idx / VEC8_PER_ROW;
+      int d8 = idx - tk * VEC8_PER_ROW;
+      int k_idx = tile_idx + tk;
+      if (k_idx < ctx_n) {
+        int t = t_start + k_idx;
+        int slot = ring_mode ? (t % cache_cap) : t;
+        size_t off = (static_cast<size_t>(slot) * Hkv + hkv) * D + (d8 << 3);
+        *reinterpret_cast<uint4*>(&sK[tk][d8 << 3]) = *reinterpret_cast<const uint4*>(k_ctx + off);
+        *reinterpret_cast<uint4*>(&sV[tk][d8 << 3]) = *reinterpret_cast<const uint4*>(v_ctx + off);
+      } else {
+        int j = k_idx - ctx_n;
+        size_t off = (static_cast<size_t>(j) * Hkv + hkv) * D + (d8 << 3);
+        *reinterpret_cast<uint4*>(&sK[tk][d8 << 3]) = *reinterpret_cast<const uint4*>(k_noise + off);
+        *reinterpret_cast<uint4*>(&sV[tk][d8 << 3]) = *reinterpret_cast<const uint4*>(v_noise + off);
+      }
+    }
+    __syncthreads();
+
+    if (valid_head) {
+      for (int bk = 0; bk < tile_len; ++bk) {
+        float k_reg[E], v_reg[E];
+        load_bf16_vec_as_f32<VEC_PAIRS>(&sK[bk][0], lane, k_reg);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < E; ++i) dot = fmaf(q_reg[i], k_reg[i], dot);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        float m_new = fmaxf(m_i, dot);
+        float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+        float beta = expf(dot - m_new);
+        l_i = l_i * alpha + beta;
+        m_i = m_new;
+        load_bf16_vec_as_f32<VEC_PAIRS>(&sV[bk][0], lane, v_reg);
+        #pragma unroll
+        for (int i = 0; i < E; ++i) acc[i] = fmaf(beta, v_reg[i], acc[i] * alpha);
+      }
+    }
+    __syncthreads();
+  }
+  (void)TOTAL_VEC8;
+
+  if (valid_head) {
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    if (num_splits > 1) {
+      if (lane == 0) part_ml[ml_idx] = make_float2(m_i, l_i);
+      float* po = part_o + ml_idx * D;
+      #pragma unroll
+      for (int p = 0; p < VEC_PAIRS; ++p) {
+        int base = p * 64 + lane * 2;
+        po[base + 0] = acc[2 * p + 0] * inv_l;
+        po[base + 1] = acc[2 * p + 1] * inv_l;
+      }
+    } else {
+      __nv_bfloat16* o_ptr = out + (static_cast<size_t>(m) * Hq + hq) * D;
+      store_f32_vec_as_bf16<VEC_PAIRS>(o_ptr, lane, acc, inv_l);
+    }
+  }
+}
+
 cudaError_t generic_dflash_sdpa_bf16(
     const __nv_bfloat16* q,
     const __nv_bfloat16* k_ctx,
@@ -3539,6 +3684,44 @@ cudaError_t generic_dflash_sdpa_bf16(
     const int32_t* d_pos_opt) {
   if (M <= 0 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0 || (ctx_len < 0 && !d_pos_opt) || cache_cap <= 0) {
     return cudaErrorInvalidValue;
+  }
+  const int gqa = Hq / Hkv;
+  if (M <= 9 && gqa >= 2 && (D == 64 || D == 128 || D == 256 || D == 512)) {
+    int warps_per_cta = std::min(gqa, 8);
+    int groups_per_kvh = (gqa + 7) / 8;
+    int threads = warps_per_cta * 32;
+    int num_splits = 1;
+    float* part_o = nullptr;
+    float2* part_ml = nullptr;
+    int want_splits = std::min(kSdpaMaxSplits, std::max(2, (168 + Hkv * M - 1) / std::max(1, Hkv * M)));
+    if (ensure_sdpa_scratch(M, Hq, want_splits, D, /*allow_alloc=*/(d_pos_opt == nullptr)) == cudaSuccess) {
+      int dev = 0;
+      cudaGetDevice(&dev);
+      part_o = g_sdpa_scratch[dev].part_o;
+      part_ml = g_sdpa_scratch[dev].part_ml;
+      num_splits = want_splits;
+    } else {
+      cudaGetLastError();
+    }
+    dim3 g1(Hkv * groups_per_kvh, num_splits, M);
+    dim3 g2(Hq, M);
+    #define LAUNCH_DF_GQA(VP) do { \
+      generic_dflash_sdpa_gqa_bf16_kernel<VP><<<g1, threads, 0, stream>>>( \
+          q, k_ctx, v_ctx, k_noise, v_noise, part_o, part_ml, out, \
+          M, Hq, Hkv, num_splits, ctx_len, cache_cap, window_size, ring_mode, block_causal, scale, d_pos_opt); \
+      if (num_splits > 1) { \
+        generic_sdpa_splitkv_combine_kernel<VP><<<g2, 32, 0, stream>>>(part_o, part_ml, out, Hq, num_splits); \
+      } \
+    } while (0)
+    switch (D) {
+      case 64: LAUNCH_DF_GQA(1); break;
+      case 128: LAUNCH_DF_GQA(2); break;
+      case 256: LAUNCH_DF_GQA(4); break;
+      case 512: LAUNCH_DF_GQA(8); break;
+      default: return cudaErrorInvalidValue;
+    }
+    #undef LAUNCH_DF_GQA
+    return cudaGetLastError();
   }
   dim3 grid(Hq, M);
   constexpr int threads = 256;
@@ -9845,8 +10028,8 @@ cudaError_t generic_geglu_concat_to_nvfp4(
   return cudaGetLastError();
 }
 
-template <bool S_6B, bool W4A4_LAYOUT, int M_TILES>
-__global__ void __launch_bounds__(128)
+template <bool S_6B, bool W4A4_LAYOUT, int M_TILES, int BN_WARPS = 4>
+__global__ void __launch_bounds__(BN_WARPS * 32)
 generic_hc_mix_up_reduce_nvfp4_bf16_kernel(
     const __nv_bfloat16* __restrict__ hc_down,
     const uint4* __restrict__ b_pack,
@@ -9859,8 +10042,9 @@ generic_hc_mix_up_reduce_nvfp4_bf16_kernel(
     int K,
     uint32_t s_base4) {
   constexpr int STAGES = 2;
+  constexpr int THREADS = BN_WARPS * 32;
+  constexpr int TILE_N = BN_WARPS * 16;
   constexpr int BM = M_TILES * 16;
-  constexpr int BN_WARPS = 4;
   constexpr int SV_PER_CHUNK = S_6B ? 3 : 4;
   constexpr int B_VEC_STG = BN_WARPS * 32;
   constexpr int S_VEC_STG = BN_WARPS * SV_PER_CHUNK;
@@ -9871,7 +10055,7 @@ generic_hc_mix_up_reduce_nvfp4_bf16_kernel(
   if (row_count <= 0) return;
 
   const int k_tiles = K >> 6;
-  const int h_tiles = H >> 6;
+  const int h_tiles = H / TILE_N;
   const int n_chunks = H >> 2;  // (4 * H) / 16
   const float g_sc = (w_pts ? w_pts[0] : 1.0f) * 256.0f;
 
@@ -9882,15 +10066,12 @@ generic_hc_mix_up_reduce_nvfp4_bf16_kernel(
 
   // Step A: load hc_down[m_base..m_base+row_count-1, 0..K-1], apply silu(x * 0.25) -> BF16 -> FP16 swizzled per kt.
   {
-    const int idx = threadIdx.x;
-    const int c8 = idx & 7;
-    const int r_grp = idx >> 3;
     for (int kt = 0; kt < k_tiles; ++kt) {
       __half* dstA = sA_all + kt * BM * 64;
       int k0 = kt * 64;
-      #pragma unroll
-      for (int mt = 0; mt < M_TILES; ++mt) {
-        int r_loc = mt * 16 + r_grp;
+      for (int idx = threadIdx.x; idx < BM * 8; idx += THREADS) {
+        int r_loc = idx >> 3;
+        int c8 = idx & 7;
         int swz_idx = (r_loc << 3) | (c8 ^ (r_loc & 7));
         if (r_loc < row_count) {
           uint4 raw = *reinterpret_cast<const uint4*>(
@@ -10048,7 +10229,7 @@ generic_hc_mix_up_reduce_nvfp4_bf16_kernel(
         int r1 = r0 + 8;
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-          int col = h_tile * 64 + warp_id * 16 + nt * 8 + tid * 2;
+          int col = h_tile * TILE_N + warp_id * 16 + nt * 8 + tid * 2;
           if (r0 < row_count) {
             float2 hn = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
                 hc_norm + static_cast<size_t>(m_base + r0) * hcH + static_cast<size_t>(c) * H + col));
@@ -10080,7 +10261,7 @@ generic_hc_mix_up_reduce_nvfp4_bf16_kernel(
     int r1 = r0 + 8;
     #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
-      int col = h_tile * 64 + warp_id * 16 + nt * 8 + tid * 2;
+      int col = h_tile * TILE_N + warp_id * 16 + nt * 8 + tid * 2;
       if (r0 < row_count) {
         *reinterpret_cast<__nv_bfloat162*>(out_h + static_cast<size_t>(m_base + r0) * H + col) =
             __float22bfloat162_rn(make_float2(red_acc[mt][nt][0] * 0.25f, red_acc[mt][nt][1] * 0.25f));
@@ -10370,29 +10551,29 @@ cudaError_t generic_hc_mix_up_reduce_nvfp4_bf16(
     else launch_w4a4.template operator()<false>();
     return cudaGetLastError();
   }
-  auto launch = [&]<bool S6B, bool W4A4, int MT>() {
-    constexpr size_t sv = S6B ? 12ULL : 16ULL;
-    size_t smem = 2ULL * (128ULL + sv) * sizeof(uint4) +
+  auto launch = [&]<bool S6B, bool W4A4, int MT, int BNW>() {
+    constexpr size_t sv = S6B ? (static_cast<size_t>(BNW) * 3ULL) : (static_cast<size_t>(BNW) * 4ULL);
+    size_t smem = 2ULL * (static_cast<size_t>(BNW) * 32ULL + sv) * sizeof(uint4) +
                   static_cast<size_t>(MT * 16) * K * sizeof(__half);
-    dim3 grid(H / 64, (M + MT * 16 - 1) / (MT * 16));
-    generic_hc_mix_up_reduce_nvfp4_bf16_kernel<S6B, W4A4, MT><<<grid, 128, smem, stream>>>(
+    dim3 grid(H / (BNW * 16), (M + MT * 16 - 1) / (MT * 16));
+    generic_hc_mix_up_reduce_nvfp4_bf16_kernel<S6B, W4A4, MT, BNW><<<grid, BNW * 32, smem, stream>>>(
         hc_down, b_pack, s_pack, w_pts, hc_norm, out_h, M, H, K, s_base4);
   };
   if (M <= 16) {
     if (use_s6b) {
-      if (is_w4a4) launch.template operator()<true, true, 1>();
-      else launch.template operator()<true, false, 1>();
+      if (is_w4a4) launch.template operator()<true, true, 1, 2>();
+      else launch.template operator()<true, false, 1, 2>();
     } else {
-      if (is_w4a4) launch.template operator()<false, true, 1>();
-      else launch.template operator()<false, false, 1>();
+      if (is_w4a4) launch.template operator()<false, true, 1, 2>();
+      else launch.template operator()<false, false, 1, 2>();
     }
   } else {
     if (use_s6b) {
-      if (is_w4a4) launch.template operator()<true, true, 2>();
-      else launch.template operator()<true, false, 2>();
+      if (is_w4a4) launch.template operator()<true, true, 2, 4>();
+      else launch.template operator()<true, false, 2, 4>();
     } else {
-      if (is_w4a4) launch.template operator()<false, true, 2>();
-      else launch.template operator()<false, false, 2>();
+      if (is_w4a4) launch.template operator()<false, true, 2, 4>();
+      else launch.template operator()<false, false, 2, 4>();
     }
   }
   return cudaGetLastError();

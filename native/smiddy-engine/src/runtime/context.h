@@ -100,6 +100,7 @@ struct RuntimeContext {
   std::vector<cudaGraphExec_t> layer_pre_moe_graph_sparse[kMaxVerifyM + 1];
   bool verify_warmed_up[kMaxVerifyM + 1] = {};
   int qsa_budget = 0;
+  int moe_max_sub_rows = 4096;
   int first_offload_layer = 0;
   bool use_full_decode_graph = false;
   bool use_prefix_decode_graph = false;

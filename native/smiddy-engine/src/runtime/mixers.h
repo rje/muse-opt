@@ -40,7 +40,9 @@ struct AttentionMixer {
   float* inv_freq = nullptr;
 
   bool has_fused_qkv = false;
+  bool has_fused_kv = false;
   LinearProj qkv_proj;
+  LinearProj kv_proj;
   LinearProj q_proj;
   LinearProj k_proj;
   LinearProj v_proj;

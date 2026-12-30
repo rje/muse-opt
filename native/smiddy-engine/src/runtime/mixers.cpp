@@ -52,6 +52,7 @@ void AttentionMixer::free_all() {
   f(k_norm);
   f(inv_freq);
   qkv_proj.free_all();
+  kv_proj.free_all();
   q_proj.free_all();
   k_proj.free_all();
   v_proj.free_all();
@@ -66,7 +67,7 @@ void AttentionMixer::reset_state(cudaStream_t st) {
 
 bool AttentionMixer::has_offloaded_weights() const {
   return q_proj.offloaded || k_proj.offloaded || v_proj.offloaded ||
-         qkv_proj.offloaded || o_proj.offloaded || qsa.index_qk_proj.offloaded;
+         qkv_proj.offloaded || kv_proj.offloaded || o_proj.offloaded || qsa.index_qk_proj.offloaded;
 }
 
 bool AttentionMixer::has_offloaded_dense_weights() const {
@@ -92,17 +93,31 @@ cudaError_t AttentionMixer::run(
   {
     SubopScope _s(sp.attn_qkv, ctx.stream, do_sp, ctx.device_id);
   if (has_output_gate) {
+    int kv_dim = kv.kv_heads * kv.head_dim;
     bool h_quant = can_w4a4_linear(ctx, q_proj, M) &&
-                   (q_proj.K == k_proj.K) &&
-                   (kv.k_eq_v || q_proj.K == v_proj.K);
+                   (has_fused_kv ? (q_proj.K == kv_proj.K)
+                                 : ((q_proj.K == k_proj.K) && (kv.k_eq_v || q_proj.K == v_proj.K)));
     if (h_quant) ce = quant_w4a4_input(ctx, ctx.h, M, q_proj.K);
     if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, q_proj, ctx.h, ctx.q_gate_buf, M, h_quant);
     if (ce == cudaSuccess) {
       ce = cuda::generic_split_q_gate_bf16(
           ctx.q_gate_buf, ctx.q_buf, ctx.q_gate_out, M, ctx.mc.num_heads, kv.head_dim, ctx.stream);
     }
-    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, k_proj, ctx.h, ctx.k_buf, M, h_quant);
-    if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear_w4a4_prequant(ctx, v_proj, ctx.h, ctx.v_buf, M, h_quant);
+    if (has_fused_kv) {
+      if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, kv_proj, ctx.h, ctx.qkv_buf, M, h_quant);
+      if (ce == cudaSuccess) {
+        if (M == 1) {
+          k_in_ptr = ctx.qkv_buf;
+          v_in_ptr = ctx.qkv_buf + kv_dim;
+        } else {
+          ce = cuda::generic_split_2d_bf16(
+              ctx.qkv_buf, ctx.k_buf, ctx.v_buf, M, kv_dim, kv_dim, ctx.stream);
+        }
+      }
+    } else {
+      if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, k_proj, ctx.h, ctx.k_buf, M, h_quant);
+      if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear_w4a4_prequant(ctx, v_proj, ctx.h, ctx.v_buf, M, h_quant);
+    }
     if (ce == cudaSuccess && qsa.enabled && can_w4a4_linear(ctx, qsa.index_qk_proj, M) &&
         h_quant && qsa.index_qk_proj.K == q_proj.K) {
       // ctx.w4a4_a_fp4/sc are untouched by split_q_gate and write_and_rope.
@@ -122,19 +137,34 @@ cudaError_t AttentionMixer::run(
       }
     }
   } else {
+    int kv_dim = kv.kv_heads * kv.head_dim;
     bool h_quant = can_w4a4_linear(ctx, q_proj, M) &&
-                   (q_proj.K == k_proj.K) &&
-                   (kv.k_eq_v || q_proj.K == v_proj.K);
+                   (has_fused_kv ? (q_proj.K == kv_proj.K)
+                                 : ((q_proj.K == k_proj.K) && (kv.k_eq_v || q_proj.K == v_proj.K)));
     if (h_quant) ce = quant_w4a4_input(ctx, ctx.h, M, q_proj.K);
     if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, q_proj, ctx.h, ctx.q_buf, M, h_quant);
-    if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, k_proj, ctx.h, ctx.k_buf, M, h_quant);
-    if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear_w4a4_prequant(ctx, v_proj, ctx.h, ctx.v_buf, M, h_quant);
+    if (has_fused_kv) {
+      if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, kv_proj, ctx.h, ctx.qkv_buf, M, h_quant);
+      if (ce == cudaSuccess) {
+        if (M == 1) {
+          k_in_ptr = ctx.qkv_buf;
+          v_in_ptr = ctx.qkv_buf + kv_dim;
+        } else {
+          ce = cuda::generic_split_2d_bf16(
+              ctx.qkv_buf, ctx.k_buf, ctx.v_buf, M, kv_dim, kv_dim, ctx.stream);
+        }
+      }
+    } else {
+      if (ce == cudaSuccess) ce = run_linear_w4a4_prequant(ctx, k_proj, ctx.h, ctx.k_buf, M, h_quant);
+      if (ce == cudaSuccess && !kv.k_eq_v) ce = run_linear_w4a4_prequant(ctx, v_proj, ctx.h, ctx.v_buf, M, h_quant);
+    }
   }
   }
   const bool qsa_reuse_h =
       qsa.enabled && !has_fused_qkv && can_w4a4_linear(ctx, q_proj, M) &&
       can_w4a4_linear(ctx, qsa.index_qk_proj, M) && qsa.index_qk_proj.K == q_proj.K &&
-      q_proj.K == k_proj.K && (kv.k_eq_v || q_proj.K == v_proj.K);
+      (has_fused_kv ? (q_proj.K == kv_proj.K)
+                    : (q_proj.K == k_proj.K && (kv.k_eq_v || q_proj.K == v_proj.K)));
   if (ce == cudaSuccess) {
     SubopScope _s(sp.attn_kv_rope, ctx.stream, do_sp, ctx.device_id);
     ce = kv.write_and_rope(

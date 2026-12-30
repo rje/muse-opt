@@ -1532,9 +1532,11 @@ cudaError_t RoutedMoeMlp::run(
       ctx.d_moe_tile_meta != nullptr && ctx.d_moe_tile_exp_ids != nullptr &&
       ctx.d_red_meta != nullptr &&
       (moe.H % 64) == 0 && (moe.moe_ffn % 64) == 0) {
+    const int max_sub_rows = std::max<int>(ctx.moe_max_sub_rows, std::max<int>(ctx.chunk_m, RuntimeContext::kMoeGroupedSubM * tk));
     const bool use_w4a4_wp =
         (M > 128) && moe.is_w4a4 && ctx.w4a4_a_fp4 != nullptr && ctx.w4a4_mid_fp4 != nullptr &&
-        static_cast<size_t>(M) * moe.H <= ctx.w4a4_a_cap_elems;
+        static_cast<size_t>(M) * moe.H <= ctx.w4a4_a_cap_elems &&
+        static_cast<size_t>(max_sub_rows) * moe.moe_ffn <= ctx.w4a4_mid_cap_elems;
     std::chrono::steady_clock::time_point _twp0;
     const bool overlapped_router_wp = (!do_sp && ctx.router_done_ev != nullptr);
     if (overlapped_router_wp) {
@@ -1627,7 +1629,6 @@ cudaError_t RoutedMoeMlp::run(
       }
 
       const int slab_B = std::max(1, std::min(moe.E, ctx.prefill_slab_slots / 2));
-      const int max_sub_rows = std::max<int>(ctx.chunk_m, RuntimeContext::kMoeGroupedSubM * tk);
       const int kTileM =
           (use_w4a4_wp && (moe.H % 128) == 0 && ((2 * moe.moe_ffn) % 128) == 0) ? 64 : 32;
 
@@ -1648,6 +1649,10 @@ cudaError_t RoutedMoeMlp::run(
       std::vector<SubBatchW> pf_sbs;
       std::vector<SubBatchW> cold_sbs;
       std::vector<ColdSlabW> slabs;
+      res_sbs.reserve(8);
+      pf_sbs.reserve(4);
+      cold_sbs.reserve(4);
+      slabs.reserve(4);
       auto& bucket_head = ctx.wp_bucket_head;
       auto& bucket_next = ctx.wp_bucket_next;
       auto& touched_m = ctx.wp_touched_m;

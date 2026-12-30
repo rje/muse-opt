@@ -217,7 +217,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
   const uint64_t cm_u64 = static_cast<uint64_t>(I->chunk_m);
   const uint64_t tk_u64 = static_cast<uint64_t>(std::max(1, I->max_top_k));
   const uint64_t moe_sub_assign_u64 =
-      (I->max_E > 0) ? std::max<uint64_t>(cm_u64, static_cast<uint64_t>(RuntimeContext::kMoeGroupedSubM) * tk_u64) : 0ULL;
+      (I->max_E > 0)
+          ? std::max<uint64_t>(
+                (I->chunk_m >= 4096 && ((mc.moe_intermediate_size > 0 ? mc.moe_intermediate_size : mc.ffn_dim) <= 1024)) ? 8192ULL : cm_u64,
+                static_cast<uint64_t>(RuntimeContext::kMoeGroupedSubM) * tk_u64)
+          : 0ULL;
+  I->moe_max_sub_rows = (I->max_E > 0) ? static_cast<int>(moe_sub_assign_u64) : I->chunk_m;
   const int moe_ffn_est = (mc.moe_intermediate_size > 0) ? mc.moe_intermediate_size : mc.ffn_dim;
   const uint64_t moe_gu_elems = (I->max_E > 0) ? (moe_sub_assign_u64 * 2ULL * uint64_t(moe_ffn_est)) : 0ULL;
   const uint64_t moe_mid_elems = (I->max_E > 0) ? (moe_sub_assign_u64 * uint64_t(moe_ffn_est)) : 0ULL;
@@ -301,6 +306,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   uint64_t max_exp_packed_stride = 0;
   bool need_unfused_dma = false;
   int fused_qkv_layers = 0;
+  int fused_kv_layers = 0;
   int fused_dense_gu_layers = 0;
   int fused_moe_gu_layers = 0;
   int resident_moe_layers = 0;
@@ -685,20 +691,39 @@ std::unique_ptr<RuntimeContext> build_runtime(
         if (!load_linear_proj(
                 archive, p + ".self_attn.q_proj", q_proj_n, mc.hidden_size, false, pass_a_res,
                 &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-                I->stream, attn.q_proj, err_buf, err_cap) ||
-            !load_linear_proj(
-                archive, p + ".self_attn.k_proj", kv_dim, mc.hidden_size, false, pass_a_res,
-                &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-                I->stream, attn.k_proj, err_buf, err_cap) ||
-            (!attn.kv.k_eq_v && !load_linear_proj(
-                archive, p + ".self_attn.v_proj", kv_dim, mc.hidden_size, false, pass_a_res,
-                &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
-                I->stream, attn.v_proj, err_buf, err_cap))) {
+                I->stream, attn.q_proj, err_buf, err_cap)) {
           return nullptr;
         }
         if (attn.q_proj.is_nvfp4 && attn.q_proj.s_base >= 0) ++s6b_lin;
-        if (attn.k_proj.is_nvfp4 && attn.k_proj.s_base >= 0) ++s6b_lin;
-        if (!attn.kv.k_eq_v && attn.v_proj.is_nvfp4 && attn.v_proj.s_base >= 0) ++s6b_lin;
+        if (!attn.kv.k_eq_v) {
+          int fr_kv = load_fused_linear_proj(
+              archive,
+              {p + ".self_attn.k_proj", p + ".self_attn.v_proj"},
+              {kv_dim, kv_dim}, mc.hidden_size,
+              false, false, pass_a_res,
+              &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+              I->stream, attn.kv_proj, err_buf, err_cap);
+          if (fr_kv < 0) return nullptr;
+          if (fr_kv == 1) {
+            attn.has_fused_kv = true;
+            ++fused_kv_layers;
+            if (attn.kv_proj.is_nvfp4 && attn.kv_proj.s_base >= 0) ++s6b_lin;
+          }
+        }
+        if (!attn.has_fused_kv) {
+          if (!load_linear_proj(
+                  archive, p + ".self_attn.k_proj", kv_dim, mc.hidden_size, false, pass_a_res,
+                  &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                  I->stream, attn.k_proj, err_buf, err_cap) ||
+              (!attn.kv.k_eq_v && !load_linear_proj(
+                  archive, p + ".self_attn.v_proj", kv_dim, mc.hidden_size, false, pass_a_res,
+                  &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
+                  I->stream, attn.v_proj, err_buf, err_cap))) {
+            return nullptr;
+          }
+          if (attn.k_proj.is_nvfp4 && attn.k_proj.s_base >= 0) ++s6b_lin;
+          if (!attn.kv.k_eq_v && attn.v_proj.is_nvfp4 && attn.v_proj.s_base >= 0) ++s6b_lin;
+        }
       }
       if (!load_linear_proj(
               archive, p + ".self_attn.o_proj", mc.hidden_size, q_dim, false, pass_a_res,
@@ -1054,7 +1079,10 @@ std::unique_ptr<RuntimeContext> build_runtime(
   auto alloc_b = [&](__nv_bfloat16*& p, size_t elems) -> bool {
     return cudaMalloc(&p, elems * sizeof(__nv_bfloat16)) == cudaSuccess;
   };
-  const bool need_qkv_buf = (fused_qkv_layers > 0);
+  const bool need_qkv_buf = (fused_qkv_layers > 0 || fused_kv_layers > 0);
+  const size_t qkv_buf_cols =
+      (fused_qkv_layers > 0) ? static_cast<size_t>(I->max_q_dim + 2 * I->max_kv_dim)
+                             : static_cast<size_t>(2 * I->max_kv_dim);
   bool need_up_buf = false;
   for (int li = I->li_begin; li < I->li_end && !need_up_buf; ++li) {
     const auto& ffn = I->layers[li].ffn;
@@ -1064,7 +1092,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
   }
   if (!alloc_b(I->x, cm * mc.hidden_size) ||
       !alloc_b(I->h, cm * mc.hidden_size) ||
-      (need_qkv_buf && !alloc_b(I->qkv_buf, cm * (I->max_q_dim + 2 * I->max_kv_dim))) ||
+      (need_qkv_buf && !alloc_b(I->qkv_buf, cm * qkv_buf_cols)) ||
       !alloc_b(I->q_buf, cm * I->max_q_dim) ||
       !alloc_b(I->q_rope, cm * I->max_q_dim) ||
       !alloc_b(I->k_buf, cm * I->max_kv_dim) ||

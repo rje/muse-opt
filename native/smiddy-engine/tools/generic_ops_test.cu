@@ -4206,6 +4206,92 @@ void test_sprint_6h() {
   }
 }
 
+void test_sprint_6i() {
+  // 2. GQA + Split-KV DFlash SDPA (M=6, Hq=16, Hkv=2, D=128, ctx=4096, sliding+full, causal+noncausal, d_pos_opt)
+  for (int mode = 0; mode < 2; ++mode) {
+    constexpr int M = 6, Hq = 16, Hkv = 2, D = 128, CTX = 4096, CAP = 2048;
+    const int win = (mode == 0) ? 2048 : 0;
+    const bool ring = (mode == 0);
+    const bool causal = (mode == 0);
+    const int cap = (mode == 0) ? CAP : 4200;
+    const float scale = 1.0f / std::sqrt(float(D));
+    std::vector<__nv_bfloat16> hq(size_t(M) * Hq * D), hk(size_t(cap) * Hkv * D), hv(size_t(cap) * Hkv * D);
+    std::vector<__nv_bfloat16> hkn(size_t(M) * Hkv * D), hvn(size_t(M) * Hkv * D);
+    for (size_t i = 0; i < hq.size(); ++i) hq[i] = f2b(deterministic_rand(int(i) + 7) * 0.4f);
+    for (size_t i = 0; i < hk.size(); ++i) {
+      hk[i] = f2b(deterministic_rand(int(i) % 1009 + 1) * 0.35f);
+      hv[i] = f2b(deterministic_rand(int(i) % 997 + 5) * 0.35f);
+    }
+    for (size_t i = 0; i < hkn.size(); ++i) {
+      hkn[i] = f2b(deterministic_rand(int(i) + 55) * 0.4f);
+      hvn[i] = f2b(deterministic_rand(int(i) + 88) * 0.4f);
+    }
+    __nv_bfloat16 *dq, *dk, *dv, *dkn, *dvn, *dout;
+    int32_t* dpos;
+    int32_t hpos = CTX;
+    check_cuda(cudaMalloc(&dq, hq.size() * 2), "dfg_q");
+    check_cuda(cudaMalloc(&dk, hk.size() * 2), "dfg_k");
+    check_cuda(cudaMalloc(&dv, hv.size() * 2), "dfg_v");
+    check_cuda(cudaMalloc(&dkn, hkn.size() * 2), "dfg_kn");
+    check_cuda(cudaMalloc(&dvn, hvn.size() * 2), "dfg_vn");
+    check_cuda(cudaMalloc(&dout, hq.size() * 2), "dfg_o");
+    check_cuda(cudaMalloc(&dpos, 4), "dfg_pos");
+    check_cuda(cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice), "dfg_cq");
+    check_cuda(cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice), "dfg_ck");
+    check_cuda(cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice), "dfg_cv");
+    check_cuda(cudaMemcpy(dkn, hkn.data(), hkn.size() * 2, cudaMemcpyHostToDevice), "dfg_ckn");
+    check_cuda(cudaMemcpy(dvn, hvn.data(), hvn.size() * 2, cudaMemcpyHostToDevice), "dfg_cvn");
+    check_cuda(cudaMemcpy(dpos, &hpos, 4, cudaMemcpyHostToDevice), "dfg_cpos");
+    check_cuda(smiddy::cuda::init_generic_sdpa_scratch(9, Hq, D, 0), "dfg_scr");
+    check_cuda(smiddy::cuda::generic_dflash_sdpa_bf16(
+        dq, dk, dv, dkn, dvn, dout, M, Hq, Hkv, D, /*ctx_len=*/0, cap, win, ring, causal, scale, 0, dpos), "dfg_run");
+    std::vector<__nv_bfloat16> ho(hq.size());
+    check_cuda(cudaMemcpy(ho.data(), dout, ho.size() * 2, cudaMemcpyDeviceToHost), "dfg_ro");
+
+    float max_e = 0.0f;
+    for (int m : {0, 2, 5}) {
+      int q_pos = CTX + m;
+      int t_start = (win > 0) ? std::max(0, q_pos - win + 1) : 0;
+      int ctx_n = std::max(0, CTX - t_start);
+      int noise_n = causal ? (m + 1) : M;
+      int total_k = ctx_n + noise_n;
+      for (int h = 0; h < Hq; h += 5) {
+        int kh = h / (Hq / Hkv);
+        std::vector<float> logits(total_k);
+        float ml = -1e30f;
+        for (int idx = 0; idx < total_k; ++idx) {
+          const __nv_bfloat16* kr = (idx < ctx_n)
+              ? (hk.data() + (size_t(ring ? ((t_start + idx) % cap) : (t_start + idx)) * Hkv + kh) * D)
+              : (hkn.data() + (size_t(idx - ctx_n) * Hkv + kh) * D);
+          float dot = 0.0f;
+          for (int d = 0; d < D; ++d) dot += b2f(hq[(size_t(m) * Hq + h) * D + d]) * b2f(kr[d]);
+          logits[idx] = dot * scale;
+          ml = std::fmax(ml, logits[idx]);
+        }
+        float ls = 0.0f;
+        for (float& l : logits) { l = std::exp(l - ml); ls += l; }
+        for (int d = 0; d < D; ++d) {
+          float acc = 0.0f;
+          for (int idx = 0; idx < total_k; ++idx) {
+            const __nv_bfloat16* vr = (idx < ctx_n)
+                ? (hv.data() + (size_t(ring ? ((t_start + idx) % cap) : (t_start + idx)) * Hkv + kh) * D)
+                : (hvn.data() + (size_t(idx - ctx_n) * Hkv + kh) * D);
+            acc += logits[idx] * b2f(vr[d]);
+          }
+          max_e = std::fmax(max_e, std::fabs(b2f(ho[(size_t(m) * Hq + h) * D + d]) - acc / ls));
+        }
+      }
+    }
+    check_close("dflash_sdpa_gqa_splitkv", max_e, 0.0f, 1e-2f);
+    std::printf("  [OK] dflash_sdpa_gqa_splitkv(mode=%d,ctx=4096): max_err=%.6f\n", mode, max_e);
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dkn); cudaFree(dvn); cudaFree(dout); cudaFree(dpos);
+    ++g_checks;
+  }
+
+  // 3. Small-M N=64 BF16 linear (in_proj_ab now uses gemv_smallm<6>)
+  test_bf16_linear_case(6, 64, 2048, "bf16_smallm_m6_n64_k2048");
+}
+
 }  // namespace
 
 int main() {
@@ -4296,6 +4382,8 @@ int main() {
   test_sdpa_sparse_q4_d256_cpasync_6f();
   // Sprint 6H: parallel router top-k, fused act_concat_to_nvfp4, vec8 segmented add, WPT SDPA, decode split-K/W4A4
   test_sprint_6h();
+  // Sprint 6I: group-union Q4 sparse SDPA (CR=16), GQA+Split-KV DFlash SDPA, small-M N=64 BF16 linear
+  test_sprint_6i();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);
   return 0;
 }
