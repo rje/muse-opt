@@ -96,6 +96,7 @@ struct RuntimeContext {
   cudaGraphExec_t verify_graph_sparse[kMaxVerifyM + 1] = {};
   cudaGraphExec_t verify_prefix_graph[kMaxVerifyM + 1] = {};
   cudaGraphExec_t verify_prefix_graph_sparse[kMaxVerifyM + 1] = {};
+  cudaGraphExec_t commit_graph[kMaxVerifyM + 1] = {};
   std::vector<cudaGraphExec_t> layer_pre_moe_graph[kMaxVerifyM + 1];
   std::vector<cudaGraphExec_t> layer_pre_moe_graph_sparse[kMaxVerifyM + 1];
   bool verify_warmed_up[kMaxVerifyM + 1] = {};
@@ -314,6 +315,7 @@ struct RuntimeContext {
       if (verify_graph_sparse[i]) { cudaGraphExecDestroy(verify_graph_sparse[i]); verify_graph_sparse[i] = nullptr; }
       if (verify_prefix_graph[i]) { cudaGraphExecDestroy(verify_prefix_graph[i]); verify_prefix_graph[i] = nullptr; }
       if (verify_prefix_graph_sparse[i]) { cudaGraphExecDestroy(verify_prefix_graph_sparse[i]); verify_prefix_graph_sparse[i] = nullptr; }
+      if (commit_graph[i]) { cudaGraphExecDestroy(commit_graph[i]); commit_graph[i] = nullptr; }
       for (auto& g : layer_pre_moe_graph[i]) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } }
       layer_pre_moe_graph[i].clear();
       for (auto& g : layer_pre_moe_graph_sparse[i]) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } }

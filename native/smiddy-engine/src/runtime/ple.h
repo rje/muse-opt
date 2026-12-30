@@ -105,6 +105,8 @@ struct PleNgramModule {
       int M,
       __nv_bfloat16* x_hc);
 
+  cudaError_t commit_verify_host(int n_commit);
+  cudaError_t commit_verify_gpu(RuntimeContext& ctx, int n_commit);
   cudaError_t commit_verify(
       RuntimeContext& ctx,
       int n_commit);

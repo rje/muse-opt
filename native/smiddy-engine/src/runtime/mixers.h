@@ -28,7 +28,11 @@ struct QsaIndexer {
 
   void free_all();
   void reset_state(cudaStream_t st);
-  cudaError_t commit_verify(RuntimeContext& ctx, int n_commit, int start_pos) const;
+  cudaError_t commit_verify(
+      RuntimeContext& ctx,
+      int n_commit,
+      int start_pos,
+      const int32_t* d_pos_opt = nullptr) const;
 };
 
 struct AttentionMixer {
@@ -63,7 +67,8 @@ struct AttentionMixer {
   cudaError_t commit_verify(
       RuntimeContext& ctx,
       int n_commit,
-      int start_pos) const;
+      int start_pos,
+      const int32_t* d_pos_opt = nullptr) const;
 };
 
 struct GatedDeltaNetMixer {
@@ -125,7 +130,8 @@ struct SequenceMixer {
   cudaError_t commit_verify(
       RuntimeContext& ctx,
       int n_commit,
-      int start_pos) const;
+      int start_pos,
+      const int32_t* d_pos_opt = nullptr) const;
 };
 
 }  // namespace smiddy::runtime

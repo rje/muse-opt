@@ -624,6 +624,55 @@ struct GenericEngine::Impl {
 
   cudaError_t commit_spec_state(int n_commit, int start_pos) {
     if (n_commit <= 0) return cudaSuccess;
+    if (!is_multi_gpu()) {
+      auto& C = first();
+      if (C.has_stateful_layers && C.use_verify_graph &&
+          n_commit >= 1 && n_commit <= RuntimeContext::kMaxVerifyM &&
+          C.d_verify_pos != nullptr && C.h_verify_pos_pin != nullptr) {
+        cudaSetDevice(C.device_id);
+        for (int li = C.li_begin; li < C.li_end; ++li) {
+          cudaError_t ce = C.layers[li].ple.commit_verify_host(n_commit);
+          if (ce != cudaSuccess) return ce;
+        }
+        *C.h_verify_pos_pin = start_pos;
+        cudaError_t ce = cudaMemcpyAsync(C.d_verify_pos, C.h_verify_pos_pin, sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, C.stream);
+        cudaGraphExec_t& slot = C.commit_graph[n_commit];
+        if (ce == cudaSuccess && !slot) {
+          cudaGraph_t g = nullptr;
+          C.in_graph_capture = true;
+          cudaError_t cap = cudaStreamBeginCapture(C.stream, cudaStreamCaptureModeThreadLocal);
+          for (int li = C.li_begin; li < C.li_end && cap == cudaSuccess; ++li) {
+            cap = C.layers[li].ple.commit_verify_gpu(C, n_commit);
+            if (cap == cudaSuccess) {
+              cap = C.layers[li].seq_mixer.commit_verify(C, n_commit, start_pos, C.d_verify_pos);
+            }
+          }
+          cudaError_t ec = cudaStreamEndCapture(C.stream, &g);
+          C.in_graph_capture = false;
+          if (cap == cudaSuccess) cap = ec;
+          if (cap == cudaSuccess && g != nullptr) {
+            cap = cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0);
+            cudaGraphDestroy(g);
+          } else if (g != nullptr) {
+            cudaGraphDestroy(g);
+          }
+          if (cap != cudaSuccess || !slot) {
+            std::fprintf(stderr, "[smiddy] warn: commit_spec_state CUDA graph capture failed (n=%d: %s); falling back to eager\n",
+                         n_commit, cudaGetErrorString(cap));
+            cudaGetLastError();
+            slot = nullptr;
+            for (int li = C.li_begin; li < C.li_end; ++li) {
+              ce = C.layers[li].ple.commit_verify_gpu(C, n_commit);
+              if (ce == cudaSuccess) ce = C.layers[li].seq_mixer.commit_verify(C, n_commit, start_pos, nullptr);
+              if (ce != cudaSuccess) return ce;
+            }
+            return cudaSuccess;
+          }
+        }
+        return (ce == cudaSuccess) ? cudaGraphLaunch(slot, C.stream) : ce;
+      }
+    }
     for (auto& S : stages) {
       if (!S->has_stateful_layers) continue;
       cudaSetDevice(S->device_id);

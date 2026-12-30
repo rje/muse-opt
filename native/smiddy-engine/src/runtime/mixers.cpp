@@ -30,7 +30,7 @@ void QsaIndexer::reset_state(cudaStream_t st) {
   }
 }
 
-cudaError_t QsaIndexer::commit_verify(RuntimeContext& ctx, int n_commit, int start_pos) const {
+cudaError_t QsaIndexer::commit_verify(RuntimeContext& ctx, int n_commit, int start_pos, const int32_t* d_pos_opt) const {
   if (!enabled || n_commit <= 0) return cudaSuccess;
   if (!idx_k_tail_saved || !verify_k_buf) return cudaErrorInvalidDevicePointer;
   cudaError_t ce = cudaMemcpyAsync(
@@ -41,7 +41,7 @@ cudaError_t QsaIndexer::commit_verify(RuntimeContext& ctx, int n_commit, int sta
     ce = cuda::generic_qsa_update_keys_bf16(
         verify_k_buf, k_layernorm, inv_freq, idx_k_tail, idx_k_cache,
         n_commit, start_pos, head_dim, rotary_dim, compress_ratio, max_groups,
-        ctx.mc.norm_eps, ctx.stream, nullptr);
+        ctx.mc.norm_eps, ctx.stream, d_pos_opt);
   }
   return ce;
 }
@@ -424,9 +424,10 @@ cudaError_t SequenceMixer::run(
 cudaError_t SequenceMixer::commit_verify(
     RuntimeContext& ctx,
     int n_commit,
-    int start_pos) const {
+    int start_pos,
+    const int32_t* d_pos_opt) const {
   if (kind == Kind::GatedDeltaNet) return gdn.commit_verify(ctx, n_commit);
-  return attn.qsa.commit_verify(ctx, n_commit, start_pos);
+  return attn.qsa.commit_verify(ctx, n_commit, start_pos, d_pos_opt);
 }
 
 }  // namespace smiddy::runtime

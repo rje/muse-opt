@@ -458,22 +458,42 @@ cudaError_t PleNgramModule::run(
   return run_gpu(ctx, M, x_hc);
 }
 
-cudaError_t PleNgramModule::commit_verify(
-    RuntimeContext& ctx,
-    int n_commit) {
+cudaError_t PleNgramModule::commit_verify_host(int n_commit) {
   if (!enabled || n_commit <= 0) return cudaSuccess;
   if (!verify_conv_in || static_cast<int>(verify_toks.size()) < n_commit) {
     return cudaErrorInvalidValue;
   }
   const int hist_len = context_len + n_commit;
-  std::vector<int32_t> hist(hist_len);
+  int32_t hist_stack[32];
+  std::vector<int32_t> hist_vec;
+  int32_t* hist = hist_stack;
+  if (hist_len > 32) {
+    hist_vec.resize(hist_len);
+    hist = hist_vec.data();
+  }
   for (int i = 0; i < context_len; ++i) hist[i] = prev_tokens[i];
   for (int m = 0; m < n_commit; ++m) hist[context_len + m] = verify_toks[m];
   for (int i = 0; i < context_len; ++i) {
     prev_tokens[i] = hist[hist_len - context_len + i];
   }
+  return cudaSuccess;
+}
+
+cudaError_t PleNgramModule::commit_verify_gpu(
+    RuntimeContext& ctx,
+    int n_commit) {
+  if (!enabled || n_commit <= 0) return cudaSuccess;
+  if (!verify_conv_in) return cudaErrorInvalidValue;
   return cuda::generic_causal_conv1d_state_update_bf16(
       verify_conv_in, conv_state, n_commit, hc_count * H, conv_state_len, ctx.stream);
+}
+
+cudaError_t PleNgramModule::commit_verify(
+    RuntimeContext& ctx,
+    int n_commit) {
+  cudaError_t ce = commit_verify_host(n_commit);
+  if (ce != cudaSuccess) return ce;
+  return commit_verify_gpu(ctx, n_commit);
 }
 
 }  // namespace smiddy::runtime
