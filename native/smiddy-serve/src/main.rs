@@ -361,6 +361,39 @@ fn resolve_native_auto_offload(
     off
 }
 
+fn is_generic_hf_model(data_path: &std::path::Path) -> bool {
+    let cfg_path = if data_path.is_dir() {
+        data_path.join("config.json")
+    } else if let Some(parent) = data_path.parent() {
+        parent.join("config.json")
+    } else {
+        return false;
+    };
+    let Ok(txt) = std::fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return false;
+    };
+    let mt = v
+        .get("text_config")
+        .and_then(|tc| tc.get("model_type"))
+        .and_then(|m| m.as_str())
+        .or_else(|| v.get("model_type").and_then(|m| m.as_str()))
+        .unwrap_or("");
+    matches!(
+        mt,
+        "gemma4_text"
+            | "gemma4"
+            | "qwen3"
+            | "qwen2"
+            | "llama"
+            | "qwen3_moe"
+            | "qwen4_moe_text"
+            | "qwen4_moe"
+    )
+}
+
 fn has_companion_glimmer_assistant(data_path: &std::path::Path) -> bool {
     if std::env::var("SMIDDY_NO_DRAFT").ok().as_deref() == Some("1") {
         return false;
@@ -747,7 +780,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let multi_gpu = split.devices.len() > 1;
                 let eff_vram = if multi_gpu { split.effective_vram_mib } else { gpu.vram_total_mib };
                 let (kv_dtype, kv_label) = resolve_native_kv_dtype(&args.kv_dtype, eff_vram)?;
-                let auto_offload = if multi_gpu && split.effective_vram_mib >= 19_500 {
+                let auto_offload = if is_generic_hf_model(&data_path)
+                    || (multi_gpu && split.effective_vram_mib >= 19_500)
+                {
                     0
                 } else {
                     let base = resolve_native_auto_offload(arch, eff_vram, max_ctx, want_vis, kv_dtype);

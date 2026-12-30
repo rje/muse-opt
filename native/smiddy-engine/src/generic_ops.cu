@@ -2660,7 +2660,59 @@ cudaError_t generic_kv_norm_rope_write_bf16(
   return cudaGetLastError();
 }
 
-// DFlash dual-source SDPA: 4 warps (128 threads) per (head, query_row) block.
+// DFlash dual-source SDPA: 8 warps (256 threads) per (head, query_row) block with vectorized contiguous loads.
+template <int VEC>
+__device__ __forceinline__ void load_bf16_vec_f32(const __nv_bfloat16* p, float out[VEC]) {
+  if constexpr (VEC == 2) {
+    float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
+    out[0] = f.x; out[1] = f.y;
+  } else if constexpr (VEC == 4) {
+    uint2 u = *reinterpret_cast<const uint2*>(p);
+    const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&u);
+    float2 f0 = __bfloat1622float2(b[0]);
+    float2 f1 = __bfloat1622float2(b[1]);
+    out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+  } else {
+    constexpr int kChunks = VEC / 8;
+    #pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+      uint4 u = *reinterpret_cast<const uint4*>(p + c * 8);
+      const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&u);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 f = __bfloat1622float2(b[j]);
+        out[c * 8 + j * 2 + 0] = f.x;
+        out[c * 8 + j * 2 + 1] = f.y;
+      }
+    }
+  }
+}
+
+template <int VEC>
+__device__ __forceinline__ void store_f32_vec_bf16(__nv_bfloat16* p, const float in[VEC]) {
+  if constexpr (VEC == 2) {
+    *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(in[0], in[1]);
+  } else if constexpr (VEC == 4) {
+    uint2 u;
+    __nv_bfloat162* b = reinterpret_cast<__nv_bfloat162*>(&u);
+    b[0] = __floats2bfloat162_rn(in[0], in[1]);
+    b[1] = __floats2bfloat162_rn(in[2], in[3]);
+    *reinterpret_cast<uint2*>(p) = u;
+  } else {
+    constexpr int kChunks = VEC / 8;
+    #pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+      uint4 u;
+      __nv_bfloat162* b = reinterpret_cast<__nv_bfloat162*>(&u);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        b[j] = __floats2bfloat162_rn(in[c * 8 + j * 2 + 0], in[c * 8 + j * 2 + 1]);
+      }
+      *reinterpret_cast<uint4*>(p + c * 8) = u;
+    }
+  }
+}
+
 template <int VEC>
 __global__ void generic_dflash_sdpa_bf16_kernel(
     const __nv_bfloat16* __restrict__ q,
@@ -2679,12 +2731,13 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
     bool block_causal,
     float scale) {
   constexpr int D = VEC * 32;
-  constexpr int kWarps = 4;
+  constexpr int kWarps = 8;
   const int h = blockIdx.x;
   const int m = blockIdx.y;
   const int kv_h = h / (Hq / Hkv);
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
+  const int d0 = lane * VEC;
 
   const int q_pos = ctx_len + m;
   const int t_start = (window_size > 0) ? max(0, q_pos - window_size + 1) : 0;
@@ -2702,10 +2755,7 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
 
   const __nv_bfloat16* q_src = q + (static_cast<size_t>(m) * Hq + h) * D;
   float q_reg[VEC];
-  #pragma unroll
-  for (int i = 0; i < VEC; ++i) {
-    q_reg[i] = __bfloat162float(q_src[lane + i * 32]);
-  }
+  load_bf16_vec_f32<VEC>(q_src + d0, q_reg);
 
   float m_w = -INFINITY;
   float l_w = 0.0f;
@@ -2728,10 +2778,14 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
       k_row = k_noise + off;
       v_row = v_noise + off;
     }
+    float k_reg[VEC];
+    float v_reg[VEC];
+    load_bf16_vec_f32<VEC>(k_row + d0, k_reg);
+    load_bf16_vec_f32<VEC>(v_row + d0, v_reg);
     float dot = 0.0f;
     #pragma unroll
     for (int i = 0; i < VEC; ++i) {
-      dot = fmaf(q_reg[i], __bfloat162float(k_row[lane + i * 32]), dot);
+      dot = fmaf(q_reg[i], k_reg[i], dot);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -2744,7 +2798,7 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
     l_w = l_w * alpha + beta;
     #pragma unroll
     for (int i = 0; i < VEC; ++i) {
-      o_w[i] = o_w[i] * alpha + beta * __bfloat162float(v_row[lane + i * 32]);
+      o_w[i] = fmaf(beta, v_reg[i], o_w[i] * alpha);
     }
     m_w = m_new;
   }
@@ -2758,7 +2812,7 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
   }
   #pragma unroll
   for (int i = 0; i < VEC; ++i) {
-    s_o[wid][lane + i * 32] = o_w[i];
+    s_o[wid][d0 + i] = o_w[i];
   }
   __syncthreads();
 
@@ -2776,16 +2830,17 @@ __global__ void generic_dflash_sdpa_bf16_kernel(
       l_all += s_l[w] * ws[w];
     }
     float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    float acc_vec[VEC];
     #pragma unroll
     for (int i = 0; i < VEC; ++i) {
-      int d = lane + i * 32;
       float acc = 0.0f;
       #pragma unroll
       for (int w = 0; w < kWarps; ++w) {
-        acc += s_o[w][d] * ws[w];
+        acc += s_o[w][d0 + i] * ws[w];
       }
-      o_dst[d] = __float2bfloat16_rn(acc * inv_l);
+      acc_vec[i] = acc * inv_l;
     }
+    store_f32_vec_bf16<VEC>(o_dst + d0, acc_vec);
   }
 }
 
@@ -2811,7 +2866,7 @@ cudaError_t generic_dflash_sdpa_bf16(
     return cudaErrorInvalidValue;
   }
   dim3 grid(Hq, M);
-  constexpr int threads = 128;
+  constexpr int threads = 256;
   switch (D) {
     case 64:
       generic_dflash_sdpa_bf16_kernel<2><<<grid, threads, 0, stream>>>(

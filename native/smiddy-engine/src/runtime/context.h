@@ -83,12 +83,20 @@ struct RuntimeContext {
   cudaGraphExec_t decode_graph_sparse = nullptr;
   cudaGraphExec_t res_prefix_graph = nullptr;
   cudaGraphExec_t res_prefix_graph_sparse = nullptr;
+  cudaGraphExec_t verify_graph[kMaxVerifyM + 1] = {};
+  cudaGraphExec_t verify_graph_sparse[kMaxVerifyM + 1] = {};
+  cudaGraphExec_t verify_prefix_graph[kMaxVerifyM + 1] = {};
+  cudaGraphExec_t verify_prefix_graph_sparse[kMaxVerifyM + 1] = {};
+  bool verify_warmed_up[kMaxVerifyM + 1] = {};
   int qsa_budget = 0;
   int first_offload_layer = 0;
   bool use_full_decode_graph = false;
   bool use_prefix_decode_graph = false;
+  bool use_verify_graph = true;
   bool decode_warmed_up = false;
   int32_t* h_decode_meta_pin = nullptr;  // [tok_id, pos]
+  int32_t* h_verify_pos_pin = nullptr;   // [start_pos]
+  int32_t* d_verify_pos = nullptr;       // [start_pos]
 
   // Reusable device staging buffers for offloaded projections (d_stage_b/s alias slot 0).
   uint8_t* d_stage_b = nullptr;
@@ -205,6 +213,12 @@ struct RuntimeContext {
     if (decode_graph_sparse) { cudaGraphExecDestroy(decode_graph_sparse); decode_graph_sparse = nullptr; }
     if (res_prefix_graph) { cudaGraphExecDestroy(res_prefix_graph); res_prefix_graph = nullptr; }
     if (res_prefix_graph_sparse) { cudaGraphExecDestroy(res_prefix_graph_sparse); res_prefix_graph_sparse = nullptr; }
+    for (int i = 0; i <= kMaxVerifyM; ++i) {
+      if (verify_graph[i]) { cudaGraphExecDestroy(verify_graph[i]); verify_graph[i] = nullptr; }
+      if (verify_graph_sparse[i]) { cudaGraphExecDestroy(verify_graph_sparse[i]); verify_graph_sparse[i] = nullptr; }
+      if (verify_prefix_graph[i]) { cudaGraphExecDestroy(verify_prefix_graph[i]); verify_prefix_graph[i] = nullptr; }
+      if (verify_prefix_graph_sparse[i]) { cudaGraphExecDestroy(verify_prefix_graph_sparse[i]); verify_prefix_graph_sparse[i] = nullptr; }
+    }
     if (lru_hits + lru_misses > 0) {
       std::fprintf(stderr, "[smiddy] MoE LRU cache stats: hits=%llu misses=%llu (hit_rate=%.1f%%, slots=%d)\n",
                    static_cast<unsigned long long>(lru_hits),
@@ -220,6 +234,8 @@ struct RuntimeContext {
     if (h_cpu_in) { cudaFreeHost(h_cpu_in); h_cpu_in = nullptr; }
     if (h_cpu_out) { cudaFreeHost(h_cpu_out); h_cpu_out = nullptr; }
     if (h_decode_meta_pin) { cudaFreeHost(h_decode_meta_pin); h_decode_meta_pin = nullptr; }
+    if (h_verify_pos_pin) { cudaFreeHost(h_verify_pos_pin); h_verify_pos_pin = nullptr; }
+    f(d_verify_pos);
     f(embed_tokens);
     f(lm_head_i8);
     f(lm_head_i8_scale);

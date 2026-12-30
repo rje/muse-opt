@@ -3067,7 +3067,7 @@ SMIDDY_API SmiddyEngineConfig smiddy_default_config(const char* ptd_path) {
   SmiddyEngineConfig c{};
   c.ptd_path = ptd_path;
   c.max_ctx = 32768;
-  c.offload_mlps = 14;
+  c.offload_mlps = -1;  // auto: 14 for legacy Glimmer, 0 (VRAM-packed) for GenericEngine
   c.kv_dtype = 1;
   c.use_tidal = 1;
   c.tidal_topk = 128;
@@ -3230,6 +3230,7 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     if (!E->generic) { delete E; return nullptr; }
     return E;
   }
+  if (E->cfg.offload_mlps < 0) E->cfg.offload_mlps = 14;
   if (mc.hidden_size != 6656 || mc.ffn_dim != 19968 || mc.num_heads != 32 ||
       mc.num_kv_heads != 2 || mc.head_dim != 128) {
     set_err(err_buf, err_cap,

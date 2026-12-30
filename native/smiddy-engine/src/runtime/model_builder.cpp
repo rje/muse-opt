@@ -728,6 +728,32 @@ std::unique_ptr<RuntimeContext> build_runtime(
   }
 
   // ==================== PASS B: MoE expert slabs & dense MLPs ====================
+  // Drop already-allocated Pass A items (extra_state_bytes, sdpa_scratch, 21 MiB marlin_scratch)
+  // from Pass B reserve; add an explicit MoE LRU reserve only when MoE offloading is required.
+  const uint64_t pass_b_base_reserve =
+      exact_scratch_bytes + dense_stage_reserve + qwen4_scratch_bytes +
+      32ULL * 1024 * 1024 + headroom_bytes;
+  uint64_t pass_b_reserve = pass_b_base_reserve;
+  if (mc.num_experts > 0) {
+    uint64_t est_moe_layer = uint64_t(mc.num_experts) *
+        (uint64_t(moe_ffn_est) * uint64_t(mc.hidden_size) * 3ULL / 2ULL +
+         uint64_t(moe_ffn_est) * uint64_t(mc.hidden_size) * 3ULL / 16ULL);
+    size_t fb_free = 0, fb_total = 0;
+    bool need_moe_off = (req_offload_layers > 0);
+    if (!need_moe_off && cudaMemGetInfo(&fb_free, &fb_total) == cudaSuccess) {
+      need_moe_off = (uint64_t(mc.num_layers) * est_moe_layer + pass_b_base_reserve > fb_free);
+    }
+    if (need_moe_off) {
+      uint64_t lru_res = (init_total >= 14ULL * 1024 * 1024 * 1024)
+          ? (512ULL * 1024 * 1024)
+          : (256ULL * 1024 * 1024);
+      if (const char* le = std::getenv("SMIDDY_MOE_LRU_MB")) {
+        long mb = std::atol(le);
+        if (mb >= 0) lru_res = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+      }
+      pass_b_reserve += lru_res;
+    }
+  }
   for (int li = 0; li < mc.num_layers; ++li) {
     auto& L = I->layers[li];
     std::string p = base_pfx + ".layers." + std::to_string(li);
@@ -738,7 +764,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
       auto& moe = L.ffn.moe.moe;
       if (!load_moe_block(
               I->archive, p, mc.num_experts, std::max(1, mc.num_experts_per_tok),
-              mc.hidden_size, moe_ffn, force_mlp_offload, base_reserve_bytes,
+              mc.hidden_size, moe_ffn, force_mlp_offload, pass_b_reserve,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               &max_exp_packed_stride, &need_unfused_dma,
               I->stream, moe, err_buf, err_cap)) {
@@ -756,7 +782,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
           I->archive,
           {p + ".mlp.gate_proj", p + ".mlp.up_proj"},
           {mc.ffn_dim, mc.ffn_dim}, mc.hidden_size,
-          force_mlp_offload, true, base_reserve_bytes,
+          force_mlp_offload, true, pass_b_reserve,
           &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
           I->stream, dm.gate_up_proj, err_buf, err_cap);
       if (fr < 0) return nullptr;
@@ -766,11 +792,11 @@ std::unique_ptr<RuntimeContext> build_runtime(
         if (dm.gate_up_proj.is_nvfp4 && dm.gate_up_proj.s_base >= 0) ++s6b_lin;
       } else {
         if (!load_linear_proj(
-                I->archive, p + ".mlp.gate_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, base_reserve_bytes,
+                I->archive, p + ".mlp.gate_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, pass_b_reserve,
                 &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
                 I->stream, dm.gate_proj, err_buf, err_cap) ||
             !load_linear_proj(
-                I->archive, p + ".mlp.up_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, base_reserve_bytes,
+                I->archive, p + ".mlp.up_proj", mc.ffn_dim, mc.hidden_size, force_mlp_offload, pass_b_reserve,
                 &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
                 I->stream, dm.up_proj, err_buf, err_cap)) {
           return nullptr;
@@ -779,7 +805,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
         if (dm.up_proj.is_nvfp4 && dm.up_proj.s_base >= 0) ++s6b_lin;
       }
       if (!load_linear_proj(
-              I->archive, p + ".mlp.down_proj", mc.hidden_size, mc.ffn_dim, force_mlp_offload, base_reserve_bytes,
+              I->archive, p + ".mlp.down_proj", mc.hidden_size, mc.ffn_dim, force_mlp_offload, pass_b_reserve,
               &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
               I->stream, dm.down_proj, err_buf, err_cap)) {
         return nullptr;
@@ -868,6 +894,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
       cudaMalloc(&I->d_toks, (cm + 1) * 4) != cudaSuccess ||
       cudaMalloc(&I->d_argmax, 4) != cudaSuccess ||
       (has_drafter && cudaMalloc(&I->d_argmax_batch, RuntimeContext::kMaxVerifyM * 4) != cudaSuccess) ||
+      (has_drafter && cudaMalloc(&I->d_verify_pos, sizeof(int32_t)) != cudaSuccess) ||
+      (has_drafter && cudaMallocHost(&I->h_verify_pos_pin, sizeof(int32_t)) != cudaSuccess) ||
       cudaMallocHost(&I->h_decode_meta_pin, 2 * sizeof(int32_t)) != cudaSuccess) {
     set_err(err_buf, err_cap, "GenericEngine: OOM allocating scratch buffers");
     return nullptr;
@@ -1004,11 +1032,13 @@ std::unique_ptr<RuntimeContext> build_runtime(
     I->use_prefix_decode_graph = true;
   }
 
+  I->use_verify_graph =
+      !(std::getenv("SMIDDY_NO_VERIFY_GRAPH") && std::string(std::getenv("SMIDDY_NO_VERIFY_GRAPH")) == "1");
   // Optional Hot-Expert LRU GPU cache for offloaded fused NVFP4 MoE layers.
   if (offloaded_moe_layers > 0 && max_exp_packed_stride > 0 && I->dma_stream != nullptr) {
     size_t free_now = 0, total_now = 0;
     if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-      uint64_t guard = headroom_bytes + 64ULL * 1024 * 1024;
+      uint64_t guard = headroom_bytes + 32ULL * 1024 * 1024;
       uint64_t cache_budget = (free_now > guard) ? (static_cast<uint64_t>(free_now) - guard) : 0ULL;
       size_t total_off_exp = static_cast<size_t>(offloaded_moe_layers) * static_cast<size_t>(I->max_E);
       size_t slots = std::min<size_t>(cache_budget / max_exp_packed_stride, total_off_exp);
