@@ -2,7 +2,7 @@
 
 **Simple, fast, zero-Python CUDA inference for Qwen4, Gemma-4, Qwen3 & Muse Glimmer 1.5 on everyday RTX GPUs.**
 
-> Project page: **[https://rje.github.io/smiddy/](https://rje.github.io/smiddy/)** · Version: **`v3.1.0`** · License: **Apache-2.0**
+> Project page: **[https://rje.github.io/smiddy/](https://rje.github.io/smiddy/)** · Version: **`v3.1.1`** · License: **Apache-2.0**
 
 `smiddy` is a standalone C++/CUDA engine (`native/smiddy-engine/`, **zero `libcublas`**, `sm_86 / sm_89 / sm_120a`) and Rust OpenAI-compatible server (`native/smiddy-serve/`). Pick a model, run one command — weights, tokenizer, and speculative drafter download automatically with zero Python, PyTorch, or CUDA toolkit required.
 
@@ -54,7 +54,7 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 | **1× RTX 4090 (24 GB)** | `qwen4` | Resident 128K | `20.0 GiB` | **`~3–4 / 24 GB*`** *(Rec 16 GB (SSD) · 32–64 GB (mmap))* | **`569–627 tok/s`** *(96K: 444)* | `8,696` |
 |  | `gemma4` | Resident 128K | `22.5 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM; 20.3 @ 32K))* | **`100–118 tok/s`** *(24K: 102 · 96K: 45)* | `2,229` |
 |  | `qwen3` | Resident 32K | `18.0 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`375–434 tok/s`** *(24K: 240)* | `6,476` |
-|  | `glimmer15` | Resident 32K | `15.0 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`63–259 tok/s`** *(24K: 259)* | `4,758` |
+|  | `glimmer15` | Resident 32K (`v3.1.1`) | `16.1 GiB` | **`15.9 GiB*`** *(Rec 16 GB; shmem 0.1 GiB)* | **`252–298 tok/s`** *(24K: 565)* | `5,398` |
 | **1× RTX 5060 Ti (16 GB)** | `qwen4` | Offload 32K | `15.2 GiB` | **`~18 GiB*`** *(Rec 32 GB (SSD) · 64 GB (mmap, ~38 GiB*))* | **`267–314 tok/s`** *(24K: 235)* | `8,516` |
 |  | `gemma4` | Offload 32K | `15.3 GiB` | **`21.5 GiB`** *(Rec 32 GB (3.6 pinned + 18.0 mmap))* | **`18–22 tok/s`** *(24K: 24)* | `717` |
 |  | `qwen3` | Offload 32K | `15.2 GiB` | **`31.3 GiB`** *(Rec 48–64 GB (15.0 pinned + 16.4 mmap))* | **`206–244 tok/s`** *(24K: 114)* | `3,644` |
@@ -70,11 +70,11 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 | **1× RTX 5080 (16 GB)** | `qwen4` | Offload 32K | `15.2 GiB` | **`18.1 GiB`** *(Rec 32 GB (SSD) · 64 GB (mmap, ~38 GiB))* | **`446–547 tok/s`** *(24K: 384 · SSD: 153–235)* | `16,891 (16.3K SSD)` |
 |  | `gemma4` | Offload 32K | `15.3 GiB` | **`21.5 GiB`** *(Rec 32 GB (3.7 pinned + 18.0 mmap))* | **`20–26 tok/s`** *(24K: 31)* | `1,662` |
 |  | `qwen3` | Offload 32K | `15.2 GiB` | **`31.3 GiB`** *(Rec 48–64 GB (15.0 pinned + 16.4 mmap))* | **`359–480 tok/s`** *(24K: 205)* | `7,950` |
-|  | `glimmer15` | Offload 32K | `14.2 GiB` | **`14.6 GiB`** *(Rec 16–32 GB (0.5 pinned + 14.1 mmap))* | **`57–246 tok/s`** *(24K: 246 (52/60 SWE))* | `6,392` |
+|  | `glimmer15` | Offload 32K (`v3.1.1`) | `15.3 GiB` | **`16.1 GiB`** *(Rec 16–32 GB; shmem 0.4 GiB)* | **`231–308 tok/s`** *(24K: 541 · 52/60 SWE 256K)* | `6,462` |
 | **1× RTX 5090 (32 GB)** | `qwen4` | Resident 128K | `20.0 GiB` | **`~3–4 / 24 GB*`** *(Rec 16 GB (SSD) · 32–64 GB (mmap))* | **`688–860 tok/s`** *(96K: 600)* | `14,244` |
 |  | `gemma4` | Resident 128K | `20.7 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM; 18.6 @ 32K))* | **`175–220 tok/s`** *(24K: 168 · 96K: 57)* | `3,092` |
 |  | `qwen3` | Resident 32K | `17.6 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`546–767 tok/s`** *(24K: 350)* | `9,621` |
-|  | `glimmer15` | Resident 480K | `14.8–18.2 GiB` | **`~2–3 GB*`** *(Rec 16 GB (14.8 @ 32K · 18.2 @ 480K))* | **`106–431 tok/s`** *(480K: 271–369)* | `9,207` |
+|  | `glimmer15` | Resident 32K (`v3.1.1`) | `15.9 GiB` | **`15.9 GiB*`** *(Rec 16 GB; 480K v2.0.1: 18.2 GiB)* | **`337–619 tok/s`** *(24K: 890 · 480K v2.0.1: 271–369)* | `8,528` |
 | **2× RTX 3060 (24 GB total)** | `qwen4` | PP res. 32K | `18.9 GiB (9.6+9.2)` | **`~3–4 / 24 GB*`** *(Rec 16 GB (SSD) · 32–64 GB (mmap))* | **`156–172 tok/s`** *(24K: 132)* | `1,666` |
 |  | `gemma4` | PP res. 32K | `18.1 GiB (8.8+9.3)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`26–43 tok/s`** *(24K: 22)* | `651` |
 |  | `qwen3` | PP res. 32K | `17.1 GiB (8.7+8.4)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`139–169 tok/s`** *(24K: 67)* | `1,161` |
@@ -92,7 +92,7 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 |  | `qwen3` | PP def. 32K | `18.2 GiB (8.9+9.3)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`540–737 tok/s`** *(24K: 333)* | `8,442` |
 |  | `glimmer15` | PP res. 128K | `16.0 GiB (8.1+7.8)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`104–419 tok/s`** *(96K: 134)* | `10,755` |
 
-*\*RAM values marked `*` are estimates for resident/earlier sweeps without `VmRSS` polling. `RTX 3080 (10 GB)` and `RTX 4070 Super (12 GB)` had no eligible Vast hosts at sweep time and fall between adjacent tested cards. On dual GPUs, **PP** (`--gpu-split all`) is default and **TP=2** (`SMIDDY_TP=1`) is opt-in (wins on `2×3090`/`2×4090`, default PP wins on `2×5090`).*
+*\*`v3.1.1` fixed a `v3.0.0`/`v3.1.0` embedded DFlash-2 detection regression on Glimmer 1.5 (`draft.fc.parametrizations.weight.original0`): RTX 5080, 4090, and 5090 rows above reflect verified `v3.1.1` runs (`3.2–5.8×` faster short decode); other Glimmer 1.5 rows are pre-fix `v3.0.0` baselines. RAM values marked `*` are estimates or include evictable mmap page cache (`RssFile`). `RTX 3080 (10 GB)` and `RTX 4070 Super (12 GB)` had no eligible Vast hosts at sweep time and fall between adjacent tested cards. On dual GPUs, **PP** (`--gpu-split all`) is default and **TP=2** (`SMIDDY_TP=1`) is opt-in (wins on `2×3090`/`2×4090`, default PP wins on `2×5090`).*
 
 **System requirements:** NVIDIA RTX 30/40/50 (`sm_86+`; A6000/L40S covered), **driver `>= 580`** (`595+` rec.), AVX2 CPU, Linux `glibc >= 2.35` or Windows x64 (VC++ Redist 2015–2022). PCIe lanes matter on 8–16 GB offload cards and `SMIDDY_TP=1` (mapped pinned host bounce); no impact on 24–32 GB resident single-card or PP.
 

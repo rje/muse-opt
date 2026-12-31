@@ -3263,13 +3263,16 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     E->embed_w_pts = s2;
   }
   bool env_no_draft = (std::getenv("SMIDDY_NO_DRAFT") && std::string(std::getenv("SMIDDY_NO_DRAFT")) == "1");
-  bool archive_has_draft = (E->archive.find("draft.fc.b_pack") != nullptr) ||
-                           (E->archive.find("draft.fc.qdata") != nullptr) ||
-                           (E->archive.find("draft.fc.weight") != nullptr);
+  bool archive_has_draft = smiddy::archive_has_embedded_draft(E->archive);
   bool draft_is_modelopt = false;
   E->has_draft = archive_has_draft && !env_no_draft;
   E->has_draft_conv = E->has_draft && (E->archive.find("draft.layers.0.attention_conv.base_kernel") != nullptr);
   E->has_draft_selector = E->has_draft && (E->archive.find("draft.candidate_selector.hidden_projection.weight") != nullptr);
+  if (!archive_has_draft && E->archive.find("draft.hidden_norm.weight") != nullptr) {
+    std::fprintf(
+        stderr,
+        "[smiddy] WARNING: archive contains draft.hidden_norm.weight but no recognized draft.fc.* tensor — embedded drafter NOT loaded!\n");
+  }
   if (!archive_has_draft && !env_no_draft && cfg->ptd_path) {
     std::string base_path(cfg->ptd_path);
     while (base_path.size() > 1 && base_path.back() == '/') base_path.pop_back();
@@ -3316,6 +3319,12 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
       E->draft_archive.close();
     }
   }
+  std::fprintf(
+      stderr,
+      "[smiddy] Glimmer draft: has_draft=%d (embedded=%d, conv=%d, selector=%d, modelopt=%d, layers=%d)\n",
+      E->has_draft ? 1 : 0, archive_has_draft ? 1 : 0, E->has_draft_conv ? 1 : 0,
+      E->has_draft_selector ? 1 : 0, draft_is_modelopt ? 1 : 0,
+      E->has_draft ? E->mc.draft_layers : 0);
 
   if (E->has_draft_selector) {
     E->pred_cb = reinterpret_cast<const __nv_bfloat16*>(

@@ -101,8 +101,8 @@ impl ModelPreset {
                 extra_files: &[],
                 custom_quant: true,
                 disk: "~17 GB",
-                vram: "12 GB+ (offload) / 24 GB+ resident",
-                ram: "32 GB+ (64 GB rec.)",
+                vram: "8 GB+ (offload) / 24 GB+ resident",
+                ram: "16 GB+ res. / 24–32 GB off.",
             },
             Self::Qwen4 => PresetSpec {
                 preset: Self::Qwen4,
@@ -114,8 +114,8 @@ impl ModelPreset {
                 extra_files: QWEN4_EXTRA_FILES,
                 custom_quant: true,
                 disk: "~43 GB",
-                vram: "12 GB+ (offload) / 24 GB+ resident",
-                ram: "64 GB+ (22 GB PLE n-gram table)",
+                vram: "8 GB+ (offload) / 24 GB+ resident",
+                ram: "32 GB+ (SSD --ple-stream auto) / 64 GB+ (RAM mmap)",
             },
             Self::Gemma4 => PresetSpec {
                 preset: Self::Gemma4,
@@ -127,8 +127,8 @@ impl ModelPreset {
                 extra_files: &[],
                 custom_quant: true,
                 disk: "~21 GB",
-                vram: "12 GB+ (offload) / 24 GB+ resident",
-                ram: "32 GB+ (64 GB rec.)",
+                vram: "8 GB+ (offload) / 24 GB+ resident",
+                ram: "16 GB+ res. / 32 GB off.",
             },
             Self::Qwen3 => PresetSpec {
                 preset: Self::Qwen3,
@@ -140,8 +140,8 @@ impl ModelPreset {
                 extra_files: &[],
                 custom_quant: false,
                 disk: "~18 GB",
-                vram: "12 GB+ (offload) / 24 GB+ resident",
-                ram: "32 GB+ (64 GB rec.)",
+                vram: "8 GB+ (offload) / 24 GB+ resident",
+                ram: "16 GB+ res. / 48–64 GB off.",
             },
         }
     }

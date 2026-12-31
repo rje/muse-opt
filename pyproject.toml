@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smiddy"
-version = "3.1.0"
+version = "3.1.1"
 description = "Hand-tuned zero-Python CUDA inference engine & tooling for everyday RTX GPUs"
 requires-python = ">=3.11"
 dependencies = ["boto3", "pydantic>=2"]

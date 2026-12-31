@@ -255,6 +255,21 @@ int main() {
     const auto* ti = dar.find("encoder.fc.weight_scale_2");
     check(ti != nullptr && ti->shard_idx == 0, "tensor shard_idx populated");
     dar.advise_dontneed_range(dar.data_ptr(*ti), ti->nbytes);
+    check(!smiddy::archive_has_embedded_draft(dar), "archive_has_embedded_draft false without draft.fc");
+  }
+
+  // Test 5: Embedded draft detection for PyTorch-parametrized Glimmer 1.5 .ptd / safetensors layout
+  {
+    fs::path eddir = tmp / "glimmer15_embedded_draft";
+    fs::create_directories(eddir, ec);
+    std::vector<uint8_t> d0 = {1, 2, 3, 4};
+    write_safetensors(
+        eddir / "model.safetensors",
+        R"({"draft.fc.parametrizations.weight.original0":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}})", d0);
+    smiddy::WeightArchive ear;
+    std::string err;
+    check(ear.open(eddir.string(), &err), "open embedded draft dir");
+    check(smiddy::archive_has_embedded_draft(ear), "archive_has_embedded_draft true for parametrized draft.fc");
   }
 
   fs::remove_all(tmp, ec);

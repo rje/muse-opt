@@ -225,6 +225,17 @@ struct ModelConfig {
 // Maps 0-indexed `target_layer_ids` to 1-indexed hidden-state tap slots (`id + 1`).
 bool parse_draft_config(const WeightArchive& draft_ar, ModelConfig* out, std::string* err = nullptr);
 
+// Returns true when an archive contains an embedded DFlash/DFlash2 draft head in any
+// supported serialization layout (pre-packed Marlin, raw qdata, PyTorch parametrized, or dense).
+inline bool archive_has_embedded_draft(const WeightArchive& ar) noexcept {
+  return ar.find_any({
+             "draft.fc.b_pack",
+             "draft.fc.qdata",
+             "draft.fc.parametrizations.weight.original0",
+             "draft.fc.weight",
+         }) != nullptr;
+}
+
 // Structured vision encoder hyperparameters parsed from `.safetensors` `__metadata__`
 // (with Glimmer 1.5 ViT defaults for legacy `.ptd` files).
 struct VisionConfig {

@@ -644,7 +644,7 @@
 <div id="copy-status" class="sr-only" aria-live="polite"></div>
 <nav aria-label="Primary">
   <div class="wrap nav-inner">
-    <a class="brand" href="#">smiddy <span class="brand-ver">v3.1.0</span></a>
+    <a class="brand" href="#">smiddy <span class="brand-ver">v3.1.1</span></a>
     <div class="nav-links">
       <a class="hide-sm" href="#expect">GPU Explorer</a>
       <a class="hide-sm" href="#models">Models</a>
@@ -659,7 +659,7 @@
   <div class="wrap">
     <div class="hero-grid">
       <div>
-        <span class="eyebrow">Local AI for NVIDIA RTX · v3.1.0</span>
+        <span class="eyebrow">Local AI for NVIDIA RTX · v3.1.1</span>
         <h1>Run a 35B model on the GPU you already own.</h1>
         <p class="lead">
           Run Qwen, Gemma, and Glimmer locally on RTX 30, 40, and 50 cards. One command downloads your model and starts an OpenAI-compatible API — no Python or CUDA toolkit required.
@@ -804,12 +804,12 @@
       <div class="step">
         <span class="step-num">1</span>
         <h3>Download smiddy</h3>
-        <p>Grab the <code>v3.1.0</code> bundle and extract it. Requires RTX 30/40/50 (driver ≥ 580) and an AVX2 CPU.</p>
+        <p>Grab the <code>v3.1.1</code> bundle and extract it. Requires RTX 30/40/50 (driver ≥ 580) and an AVX2 CPU.</p>
         <div class="dl-stack">
-          <a class="btn btn-primary btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.0/smiddy-linux-x86_64-glibc235.tar.gz">Linux (.tar.gz)</a>
-          <a class="btn btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.0/smiddy-windows-x86_64.zip">Windows (.zip)</a>
+          <a class="btn btn-primary btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.1/smiddy-linux-x86_64-glibc235.tar.gz">Linux (.tar.gz)</a>
+          <a class="btn btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.1/smiddy-windows-x86_64.zip">Windows (.zip)</a>
         </div>
-        <p style="font-size:0.8rem;"><a href="https://github.com/rje/smiddy/releases/tag/v3.1.0">Release notes &amp; SHA-256 checksums</a> · Linux glibc ≥ 2.35 · Windows VC++ Redist 2015–2022</p>
+        <p style="font-size:0.8rem;"><a href="https://github.com/rje/smiddy/releases/tag/v3.1.1">Release notes &amp; SHA-256 checksums</a> · Linux glibc ≥ 2.35 · Windows VC++ Redist 2015–2022</p>
       </div>
 
       <div class="step">
@@ -872,7 +872,7 @@
       <details class="acc">
         <summary>Dual GPUs, SSD streaming, and advanced flags</summary>
         <div class="acc-body">
-          <pre><code>./smiddy models                                         # list presets (note: v3.1.0 CLI text still shows pre-streaming 12G/64G lines)
+          <pre><code>./smiddy models                                         # list presets &amp; requirements
 ./smiddy run qwen4 --ple-stream on --ple-cache-mb 512   # force Direct-SSD PLE streaming
 ./smiddy run qwen4 --ple-stream off                     # force full host RAM mmap
 ./smiddy run qwen4 --gpu-split all                      # dual-GPU PP (default; best on 2×5090)
@@ -1168,9 +1168,10 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
       </details>
 
       <details class="acc" id="changelog">
-        <summary>Release changelog (v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
+        <summary>Release changelog (v3.1.1, v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
         <div class="acc-body">
           <ul>
+            <li><strong><code>v3.1.1</code>:</strong> Fixed a regression introduced after <code>v2.0.1</code> where <code>archive_has_draft</code> missed PyTorch-parametrized <code>draft.fc.parametrizations.weight.original0</code> inside Glimmer 1.5 <code>.ptd</code> archives, disabling embedded DFlash-2 on <code>v3.0.0</code>/<code>v3.1.0</code>. Added explicit startup draft logging, a loud warning if <code>draft.hidden_norm.weight</code> is present without a recognized <code>draft.fc.*</code> tensor, unit tests in <code>weight_archive_test</code> (66/66), and synced <code>smiddy models</code> hardware guidance. Verified on Vast.ai: RTX 5080 short decode jumped <code>57 → 231–308 tok/s</code> (24K NIAH <code>541 tok/s</code> PASS), RTX 4090 <code>63 → 252–298 tok/s</code> (<code>565 tok/s</code> PASS), and RTX 5090 <code>106 → 337–619 tok/s</code> (<code>890 tok/s</code> PASS).</li>
             <li><strong><code>v3.1.0</code>:</strong> Added direct-SSD PLE streaming for Qwen4 (<code>--ple-stream auto|on|off</code>, <code>--ple-cache-mb &lt;N&gt;</code>) with Linux <code>O_DIRECT</code> / Windows <code>FILE_FLAG_NO_BUFFERING</code>, 16-thread read pool, 512 MB hot cache, and prefill batch dedup, plus incremental per-layer interior <code>MADV_DONTNEED</code> load-spike fix. Verified on Vast.ai: RTX 5080 (30 GB RAM, <code>auto</code>) cut peak RAM <code>54.7 → 18.1 GiB</code> (<code>17.4 GiB</code> steady, <code>16.3K</code> prefill, <code>153–235 tok/s</code>); forced A/B on RTX 5070 Ti (125 GiB host, 89 GiB avail.) matched <code>775/775</code> chars (<code>10.2K</code> prefill, <code>204–371 tok/s</code>).</li>
             <li><strong><code>v3.0.0</code>:</strong> Added <code>GenericEngine</code> multi-model support, one-command CLI auto-pull presets, fused RMSNorm and NVFP4 <code>lm_head</code> optimizations, Gemma-4 <code>sm_120a</code> W4A16 outlier fix, opt-in <code>SMIDDY_TP=1</code> dual-GPU TP=2/EP=2, and full <code>3060→5090</code> single- and dual-card sweeps.</li>
             <li><strong><code>v2.0.1</code>:</strong> Fixed SWA ring-buffer overwrite and reasoning-strip KV snapshots (32K cached TTFT <code>543 → 248 ms</code>); verified <code>18/18</code> needles &amp; <code>2.42×</code> 480K prefill vs Basalt <code>v0.12.0</code> on RTX 5090.</li>
@@ -1187,7 +1188,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/smiddy">GitHub</a>
-      <a href="https://github.com/rje/smiddy/releases/tag/v3.1.0">Releases</a>
+      <a href="https://github.com/rje/smiddy/releases/tag/v3.1.1">Releases</a>
       <a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4">Qwen4-NVFP4</a>
       <a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4">Gemma-4-NVFP4</a>
       <a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4">Qwen3-FP4</a>
@@ -1225,6 +1226,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   const MODEL_ORDER = ["qwen4", "gemma4", "qwen3", "glimmer15"];
 
   const STATUS_LABEL = {
+    "measured-3.1.1": "Measured (v3.1.1)",
     "measured-3.1": "Measured (v3.1.0)",
     "measured-3.0": "Measured (v3.0.0)",
     "measured-2.0.1": "Measured (v2.0.1)",
@@ -1248,8 +1250,8 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
         qwen3: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 17.6, configs: [
           { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 546, decodeMax: 767, decodeText: "546–767 tok/s", depth: "24K: 350 tok/s", prefill: "9,621 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
-        glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 14.8, vramText: "14.8 GiB (32K)", configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "14.8 GiB @ 32K (v3.0.0); 18.2 GiB @ 480K (v2.0.1)", decodeMin: 106, decodeMax: 106, decodeText: "106 tok/s (short)", depth: "480K: 271–369 tok/s (v2.0.1)", prefill: "9,207 tok/s (32K)", status: "measured-3.0", ctxLabel: "32K (v3.0.0) · 480K (v2.0.1)", ctxArg: 32768 }
+        glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 15.9, vramText: "15.9 GiB (32K)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "15.9 GiB peak*", ramRecGB: 16, ramDetail: "DFlash-2 restored (5L); peak shmem=0.1 GiB, evictable mmap file=15.6 GiB (480K v2.0.1: 18.2 GiB VRAM, 271–369 tok/s)", decodeMin: 337, decodeMax: 619, decodeText: "337–619 tok/s", depth: "24K: 890 tok/s", prefill: "8,528 tok/s (32K)", status: "measured-3.1.1", ctxLabel: "32K tested (v3.1.1 DFlash-2)", ctxArg: 32768 }
         ]}
       }
     },
@@ -1266,8 +1268,8 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
         qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
           { mem: "offload", label: "CPU offload", ramText: "31.3 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.8 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 359, decodeMax: 480, decodeText: "359–480 tok/s", depth: "24K: 205 tok/s", prefill: "7,950 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
-        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.2, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "14.6 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.3 GiB, file=14.1 GiB (52/60 SWE-bench 256K subset, v2.0.1)", decodeMin: 57, decodeMax: 57, decodeText: "57 tok/s (short)", depth: "24K: 246 tok/s", prefill: "6,392 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.3, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "16.1 GiB peak", ramRecGB: 16, ramDetail: "DFlash-2 restored (5L); peak shmem=0.4 GiB, evictable mmap file=15.6 GiB (52/60 SWE-bench 256K subset, v2.0.1)", decodeMin: 231, decodeMax: 308, decodeText: "231–308 tok/s", depth: "24K: 541 tok/s", prefill: "6,462 tok/s", status: "measured-3.1.1", ctxLabel: "32K tested (v3.1.1 DFlash-2)", ctxArg: 32768 }
         ]}
       }
     },
@@ -1285,7 +1287,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.9 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 288, decodeMax: 399, decodeText: "288–399 tok/s", depth: "24K: 191 tok/s", prefill: "6,336 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.2, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 50, decodeMax: 55, decodeText: "50–55 tok/s (short)", depth: "24K: 206 tok/s", prefill: "5,279 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 50, decodeMax: 55, decodeText: "50–55 tok/s (short)", depth: "24K: 206 tok/s", prefill: "5,279 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1303,7 +1305,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.9 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 219, decodeMax: 225, decodeText: "219–225 tok/s", depth: "24K: 111 tok/s", prefill: "1,977 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 10.0, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "19.0 GiB", ramRecGB: 24, ramDetail: "Independently sampled maxima: shmem=4.7 GiB, file=14.1 GiB (24–32 GB rec.)", decodeMin: 3.2, decodeMax: 3.2, decodeText: "3.2 tok/s (short)", depth: "24K: 15 tok/s", prefill: "734 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "19.0 GiB", ramRecGB: 24, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Independently sampled maxima: shmem=4.7 GiB, file=14.1 GiB (24–32 GB rec.)", decodeMin: 3.2, decodeMax: 3.2, decodeText: "3.2 tok/s (short)", depth: "24K: 15 tok/s", prefill: "734 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1321,7 +1323,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "31.3 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.8 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 206, decodeMax: 244, decodeText: "206–244 tok/s", depth: "24K: 114 tok/s", prefill: "3,644 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.1, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "14.6 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.3 GiB, file=14.1 GiB", decodeMin: 29, decodeMax: 31, decodeText: "29–31 tok/s (short)", depth: "24K: 127 tok/s", prefill: "3,042 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "14.6 GiB", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Independently sampled maxima: shmem=0.3 GiB, file=14.1 GiB", decodeMin: 29, decodeMax: 31, decodeText: "29–31 tok/s (short)", depth: "24K: 127 tok/s", prefill: "3,042 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1338,8 +1340,8 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
         qwen3: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 18.0, configs: [
           { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 375, decodeMax: 434, decodeText: "375–434 tok/s", depth: "24K: 240 tok/s", prefill: "6,476 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
-        glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 15.0, configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 63, decodeMax: 63, decodeText: "63 tok/s (short)", depth: "24K: 259 tok/s", prefill: "4,758 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 16.1, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "15.9 GiB peak*", ramRecGB: 16, ramDetail: "DFlash-2 restored (5L); peak shmem=0.1 GiB, evictable mmap file=15.6 GiB", decodeMin: 252, decodeMax: 298, decodeText: "252–298 tok/s", depth: "24K: 565 tok/s", prefill: "5,398 tok/s", status: "measured-3.1.1", ctxLabel: "32K tested (v3.1.1 DFlash-2)", ctxArg: 32768 }
         ]}
       }
     },
@@ -1357,7 +1359,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "26.7 GiB", ramRecGB: 32, ramDetail: "Measured at 26.7 GiB on a 31 GB host (shmem=14.9 GiB, trimmed file=13.7 GiB); 48 GB recommended for headroom", decodeMin: 212, decodeMax: 323, decodeText: "212–323 tok/s", depth: "24K: 176 tok/s", prefill: "5,248 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.2, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 35, decodeMax: 41, decodeText: "35–41 tok/s (short)", depth: "24K: 152 tok/s", prefill: "3,089 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 35, decodeMax: 41, decodeText: "35–41 tok/s (short)", depth: "24K: 152 tok/s", prefill: "3,089 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1375,7 +1377,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.9 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 134, decodeMax: 167, decodeText: "134–167 tok/s", depth: "24K: 88 tok/s", prefill: "2,300 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.1, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 18, decodeMax: 21, decodeText: "18–21 tok/s (short)", depth: "24K: 77 tok/s", prefill: "1,321 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 18, decodeMax: 21, decodeText: "18–21 tok/s (short)", depth: "24K: 77 tok/s", prefill: "1,321 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1393,7 +1395,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 238, decodeMax: 305, decodeText: "238–305 tok/s", depth: "24K: 148 tok/s", prefill: "2,708 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 14.9, configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 34, decodeMax: 34, decodeText: "34 tok/s (short)", depth: "24K: 125 tok/s", prefill: "1,528 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Fits 100% in VRAM", decodeMin: 34, decodeMax: 34, decodeText: "34 tok/s (short)", depth: "24K: 125 tok/s", prefill: "1,528 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1411,7 +1413,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Estimated shmem ~15.0 GiB, file ~16.4 GiB (48–64 GB rec.)", decodeMin: 162, decodeMax: 169, decodeText: "162–169 tok/s", depth: "24K: 96 tok/s", prefill: "1,727 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 10.1, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "19.0 GiB", ramRecGB: 24, ramDetail: "Estimated shmem ~4.9 GiB, file ~14.1 GiB (24–32 GB rec.)", decodeMin: 3.4, decodeMax: 3.4, decodeText: "3.4 tok/s (short)", depth: "24K: 14 tok/s", prefill: "676 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "19.0 GiB", ramRecGB: 24, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Estimated shmem ~4.9 GiB, file ~14.1 GiB (24–32 GB rec.)", decodeMin: 3.4, decodeMax: 3.4, decodeText: "3.4 tok/s (short)", depth: "24K: 14 tok/s", prefill: "676 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1429,7 +1431,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "31.3 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.8 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 38, decodeMax: 41, decodeText: "38–41 tok/s", depth: "24K: 24 tok/s", prefill: "1,031 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 4.0, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "24.9 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=10.6 GiB, file=14.1 GiB", decodeMin: 1.2, decodeMax: 1.2, decodeText: "1.2 tok/s (short)", depth: "24K: 4.8 tok/s", prefill: "238 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "24.9 GiB", ramRecGB: 32, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Independently sampled maxima: shmem=10.6 GiB, file=14.1 GiB", decodeMin: 1.2, decodeMax: 1.2, decodeText: "1.2 tok/s (short)", depth: "24K: 4.8 tok/s", prefill: "238 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1447,7 +1449,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "~31 GB*", ramRecGB: 48, ramDetail: "~15 GB pinned, ~16 GB mmap (48–64 GB rec.)", decodeMin: 120, decodeMax: 164, decodeText: "120–164 tok/s", depth: "24K: 59 tok/s", prefill: "1,248 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 9.9, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "~19 GB*", ramRecGB: 24, ramDetail: "~5 GB pinned, ~14 GB mmap (24–32 GB rec.)", decodeMin: 6, decodeMax: 6, decodeText: "6 tok/s (short)", depth: "24K: 25 tok/s", prefill: "612 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "offload", label: "CPU offload", ramText: "~19 GB*", ramRecGB: 24, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); ~5 GB pinned, ~14 GB mmap (24–32 GB rec.)", decodeMin: 6, decodeMax: 6, decodeText: "6 tok/s (short)", depth: "24K: 25 tok/s", prefill: "612 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     },
@@ -1465,7 +1467,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs", decodeMin: 540, decodeMax: 737, decodeText: "540–737 tok/s", depth: "24K: 333 tok/s", prefill: "8,442 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 16.0, vramText: "16.0 GiB (8.1+7.8)", configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "128K run: 16.0 GiB, 10,681 prefill (32K run: 15.5 GiB, 10,755 prefill, 24K: 419 tok/s)", decodeMin: 104, decodeMax: 126, decodeText: "104–126 tok/s (short)", depth: "96K: 134 tok/s (128K run)", prefill: "10,681 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); 128K run: 16.0 GiB, 10,681 prefill (32K run: 15.5 GiB, 10,755 prefill, 24K: 419 tok/s)", decodeMin: 104, decodeMax: 126, decodeText: "104–126 tok/s (short)", depth: "96K: 134 tok/s (128K run)", prefill: "10,681 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
         ]}
       }
     },
@@ -1483,7 +1485,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Opt-in SMIDDY_TP=1 beats default PP", decodeMin: 402, decodeMax: 558, decodeText: "402–558 tok/s", depth: "24K: 316 tok/s", prefill: "5,020 tok/s (PP: 6,113)", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 16.2, vramText: "16.2 GiB (8.3+8.0)", configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs (32K run: 4,414 prefill, 24K: 256 tok/s)", decodeMin: 65, decodeMax: 65, decodeText: "65 tok/s (short)", depth: "96K: 86 tok/s", prefill: "4,256 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Fits fully across 2 GPUs (32K run: 4,414 prefill, 24K: 256 tok/s)", decodeMin: 65, decodeMax: 65, decodeText: "65 tok/s (short)", depth: "96K: 86 tok/s", prefill: "4,256 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
         ]}
       }
     },
@@ -1519,7 +1521,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs (llama.cpp OOMed here)", decodeMin: 139, decodeMax: 169, decodeText: "139–169 tok/s", depth: "24K: 67 tok/s", prefill: "1,161 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 15.3, vramText: "15.3 GiB (7.5+7.7)", configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs", decodeMin: 15, decodeMax: 15, decodeText: "15 tok/s (short)", depth: "24K: 60 tok/s", prefill: "604 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Pre-fix v3.0.0 baseline (v3.1.1 restores DFlash-2); Fits fully across 2 GPUs", decodeMin: 15, decodeMax: 15, decodeText: "15 tok/s (short)", depth: "24K: 60 tok/s", prefill: "604 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]}
       }
     }
@@ -1544,7 +1546,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   if ([16, 24, 32, 48, 64].includes(rp)) curRam = rp;
 
   const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const isMeasured = c => c.status === "measured-3.1" || c.status === "measured-3.0" || c.status === "measured-2.0.1";
+  const isMeasured = c => c.status === "measured-3.1.1" || c.status === "measured-3.1" || c.status === "measured-3.0" || c.status === "measured-2.0.1";
 
   function cmdFor(slug, os, isDual, mode, cfg) {
     const bin = os === "win" ? ".\\smiddy.exe" : "./smiddy";
