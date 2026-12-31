@@ -2,6 +2,7 @@ use crate::hw::Arch;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -16,6 +17,274 @@ use tracing::info;
 pub const DEFAULT_HF_REPO: &str = "rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA";
 pub const DEFAULT_TOKENIZER_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B-INT4";
 pub const DEFAULT_RELEASE_TAG: &str = "v1.4-frontier";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelPreset {
+    Glimmer15,
+    Qwen4,
+    Gemma4,
+    Qwen3,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExtraHfFile {
+    pub repo_id: &'static str,
+    pub remote_path: &'static str,
+    pub local_name: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PresetSpec {
+    pub preset: ModelPreset,
+    pub slug: &'static str,
+    pub model_id: &'static str,
+    pub local_dir: &'static str,
+    pub hf_repo: &'static str,
+    pub assistant_repo: Option<&'static str>,
+    pub extra_files: &'static [ExtraHfFile],
+    pub custom_quant: bool,
+    pub disk: &'static str,
+    pub vram: &'static str,
+    pub ram: &'static str,
+}
+
+const QWEN4_EXTRA_FILES: &[ExtraHfFile] = &[
+    ExtraHfFile {
+        repo_id: "Qwen/Qwen4-35B-A3B",
+        remote_path: "tokenizer-compat/tokenizer.json",
+        local_name: "tokenizer.json",
+    },
+    ExtraHfFile {
+        repo_id: "Qwen/Qwen4-35B-A3B",
+        remote_path: "tokenizer-compat/chat_template.jinja",
+        local_name: "chat_template.jinja",
+    },
+];
+
+const ALL_PRESETS: &[ModelPreset] = &[
+    ModelPreset::Glimmer15,
+    ModelPreset::Qwen4,
+    ModelPreset::Gemma4,
+    ModelPreset::Qwen3,
+];
+
+impl ModelPreset {
+    pub fn all() -> &'static [Self] {
+        ALL_PRESETS
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "glimmer15" | "glimmer" | "glimmer-1.5" | "glimmer_1_5" | "muse-glimmer-1.5" => {
+                Ok(Self::Glimmer15)
+            }
+            "qwen4" | "qwen4-35b" | "qwen4-35b-a3b" | "qwen4-35b-a3b-nvfp4" => Ok(Self::Qwen4),
+            "gemma4" | "gemma-4" | "gemma4-31b" | "gemma-4-31b" | "gemma-4-31b-it"
+            | "gemma-4-31b-it-nvfp4" => Ok(Self::Gemma4),
+            "qwen3" | "qwen3-30b" | "qwen3-30b-a3b" | "qwen3-30b-a3b-fp4" => Ok(Self::Qwen3),
+            other => Err(format!(
+                "unknown model preset `{other}` (expected: glimmer15, qwen4, gemma4, qwen3)"
+            )),
+        }
+    }
+
+    pub fn spec(self) -> PresetSpec {
+        match self {
+            Self::Glimmer15 => PresetSpec {
+                preset: Self::Glimmer15,
+                slug: "glimmer15",
+                model_id: "glimmer_1_5",
+                local_dir: "sm120",
+                hf_repo: DEFAULT_HF_REPO,
+                assistant_repo: None,
+                extra_files: &[],
+                custom_quant: true,
+                disk: "~17 GB",
+                vram: "12 GB+ (offload) / 24 GB+ resident",
+                ram: "32 GB+ (64 GB rec.)",
+            },
+            Self::Qwen4 => PresetSpec {
+                preset: Self::Qwen4,
+                slug: "qwen4",
+                model_id: "qwen4-35b-a3b",
+                local_dir: "Qwen4-35B-A3B-NVFP4",
+                hf_repo: "rjevans/Qwen4-35B-A3B-NVFP4",
+                assistant_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+                extra_files: QWEN4_EXTRA_FILES,
+                custom_quant: true,
+                disk: "~43 GB",
+                vram: "12 GB+ (offload) / 24 GB+ resident",
+                ram: "64 GB+ (22 GB PLE n-gram table)",
+            },
+            Self::Gemma4 => PresetSpec {
+                preset: Self::Gemma4,
+                slug: "gemma4",
+                model_id: "gemma-4-31b-it",
+                local_dir: "Gemma-4-31B-IT-NVFP4",
+                hf_repo: "rjevans/Gemma-4-31B-IT-NVFP4",
+                assistant_repo: Some("google/gemma-4-31b-it-assistant"),
+                extra_files: &[],
+                custom_quant: true,
+                disk: "~21 GB",
+                vram: "12 GB+ (offload) / 24 GB+ resident",
+                ram: "32 GB+ (64 GB rec.)",
+            },
+            Self::Qwen3 => PresetSpec {
+                preset: Self::Qwen3,
+                slug: "qwen3",
+                model_id: "qwen3-30b-a3b",
+                local_dir: "Qwen3-30B-A3B-FP4",
+                hf_repo: "nvidia/Qwen3-30B-A3B-FP4",
+                assistant_repo: Some("RedHatAI/Qwen3-30B-A3B-speculator.dflash"),
+                extra_files: &[],
+                custom_quant: false,
+                disk: "~18 GB",
+                vram: "12 GB+ (offload) / 24 GB+ resident",
+                ram: "32 GB+ (64 GB rec.)",
+            },
+        }
+    }
+}
+
+/// Returns `(data_path, tokenizer_path, assistant_dir)` for a preset using the shared cache layout.
+pub fn preset_paths(
+    home: &Path,
+    preset: ModelPreset,
+    arch: Arch,
+    vision: bool,
+    native_only: bool,
+) -> (PathBuf, PathBuf, Option<PathBuf>) {
+    match preset {
+        ModelPreset::Glimmer15 => {
+            let subdir = pull_subdir_for_backend(arch, vision, native_only);
+            let data_path = home.join("models").join(subdir).join("aoti_cuda_blob.ptd");
+            let tok_path = home.join("tokenizer").join("tokenizer.json");
+            (data_path, tok_path, None)
+        }
+        other => {
+            let spec = other.spec();
+            let model_dir = home.join("models").join(spec.local_dir);
+            let tok_path = model_dir.join("tokenizer.json");
+            let assistant_dir = spec
+                .assistant_repo
+                .map(|_| home.join("models").join(format!("{}-assistant", spec.local_dir)));
+            (model_dir, tok_path, assistant_dir)
+        }
+    }
+}
+
+/// Filter top-level HuggingFace repo files to keep downloads minimal (skips `plots/*`, READMEs, etc.).
+pub fn should_pull_hf_file(path: &str) -> bool {
+    if path.is_empty() || path.contains('/') {
+        return false;
+    }
+    if path.ends_with(".safetensors") {
+        return true;
+    }
+    matches!(
+        path,
+        "config.json"
+            | "generation_config.json"
+            | "model.safetensors.index.json"
+            | "tokenizer.json"
+            | "tokenizer_config.json"
+            | "chat_template.jinja"
+            | "special_tokens_map.json"
+            | "added_tokens.json"
+            | "vocab.json"
+            | "merges.txt"
+            | "tokenizer.model"
+            | "hf_quant_config.json"
+            | "processor_config.json"
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct HfLfsInfo {
+    oid: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfTreeEntry {
+    #[serde(rename = "type")]
+    entry_type: String,
+    path: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    lfs: Option<HfLfsInfo>,
+}
+
+fn build_http_client() -> Result<reqwest::Client, PullError> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let tok = std::env::var("HF_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HUGGING_FACE_HUB_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(t) = tok {
+        let val = format!("Bearer {}", t.trim());
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&val) {
+            headers.insert(reqwest::header::AUTHORIZATION, hv);
+        }
+    }
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("smiddy/", env!("CARGO_PKG_VERSION")))
+        .default_headers(headers)
+        .build()?)
+}
+
+async fn pull_hf_safetensors_repo(
+    client: &reqwest::Client,
+    repo_id: &str,
+    dest_dir: &Path,
+) -> Result<(), PullError> {
+    fs::create_dir_all(dest_dir)?;
+    let tree_url = format!("https://huggingface.co/api/models/{repo_id}/tree/main");
+    let entries: Vec<HfTreeEntry> = client
+        .get(&tree_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    for entry in entries {
+        if entry.entry_type != "file" || !should_pull_hf_file(&entry.path) {
+            continue;
+        }
+        let dest = dest_dir.join(&entry.path);
+        if dest.is_file() && entry.size > 0 {
+            if let Ok(meta) = dest.metadata() {
+                if meta.len() == entry.size {
+                    info!("{repo_id}/{}: already present ({} bytes)", entry.path, entry.size);
+                    continue;
+                }
+            }
+        }
+        let url = format!("https://huggingface.co/{repo_id}/resolve/main/{}", entry.path);
+        let label = format!("{repo_id}/{}", entry.path);
+        info!("Downloading {label} from {url}");
+        download_to_file(client, &url, &dest, &label).await?;
+        if let Some(lfs) = entry.lfs {
+            let expected = lfs.oid.to_ascii_lowercase();
+            let got = sha256_file(&dest)?;
+            if got != expected {
+                return Err(PullError::ShaMismatch {
+                    file: label,
+                    expected,
+                    actual: got,
+                });
+            }
+            info!("{label}: SHA-256 verified ({})", &got[..12]);
+        }
+    }
+    Ok(())
+}
 
 /// Returns the HuggingFace/local model subdirectory for an architecture.
 /// Vision weights live in `<arch>-vision` so text-only 12-16 GB downloads stay lean.
@@ -217,9 +486,7 @@ pub async fn pull_all(
     skip_model: bool,
     native_only: bool,
 ) -> Result<PullResult, PullError> {
-    let client = reqwest::Client::builder()
-        .user_agent("smiddy/2.0.0")
-        .build()?;
+    let client = build_http_client()?;
 
     let subdir = pull_subdir_for_backend(arch, vision, native_only);
     let model_dir = home.join("models").join(&subdir);
@@ -286,6 +553,77 @@ pub async fn pull_all(
     })
 }
 
+pub async fn pull_preset(
+    home: &Path,
+    preset: ModelPreset,
+    arch: Arch,
+    hf_repo_override: Option<&str>,
+    vision: bool,
+    worker_dir_override: Option<&Path>,
+    skip_worker: bool,
+    skip_model: bool,
+    skip_assistant: bool,
+    native_only: bool,
+) -> Result<PullResult, PullError> {
+    let spec = preset.spec();
+    let hf_repo = hf_repo_override.unwrap_or(spec.hf_repo);
+    if preset == ModelPreset::Glimmer15 {
+        return pull_all(
+            home,
+            arch,
+            hf_repo,
+            vision,
+            worker_dir_override,
+            skip_worker,
+            skip_model,
+            native_only,
+        )
+        .await;
+    }
+
+    let client = build_http_client()?;
+    let (model_dir, tok_path, assistant_dir) =
+        preset_paths(home, preset, arch, vision, native_only);
+
+    if !skip_model {
+        pull_hf_safetensors_repo(&client, hf_repo, &model_dir).await?;
+    } else {
+        fs::create_dir_all(&model_dir)?;
+    }
+
+    for extra in spec.extra_files {
+        let dest = model_dir.join(extra.local_name);
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            info!("{}/{}: already present", spec.local_dir, extra.local_name);
+            continue;
+        }
+        let url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            extra.repo_id, extra.remote_path
+        );
+        let label = format!("{}/{}", extra.repo_id, extra.remote_path);
+        ensure_verified_file(&client, &url, &dest, None, &label).await?;
+    }
+
+    if !skip_assistant {
+        if let (Some(asst_repo), Some(asst_dir)) = (spec.assistant_repo, assistant_dir.as_deref()) {
+            pull_hf_safetensors_repo(&client, asst_repo, asst_dir).await?;
+        }
+    }
+
+    let worker_dir = worker_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("workers"));
+
+    Ok(PullResult {
+        model_path: model_dir.join("config.json"),
+        data_path: model_dir,
+        pos_embed_path: None,
+        tokenizer_path: tok_path,
+        worker_dir,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +661,59 @@ mod tests {
         assert_eq!(pull_subdir_for_backend(Arch::Sm89, true, true), "sm120-vision");
         assert_eq!(pull_subdir_for_backend(Arch::Sm86, false, false), "sm86");
         assert_eq!(pull_subdir_for_backend(Arch::Sm89, true, false), "sm89-vision");
+    }
+
+    #[test]
+    fn model_preset_aliases_and_specs() {
+        assert_eq!(ModelPreset::parse("glimmer15").unwrap(), ModelPreset::Glimmer15);
+        assert_eq!(ModelPreset::parse("glimmer_1_5").unwrap(), ModelPreset::Glimmer15);
+        assert_eq!(ModelPreset::parse("Muse-Glimmer-1.5").unwrap(), ModelPreset::Glimmer15);
+        assert_eq!(ModelPreset::parse("qwen4").unwrap(), ModelPreset::Qwen4);
+        assert_eq!(ModelPreset::parse("Qwen4-35B-A3B-NVFP4").unwrap(), ModelPreset::Qwen4);
+        assert_eq!(ModelPreset::parse("gemma4").unwrap(), ModelPreset::Gemma4);
+        assert_eq!(ModelPreset::parse("gemma-4-31b-it").unwrap(), ModelPreset::Gemma4);
+        assert_eq!(ModelPreset::parse("qwen3").unwrap(), ModelPreset::Qwen3);
+        assert_eq!(ModelPreset::parse("qwen3-30b-a3b-fp4").unwrap(), ModelPreset::Qwen3);
+        assert!(ModelPreset::parse("llama99").is_err());
+
+        let q4 = ModelPreset::Qwen4.spec();
+        assert_eq!(q4.extra_files.len(), 2);
+        assert_eq!(q4.extra_files[0].repo_id, "Qwen/Qwen4-35B-A3B");
+        assert_eq!(q4.extra_files[0].remote_path, "tokenizer-compat/tokenizer.json");
+        assert_eq!(q4.extra_files[1].local_name, "chat_template.jinja");
+        assert_eq!(q4.assistant_repo, Some("RadixArk/Qwen4-35B-A3B-Dflash2"));
+        assert!(q4.custom_quant);
+        assert!(!ModelPreset::Qwen3.spec().custom_quant);
+    }
+
+    #[test]
+    fn hf_file_filter_keeps_runtime_files_only() {
+        assert!(should_pull_hf_file("model-00001-of-00010.safetensors"));
+        assert!(should_pull_hf_file("model.safetensors"));
+        assert!(should_pull_hf_file("config.json"));
+        assert!(should_pull_hf_file("model.safetensors.index.json"));
+        assert!(should_pull_hf_file("tokenizer.json"));
+        assert!(should_pull_hf_file("chat_template.jinja"));
+        assert!(should_pull_hf_file("hf_quant_config.json"));
+        assert!(should_pull_hf_file("processor_config.json"));
+        assert!(!should_pull_hf_file("README.md"));
+        assert!(!should_pull_hf_file("plots/speedup_HumanEval_latency.png"));
+        assert!(!should_pull_hf_file("subdir/model.safetensors"));
+        assert!(!should_pull_hf_file(""));
+    }
+
+    #[test]
+    fn preset_paths_resolve_native_sm120_and_hf_dirs() {
+        let home = Path::new("/tmp/smiddy-test-home");
+        for arch in [Arch::Sm86, Arch::Sm89, Arch::Sm120] {
+            let (dp, tp, asst) = preset_paths(home, ModelPreset::Glimmer15, arch, false, true);
+            assert_eq!(dp, home.join("models/sm120/aoti_cuda_blob.ptd"));
+            assert_eq!(tp, home.join("tokenizer/tokenizer.json"));
+            assert!(asst.is_none());
+        }
+        let (dp, tp, asst) = preset_paths(home, ModelPreset::Qwen4, Arch::Sm86, false, true);
+        assert_eq!(dp, home.join("models/Qwen4-35B-A3B-NVFP4"));
+        assert_eq!(tp, home.join("models/Qwen4-35B-A3B-NVFP4/tokenizer.json"));
+        assert_eq!(asst, Some(home.join("models/Qwen4-35B-A3B-NVFP4-assistant")));
     }
 }

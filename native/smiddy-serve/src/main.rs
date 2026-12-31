@@ -2,7 +2,9 @@ use clap::{Parser, Subcommand};
 use smiddy::hw::{
     build_launch_plan, default_home, resolve_worker_dir, Arch, GpuInfo, PlanOptions, Tier,
 };
-use smiddy::pull::{model_subdir, pull_all, pull_subdir_for_backend, DEFAULT_HF_REPO};
+use smiddy::pull::{
+    preset_paths, pull_preset, pull_subdir_for_backend, ModelPreset, DEFAULT_HF_REPO,
+};
 use smiddy::server::{build_router, AppState, SessionTable};
 use smiddy::template::ChatRenderer;
 use smiddy::worker::WorkerClient;
@@ -27,19 +29,31 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Start the OpenAI-compatible HTTP server (downloads model/worker automatically if missing)
+    #[command(visible_alias = "run")]
     Serve(ServeArgs),
     /// Download and SHA-256 verify model weights, tokenizer, and worker binary
     Pull(PullArgs),
+    /// List built-in model presets, HuggingFace sources, requirements, and local cache status
+    Models(ModelsArgs),
     /// Print detected GPU, architecture, VRAM tier, and launch plan without starting the worker
     Info(InfoArgs),
 }
 
 #[derive(Parser, Clone)]
+struct ModelsArgs {
+    #[arg(long)]
+    home: Option<PathBuf>,
+}
+
+#[derive(Parser, Clone)]
 struct PullArgs {
+    /// Model preset (`glimmer15`, `qwen4`, `gemma4`, `qwen3`; defaults to `glimmer15`)
+    preset: Option<String>,
     #[arg(long, default_value = "auto")]
     arch: String,
-    #[arg(long, default_value = DEFAULT_HF_REPO)]
-    hf_repo: String,
+    /// Override HuggingFace repository ID for the selected preset
+    #[arg(long)]
+    hf_repo: Option<String>,
     #[arg(long)]
     home: Option<PathBuf>,
     #[arg(long)]
@@ -50,6 +64,9 @@ struct PullArgs {
     skip_worker: bool,
     #[arg(long)]
     skip_model: bool,
+    /// Skip downloading the companion speculative draft/assistant model
+    #[arg(long)]
+    no_assistant: bool,
     /// Inference backend: `auto` (native if libsmiddy_engine is present or on Windows), `native`, or `executorch`
     #[arg(long, default_value = "auto")]
     backend: String,
@@ -104,12 +121,15 @@ struct InfoArgs {
 
 #[derive(Parser, Clone)]
 struct ServeArgs {
+    /// Model preset (`glimmer15`, `qwen4`, `gemma4`, `qwen3`; defaults to `glimmer15` when --data-path is omitted)
+    preset: Option<String>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8000)]
     port: u16,
-    #[arg(long, default_value = "glimmer_1_5")]
-    model_id: String,
+    /// Override served OpenAI model ID (defaults to preset model ID, or `glimmer_1_5`)
+    #[arg(long)]
+    model_id: Option<String>,
     #[arg(long, default_value = "auto")]
     arch: String,
     #[arg(long, default_value = "auto")]
@@ -128,8 +148,12 @@ struct ServeArgs {
     vision: bool,
     #[arg(long)]
     no_auto_pull: bool,
-    #[arg(long, default_value = DEFAULT_HF_REPO)]
-    hf_repo: String,
+    /// Skip downloading the companion speculative draft/assistant model
+    #[arg(long)]
+    no_assistant: bool,
+    /// Override HuggingFace repository ID for the selected preset
+    #[arg(long)]
+    hf_repo: Option<String>,
     #[arg(long)]
     home: Option<PathBuf>,
     #[arg(long)]
@@ -446,6 +470,14 @@ struct GpuSplitPlan {
 }
 
 fn resolve_gpu_split(spec: &str, gpus: &[GpuInfo]) -> Result<GpuSplitPlan, String> {
+    resolve_gpu_split_for(spec, gpus, Some(52))
+}
+
+fn resolve_gpu_split_for(
+    spec: &str,
+    gpus: &[GpuInfo],
+    expected_layers: Option<i32>,
+) -> Result<GpuSplitPlan, String> {
     if gpus.is_empty() {
         return Err("no GPUs detected".into());
     }
@@ -525,10 +557,17 @@ fn resolve_gpu_split(spec: &str, gpus: &[GpuInfo]) -> Result<GpuSplitPlan, Strin
         }
     }
     let sum: i32 = counts.iter().sum();
-    if devices.is_empty() || sum != 52 {
+    if devices.is_empty() {
         return Err(format!(
-            "--gpu-split `{spec}` must specify positive layer counts summing to 52 (got {sum})"
+            "--gpu-split `{spec}` must specify at least one device/layer count"
         ));
+    }
+    if let Some(exp) = expected_layers {
+        if sum != exp {
+            return Err(format!(
+                "--gpu-split `{spec}` must specify positive layer counts summing to {exp} (got {sum})"
+            ));
+        }
     }
     Ok(GpuSplitPlan {
         devices,
@@ -567,6 +606,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cmd = cli.command.unwrap_or_else(|| Commands::Serve(ServeArgs::parse_from(["serve"])));
 
     match cmd {
+        Commands::Models(args) => {
+            let home = args.home.unwrap_or_else(default_home);
+            println!(
+                "{:<10} {:<16} {:<6} {:<9} {:<38} {}",
+                "PRESET", "MODEL_ID", "QUANT", "DISK", "HF_REPO", "STATUS"
+            );
+            for &preset in ModelPreset::all() {
+                let spec = preset.spec();
+                let (dp, tp, asst) = preset_paths(&home, preset, Arch::Sm120, false, true);
+                let have_main = if preset == ModelPreset::Glimmer15 {
+                    dp.is_file()
+                } else {
+                    is_hf_model_dir(&dp)
+                };
+                let have_tok = tp.is_file();
+                let have_asst = asst
+                    .as_ref()
+                    .map(|p| p.join("config.json").is_file() && p.join("model.safetensors").is_file())
+                    .unwrap_or(true);
+                let status = if have_main && have_tok && have_asst {
+                    "cached"
+                } else if have_main {
+                    "partial"
+                } else {
+                    "not pulled"
+                };
+                let qtag = if spec.custom_quant { "custom" } else { "vendor" };
+                println!(
+                    "{:<10} {:<16} {:<6} {:<9} {:<38} {}",
+                    spec.slug, spec.model_id, qtag, spec.disk, spec.hf_repo, status
+                );
+                if let Some(ar) = spec.assistant_repo {
+                    println!("           drafter: {ar}");
+                }
+                println!("           reqs:    VRAM {} | RAM {}", spec.vram, spec.ram);
+            }
+            Ok(())
+        }
         Commands::Info(args) => {
             let gpus = GpuInfo::detect_all()?;
             let gpu = gpus[0].clone();
@@ -576,7 +653,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tier = resolve_tier(&args.tier, &gpu)?;
             let home = args.home.unwrap_or_else(default_home);
             let worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
-            let model_dir = home.join("models").join(model_subdir(arch, args.vision));
+            let resolved_engine_lib = smiddy::native_engine::resolve_engine_lib(
+                args.engine_lib.as_deref(),
+                &worker_dir,
+            );
+            let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
+            let model_dir = home
+                .join("models")
+                .join(pull_subdir_for_backend(arch, args.vision, use_native));
             let plan = build_launch_plan(PlanOptions {
                 gpu: &gpu,
                 arch,
@@ -617,6 +701,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Commands::Pull(args) => {
+            let preset = match args.preset.as_deref() {
+                Some(s) => ModelPreset::parse(s)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+                None => ModelPreset::Glimmer15,
+            };
             let home = args.home.unwrap_or_else(default_home);
             let worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
             let resolved_engine_lib = smiddy::native_engine::resolve_engine_lib(
@@ -624,6 +713,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &worker_dir,
             );
             let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
+            if preset != ModelPreset::Glimmer15 && !use_native {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "preset `{}` requires --backend native (ExecuTorch only supports glimmer15)",
+                        preset.spec().slug
+                    ),
+                )
+                .into());
+            }
             let gpus = GpuInfo::detect_all()?;
             if use_native && !args.skip_driver_check {
                 validate_native_gpu_and_driver(&gpus, &[0])
@@ -634,26 +733,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 Arch::parse(&args.arch)?
             };
-            let res = pull_all(
+            let res = pull_preset(
                 &home,
+                preset,
                 arch,
-                &args.hf_repo,
+                args.hf_repo.as_deref(),
                 args.vision,
                 Some(&worker_dir),
                 args.skip_worker,
                 args.skip_model,
+                args.no_assistant,
                 use_native,
             )
             .await?;
-            info!("Model ready at {}", res.model_path.display());
+            info!("Preset `{}` ready at {}", preset.spec().slug, res.data_path.display());
             info!("Tokenizer ready at {}", res.tokenizer_path.display());
-            info!("Worker ready at {}", res.worker_dir.display());
+            if preset == ModelPreset::Glimmer15 {
+                info!("Worker ready at {}", res.worker_dir.display());
+            }
             Ok(())
         }
         Commands::Serve(args) => {
+            let active_preset: Option<ModelPreset> = if let Some(ref p) = args.preset {
+                Some(
+                    ModelPreset::parse(p)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+                )
+            } else if args.data_path.is_some() {
+                None
+            } else if let Some(ref mid) = args.model_id {
+                ModelPreset::parse(mid).ok()
+            } else {
+                Some(ModelPreset::Glimmer15)
+            };
+            let resolved_model_id = args
+                .model_id
+                .clone()
+                .or_else(|| active_preset.map(|p| p.spec().model_id.to_string()))
+                .unwrap_or_else(|| "glimmer_1_5".to_string());
+            let expected_layers = match active_preset {
+                Some(ModelPreset::Glimmer15) => Some(52),
+                _ => None,
+            };
+
             let gpus = GpuInfo::detect_all()?;
             let gpu = gpus[0].clone();
-            let split = resolve_gpu_split(&args.gpu_split, &gpus)
+            let split = resolve_gpu_split_for(&args.gpu_split, &gpus, expected_layers)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let arch = resolve_arch(&args.arch, &gpu)?;
             let tier = resolve_tier(&args.tier, &gpu)?;
@@ -665,15 +790,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &worker_dir,
             );
             let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
+            if let Some(preset) = active_preset {
+                if preset != ModelPreset::Glimmer15 && !use_native {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "preset `{}` requires --backend native (ExecuTorch only supports glimmer15)",
+                            preset.spec().slug
+                        ),
+                    )
+                    .into());
+                }
+            }
             if use_native && !args.skip_driver_check {
                 validate_native_gpu_and_driver(&gpus, &split.devices)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Unsupported, e))?;
             }
+            let default_preset = active_preset.unwrap_or(ModelPreset::Glimmer15);
+            let (preset_data_path, preset_tok_path, preset_asst_dir) =
+                preset_paths(&home, default_preset, arch, args.vision, use_native);
             let model_dir = home
                 .join("models")
                 .join(pull_subdir_for_backend(arch, args.vision, use_native));
             let mut model_path = args.model.unwrap_or_else(|| model_dir.join("model.pte"));
             let mut data_path = args.data_path.unwrap_or_else(|| {
+                if default_preset != ModelPreset::Glimmer15 {
+                    return preset_data_path.clone();
+                }
                 let parent = model_path.parent().unwrap_or(model_dir.as_path());
                 if use_native {
                     let st = parent.join("model.safetensors");
@@ -686,7 +829,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut tokenizer_path = resolve_tokenizer_path(
                 args.tokenizer,
                 &data_path,
-                home.join("tokenizer").join("tokenizer.json"),
+                if default_preset != ModelPreset::Glimmer15 {
+                    preset_tok_path
+                } else {
+                    home.join("tokenizer").join("tokenizer.json")
+                },
             );
             let mut pos_embed_path = data_path
                 .parent()
@@ -714,18 +861,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 !model_path.is_file() || !data_path.is_file() || need_pos_embed
             };
             let need_tok = !tokenizer_path.is_file();
+            let need_assistant = !args.no_assistant
+                && active_preset
+                    .filter(|&p| p != ModelPreset::Glimmer15)
+                    .and_then(|_| preset_asst_dir.as_ref())
+                    .is_some_and(|ad| {
+                        !(ad.join("config.json").is_file()
+                            && ad.join("model.safetensors").is_file())
+                    });
             let need_worker = !use_native && !worker_dir.join("muse_glimmer_batching_worker").is_file();
 
-            if !args.no_auto_pull && (need_model || need_tok || need_worker) {
-                info!("Missing artifacts detected (model={need_model}, tok={need_tok}, worker={need_worker}); pulling...");
-                let res = pull_all(
+            if !args.no_auto_pull && (need_model || need_tok || need_assistant || need_worker) {
+                let pull_target = active_preset.unwrap_or(ModelPreset::Glimmer15);
+                info!(
+                    "Missing artifacts for `{}` (model={need_model}, tok={need_tok}, assistant={need_assistant}, worker={need_worker}); pulling...",
+                    pull_target.spec().slug
+                );
+                let hf_override = args.hf_repo.as_deref().or_else(|| {
+                    if pull_target == ModelPreset::Glimmer15 {
+                        Some(DEFAULT_HF_REPO)
+                    } else {
+                        None
+                    }
+                });
+                let res = pull_preset(
                     &home,
+                    pull_target,
                     arch,
-                    &args.hf_repo,
+                    hf_override,
                     args.vision,
                     Some(&worker_dir),
                     !need_worker,
                     !need_model,
+                    !need_assistant,
                     use_native,
                 )
                 .await?;
@@ -861,14 +1029,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let renderer = ChatRenderer::from_model_or_path(
-                &args.model_id,
+                &resolved_model_id,
                 args.chat_template.as_deref(),
                 Some(&tokenizer_path),
             )?;
             let state = AppState {
                 worker: worker.clone(),
                 renderer: Arc::new(renderer),
-                model_id: args.model_id,
+                model_id: resolved_model_id,
                 plan: plan.clone(),
                 slots: Arc::new(Semaphore::new(args.concurrency.max(1) as usize)),
                 sessions: Arc::new(Mutex::new(SessionTable::new(args.concurrency.max(1) as usize))),
@@ -1052,5 +1220,68 @@ mod tests {
             explicit
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_parses_presets_run_alias_models_and_legacy_flags() {
+        let c1 = Cli::try_parse_from(["smiddy", "serve", "qwen4"]).unwrap();
+        match c1.command {
+            Some(Commands::Serve(a)) => assert_eq!(a.preset.as_deref(), Some("qwen4")),
+            _ => panic!("expected serve"),
+        }
+        let c2 = Cli::try_parse_from(["smiddy", "run", "gemma4", "--port", "8081"]).unwrap();
+        match c2.command {
+            Some(Commands::Serve(a)) => {
+                assert_eq!(a.preset.as_deref(), Some("gemma4"));
+                assert_eq!(a.port, 8081);
+            }
+            _ => panic!("expected serve via run alias"),
+        }
+        let c3 = Cli::try_parse_from(["smiddy", "pull", "qwen3", "--no-assistant"]).unwrap();
+        match c3.command {
+            Some(Commands::Pull(a)) => {
+                assert_eq!(a.preset.as_deref(), Some("qwen3"));
+                assert!(a.no_assistant);
+            }
+            _ => panic!("expected pull"),
+        }
+        let c4 = Cli::try_parse_from(["smiddy", "models"]).unwrap();
+        assert!(matches!(c4.command, Some(Commands::Models(_))));
+        let c5 = Cli::try_parse_from([
+            "smiddy",
+            "serve",
+            "--data-path",
+            "/tmp/m",
+            "--model-id",
+            "custom-id",
+            "--no-auto-pull",
+        ])
+        .unwrap();
+        match c5.command {
+            Some(Commands::Serve(a)) => {
+                assert!(a.preset.is_none());
+                assert_eq!(a.model_id.as_deref(), Some("custom-id"));
+                assert!(a.no_auto_pull);
+            }
+            _ => panic!("expected legacy serve"),
+        }
+    }
+
+    #[test]
+    fn resolve_gpu_split_allows_non_52_layer_models_when_unspecified() {
+        let mk = |name: &str, vram: u64| GpuInfo {
+            name: name.into(),
+            compute_cap: 8.6,
+            vram_total_mib: vram,
+            pcie_gen_current: Some(4),
+            pcie_width_current: Some(16),
+            pcie_gen_max: Some(4),
+            pcie_width_max: Some(16),
+            driver_version: "595.0".into(),
+        };
+        let gpus = vec![mk("RTX 3060", 12_288), mk("RTX 3060", 12_288)];
+        let sp = resolve_gpu_split_for("20,20", &gpus, None).unwrap();
+        assert_eq!(sp.layer_counts, vec![20, 20]);
+        assert!(resolve_gpu_split_for("20,20", &gpus, Some(52)).is_err());
     }
 }
