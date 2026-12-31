@@ -3,37 +3,63 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>smiddy — Simple, Fast Local Inference for Everyday RTX GPUs</title>
-  <meta name="description" content="Zero-Python C++/CUDA + Rust inference engine for Qwen4-35B-A3B, Gemma-4-31B-IT, Qwen3-30B-A3B, and Muse Glimmer 1.5 across RTX 3060 to dual RTX 5090 rigs." />
+  <title>smiddy — Run a 35B model on the GPU you already own</title>
+  <meta name="description" content="Run Qwen4-35B-A3B, Gemma-4-31B-IT, Qwen3-30B-A3B, and Muse Glimmer 1.5 locally on NVIDIA RTX 30/40/50 GPUs with one command. No Python or CUDA toolkit required." />
   <style>
     :root {
-      --bg: #0b0f17;
-      --surface: #121826;
-      --surface-2: #182032;
-      --border: #253047;
-      --text: #e8eef9;
-      --muted: #9aa7bd;
+      --bg: #090d16;
+      --surface: #101624;
+      --surface-2: #161f33;
+      --border: #283652;
+      --border-soft: #1b253a;
+      --text: #edf2fb;
+      --muted: #9aa9c1;
       --accent: #60a5fa;
-      --accent-2: #34d399;
+      --on-accent: #07111f;
+      --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+      --positive: #34d399;
+      --positive-soft: color-mix(in srgb, var(--positive) 15%, transparent);
       --warn: #fbbf24;
+      --warn-soft: color-mix(in srgb, var(--warn) 15%, transparent);
       --danger: #f87171;
+      --danger-soft: color-mix(in srgb, var(--danger) 15%, transparent);
+      --bar-old: #64748b;
+      --bar-range: color-mix(in srgb, var(--accent) 55%, transparent);
+      --term-bg: #0b1120;
+      --term-top: #11192c;
+      --term-border: #1e2a42;
+      --term-text: #e2e8f0;
+      --term-muted: #8fa1bc;
+      --term-cmd: #93c5fd;
+      --term-ok: #34d399;
       --radius: 14px;
       --maxw: 1120px;
+      --shadow: 0 24px 60px rgba(0, 0, 0, 0.38);
     }
     @media (prefers-color-scheme: light) {
       :root {
         --bg: #f8fafc;
         --surface: #ffffff;
         --surface-2: #f1f5f9;
-        --border: #e2e8f0;
+        --border: #cbd5e1;
+        --border-soft: #e2e8f0;
         --text: #0f172a;
         --muted: #475569;
-        --accent: #2563eb;
-        --accent-2: #059669;
-        --warn: #b45309;
-        --danger: #dc2626;
+        --accent: #1d4ed8;
+        --on-accent: #ffffff;
+        --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+        --positive: #046c4e;
+        --positive-soft: color-mix(in srgb, var(--positive) 11%, transparent);
+        --warn: #92400e;
+        --warn-soft: color-mix(in srgb, var(--warn) 12%, transparent);
+        --danger: #b91c1c;
+        --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
+        --bar-old: #64748b;
+        --bar-range: color-mix(in srgb, var(--accent) 48%, transparent);
+        --shadow: 0 18px 42px rgba(15, 23, 42, 0.12);
       }
     }
+
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
     body {
@@ -41,560 +67,1092 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.58;
+      line-height: 1.55;
       -webkit-font-smoothing: antialiased;
     }
+    section, [id] { scroll-margin-top: 76px; }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
+    p a, li a, .note a, dd a, td a {
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
     code, pre {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.85rem;
     }
-    .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 20px; }
+    button, select { font: inherit; color: inherit; }
+    button:focus-visible, a:focus-visible, select:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .terminal :is(button, a):focus-visible, .cmd-box :is(button, a):focus-visible {
+      outline: 2px solid #93c5fd;
+      outline-offset: 2px;
+    }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
+    .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+    .hidden { display: none !important; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); }
 
     /* Nav */
     nav {
-      position: sticky; top: 0; z-index: 20;
+      position: sticky; top: 0; z-index: 30;
       background: color-mix(in srgb, var(--bg) 90%, transparent);
-      backdrop-filter: blur(10px);
-      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border-soft);
     }
     .nav-inner {
       display: flex; align-items: center; justify-content: space-between;
-      height: 56px; gap: 16px;
+      height: 60px; gap: 16px;
     }
-    .brand { font-weight: 700; font-size: 1rem; color: var(--text); letter-spacing: -0.01em; white-space: nowrap; }
-    .nav-links { display: flex; gap: 18px; font-size: 0.9rem; flex-wrap: wrap; }
-    .nav-links a { color: var(--muted); }
+    .brand {
+      display: inline-flex; align-items: baseline; gap: 8px;
+      font-weight: 800; font-size: 1.08rem; color: var(--text);
+      letter-spacing: -0.02em; white-space: nowrap;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-ver { font-size: 0.76rem; font-weight: 600; color: var(--muted); }
+    .nav-links { display: flex; align-items: center; gap: 20px; font-size: 0.9rem; }
+    .nav-links a { color: var(--muted); white-space: nowrap; text-decoration: none; }
     .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .nav-cta {
+      padding: 7px 14px; border-radius: 8px; font-weight: 650; font-size: 0.86rem;
+      background: var(--accent); color: var(--on-accent) !important;
+      transition: filter 0.12s ease;
+    }
+    .nav-cta:hover { filter: brightness(1.08); }
+    @media (max-width: 720px) {
+      .nav-links a.hide-sm { display: none; }
+      .nav-links { gap: 12px; }
+    }
 
     /* Hero */
-    .hero { padding: 52px 0 36px; }
-    .badge {
-      display: inline-block; padding: 4px 12px; border-radius: 999px;
-      background: color-mix(in srgb, var(--accent) 16%, transparent);
-      color: var(--accent); font-size: 0.82rem; font-weight: 600;
-      border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
-      margin-bottom: 14px;
+    .hero { padding: 48px 0 12px; }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+      gap: 44px;
+      align-items: center;
+    }
+    @media (max-width: 900px) {
+      .hero { padding: 32px 0 12px; }
+      .hero-grid { grid-template-columns: 1fr; gap: 28px; }
+    }
+    .eyebrow {
+      display: inline-block; font-size: 0.78rem; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--accent); margin-bottom: 12px;
     }
     h1 {
-      font-size: clamp(1.95rem, 4.2vw, 2.85rem);
-      line-height: 1.12; letter-spacing: -0.03em; margin: 0 0 14px;
-      max-width: 840px;
+      font-size: clamp(2.35rem, 4.9vw, 3.8rem);
+      line-height: 1.05; letter-spacing: -0.04em;
+      margin: 0 0 16px; max-width: 15ch; text-wrap: balance;
     }
     .lead {
-      font-size: clamp(1.02rem, 1.6vw, 1.15rem);
-      color: var(--muted); max-width: 760px; margin: 0 0 24px;
+      font-size: clamp(1.02rem, 1.45vw, 1.18rem);
+      color: var(--muted); max-width: 48ch; margin: 0 0 24px; line-height: 1.55;
     }
-    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 26px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
     .btn {
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 0.93rem;
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 12px 20px; border-radius: 10px; font-weight: 650; font-size: 0.95rem;
       border: 1px solid var(--border); background: var(--surface); color: var(--text);
-      transition: transform 0.12s ease, border-color 0.12s ease;
+      cursor: pointer; text-decoration: none;
+      transition: transform 0.12s ease, border-color 0.12s ease, filter 0.12s ease;
     }
     .btn:hover { transform: translateY(-1px); border-color: var(--accent); text-decoration: none; }
-    .btn-primary { background: var(--accent); color: #fff; border-color: transparent; }
+    .btn-primary {
+      background: var(--accent); color: var(--on-accent); border-color: transparent;
+    }
     .btn-primary:hover { filter: brightness(1.08); }
+    .btn-sm { padding: 8px 13px; font-size: 0.84rem; border-radius: 8px; }
+    .hero-meta { font-size: 0.86rem; color: var(--muted); margin: 0; }
 
-    .hero-stats {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 12px;
+    /* Terminal & Command Boxes (always dark motif, Copy outside scroll area) */
+    .terminal {
+      background: var(--term-bg);
+      border: 1px solid var(--term-border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      color: var(--term-text);
+      min-width: 0;
     }
-    .stat {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 14px 16px;
+    .term-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 10px 14px;
+      background: var(--term-top);
+      border-bottom: 1px solid var(--term-border);
+      flex-wrap: wrap;
     }
-    .stat-num { font-size: 1.4rem; font-weight: 800; letter-spacing: -0.02em; color: var(--accent-2); }
-    .stat-label { font-size: 0.84rem; color: var(--muted); margin-top: 3px; }
+    .term-head-left { display: inline-flex; align-items: center; gap: 10px; }
+    .term-dots { display: inline-flex; gap: 6px; }
+    .term-dots span { width: 10px; height: 10px; border-radius: 50%; background: #2b3954; }
+    .term-dots span:first-child { background: #ef4444; }
+    .term-dots span:nth-child(2) { background: #f59e0b; }
+    .term-dots span:nth-child(3) { background: #22c55e; }
+    .term-title { font-size: 0.74rem; color: var(--term-muted); font-weight: 600; }
+    .os-toggle {
+      display: inline-flex; background: rgba(255, 255, 255, 0.08);
+      padding: 2px; border-radius: 7px; gap: 2px;
+    }
+    .os-btn {
+      border: 1px solid transparent; background: transparent; color: var(--term-muted);
+      padding: 3px 9px; border-radius: 5px; font-size: 0.76rem; font-weight: 650;
+      cursor: pointer;
+    }
+    .os-btn[aria-pressed="true"] {
+      background: #e2e8f0; color: #0b1120; border-color: #ffffff;
+    }
+    .term-body {
+      padding: 16px 18px 18px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.84rem; line-height: 1.7;
+    }
+    .term-cmd-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      margin-bottom: 10px;
+    }
+    .term-cmd-scroll { overflow-x: auto; min-width: 0; white-space: nowrap; }
+    .term-prompt { color: var(--term-muted); user-select: none; margin-right: 6px; }
+    .term-cmd { color: var(--term-cmd); font-weight: 600; }
+    .term-logs { overflow-x: auto; }
+    .term-line { color: var(--term-muted); white-space: pre; }
+    .term-line.ok { color: var(--term-ok); font-weight: 600; }
+    .term-note {
+      display: block; padding: 8px 18px 11px; font-size: 0.74rem; color: var(--term-muted);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .cmd-box {
+      background: var(--term-bg); border: 1px solid var(--term-border);
+      border-radius: 10px; overflow: hidden; color: var(--term-text); min-width: 0;
+    }
+    .cmd-box-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 12px; background: var(--term-top);
+      border-bottom: 1px solid var(--term-border);
+      font-size: 0.74rem; color: var(--term-muted); font-weight: 600;
+      flex-wrap: wrap;
+    }
+    .cmd-box-head-actions { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+    .cmd-box-body {
+      padding: 11px 14px; overflow-x: auto; min-width: 0;
+    }
+    .cmd-box-body code { color: var(--term-cmd); white-space: nowrap; }
+    .copy-btn {
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      background: rgba(255, 255, 255, 0.09);
+      color: var(--term-text);
+      padding: 3px 10px; border-radius: 6px;
+      font-size: 0.75rem; font-weight: 650; cursor: pointer;
+      white-space: nowrap; flex-shrink: 0;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.18); }
+    .copy-btn.copied { border-color: var(--term-ok); color: var(--term-ok); }
+    .copy-btn.failed { border-color: #f87171; color: #fca5a5; }
+
+    /* Proof Strip (unboxed, tighter to keep explorer close) */
+    .proof-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      padding: 20px 0;
+      margin-top: 24px;
+      border-top: 1px solid var(--border-soft);
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .proof-item { padding: 2px 20px; border-left: 1px solid var(--border-soft); }
+    .proof-item:first-child { border-left: 0; padding-left: 0; }
+    .stat-num {
+      font-size: clamp(1.75rem, 2.5vw, 2.3rem);
+      font-weight: 800; letter-spacing: -0.04em; line-height: 1.08;
+      font-variant-numeric: tabular-nums; color: var(--text);
+    }
+    .stat-label { font-size: 0.85rem; color: var(--muted); margin-top: 3px; }
+    @media (max-width: 720px) {
+      .proof-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 0; }
+      .proof-item:nth-child(odd) { border-left: 0; padding-left: 0; }
+      .proof-item:nth-child(even) { padding-left: 18px; }
+    }
 
     /* Sections */
-    section { padding: 40px 0; border-top: 1px solid var(--border); }
-    h2 { font-size: clamp(1.38rem, 2.4vw, 1.8rem); letter-spacing: -0.02em; margin: 0 0 8px; }
-    h3 { margin: 20px 0 8px; font-size: 1.04rem; }
-    .sec-sub { color: var(--muted); max-width: 820px; margin: 0 0 18px; font-size: 0.95rem; }
-    .note { color: var(--muted); font-size: 0.84rem; margin: 10px 0 0; line-height: 1.5; }
+    section { padding: 64px 0; }
+    section#expect { padding-top: 40px; }
+    @media (max-width: 720px) {
+      section { padding: 44px 0; }
+      section#expect { padding-top: 28px; }
+    }
+    h2 {
+      font-size: clamp(1.75rem, 3vw, 2.3rem);
+      line-height: 1.15; letter-spacing: -0.035em;
+      margin: 0 0 10px; text-wrap: balance;
+    }
+    .sec-sub { color: var(--muted); margin: 0 0 24px; max-width: 64ch; font-size: 1rem; }
+    .sec-head {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      gap: 20px; flex-wrap: wrap; margin-bottom: 20px;
+    }
+    .sec-head .sec-sub { margin-bottom: 0; }
+
+    /* Segmented Tabs (clear active border + contrast) */
+    .seg {
+      display: inline-flex; background: var(--surface-2);
+      border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 3px;
+    }
+    .seg-btn {
+      border: 1px solid transparent; background: transparent; color: var(--muted);
+      padding: 7px 14px; border-radius: 7px; font-size: 0.88rem; font-weight: 650;
+      cursor: pointer; white-space: nowrap;
+    }
+    .seg-btn:hover { color: var(--text); }
+    .seg-btn[aria-selected="true"] {
+      background: var(--accent); color: var(--on-accent); border-color: transparent;
+    }
+
+    /* Explorer */
+    .explorer {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 26px;
+    }
+    @media (max-width: 640px) { .explorer { padding: 18px; } }
+    .controls-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.7fr);
+      gap: 16px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 640px) { .controls-row { grid-template-columns: 1fr; } }
+    .field { min-width: 0; }
+    .field label {
+      display: block; font-size: 0.78rem; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--muted); margin-bottom: 6px;
+    }
+    .field select {
+      width: 100%; height: 44px; padding: 0 12px;
+      background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      font-size: 0.95rem; font-weight: 600; cursor: pointer;
+    }
+    .quick-picks {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      margin-bottom: 22px;
+    }
+    .quick-picks-label { font-size: 0.8rem; color: var(--muted); font-weight: 650; margin-right: 4px; }
+    .chip {
+      border: 1px solid var(--border); background: transparent; color: var(--muted);
+      padding: 5px 11px; border-radius: 999px; font-size: 0.82rem; font-weight: 650;
+      cursor: pointer; transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+    .chip:hover { color: var(--text); border-color: var(--accent); }
+    .chip[aria-pressed="true"] {
+      background: var(--accent); color: var(--on-accent); border-color: transparent;
+    }
+
+    /* Verdict + Recommended Card */
+    .verdict {
+      font-size: 0.97rem; color: var(--text); margin: 0 0 16px;
+      padding-left: 14px; border-left: 3px solid var(--accent);
+    }
+    .verdict.warn { border-left-color: var(--warn); }
+    .rec-card {
+      background: var(--surface-2);
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .rec-card.warn {
+      border-color: color-mix(in srgb, var(--warn) 60%, var(--border));
+    }
+    .rec-top {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 16px; flex-wrap: wrap; margin-bottom: 14px;
+    }
+    .rec-badge {
+      display: inline-block; font-size: 0.72rem; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.06em;
+      padding: 3px 9px; border-radius: 999px;
+      background: var(--positive-soft); color: var(--positive);
+      margin-bottom: 8px;
+    }
+    .rec-badge.warn { background: var(--warn-soft); color: var(--warn); }
+    .rec-title { margin: 0; font-size: 1.35rem; letter-spacing: -0.025em; }
+    .rec-sub { margin: 4px 0 0; font-size: 0.88rem; color: var(--muted); }
+    .rec-speed { text-align: right; }
+    .rec-speed-num {
+      font-size: 1.6rem; font-weight: 800; letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums; line-height: 1.1;
+    }
+    .rec-speed-lbl { font-size: 0.8rem; color: var(--muted); margin-top: 3px; }
+    .rec-metrics {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px; margin-bottom: 14px;
+    }
+    @media (max-width: 680px) {
+      .rec-metrics { grid-template-columns: 1fr; gap: 12px; }
+      .rec-speed { text-align: left; }
+    }
+    .metric-label {
+      font-size: 0.76rem; color: var(--muted); font-weight: 600;
+      display: flex; justify-content: space-between; gap: 8px; margin-bottom: 5px;
+    }
+    .rec-footnote { font-size: 0.84rem; color: var(--muted); margin: 12px 0 0; }
+
+    /* Meters */
+    .meter {
+      height: 8px; border-radius: 999px;
+      background: color-mix(in srgb, var(--border) 70%, transparent);
+      overflow: hidden; position: relative;
+    }
+    .meter-fill {
+      height: 100%; border-radius: inherit;
+      background: var(--accent);
+      transition: width 220ms ease-out;
+    }
+    .meter-fill.pos { background: var(--positive); }
+    .meter-fill.warn { background: var(--warn); }
+    .meter-range {
+      position: absolute; top: 0; bottom: 0; border-radius: 999px;
+      background: var(--bar-range);
+      transition: left 220ms ease-out, width 220ms ease-out;
+    }
+
+    /* Comparison List (My GPU) */
+    .model-rows { display: flex; flex-direction: column; gap: 10px; }
+    .m-row {
+      border: 1px solid var(--border-soft);
+      border-radius: 12px; background: var(--bg); overflow: hidden;
+    }
+    .m-row-main {
+      display: grid;
+      grid-template-columns: minmax(175px, 1.15fr) minmax(130px, 0.9fr) minmax(135px, 0.9fr) minmax(160px, 1.1fr) auto;
+      gap: 16px;
+      align-items: center;
+      padding: 14px 16px;
+    }
+    .m-row-main > div { min-width: 0; }
+    @media (max-width: 920px) {
+      .m-row-main { grid-template-columns: 1fr 1fr; gap: 12px; }
+      .m-row-toggle-wrap { grid-column: 1 / -1; justify-self: start; }
+    }
+    @media (max-width: 520px) {
+      .m-row-main { grid-template-columns: 1fr; }
+    }
+    .m-name { font-weight: 700; font-size: 0.98rem; }
+    .m-role { font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
+    .m-cell-label {
+      font-size: 0.72rem; color: var(--muted); text-transform: uppercase;
+      letter-spacing: 0.04em; font-weight: 650; margin-bottom: 3px;
+    }
+    .m-val { font-size: 0.92rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .m-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .m-speed-val { font-weight: 700; font-size: 0.93rem; font-variant-numeric: tabular-nums; margin-bottom: 5px; }
+    .m-toggle {
+      border: 1px solid var(--border); background: transparent; color: var(--muted);
+      padding: 6px 11px; border-radius: 7px; font-size: 0.8rem; font-weight: 650;
+      cursor: pointer; white-space: nowrap;
+    }
+    .m-toggle:hover { color: var(--text); border-color: var(--accent); }
+    .m-detail {
+      border-top: 1px solid var(--border-soft);
+      background: var(--surface-2);
+      padding: 14px 16px;
+      margin: 0;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px 20px;
+      font-size: 0.86rem;
+    }
+    .m-detail > div { min-width: 0; overflow-wrap: anywhere; }
+    .m-detail dt {
+      font-size: 0.74rem; color: var(--muted); font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    .m-detail dd { margin: 2px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+    .m-detail-wide { grid-column: 1 / -1; }
 
     /* Pills */
     .pill {
       display: inline-block; padding: 2px 8px; border-radius: 999px;
-      font-size: 0.71rem; font-weight: 700; letter-spacing: 0.02em;
-      vertical-align: middle;
+      font-size: 0.72rem; font-weight: 700; vertical-align: middle; margin-left: 5px;
     }
-    .pill-custom {
-      background: color-mix(in srgb, var(--warn) 18%, transparent);
-      color: var(--warn);
-      border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
-    }
-    .pill-stock {
-      background: color-mix(in srgb, var(--accent-2) 16%, transparent);
-      color: var(--accent-2);
-      border: 1px solid color-mix(in srgb, var(--accent-2) 32%, transparent);
-    }
-    .pill-mode {
-      background: color-mix(in srgb, var(--accent) 14%, transparent);
-      color: var(--accent);
-      border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
-    }
-    .pill-pass { color: var(--accent-2); font-weight: 700; }
-    .pill-fail { color: var(--danger); font-weight: 700; }
-
-    /* Grids & Cards */
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
-    .card {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 18px 20px;
-    }
-    .card h3 { margin: 0 0 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .card p, .card ul { margin: 0; color: var(--muted); font-size: 0.91rem; }
-    .card ul { padding-left: 18px; }
-    .card li { margin-bottom: 5px; }
-    .card strong { color: var(--text); }
-    .cmd-chip {
-      display: block; margin-top: 12px; padding: 8px 11px;
-      background: #0d1320; color: #e2e8f0; border: 1px solid #253047;
-      border-radius: 9px; font-size: 0.82rem;
-    }
-    .model-meta {
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
-      font-size: 0.8rem;
-    }
-    .model-meta div span { display: block; color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; }
-    .model-meta div strong { color: var(--text); }
+    .pill-ok { background: var(--positive-soft); color: var(--positive); }
+    .pill-warn { background: var(--warn-soft); color: var(--warn); }
+    .pill-info { background: var(--accent-soft); color: var(--accent); }
+    .pill-fail { background: var(--danger-soft); color: var(--danger); }
 
     /* Tables */
-    .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-    th, td { padding: 11px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    .table-wrap {
+      overflow-x: auto; border: 1px solid var(--border);
+      border-radius: 12px; background: var(--surface);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.87rem; }
+    th, td {
+      padding: 12px 14px; text-align: left;
+      border-bottom: 1px solid var(--border-soft); vertical-align: top;
+    }
     th {
-      background: var(--surface-2); font-size: 0.73rem; text-transform: uppercase;
-      letter-spacing: 0.04em; color: var(--muted); white-space: nowrap;
+      background: var(--surface-2); font-size: 0.77rem; font-weight: 700;
+      letter-spacing: 0.03em; color: var(--muted); white-space: nowrap;
+      position: sticky; top: 0; z-index: 2;
     }
-    td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
-    tr:last-child td { border-bottom: none; }
-    .hl { font-weight: 700; color: var(--accent-2); }
-    .sub { display: block; font-size: 0.76rem; color: var(--muted); margin-top: 2px; font-weight: 400; white-space: normal; }
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    td .sub { display: block; font-size: 0.75rem; color: var(--muted); font-weight: 400; margin-top: 2px; }
+    .hl { color: var(--positive); font-weight: 700; }
 
-    /* Compact details tables */
-    details table { font-size: 0.83rem; }
-    details th, details td { padding: 9px 10px; }
+    /* Quickstart 3 steps */
+    .qs-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+      margin-bottom: 20px; font-size: 0.9rem; color: var(--muted);
+    }
+    .qs-bar select {
+      height: 36px; padding: 0 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--surface);
+      color: var(--text); font-weight: 600; cursor: pointer;
+    }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px; margin-bottom: 22px;
+    }
+    @media (max-width: 900px) { .steps { grid-template-columns: 1fr; gap: 20px; } }
+    .step { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .step-num {
+      width: 30px; height: 30px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 0.86rem; font-weight: 800;
+    }
+    .step h3 { margin: 0; font-size: 1.12rem; letter-spacing: -0.015em; }
+    .step p { margin: 0; font-size: 0.92rem; color: var(--muted); }
+    .dl-stack { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+    .kv-mini {
+      width: 100%; border: 1px solid var(--border-soft); border-radius: 10px;
+      overflow: hidden; background: var(--surface); font-size: 0.85rem;
+    }
+    .kv-mini td { padding: 8px 12px; overflow-wrap: anywhere; }
 
-    /* Code & Callouts */
-    pre {
-      background: #0d1320; color: #e2e8f0; padding: 15px 17px;
-      border-radius: var(--radius); overflow-x: auto; border: 1px solid #253047;
-      line-height: 1.5; margin: 10px 0 14px;
+    /* True 2x2 Model Grid */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
     }
-    .callout {
-      background: color-mix(in srgb, var(--accent) 8%, var(--surface));
-      border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
-      border-radius: var(--radius); padding: 13px 16px; font-size: 0.89rem; color: var(--text);
-    }
-    .callout-warn {
-      background: color-mix(in srgb, var(--warn) 9%, var(--surface));
-      border-color: color-mix(in srgb, var(--warn) 35%, transparent);
-    }
-    details {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 13px 17px; margin-top: 12px;
-    }
-    summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 0.94rem; }
-    .change-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.89rem; }
-    .change-list li { margin-bottom: 5px; }
-    .change-list strong { color: var(--text); }
-
-    /* Per-model GPU tabs */
-    .model-tabs {
-      display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px;
-    }
-    .tab-btn {
-      appearance: none; cursor: pointer;
-      padding: 8px 14px; border-radius: 10px;
+    @media (max-width: 760px) { .grid-2 { grid-template-columns: 1fr; } }
+    .model-card {
+      background: var(--surface);
       border: 1px solid var(--border);
-      background: var(--surface); color: var(--muted);
-      font-family: inherit; font-size: 0.87rem; font-weight: 600;
-      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+      border-radius: var(--radius);
+      padding: 24px;
+      display: flex; flex-direction: column; gap: 14px; min-width: 0;
     }
-    .tab-btn:hover { color: var(--text); border-color: var(--accent); }
-    .tab-btn.active {
-      background: var(--accent); color: #fff; border-color: transparent;
+    .mc-head {
+      display: flex; justify-content: space-between; align-items: baseline;
+      gap: 8px 12px; flex-wrap: wrap;
     }
-    .model-panel { margin-bottom: 18px; }
-    .model-panel.hidden { display: none; }
-    .model-panel h3 {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-      margin: 6px 0 8px; font-size: 1.08rem;
+    .mc-head h3 { margin: 0; font-size: 1.24rem; letter-spacing: -0.02em; }
+    .mc-role { font-size: 0.82rem; font-weight: 650; color: var(--accent); }
+    .mc-desc { margin: 0; color: var(--muted); font-size: 0.95rem; }
+    .mc-stats {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
+      padding-top: 12px; border-top: 1px solid var(--border-soft);
     }
-    .mem-banner {
-      background: color-mix(in srgb, var(--surface-2) 75%, var(--surface));
-      border: 1px solid var(--border);
-      border-left: 3px solid var(--accent);
-      border-radius: 10px; padding: 11px 14px;
-      font-size: 0.88rem; color: var(--muted); margin: 0 0 12px;
-      line-height: 1.5;
-    }
-    .mem-banner.warn { border-left-color: var(--warn); }
-    .mem-banner strong { color: var(--text); }
+    .mc-stat span { display: block; font-size: 0.74rem; color: var(--muted); font-weight: 600; }
+    .mc-stat strong { font-size: 0.93rem; font-variant-numeric: tabular-nums; }
+    .mc-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
+    .mc-spec summary { cursor: pointer; font-size: 0.84rem; color: var(--muted); font-weight: 600; padding: 4px 0; }
+    .mc-spec p { margin: 8px 0 0; font-size: 0.84rem; color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }
 
+    /* Highlight: v3.1.0 Memory Drop */
+    .highlight-box {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 32px; align-items: center; padding: 26px;
+      border-radius: 18px; background: var(--surface);
+      border: 1px solid var(--border); margin-bottom: 22px;
+    }
+    @media (max-width: 820px) { .highlight-box { grid-template-columns: 1fr; gap: 20px; padding: 20px; } }
+    .bar-compare { display: flex; flex-direction: column; gap: 16px; }
+    .bc-row { display: flex; flex-direction: column; gap: 6px; }
+    .bc-head { display: flex; justify-content: space-between; font-size: 0.9rem; gap: 12px; flex-wrap: wrap; }
+    .bc-head strong { font-variant-numeric: tabular-nums; }
+    .bc-track { height: 22px; border-radius: 8px; background: var(--surface-2); overflow: hidden; border: 1px solid var(--border-soft); }
+    .bc-fill { height: 100%; border-radius: inherit; }
+    .bc-fill.old { background: var(--bar-old); }
+    .bc-fill.new { background: var(--positive); }
+    .big-delta {
+      font-size: clamp(2.1rem, 4vw, 2.75rem);
+      font-weight: 800; letter-spacing: -0.04em; line-height: 1.05;
+      color: var(--positive); margin-bottom: 8px;
+    }
 
-    /* View mode toggle & GPU picker */
-    .view-bar {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-      margin: 0 0 14px;
+    /* Accordions */
+    .accordions { display: flex; flex-direction: column; gap: 10px; }
+    details.acc {
+      background: var(--surface); border: 1px solid var(--border-soft);
+      border-radius: 12px; padding: 14px 18px;
     }
-    .view-btn {
-      appearance: none; cursor: pointer;
-      padding: 7px 14px; border-radius: 9px;
-      border: 1px solid var(--border);
-      background: var(--surface); color: var(--muted);
-      font-family: inherit; font-size: 0.85rem; font-weight: 700;
+    details.acc summary { cursor: pointer; font-weight: 650; font-size: 0.95rem; }
+    details.acc pre {
+      margin: 12px 0 0; padding: 14px 16px;
+      background: var(--term-bg); border: 1px solid var(--term-border);
+      border-radius: 9px; color: var(--term-text); overflow-x: auto; line-height: 1.55;
     }
-    .view-btn:hover { color: var(--text); border-color: var(--accent); }
-    .view-btn.active { background: var(--text); color: var(--bg); border-color: transparent; }
+    .acc-body { margin-top: 12px; font-size: 0.9rem; color: var(--muted); }
+    .acc-body ul { margin: 8px 0 0; padding-left: 20px; }
+    .acc-body li { margin-bottom: 8px; }
+    .note { font-size: 0.84rem; color: var(--muted); margin: 14px 0 0; line-height: 1.55; }
 
-    .gpu-groups {
-      display: grid; gap: 10px; margin: 0 0 16px;
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 14px;
+    /* Sub-tabs (Compare all GPUs) */
+    .sub-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .sub-tab {
+      border: 1px solid var(--border); background: transparent; color: var(--muted);
+      padding: 6px 13px; border-radius: 8px; font-size: 0.85rem; font-weight: 650;
+      cursor: pointer;
     }
-    .gpu-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .gpu-group-label {
-      min-width: 78px; font-size: 0.74rem; font-weight: 700;
-      text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
+    .sub-tab:hover { color: var(--text); border-color: var(--accent); }
+    .sub-tab[aria-pressed="true"] {
+      background: var(--accent); color: var(--on-accent); border-color: transparent;
     }
-    .gpu-chip {
-      appearance: none; cursor: pointer;
-      padding: 6px 11px; border-radius: 9px;
-      border: 1px solid var(--border);
-      background: var(--surface-2); color: var(--text);
-      font-family: inherit; font-size: 0.83rem; font-weight: 600;
-      display: inline-flex; align-items: baseline; gap: 5px;
-    }
-    .gpu-chip span { font-size: 0.73rem; color: var(--muted); font-weight: 500; }
-    .gpu-chip:hover { border-color: var(--accent); }
-    .gpu-chip.active {
-      background: var(--accent); color: #fff; border-color: transparent;
-    }
-    .gpu-chip.active span { color: rgba(255,255,255,0.88); }
-    .hidden { display: none !important; }
 
     footer {
-      border-top: 1px solid var(--border); padding: 28px 0 40px;
-      color: var(--muted); font-size: 0.85rem;
+      border-top: 1px solid var(--border-soft);
+      padding: 32px 0 44px; color: var(--muted); font-size: 0.86rem;
     }
-    .footer-links { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 8px; }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 10px; }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .btn, .meter-fill, .meter-range, .nav-cta, .chip { transition: none !important; }
+      .btn:hover { transform: none; }
+    }
   </style>
 </head>
 <body>
 
-<nav>
+<div id="copy-status" class="sr-only" aria-live="polite"></div>
+<nav aria-label="Primary">
   <div class="wrap nav-inner">
-    <a class="brand" href="#">smiddy · v3.1.0</a>
+    <a class="brand" href="#">smiddy <span class="brand-ver">v3.1.0</span></a>
     <div class="nav-links">
-      <a href="#models">Models</a>
-      <a href="#expect">Your GPU</a>
-      <a href="#quickstart">Quickstart</a>
-      <a href="#details">Detailed Benchmarks</a>
-      <a href="#changelog">Changelog</a>
+      <a class="hide-sm" href="#expect">GPU Explorer</a>
+      <a class="hide-sm" href="#models">Models</a>
+      <a class="hide-sm" href="#benchmarks">Benchmarks</a>
+      <a class="hide-sm" href="https://github.com/rje/smiddy">GitHub</a>
+      <a class="nav-cta" href="#quickstart">Download</a>
     </div>
   </div>
 </nav>
 
 <header class="hero">
   <div class="wrap">
-    <span class="badge">v3.1.0 · Apache-2.0 · Zero libcublas · sm_86 / sm_89 / sm_120a · Linux &amp; Windows</span>
-    <h1>Fast, zero-Python CUDA inference for 30B–35B models on everyday RTX GPUs.</h1>
-    <p class="lead">
-      Pick a model, run one command. <strong>smiddy</strong> downloads the weights, tokenizer, and speculative drafter, then serves an OpenAI-compatible API across single or dual RTX 30/40/50 GPUs — no Python, PyTorch, or CUDA toolkit needed.
-    </p>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="#expect">What to Expect on Your GPU</a>
-      <a class="btn" href="#quickstart">Quickstart</a>
-      <a class="btn" href="#models">Supported Models</a>
-      <a class="btn" href="https://github.com/rje/smiddy">GitHub</a>
+    <div class="hero-grid">
+      <div>
+        <span class="eyebrow">Local AI for NVIDIA RTX · v3.1.0</span>
+        <h1>Run a 35B model on the GPU you already own.</h1>
+        <p class="lead">
+          Run Qwen, Gemma, and Glimmer locally on RTX 30, 40, and 50 cards. One command downloads your model and starts an OpenAI-compatible API — no Python or CUDA toolkit required.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#expect">Check my GPU →</a>
+          <a class="btn" href="#quickstart">Download smiddy</a>
+        </div>
+        <p class="hero-meta">Linux &amp; Windows · Tested on GPUs with as little as 8 GB VRAM · Apache-2.0</p>
+      </div>
+
+      <div class="terminal" aria-label="Example terminal session">
+        <div class="term-head">
+          <div class="term-head-left">
+            <span class="term-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span class="term-title">Example · RTX 5080 · 32 GB RAM</span>
+          </div>
+          <div class="os-toggle" role="group" aria-label="Hero terminal operating system">
+            <button type="button" class="os-btn" data-os="linux" aria-pressed="true">Linux</button>
+            <button type="button" class="os-btn" data-os="win" aria-pressed="false">Windows</button>
+          </div>
+        </div>
+        <div class="term-body">
+          <div class="term-cmd-bar">
+            <div class="term-cmd-scroll"><span class="term-prompt" id="hero-prompt">$</span><span class="term-cmd" id="hero-cmd">./smiddy run qwen4</span></div>
+            <button type="button" class="copy-btn" id="hero-copy" aria-label="Copy example Qwen4 launch command">Copy</button>
+          </div>
+          <div class="term-logs">
+            <div class="term-line">GPU: RTX 5080 (16 GB) · RAM: 32 GB</div>
+            <div class="term-line">PLE: streaming from SSD (mode=auto, cache=512 MB)</div>
+            <div class="term-line">Worker ready (supports_image=false)</div>
+            <div class="term-line ok">smiddy listening on http://127.0.0.1:8000/v1</div>
+          </div>
+        </div>
+        <span class="term-note">Abbreviated illustrative startup log · weights auto-download on first run</span>
+      </div>
     </div>
-    <div class="hero-stats">
-      <div class="stat">
-        <div class="stat-num">4 Built-In Models</div>
-        <div class="stat-label"><code>qwen4</code>, <code>gemma4</code>, <code>qwen3</code>, and <code>glimmer15</code> — auto-downloaded with drafters</div>
+
+    <div class="proof-strip" aria-label="Key facts">
+      <div class="proof-item">
+        <div class="stat-num">4</div>
+        <div class="stat-label">Ready-to-run models</div>
       </div>
-      <div class="stat">
-        <div class="stat-num">446–547 tok/s on 16 GB</div>
-        <div class="stat-label">Qwen4-35B-A3B on a single RTX 5080 (<code>16.9K</code> prefill · <code>92 tok/s</code> on 8 GB 3070)</div>
+      <div class="proof-item">
+        <div class="stat-num">16</div>
+        <div class="stat-label">Tested GPU setups</div>
       </div>
-      <div class="stat">
-        <div class="stat-num">688–860 tok/s</div>
-        <div class="stat-label">Qwen4-35B-A3B 128K on RTX 5090 (<code>600 tok/s</code> @ 96K depth, <code>14.2K</code> prefill)</div>
+      <div class="proof-item">
+        <div class="stat-num">8 GB</div>
+        <div class="stat-label">Lowest tested VRAM</div>
       </div>
-      <div class="stat">
-        <div class="stat-num">100% NIAH PASS</div>
-        <div class="stat-label">Every model passed needle recall from <code>1×3060</code> to <code>2×5090</code> (no NVLink needed)</div>
+      <div class="proof-item">
+        <div class="stat-num">1</div>
+        <div class="stat-label">Command to start</div>
       </div>
     </div>
   </div>
 </header>
 
-<section id="models">
-  <div class="wrap">
-    <h2>Supported Models</h2>
-    <p class="sec-sub">
-      We standardize on <strong>NVFP4 / 4-bit weights</strong> for maximum speed on RTX 30/40/50 cards. Models where upstream only published BF16/FP8 use our custom NVFP4 quantizations, marked clearly below.
-    </p>
-    <div class="grid-2">
-      <div class="card">
-        <h3><code>qwen4</code> — Qwen4-35B-A3B <span class="pill pill-custom">Custom NVFP4</span></h3>
-        <p>
-          Fastest all-rounder (hybrid GatedDeltaNet + sparse QSA attention + MoE). Custom quant at <a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4"><code>rjevans/Qwen4-35B-A3B-NVFP4</code></a> + DFlash2 drafter; tokenizer auto-pulled from <code>Qwen/Qwen4-35B-A3B</code>.
-        </p>
-        <div class="model-meta">
-          <div><span>Disk</span><strong>~43 GB</strong></div>
-          <div><span>VRAM (Res.)</span><strong>20.0 GiB (12G+ off.)</strong></div>
-          <div><span>Model RAM (Rec.)</span><strong>~18 GB stream / 24+ mmap*</strong><span class="sub">Rec: 32 GB w/ SSD · 64 GB mmap</span></div>
-        </div>
-        <code class="cmd-chip">smiddy run qwen4</code>
-      </div>
-
-      <div class="card">
-        <h3><code>gemma4</code> — Gemma-4-31B-IT <span class="pill pill-custom">Custom NVFP4</span></h3>
-        <p>
-          Dense 31B quality powerhouse with 4L MTP drafter. Custom quant at <a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4"><code>rjevans/Gemma-4-31B-IT-NVFP4</code></a> (W4A16 on <code>sm_120a</code> protects outliers; passes NIAH where <code>llama.cpp</code> Q4_K_M failed).
-        </p>
-        <div class="model-meta">
-          <div><span>Disk</span><strong>~21 GB</strong></div>
-          <div><span>VRAM (Res.)</span><strong>18.6–22.6 GiB (12G+ off.)</strong></div>
-          <div><span>Model RAM (Rec.)</span><strong>~2–3 / 21–29 GB</strong><span class="sub">Rec: 16 GB res. · 32 GB off.</span></div>
-        </div>
-        <code class="cmd-chip">smiddy run gemma4</code>
-      </div>
-
-      <div class="card">
-        <h3><code>qwen3</code> — Qwen3-30B-A3B <span class="pill pill-stock">Stock FP4</span></h3>
-        <p>
-          Lightweight 30B-A3B MoE (128 experts, top-8) using unmodified <a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a> weights + 5-layer RedHatAI DFlash drafter.
-        </p>
-        <div class="model-meta">
-          <div><span>Disk</span><strong>~18 GB</strong></div>
-          <div><span>VRAM (Res.)</span><strong>17.6–18.1 GiB (12G+ off.)</strong></div>
-          <div><span>Model RAM (Rec.)</span><strong>~2–3 / 31 GB</strong><span class="sub">Rec: 16 GB res. · 48–64 GB off.</span></div>
-        </div>
-        <code class="cmd-chip">smiddy run qwen3</code>
-      </div>
-
-      <div class="card">
-        <h3><code>glimmer15</code> — Muse Glimmer 1.5 (30B) <span class="pill pill-stock">Exact Meta INT4</span></h3>
-        <p>
-          Meta’s dense 30B coding &amp; reasoning specialist (up to <strong>480K context</strong>, optional <code>--vision</code> &amp; Repo-SAM). Exact Meta INT4 weights (<a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">mirror</a>); <strong>52/60 (86.7%) SWE-bench Verified</strong> on RTX 5080.
-        </p>
-        <div class="model-meta">
-          <div><span>Disk</span><strong>~17.4 GB (19.1 vis.)</strong></div>
-          <div><span>VRAM (Res.)</span><strong>14.9–18.2 GiB (10G+ off.)</strong></div>
-          <div><span>Model RAM (Rec.)</span><strong>~2–3 / 15–25 GB</strong><span class="sub">Rec: 16 GB res. · 24–32 GB off.</span></div>
-        </div>
-        <code class="cmd-chip">smiddy run glimmer15</code>
-      </div>
-    </div>
-    <p class="note">
-      *<strong>RAM numbers:</strong> Measured via Linux <code>VmRSS</code> (<code>RssAnon + RssShmem + RssFile</code>). <code>RssFile</code> is evictable mmap page cache, while <code>RssShmem</code> is pinned CUDA host memory (not evictable). In <strong>v3.1.0</strong>, <code>--ple-stream auto</code> (default) streams Qwen4’s 22 GB FP8 PLE table directly from NVMe SSD (<code>O_DIRECT</code> / <code>FILE_FLAG_NO_BUFFERING</code>, 512 MB hot cache) on 16–32 GB RAM rigs — cutting RTX 5080 peak/steady RAM from <code>54.7 GiB</code> to <code>18.1 / 17.4 GiB</code> (<strong>−67%</strong>) while keeping full RAM mmap on 64 GB+ systems. Per-layer <code>MADV_DONTNEED</code> also removes the ~15 GiB load-time RSS spike across all modes.
-    </p>
-  </div>
-</section>
-
 <section id="expect">
   <div class="wrap">
-    <h2>What Can My GPU Run?</h2>
-    <p class="sec-sub">
-      Pick your card below to see what fits, how much <strong>VRAM</strong> and <strong>Model RAM</strong> each model uses (with recommended system RAM underneath), and approximate throughput (<strong>smiddy v3.1.0</strong>, greedy <code>temp=0</code>, Q4 KV cache, <strong>100% NIAH PASS</strong>). Qwen4 RAM shows <code>v3.1.0</code> <code>--ple-stream auto</code> SSD streaming vs full RAM mmap; throughput shows warm-RAM mmap unless labeled <code>SSD</code>.
-    </p>
-
-    <div class="view-bar" role="tablist" aria-label="View mode">
-      <button type="button" class="view-btn active" role="tab" aria-selected="true" data-view="by-gpu">By GPU</button>
-      <button type="button" class="view-btn" role="tab" aria-selected="false" data-view="by-model">By Model</button>
-      <button type="button" class="view-btn" role="tab" aria-selected="false" data-view="all-gpus">All 16 GPUs</button>
-    </div>
-
-    <div id="view-by-gpu">
-      <div class="gpu-groups" id="gpu-picker"></div>
-      <div id="gpu-detail">
-        <h3 style="margin: 0 0 8px;">1× RTX 5080 (16 GB)</h3>
-        <div class="mem-banner">Verified v3.1.0 over HTTP. Native Blackwell FP4 hits 446–547 tok/s Qwen4 (mmap, 64 GB) or 153–235 tok/s in 18.1 GiB RAM (SSD auto-stream, 32 GB).</div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Model</th><th>Mode</th><th>VRAM Used</th><th>System RAM (Needed / Rec.)</th><th>Decode</th><th>Prefill</th></tr>
-            </thead>
-            <tbody>
-          <tr><td><strong>Qwen4-35B-A3B</strong> <span class="pill pill-custom">Custom NVFP4</span><span class="sub"><code>smiddy run qwen4</code></span></td><td><span class="pill pill-mode" style="margin:0;">Offload 32K</span></td><td class="num">15.2 GiB</td><td class="num"><strong>18.1 GiB</strong><span class="sub">Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB)</span></td><td class="num"><span class="hl">446–547 tok/s</span><span class="sub">24K: 384 · SSD: 153–235</span></td><td class="num">16,891 (16.3K SSD) tok/s</td></tr>
-          <tr><td><strong>Gemma-4-31B-IT</strong> <span class="pill pill-custom">Custom NVFP4</span><span class="sub"><code>smiddy run gemma4</code></span></td><td><span class="pill pill-mode" style="margin:0;">Offload 32K</span></td><td class="num">15.3 GiB</td><td class="num"><strong>21.5 GiB</strong><span class="sub">Rec: 32 GB (3.7 pinned + 18.0 mmap)</span></td><td class="num"><span class="hl">20–26 tok/s</span><span class="sub">24K: 31</span></td><td class="num">1,662 tok/s</td></tr>
-          <tr><td><strong>Qwen3-30B-A3B</strong> <span class="pill pill-stock">Stock FP4</span><span class="sub"><code>smiddy run qwen3</code></span></td><td><span class="pill pill-mode" style="margin:0;">Offload 32K</span></td><td class="num">15.2 GiB</td><td class="num"><strong>31.3 GiB</strong><span class="sub">Rec: 48–64 GB (15.0 pinned + 16.4 mmap)</span></td><td class="num"><span class="hl">359–480 tok/s</span><span class="sub">24K: 205</span></td><td class="num">7,950 tok/s</td></tr>
-          <tr><td><strong>Glimmer 1.5</strong> <span class="pill pill-stock">Exact Meta INT4</span><span class="sub"><code>smiddy run glimmer15</code></span></td><td><span class="pill pill-mode" style="margin:0;">Offload 32K</span></td><td class="num">14.2 GiB</td><td class="num"><strong>14.6 GiB</strong><span class="sub">Rec: 16–32 GB (0.5 pinned + 14.1 mmap)</span></td><td class="num"><span class="hl">57–246 tok/s</span><span class="sub">24K: 246 (52/60 SWE)</span></td><td class="num">6,392 tok/s</td></tr>
-            </tbody>
-          </table>
-        </div>
+    <div class="sec-head">
+      <div>
+        <h2>What can my GPU run?</h2>
+        <p class="sec-sub">Pick your graphics card and system memory to see what fits, realistic speeds, and the exact command to run.</p>
+      </div>
+      <div class="seg" role="tablist" aria-label="Explorer view">
+        <button type="button" class="seg-btn" role="tab" id="tab-my-gpu" aria-selected="true" tabindex="0" aria-controls="panel-my-gpu">My GPU</button>
+        <button type="button" class="seg-btn" role="tab" id="tab-compare" aria-selected="false" tabindex="-1" aria-controls="panel-compare">Compare all GPUs</button>
       </div>
     </div>
 
-    <div id="view-by-model" class="hidden">
-      <div class="model-tabs" id="model-picker"></div>
-      <div id="model-detail"></div>
+    <div class="explorer" id="panel-my-gpu" role="tabpanel" aria-labelledby="tab-my-gpu">
+      <div class="controls-row">
+        <div class="field">
+          <label for="gpu-select">Your graphics card</label>
+          <select id="gpu-select"></select>
+        </div>
+        <div class="field">
+          <label for="ram-select">System memory (RAM)</label>
+          <select id="ram-select">
+            <option value="16">16 GB</option>
+            <option value="24">24 GB</option>
+            <option value="32" selected>32 GB</option>
+            <option value="48">48 GB</option>
+            <option value="64">64 GB+</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="quick-picks" aria-label="Popular GPUs">
+        <span class="quick-picks-label">Popular:</span>
+        <button type="button" class="chip" data-quick="1x3060" aria-pressed="false">3060</button>
+        <button type="button" class="chip" data-quick="1x3070" aria-pressed="false">3070</button>
+        <button type="button" class="chip" data-quick="1x4090" aria-pressed="false">4090</button>
+        <button type="button" class="chip" data-quick="1x5070ti" aria-pressed="false">5070 Ti</button>
+        <button type="button" class="chip" data-quick="1x5080" aria-pressed="true">5080</button>
+        <button type="button" class="chip" data-quick="1x5090" aria-pressed="false">5090</button>
+      </div>
+
+      <div id="live-status" class="sr-only" aria-live="polite"></div>
+      <div id="gpu-recommendation"></div>
+      <div id="gpu-model-list" class="model-rows"></div>
+      <p class="note">
+        Each measured row pairs VRAM, RAM, and speed from the same run. <code>*</code> marks estimates or host-RAM values not directly polled via <code>VmRSS</code>. In <code>--ple-stream auto</code> mode, smiddy decides based on remaining free host RAM after allocation (<code>MemAvailable &lt; table + 4 GiB</code>), so the RAM dropdown above is guidance; copied commands include explicit flags when needed to match a benchmarked config.
+      </p>
     </div>
 
-    <div id="view-all-gpus" class="hidden">
-      <div id="all-detail"></div>
+    <div class="explorer hidden" id="panel-compare" role="tabpanel" aria-labelledby="tab-compare">
+      <div class="sub-tabs" role="group" aria-label="Comparison view">
+        <button type="button" class="sub-tab" data-cmp="matrix" aria-pressed="true">All 16 GPUs</button>
+        <button type="button" class="sub-tab" data-cmp="qwen4" aria-pressed="false">Qwen4</button>
+        <button type="button" class="sub-tab" data-cmp="gemma4" aria-pressed="false">Gemma-4</button>
+        <button type="button" class="sub-tab" data-cmp="qwen3" aria-pressed="false">Qwen3</button>
+        <button type="button" class="sub-tab" data-cmp="glimmer15" aria-pressed="false">Glimmer 1.5</button>
+      </div>
+      <div id="compare-content"></div>
+      <p class="note">
+        Greedy decoding (<code>temp=0</code>). Qwen4, Gemma-4, and Qwen3 use Q4 KV cache; Glimmer 1.5 uses auto KV (<code>NVFP4</code> below 22,000 MiB / 21.48 GiB effective VRAM, aggregate on split GPUs; <code>K8V4</code> at 22,000 MiB+). Values marked <code>*</code> are estimated or not directly polled via <code>VmRSS</code>. <code>RTX 3080 (10 GB)</code> and <code>RTX 4070 Super (12 GB)</code> fall between adjacent tested cards.
+      </p>
     </div>
-
-    <p class="note">
-      <strong>Notes:</strong> NVIDIA RTX 30/40/50 (<code>sm_86+</code>; A6000/L40S covered), <strong>driver ≥ 580</strong> (595+ rec.), AVX2 CPU, Linux <code>glibc ≥ 2.35</code> or Windows x64. *<code>5080</code> (<code>18.1 GiB</code>) and <code>5070 Ti</code> (<code>17.6–20.8 GiB</code>) Qwen4 RAM are directly measured in <code>v3.1.0</code> via <code>/proc/&lt;pid&gt;/status</code>. Other cards’ Qwen4 <code>v3.1.0</code> RAM (<code>~18 GiB*</code> offload, <code>~3–4 / 24 GB*</code> resident) reflects the same pinned expert pool + SSD streaming footprint, while throughput columns show warm-RAM <code>v3.0.0</code> baselines unless labeled <code>SSD</code>. All non-Qwen4 <code>8–16 GB</code> offload rows (except <code>3060</code>) are directly measured via <code>/proc/&lt;pid&gt;/status</code>. <strong>Desktop GPU tip:</strong> start with <code>--context 32768</code> if a display shares a 8–16 GB card. Missing <code>3080 (10 GB)</code> and <code>4070 Super (12 GB)</code> fall between adjacent tested cards (no eligible Vast hosts at sweep time).
-    </p>
   </div>
 </section>
 
 <section id="quickstart">
   <div class="wrap">
-    <h2>Quickstart</h2>
-    <p class="sec-sub">
-      <code>smiddy run</code> (alias for <code>smiddy serve</code>) auto-checks your GPU &amp; driver, pulls weights into <code>~/.cache/smiddy</code> (or <code>%LOCALAPPDATA%\smiddy</code>), and starts an OpenAI-compatible server at <code>http://127.0.0.1:8000/v1</code>.
-    </p>
-    <pre><code># List presets &amp; requirements
-./smiddy models
+    <h2>Get running in three steps</h2>
+    <p class="sec-sub">Download the prebuilt bundle, launch your chosen model, and point any OpenAI-compatible client at localhost.</p>
 
-# Run any of the 4 models (auto-downloads target + drafter)
-./smiddy run qwen4                                # model id: qwen4-35b-a3b (auto-streams PLE on &lt;=32 GB RAM)
-./smiddy run qwen4 --ple-stream on --ple-cache-mb 512  # force SSD PLE streaming
-./smiddy run gemma4                               # model id: gemma-4-31b-it
-./smiddy run qwen3                                # model id: qwen3-30b-a3b
-./smiddy run glimmer15                            # model id: glimmer_1_5 (--vision, --sam-repo)
+    <div class="qs-bar">
+      <label for="qs-model-select"><strong>Quickstart model:</strong></label>
+      <select id="qs-model-select">
+        <option value="qwen4">Qwen4 35B</option>
+        <option value="gemma4">Gemma-4 31B</option>
+        <option value="qwen3">Qwen3 30B</option>
+        <option value="glimmer15">Muse Glimmer 1.5</option>
+      </select>
+      <span id="qs-sync-note">Synced with your GPU explorer recommendation.</span>
+    </div>
 
-# Dual-GPU options
-./smiddy run qwen4 --gpu-split all                # pipeline layer-split PP (default, best on 2×5090)
-SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all    # opt-in TP=2 / EP=2 (best on 2×3090 &amp; 2×4090)
+    <div class="steps">
+      <div class="step">
+        <span class="step-num">1</span>
+        <h3>Download smiddy</h3>
+        <p>Grab the <code>v3.1.0</code> bundle and extract it. Requires RTX 30/40/50 (driver ≥ 580) and an AVX2 CPU.</p>
+        <div class="dl-stack">
+          <a class="btn btn-primary btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.0/smiddy-linux-x86_64-glibc235.tar.gz">Linux (.tar.gz)</a>
+          <a class="btn btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.0/smiddy-windows-x86_64.zip">Windows (.zip)</a>
+        </div>
+        <p style="font-size:0.8rem;"><a href="https://github.com/rje/smiddy/releases/tag/v3.1.0">Release notes &amp; SHA-256 checksums</a> · Linux glibc ≥ 2.35 · Windows VC++ Redist 2015–2022</p>
+      </div>
 
-# Test with curl
-curl http://127.0.0.1:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"qwen4-35b-a3b","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'</code></pre>
-    <div class="callout">
-      <strong>Common flags &amp; knobs:</strong> <code>--context &lt;N&gt;</code> · <code>--no-assistant</code> (disable drafter) · <code>--ple-stream auto|on|off</code> · <code>--ple-cache-mb &lt;N&gt;</code> · <code>--home &lt;DIR&gt;</code> / <code>SMIDDY_HOME</code> · <code>HF_TOKEN</code> (higher HF download limits) · <code>SMIDDY_TP=1</code> (opt-in dual-GPU TP=2, tunable via <code>SMIDDY_TP_AR_CTAS=16</code>) · <code>SMIDDY_KV_Q4=0</code> (INT8 KV instead of Q4) · <code>SMIDDY_W4A4=0|1</code> (auto-off on Gemma-4 <code>sm_120a</code>).
+      <div class="step">
+        <span class="step-num">2</span>
+        <h3>Start your model</h3>
+        <p>Open a terminal in the extracted folder. Weights, tokenizer, and drafter download automatically on first launch.</p>
+        <div class="cmd-box">
+          <div class="cmd-box-head">
+            <span id="qs-os-label">Linux</span>
+            <div class="cmd-box-head-actions">
+              <div class="os-toggle" role="group" aria-label="Quickstart operating system">
+                <button type="button" class="os-btn" data-os="linux" aria-pressed="true">Linux</button>
+                <button type="button" class="os-btn" data-os="win" aria-pressed="false">PowerShell</button>
+              </div>
+              <button type="button" class="copy-btn" id="qs-copy" aria-label="Copy quickstart launch command">Copy</button>
+            </div>
+          </div>
+          <div class="cmd-box-body">
+            <code id="qs-cmd">./smiddy run qwen4 --context 32768</code>
+          </div>
+        </div>
+        <p id="qs-disk-note" style="font-size:0.8rem;">Allow ~43 GB of disk space for Qwen4 35B.</p>
+      </div>
+
+      <div class="step">
+        <span class="step-num">3</span>
+        <h3>Connect your app</h3>
+        <p>Use these settings in any OpenAI-compatible client, or run the model-independent health check.</p>
+        <table class="kv-mini">
+          <tbody>
+            <tr><td class="muted">Base URL</td><td><code>http://127.0.0.1:8000/v1</code></td></tr>
+            <tr><td class="muted">Model</td><td><code id="qs-model-id">qwen4-35b-a3b</code></td></tr>
+          </tbody>
+        </table>
+        <div class="cmd-box">
+          <div class="cmd-box-head">
+            <span>Health check (lists active model)</span>
+            <button type="button" class="copy-btn" id="health-copy" data-copy-text="curl http://127.0.0.1:8000/v1/models" aria-label="Copy health check command">Copy</button>
+          </div>
+          <div class="cmd-box-body">
+            <code id="health-cmd">curl http://127.0.0.1:8000/v1/models</code>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="accordions">
+      <details class="acc">
+        <summary>Send a test chat request</summary>
+        <div class="cmd-box" style="margin-top:12px;">
+          <div class="cmd-box-head">
+            <span id="chat-os-label">Linux (curl)</span>
+            <button type="button" class="copy-btn" id="chat-copy" aria-label="Copy test chat request">Copy</button>
+          </div>
+          <div class="cmd-box-body">
+            <pre style="margin:0;padding:0;border:0;background:transparent;white-space:pre;"><code id="chat-cmd" style="white-space:pre;"></code></pre>
+          </div>
+        </div>
+      </details>
+      <details class="acc">
+        <summary>Dual GPUs, SSD streaming, and advanced flags</summary>
+        <div class="acc-body">
+          <pre><code>./smiddy models                                         # list presets (note: v3.1.0 CLI text still shows pre-streaming 12G/64G lines)
+./smiddy run qwen4 --ple-stream on --ple-cache-mb 512   # force Direct-SSD PLE streaming
+./smiddy run qwen4 --ple-stream off                     # force full host RAM mmap
+./smiddy run qwen4 --gpu-split all                      # dual-GPU PP (default; best on 2×5090)
+SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2×3090 &amp; 2×4090)</code></pre>
+          <p class="note">
+            Additional knobs: <code>--context &lt;N&gt;</code> · <code>--no-assistant</code> · <code>--vision</code> / <code>--sam-repo</code> (Glimmer 1.5) · <code>--home &lt;DIR&gt;</code> / <code>SMIDDY_HOME</code> · <code>HF_TOKEN</code> · <code>SMIDDY_TP_AR_CTAS=16</code> · <code>SMIDDY_KV_Q4=0</code> (INT8 KV) · <code>SMIDDY_W4A4=0|1</code>. Note: CLI defaults use 131K–262K context and 384–512 MiB VRAM headroom; sweeps set <code>SMIDDY_VRAM_HEADROOM_MB=256</code> and explicit <code>--context</code>.
+          </p>
+        </div>
+      </details>
     </div>
   </div>
 </section>
 
-<section id="details">
+<section id="models">
   <div class="wrap">
-    <h2>Deep-Dive Benchmarks, Provenance &amp; Build</h2>
-    <p class="sec-sub">Expand any section below for full prefill, long-context NIAH, competitor comparisons (QEngine, Basalt, <code>llama.cpp</code>, Meta stock), and source build commands.</p>
+    <h2>Choose your model</h2>
+    <p class="sec-sub">Pick a starting point or specialist below. All required files download automatically on first run.</p>
 
-    <details>
-      <summary>Quantization &amp; Artifact Provenance (Custom NVFP4 vs Stock)</summary>
-      <div class="table-wrap" style="margin-top: 12px;">
-        <table>
-          <thead>
-            <tr><th>Preset</th><th>Target Weights Repo</th><th>Type</th><th>Drafter / Tokenizer</th><th>Notes</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><code>qwen4</code></td>
-              <td><a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4"><code>rjevans/Qwen4-35B-A3B-NVFP4</code></a></td>
-              <td><span class="pill pill-custom">Custom NVFP4</span></td>
-              <td><code>RadixArk/Qwen4-35B-A3B-Dflash2</code> + <code>Qwen/Qwen4-35B-A3B</code></td>
-              <td>Upstream BF16/FP8 only; PLE table is FP8 (22 GB): full RAM mmap on 64 GB+ hosts, or auto-streamed from SSD (<code>--ple-stream auto</code>) on 16–32 GB rigs.</td>
-            </tr>
-            <tr>
-              <td><code>gemma4</code></td>
-              <td><a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4"><code>rjevans/Gemma-4-31B-IT-NVFP4</code></a></td>
-              <td><span class="pill pill-custom">Custom NVFP4</span></td>
-              <td><code>google/gemma-4-31b-it-assistant</code> (4L MTP)</td>
-              <td>Upstream BF16/FP8 only; defaults to W4A16 on <code>sm_120a</code> for outliers.</td>
-            </tr>
-            <tr>
-              <td><code>qwen3</code></td>
-              <td><a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a></td>
-              <td><span class="pill pill-stock">Stock FP4</span></td>
-              <td><code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code></td>
-              <td>Unmodified upstream NVIDIA NVFP4 checkpoint.</td>
-            </tr>
-            <tr>
-              <td><code>glimmer15</code></td>
-              <td><a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"><code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code></a></td>
-              <td><span class="pill pill-stock">Exact Meta INT4</span></td>
-              <td><code>meta-models/Muse-Glimmer-1.5-30B-INT4</code> tokenizer</td>
-              <td>Repacked Meta INT4 target weights + DFlash-2 draft; optional <code>--vision</code>.</td>
-            </tr>
-          </tbody>
-        </table>
+    <div class="grid-2">
+      <article class="model-card" data-card="qwen4">
+        <div class="mc-head">
+          <h3>Qwen4 35B</h3>
+          <span class="mc-role">General-purpose MoE</span>
+        </div>
+        <p class="mc-desc">Balanced all-rounder for everyday prompts, writing, and code. SSD streaming makes it practical on systems with 32 GB RAM.</p>
+        <div class="mc-stats">
+          <div class="mc-stat"><span>Disk</span><strong>~43 GB</strong></div>
+          <div class="mc-stat"><span>Min VRAM</span><strong>8 GB with offload</strong></div>
+          <div class="mc-stat"><span>Tested context</span><strong>Up to 128K</strong></div>
+        </div>
+        <div class="mc-bottom">
+          <div class="cmd-box">
+            <div class="cmd-box-head">
+              <span class="mc-os-lbl">Launch</span>
+              <button type="button" class="copy-btn mc-copy" data-model="qwen4" aria-label="Copy launch command for Qwen4 35B">Copy</button>
+            </div>
+            <div class="cmd-box-body"><code class="mc-cmd" data-model="qwen4">./smiddy run qwen4</code></div>
+          </div>
+          <details class="mc-spec">
+            <summary>Technical specifications</summary>
+            <p>Custom NVFP4 quant at <a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4"><code>rjevans/Qwen4-35B-A3B-NVFP4</code></a> (upstream publishes BF16/FP8 only). Hybrid GatedDeltaNet + sparse QSA attention + MoE with <code>RadixArk/Qwen4-35B-A3B-Dflash2</code> drafter; tokenizer auto-pulled from <code>Qwen/Qwen4-35B-A3B</code>. 22 GB FP8 PLE table stays off VRAM (SSD-streamed or host-mapped).</p>
+          </details>
+        </div>
+      </article>
+
+      <article class="model-card" data-card="gemma4">
+        <div class="mc-head">
+          <h3>Gemma-4 31B</h3>
+          <span class="mc-role">Dense instruction model</span>
+        </div>
+        <p class="mc-desc">Dense 31B alternative to the MoE models. Best on 24 GB+ or dual-GPU systems where it fits entirely in VRAM.</p>
+        <div class="mc-stats">
+          <div class="mc-stat"><span>Disk</span><strong>~21 GB</strong></div>
+          <div class="mc-stat"><span>Min VRAM</span><strong>8 GB with offload</strong></div>
+          <div class="mc-stat"><span>Tested context</span><strong>Up to 128K</strong></div>
+        </div>
+        <div class="mc-bottom">
+          <div class="cmd-box">
+            <div class="cmd-box-head">
+              <span class="mc-os-lbl">Launch</span>
+              <button type="button" class="copy-btn mc-copy" data-model="gemma4" aria-label="Copy launch command for Gemma-4 31B">Copy</button>
+            </div>
+            <div class="cmd-box-body"><code class="mc-cmd" data-model="gemma4">./smiddy run gemma4</code></div>
+          </div>
+          <details class="mc-spec">
+            <summary>Technical specifications</summary>
+            <p>Custom NVFP4 quant at <a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4"><code>rjevans/Gemma-4-31B-IT-NVFP4</code></a> (upstream publishes BF16/FP8 only) with <code>google/gemma-4-31b-it-assistant</code> 4-layer MTP drafter. Defaults to W4A16 on <code>sm_120a</code> to protect outliers — retains long-context needle recall where <code>llama.cpp</code> Q4_K_M failed.</p>
+          </details>
+        </div>
+      </article>
+
+      <article class="model-card" data-card="qwen3">
+        <div class="mc-head">
+          <h3>Qwen3 30B</h3>
+          <span class="mc-role">Smaller download</span>
+        </div>
+        <p class="mc-desc">Compact MoE using unmodified NVIDIA FP4 weights with high decode throughput. Best on 24 GB VRAM or 48–64 GB RAM when offloading.</p>
+        <div class="mc-stats">
+          <div class="mc-stat"><span>Disk</span><strong>~18 GB</strong></div>
+          <div class="mc-stat"><span>Min VRAM</span><strong>8 GB with offload</strong></div>
+          <div class="mc-stat"><span>Tested context</span><strong>32K</strong></div>
+        </div>
+        <div class="mc-bottom">
+          <div class="cmd-box">
+            <div class="cmd-box-head">
+              <span class="mc-os-lbl">Launch</span>
+              <button type="button" class="copy-btn mc-copy" data-model="qwen3" aria-label="Copy launch command for Qwen3 30B">Copy</button>
+            </div>
+            <div class="cmd-box-body"><code class="mc-cmd" data-model="qwen3">./smiddy run qwen3</code></div>
+          </div>
+          <details class="mc-spec">
+            <summary>Technical specifications</summary>
+            <p>Unmodified stock <a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a> MoE (128 experts, top-8) with <code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code> 5-layer drafter. Offload keeps ~15 GiB pinned CUDA host buffers plus page-cached mmap weights.</p>
+          </details>
+        </div>
+      </article>
+
+      <article class="model-card" data-card="glimmer15">
+        <div class="mc-head">
+          <h3>Muse Glimmer 1.5</h3>
+          <span class="mc-role">Coding &amp; long context</span>
+        </div>
+        <p class="mc-desc">Meta’s 30B coding and reasoning model with optional image support and context windows tested up to 480K tokens on RTX 5090.</p>
+        <div class="mc-stats">
+          <div class="mc-stat"><span>Disk</span><strong>~17.4 GB</strong></div>
+          <div class="mc-stat"><span>Min VRAM</span><strong>8 GB with offload</strong></div>
+          <div class="mc-stat"><span>Tested context</span><strong>Up to 480K</strong></div>
+        </div>
+        <div class="mc-bottom">
+          <div class="cmd-box">
+            <div class="cmd-box-head">
+              <span class="mc-os-lbl">Launch</span>
+              <button type="button" class="copy-btn mc-copy" data-model="glimmer15" aria-label="Copy launch command for Muse Glimmer 1.5">Copy</button>
+            </div>
+            <div class="cmd-box-body"><code class="mc-cmd" data-model="glimmer15">./smiddy run glimmer15</code></div>
+          </div>
+          <details class="mc-spec">
+            <summary>Technical specifications</summary>
+            <p>NVFP4 <code>sm120</code> archive (<code>aoti_cuda_blob.ptd</code>, repacked by <code>libsmiddy_engine</code> for <code>sm_86/sm_89/sm_120a</code>) at <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"><code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code></a> (~19.1 GB with <code>--vision</code>) + DFlash-2 draft; tokenizer from <code>meta-models/Muse-Glimmer-1.5-30B-INT4</code>. Scored 52/60 (86.7%) on the 60-task SWE-bench Verified subset at 256K context (RTX 5080, v2.0.1); optional Repo-SAM via <code>--sam-repo</code>.</p>
+          </details>
+        </div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="benchmarks">
+  <div class="wrap">
+    <h2>Highlights &amp; detailed benchmarks</h2>
+    <p class="sec-sub">In <code>v3.1.0</code>, direct-SSD streaming lets Qwen4 run cleanly on systems with 32 GB RAM while preserving warm-RAM mmap speed on 64 GB+ hosts.</p>
+
+    <div class="highlight-box">
+      <div class="bar-compare" aria-label="Qwen4 peak system RAM comparison on RTX 5080">
+        <div class="bc-row">
+          <div class="bc-head"><span><code>v3.0.0</code> · RTX 5080 (RAM mmap)</span><strong>54.7 GiB peak</strong></div>
+          <div class="bc-track"><div class="bc-fill old" style="width:100%"></div></div>
+        </div>
+        <div class="bc-row">
+          <div class="bc-head"><span><code>v3.1.0</code> · RTX 5080 (<code>--ple-stream auto</code>)</span><strong>18.1 GiB peak (17.4 steady)</strong></div>
+          <div class="bc-track"><div class="bc-fill new" style="width:33.1%"></div></div>
+        </div>
       </div>
-    </details>
-
-    <details>
-      <summary>Full Dual-GPU Matrix: PP vs SMIDDY_TP=1 vs QEngine TP=2 vs llama.cpp</summary>
-      <div class="table-wrap" style="margin-top: 12px;">
-        <table>
-          <thead>
-            <tr><th>Rig &amp; Model</th><th>Engine</th><th>Short med / bat</th><th>Prefill</th><th>d@24K</th><th>d@96K</th><th>VRAM (Total: G0+G1)</th></tr>
-          </thead>
-          <tbody>
-            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td><strong>smiddy PP</strong></td><td class="num hl">648.8 / 819.4</td><td class="num hl">12,493</td><td class="num hl">581.4 PASS</td><td class="num hl">557.5 PASS</td><td class="num">20.7 GiB (10.1+10.6)</td></tr>
-            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td>smiddy TP=2</td><td class="num">572.9 / 572.9</td><td class="num">2,826</td><td class="num">469.3 PASS</td><td class="num">399.4 PASS</td><td class="num">21.0 GiB (10.8+10.2)</td></tr>
-            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td>QEngine TP=2</td><td class="num">572.1 / 572.1</td><td class="num">11,944</td><td class="num">320.9 PASS</td><td class="num">302.7 PASS</td><td class="num">60.3 GiB (30.2+30.2)</td></tr>
-            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td>llama.cpp</td><td class="num">198.1 / 205.6</td><td class="num">10,050</td><td class="num">188.2 PASS</td><td class="num">171.1 PASS</td><td class="num">24.5 GiB (12.1+12.5)</td></tr>
-            <tr><td><strong>2×5090</strong> Gemma-4 32K/128K</td><td><strong>smiddy PP</strong></td><td class="num hl">174.2 / 217.7</td><td class="num hl">5,375</td><td class="num hl">169.4 PASS</td><td class="num">59.8 PASS</td><td class="num">21.3 GiB (10.2+11.2)</td></tr>
-            <tr><td><strong>2×5090</strong> Gemma-4 32K/128K</td><td>smiddy TP=2</td><td class="num">126.1 / 211.8</td><td class="num">714</td><td class="num">147.2 PASS</td><td class="num hl">77.9 PASS</td><td class="num">22.1 GiB (11.7+10.4)</td></tr>
-            <tr><td><strong>2×5090</strong> Gemma-4 32K/128K</td><td>llama.cpp</td><td class="num">72.1 / 72.0</td><td class="num">5,271</td><td class="num">59.1 <span class="pill-fail">FAIL</span></td><td class="num">38.6 <span class="pill-fail">FAIL</span></td><td class="num">24.7 GiB (12.3+12.5)</td></tr>
-            <tr><td><strong>2×5090</strong> Qwen3 32K</td><td><strong>smiddy PP</strong></td><td class="num hl">540.0 / 737.3</td><td class="num">8,442</td><td class="num hl">333.2 PASS</td><td class="num">—</td><td class="num">18.2 GiB (8.9+9.3)</td></tr>
-            <tr><td><strong>2×5090</strong> Qwen3 32K</td><td>smiddy TP=2</td><td class="num">349.4 / 444.9</td><td class="num">2,278</td><td class="num">277.6 PASS</td><td class="num">—</td><td class="num">18.3 GiB (9.4+9.0)</td></tr>
-            <tr><td><strong>2×5090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">338.3 / 338.3</td><td class="num">16,847</td><td class="num">176.9 PASS</td><td class="num">—</td><td class="num">19.7 GiB (10.1+9.6)</td></tr>
-            <tr><td><strong>2×5090</strong> Glimmer 1.5 32K/128K</td><td>smiddy PP</td><td class="num hl">104.5 / 126.0</td><td class="num">10,755</td><td class="num hl">419.1 PASS</td><td class="num hl">134.3 PASS</td><td class="num">16.0 GiB (8.1+7.8)</td></tr>
-            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td>smiddy PP</td><td class="num">575.2 / 575.2</td><td class="num">8,081</td><td class="num">383.0 PASS</td><td class="num">427.7 PASS</td><td class="num">20.5 GiB (10.0+10.5)</td></tr>
-            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">605.6 / 606.9</td><td class="num">6,198</td><td class="num hl">498.6 PASS</td><td class="num hl">445.0 PASS</td><td class="num">20.9 GiB (10.7+10.2)</td></tr>
-            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td>QEngine TP=2</td><td class="num">690.5 / 690.5</td><td class="num">15,180</td><td class="num">348.8 PASS</td><td class="num">412.1 PASS</td><td class="num">44.9 GiB (22.5+22.5)</td></tr>
-            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td>llama.cpp</td><td class="num">150.5 / 150.5</td><td class="num">9,202</td><td class="num">140.2 PASS</td><td class="num">129.4 PASS</td><td class="num">24.3 GiB (11.9+12.3)</td></tr>
-            <tr><td><strong>2×4090</strong> Gemma-4 32K/128K</td><td>smiddy PP</td><td class="num">115.5 / 152.3</td><td class="num">4,131</td><td class="num">100.8 PASS</td><td class="num">47.2 PASS</td><td class="num">21.1 GiB (10.0+11.1)</td></tr>
-            <tr><td><strong>2×4090</strong> Gemma-4 32K/128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">141.8 / 165.0</td><td class="num">1,759</td><td class="num hl">149.3 PASS</td><td class="num hl">69.5 PASS</td><td class="num">21.9 GiB (11.6+10.3)</td></tr>
-            <tr><td><strong>2×4090</strong> Gemma-4 32K/128K</td><td>llama.cpp</td><td class="num">44.7 / 44.7</td><td class="num">3,968</td><td class="num">36.5 <span class="pill-fail">FAIL</span></td><td class="num">23.9 <span class="pill-fail">FAIL</span></td><td class="num">24.5 GiB (12.1+12.4)</td></tr>
-            <tr><td><strong>2×4090</strong> Qwen3 32K</td><td>smiddy PP</td><td class="num">370.8 / 449.1</td><td class="num">6,113</td><td class="num">244.9 PASS</td><td class="num">—</td><td class="num">18.0 GiB (8.8+9.2)</td></tr>
-            <tr><td><strong>2×4090</strong> Qwen3 32K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">402.4 / 557.6</td><td class="num">5,020</td><td class="num hl">315.6 PASS</td><td class="num">—</td><td class="num">18.1 GiB (9.3+8.8)</td></tr>
-            <tr><td><strong>2×4090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">251.5 / 251.5</td><td class="num">12,880</td><td class="num">136.3 PASS</td><td class="num">—</td><td class="num">19.4 GiB (9.9+9.5)</td></tr>
-            <tr><td><strong>2×4090</strong> Glimmer 1.5 32K/128K</td><td>smiddy PP</td><td class="num hl">64.8 / 64.8</td><td class="num">4,414</td><td class="num hl">255.8 PASS</td><td class="num hl">85.7 PASS</td><td class="num">16.2 GiB (8.3+8.0)</td></tr>
-            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td>smiddy PP</td><td class="num">373.0 / 382.3</td><td class="num">4,293</td><td class="num">322.4 PASS</td><td class="num">306.9 PASS</td><td class="num">20.2 GiB (9.8+10.3)</td></tr>
-            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">442.1 / 450.8</td><td class="num">4,295</td><td class="num hl">318.7 PASS</td><td class="num hl">312.8 PASS</td><td class="num">20.6 GiB (10.6+10.0)</td></tr>
-            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td>QEngine TP=2</td><td class="num">523.6 / 523.6</td><td class="num">5,693</td><td class="num">276.9 PASS</td><td class="num">299.1 PASS</td><td class="num">45.0 GiB (22.5+22.5)</td></tr>
-            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td>llama.cpp</td><td class="num">125.7 / 125.9</td><td class="num">4,636</td><td class="num">116.6 PASS</td><td class="num">106.5 PASS</td><td class="num">24.0 GiB (11.8+12.2)</td></tr>
-            <tr><td><strong>2×3090</strong> Gemma-4 32K/128K</td><td>smiddy PP</td><td class="num">64.7 / 72.1</td><td class="num">1,620</td><td class="num">47.6 PASS</td><td class="num">16.5 PASS</td><td class="num">20.8 GiB (9.9+10.9)</td></tr>
-            <tr><td><strong>2×3090</strong> Gemma-4 32K/128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">82.0 / 105.7</td><td class="num">1,044</td><td class="num hl">88.2 PASS</td><td class="num hl">36.2 PASS</td><td class="num">21.6 GiB (11.5+10.1)</td></tr>
-            <tr><td><strong>2×3090</strong> Gemma-4 32K/128K</td><td>llama.cpp</td><td class="num">39.5 / 39.5</td><td class="num">1,672</td><td class="num">32.0 <span class="pill-fail">FAIL</span></td><td class="num">21.2 <span class="pill-fail">FAIL</span></td><td class="num">24.2 GiB (12.0+12.2)</td></tr>
-            <tr><td><strong>2×3090</strong> Qwen3 32K</td><td>smiddy PP</td><td class="num">264.5 / 344.9</td><td class="num">2,844</td><td class="num">162.5 PASS</td><td class="num">—</td><td class="num">17.7 GiB (8.6+9.0)</td></tr>
-            <tr><td><strong>2×3090</strong> Qwen3 32K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">301.0 / 380.2</td><td class="num">3,367</td><td class="num hl">200.5 PASS</td><td class="num">—</td><td class="num">17.8 GiB (9.1+8.7)</td></tr>
-            <tr><td><strong>2×3090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">207.6 / 209.6</td><td class="num">5,338</td><td class="num">80.7 PASS</td><td class="num">—</td><td class="num">19.1 GiB (9.8+9.3)</td></tr>
-            <tr><td><strong>2×3060</strong> Qwen4 32K</td><td>smiddy PP (vs llama.cpp)</td><td class="num hl">156.1 (vs 67.3)</td><td class="num">1,666</td><td class="num hl">132.4 PASS</td><td class="num">—</td><td class="num">18.9 GiB (9.6+9.2)</td></tr>
-            <tr><td><strong>2×3060</strong> Gemma-4 32K</td><td>smiddy PP (vs llama.cpp)</td><td class="num hl">26.4 / 43.2 (vs 17.1)</td><td class="num">651</td><td class="num hl">22.1 PASS</td><td class="num">—</td><td class="num">18.1 GiB (8.8+9.3)</td></tr>
-            <tr><td><strong>2×3060</strong> Qwen3 32K</td><td>smiddy PP (llama.cpp OOM)</td><td class="num hl">138.9 / 168.7</td><td class="num">1,161</td><td class="num hl">67.3 PASS</td><td class="num">—</td><td class="num">17.1 GiB (8.7+8.4)</td></tr>
-            <tr><td><strong>2×3060</strong> Glimmer 1.5 32K</td><td>smiddy PP</td><td class="num hl">15.1 / 15.1</td><td class="num">604</td><td class="num hl">60.1 PASS</td><td class="num">—</td><td class="num">15.3 GiB (7.5+7.7)</td></tr>
-          </tbody>
-        </table>
+      <div>
+        <div class="big-delta">−67% peak RAM</div>
+        <p style="margin:0 0 10px; font-size:0.95rem;">
+          Qwen4’s 22 GB FP8 n-gram table streams directly from NVMe (<code>O_DIRECT</code> / <code>FILE_FLAG_NO_BUFFERING</code>, 512 MB hot cache). Forced A/B on an RTX 5070 Ti (125 GiB host, 89 GiB avail.) matched <strong>775/775 exact characters</strong> between <code>--ple-stream off</code> and <code>on</code>.
+        </p>
+        <p class="note" style="margin:0;">
+          <strong>Trade-off:</strong> On RTX 5080, SSD-streaming prefill reached <code>16,342 tok/s</code> (@ 10.5K) vs historical warm-mmap <code>16,891 tok/s</code> (@ 24K) — note different prompt depths. Decode scales with NVMe random-read speed: <code>153–235 tok/s</code> on RTX 5080 (30 GB host) and <code>204–371 tok/s</code> on RTX 5070 Ti (forced <code>on</code>). Embedded-key recall passed on all measured configs below.
+        </p>
       </div>
-    </details>
+    </div>
 
-    <details>
-      <summary>Glimmer 1.5 RTX 5090 Shootout (vs Basalt v0.12.0, llama.cpp &amp; Meta Stock)</summary>
-      <div class="table-wrap" style="margin-top: 12px;">
-        <table>
-          <thead>
-            <tr><th>Engine (RTX 5090, 32 GB)</th><th>32K Agent Wall / Edit</th><th>480K Prefill</th><th>480K Decode</th><th>Peak VRAM</th><th>Needles</th></tr>
-          </thead>
-          <tbody>
-            <tr><td><strong>smiddy</strong> (<code>K8V4</code>, 400W, HTTP)</td><td class="num hl">8.62s (1,986 edit)</td><td class="num hl">7,511 tok/s (600W: 10,690)</td><td class="num hl">271–369 tok/s</td><td class="num">19.5 GB (18.2 GiB)</td><td><span class="pill-pass">18/18</span></td></tr>
-            <tr><td><strong>Basalt v0.12.0</strong> (<code>int8</code>/<code>nvfp4</code>, 400W)</td><td class="num">14.96s (292 edit)</td><td class="num">3,105 tok/s</td><td class="num">145–200 tok/s</td><td class="num">21.3 GB (19.8 GiB)</td><td>18/18</td></tr>
-            <tr><td><strong>llama.cpp b13714</strong> (<code>Q4_K</code>, <code>q4_1</code> KV)</td><td class="num">39.02s (142 edit)</td><td class="num">2,208 tok/s (240K)</td><td class="num">—</td><td class="num">19.0 GB (256K)</td><td>12/12 (240K)</td></tr>
-            <tr><td><strong>Meta stock 0.1.0rc7</strong></td><td class="num">51.44s (193 edit)</td><td class="num">2,423 tok/s</td><td class="num">105–126 tok/s</td><td class="num">25.6 GB</td><td>18/18</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="note">Full methodology &amp; tables in <a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">ENGINE_COMPARISON_RESULTS.md</a>. Use <strong>Basalt</strong> for built-in web UI / multi-user batching / video; use <strong>llama.cpp</strong> for Apple Silicon, CPUs, AMD, or arbitrary GGUFs.</p>
-    </details>
+    <div class="accordions">
+      <details class="acc">
+        <summary>How memory &amp; benchmarks are measured</summary>
+        <div class="acc-body">
+          <ul>
+            <li><strong>Host RAM:</strong> Sampled via Linux <code>VmRSS</code> (<code>RssAnon + RssShmem + RssFile</code>). Note that peak component maxima (<code>anon</code>, <code>shmem</code>, <code>file</code>) are sampled independently during a run and are not strictly additive.</li>
+            <li><strong>v3.1.0 load-spike fix:</strong> Incremental strictly interior <code>MADV_DONTNEED</code> releases source pages right after copying/repacking experts, eliminating the ~15 GiB load-time RSS spike across all modes. On the RTX 5070 Ti A/B (125 GiB host), <code>--ple-stream off</code> peaked at <code>20.8 GiB</code> (<code>18.7 GiB</code> steady; cold run: <code>149–266 tok/s</code> short, <code>9,289 tok/s</code> prefill, <code>186 tok/s</code> @ 24K).</li>
+            <li><strong>Workloads &amp; KV formats:</strong> Greedy decoding (<code>temp=0</code>). Qwen4, Gemma-4, and Qwen3 use Q4 KV cache; Glimmer 1.5 uses auto KV (<code>NVFP4</code> below 22,000 MiB / 21.48 GiB effective VRAM, aggregate on split GPUs; <code>K8V4</code> at 22,000 MiB+). Short-prompt decode is always reported separately from long-context depth checks (<code>10.5K</code> / <code>24K</code> / <code>96K</code> / <code>480K</code>).</li>
+            <li><strong>Long-context recall:</strong> Tested configurations retrieved embedded hidden keys (NIAH) at their reported depth. Unmeasured/estimated cells are flagged explicitly.</li>
+          </ul>
+        </div>
+      </details>
 
-    <details>
-      <summary>Build from Source &amp; Verify SLSA Provenance</summary>
-      <pre style="margin-top: 12px;"><code># Build from source (CMake &gt;= 3.22, Ninja, CUDA 13.2, Rust stable, C++20 compiler)
+      <details class="acc">
+        <summary>Quantization &amp; artifact provenance (Custom NVFP4 vs Stock)</summary>
+        <div class="table-wrap" style="margin-top:12px;">
+          <table>
+            <thead>
+              <tr><th>Preset</th><th>Target Weights Repo</th><th>Type</th><th>Drafter / Tokenizer</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>qwen4</code></td>
+                <td><a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4"><code>rjevans/Qwen4-35B-A3B-NVFP4</code></a></td>
+                <td><span class="pill pill-warn" style="margin:0;">Custom NVFP4</span></td>
+                <td><code>RadixArk/Qwen4-35B-A3B-Dflash2</code> + <code>Qwen/Qwen4-35B-A3B</code></td>
+                <td>Upstream BF16/FP8 only; 22 GB FP8 PLE table streamed from SSD or host-mapped.</td>
+              </tr>
+              <tr>
+                <td><code>gemma4</code></td>
+                <td><a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4"><code>rjevans/Gemma-4-31B-IT-NVFP4</code></a></td>
+                <td><span class="pill pill-warn" style="margin:0;">Custom NVFP4</span></td>
+                <td><code>google/gemma-4-31b-it-assistant</code> (4L MTP)</td>
+                <td>Upstream BF16/FP8 only; defaults to W4A16 on <code>sm_120a</code> for outliers.</td>
+              </tr>
+              <tr>
+                <td><code>qwen3</code></td>
+                <td><a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a></td>
+                <td><span class="pill pill-ok" style="margin:0;">Stock FP4</span></td>
+                <td><code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code></td>
+                <td>Unmodified upstream NVIDIA NVFP4 checkpoint.</td>
+              </tr>
+              <tr>
+                <td><code>glimmer15</code></td>
+                <td><a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"><code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code></a></td>
+                <td><span class="pill pill-info" style="margin:0;">NVFP4 (sm120 blob)</span></td>
+                <td><code>meta-models/Muse-Glimmer-1.5-30B-INT4</code> tokenizer</td>
+                <td><code>sm120/aoti_cuda_blob.ptd</code> repacked at load for <code>sm_86/89/120a</code>; auto KV (NVFP4 &lt;22,000 MiB [21.48 GiB] effective VRAM, aggregate on split GPUs; K8V4 ≥22,000 MiB).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+
+      <details class="acc">
+        <summary>Full Dual-GPU Matrix: PP vs SMIDDY_TP=1 vs QEngine TP=2 vs llama.cpp</summary>
+        <p class="note" style="margin:10px 0 0;"><code>Short med / bat</code> = median across short prompts / bat-and-ball reasoning prompt (tok/s). On <code>32K / 128K</code> rows, unpaired <code>Short med / bat</code>, <code>Prefill</code>, and <code>VRAM</code> values come from the 128K run unless labeled otherwise; <code>d@24K</code> comes from the 32K-context run and <code>d@96K</code> from the 128K-context run. Paired <code>32K / 128K</code> values list both runs explicitly. All rows measured on <code>v3.0.0</code> sweep harnesses; <code>llama.cpp</code> recall failures are marked <code>FAIL</code>.</p>
+        <div class="table-wrap" style="margin-top:10px;">
+          <table>
+            <thead>
+              <tr><th>Rig &amp; Model</th><th>Engine</th><th class="num">Short med / bat</th><th class="num">Prefill</th><th class="num">d@24K</th><th class="num">d@96K</th><th class="num">VRAM (Total: G0+G1)</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>2×5090</strong> Qwen4 32K / 128K</td><td><strong>smiddy PP</strong></td><td class="num hl">648.8 / 819.4</td><td class="num hl">12,493</td><td class="num hl">581.4 PASS</td><td class="num hl">557.5 PASS</td><td class="num">20.7 GiB (10.1+10.6)</td></tr>
+              <tr><td><strong>2×5090</strong> Qwen4 32K / 128K</td><td>smiddy TP=2</td><td class="num">572.9 / 572.9</td><td class="num">2,826</td><td class="num">469.3 PASS</td><td class="num">399.4 PASS</td><td class="num">21.0 GiB (10.8+10.2)</td></tr>
+              <tr><td><strong>2×5090</strong> Qwen4 32K / 128K</td><td>QEngine TP=2</td><td class="num">572.1 / 572.1</td><td class="num">11,944</td><td class="num">320.9 PASS</td><td class="num">302.7 PASS</td><td class="num">60.3 GiB (30.2+30.2)</td></tr>
+              <tr><td><strong>2×5090</strong> Qwen4 32K / 128K</td><td>llama.cpp</td><td class="num">198.1 / 205.6</td><td class="num">10,050</td><td class="num">188.2 PASS</td><td class="num">171.1 PASS</td><td class="num">24.5 GiB (12.1+12.5)</td></tr>
+              <tr><td><strong>2×5090</strong> Gemma-4 32K / 128K</td><td><strong>smiddy PP</strong></td><td class="num hl">174.3 / 218.0</td><td class="num hl">5,375 (32K) / 2,519 (128K)</td><td class="num hl">169.4 PASS</td><td class="num">59.8 PASS</td><td class="num">19.2 (32K) / 21.3 GiB (128K)</td></tr>
+              <tr><td><strong>2×5090</strong> Gemma-4 32K / 128K</td><td>smiddy TP=2</td><td class="num">126.1 / 211.8</td><td class="num">714 (32K) / 625 (128K)</td><td class="num">147.2 PASS</td><td class="num hl">77.9 PASS</td><td class="num">19.8 (32K) / 22.1 GiB (128K)</td></tr>
+              <tr><td><strong>2×5090</strong> Gemma-4 32K / 128K</td><td>llama.cpp</td><td class="num">72.1 / 72.0</td><td class="num">5,271 (32K) / 3,504 (128K)</td><td class="num">59.1 <span class="pill pill-fail">FAIL</span></td><td class="num">38.6 <span class="pill pill-fail">FAIL</span></td><td class="num">24.7 GiB (128K)</td></tr>
+              <tr><td><strong>2×5090</strong> Qwen3 32K</td><td><strong>smiddy PP</strong></td><td class="num hl">540.0 / 737.3</td><td class="num">8,442</td><td class="num hl">333.2 PASS</td><td class="num">—</td><td class="num">18.2 GiB (8.9+9.3)</td></tr>
+              <tr><td><strong>2×5090</strong> Qwen3 32K</td><td>smiddy TP=2</td><td class="num">349.4 / 444.9</td><td class="num">2,278</td><td class="num">277.6 PASS</td><td class="num">—</td><td class="num">18.3 GiB (9.4+9.0)</td></tr>
+              <tr><td><strong>2×5090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">338.3 / 338.3</td><td class="num">16,847</td><td class="num">176.9 PASS</td><td class="num">—</td><td class="num">19.7 GiB (10.1+9.6)</td></tr>
+              <tr><td><strong>2×5090</strong> Glimmer 1.5 32K</td><td>smiddy PP</td><td class="num hl">104.5 / 126.0</td><td class="num">10,755</td><td class="num hl">419.1 PASS</td><td class="num">—</td><td class="num">15.5 GiB (32K)</td></tr>
+              <tr><td><strong>2×5090</strong> Glimmer 1.5 128K</td><td>smiddy PP</td><td class="num hl">104.4 / 125.9</td><td class="num">10,681</td><td class="num">—</td><td class="num hl">134.3 PASS</td><td class="num">16.0 GiB (8.1+7.8)</td></tr>
+              <tr><td><strong>2×4090</strong> Qwen4 32K / 128K</td><td>smiddy PP</td><td class="num">575.2 / 575.2</td><td class="num">8,081</td><td class="num">383.0 PASS</td><td class="num">427.7 PASS</td><td class="num">20.5 GiB (10.0+10.5)</td></tr>
+              <tr><td><strong>2×4090</strong> Qwen4 32K / 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">605.6 / 606.9</td><td class="num">6,198</td><td class="num hl">498.6 PASS</td><td class="num hl">445.0 PASS</td><td class="num">20.9 GiB (10.7+10.2)</td></tr>
+              <tr><td><strong>2×4090</strong> Qwen4 32K / 128K</td><td>QEngine TP=2</td><td class="num">690.5 / 690.5</td><td class="num">15,180</td><td class="num">348.8 PASS</td><td class="num">412.1 PASS</td><td class="num">44.9 GiB (22.5+22.5)</td></tr>
+              <tr><td><strong>2×4090</strong> Qwen4 32K / 128K</td><td>llama.cpp</td><td class="num">150.5 / 150.5</td><td class="num">9,202</td><td class="num">140.2 PASS</td><td class="num">129.4 PASS</td><td class="num">24.3 GiB (11.9+12.3)</td></tr>
+              <tr><td><strong>2×4090</strong> Gemma-4 32K / 128K</td><td>smiddy PP</td><td class="num">115.6 / 152.1</td><td class="num">4,131 (32K) / 2,194 (128K)</td><td class="num">100.8 PASS</td><td class="num">47.2 PASS</td><td class="num">19.0 (32K) / 21.1 GiB (128K)</td></tr>
+              <tr><td><strong>2×4090</strong> Gemma-4 32K / 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">141.0 / 163.5</td><td class="num">1,759 (32K) / 1,275 (128K)</td><td class="num hl">149.3 PASS</td><td class="num hl">69.5 PASS</td><td class="num">19.6 (32K) / 21.9 GiB (128K)</td></tr>
+              <tr><td><strong>2×4090</strong> Gemma-4 32K / 128K</td><td>llama.cpp</td><td class="num">44.7 / 44.7</td><td class="num">3,968 (32K) / 2,871 (128K)</td><td class="num">36.5 <span class="pill pill-fail">FAIL</span></td><td class="num">23.9 <span class="pill pill-fail">FAIL</span></td><td class="num">24.5 GiB (128K)</td></tr>
+              <tr><td><strong>2×4090</strong> Qwen3 32K</td><td>smiddy PP</td><td class="num">370.8 / 449.1</td><td class="num">6,113</td><td class="num">244.9 PASS</td><td class="num">—</td><td class="num">18.0 GiB (8.8+9.2)</td></tr>
+              <tr><td><strong>2×4090</strong> Qwen3 32K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">402.4 / 557.6</td><td class="num">5,020</td><td class="num hl">315.6 PASS</td><td class="num">—</td><td class="num">18.1 GiB (9.3+8.8)</td></tr>
+              <tr><td><strong>2×4090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">251.5 / 251.5</td><td class="num">12,880</td><td class="num">136.3 PASS</td><td class="num">—</td><td class="num">19.4 GiB (9.9+9.5)</td></tr>
+              <tr><td><strong>2×4090</strong> Glimmer 1.5 32K / 128K</td><td>smiddy PP</td><td class="num hl">64.8 / 64.8</td><td class="num">4,414 (32K) / 4,256 (128K)</td><td class="num hl">255.8 PASS</td><td class="num hl">85.7 PASS</td><td class="num">16.2 GiB (128K)</td></tr>
+              <tr><td><strong>2×3090</strong> Qwen4 32K / 128K</td><td>smiddy PP</td><td class="num">373.0 / 382.3</td><td class="num">4,293</td><td class="num">322.4 PASS</td><td class="num">306.9 PASS</td><td class="num">20.2 GiB (9.8+10.3)</td></tr>
+              <tr><td><strong>2×3090</strong> Qwen4 32K / 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">442.1 / 450.8</td><td class="num">4,295</td><td class="num hl">318.7 PASS</td><td class="num hl">312.8 PASS</td><td class="num">20.6 GiB (10.6+10.0)</td></tr>
+              <tr><td><strong>2×3090</strong> Qwen4 32K / 128K</td><td>QEngine TP=2</td><td class="num">523.6 / 523.6</td><td class="num">5,693</td><td class="num">276.9 PASS</td><td class="num">299.1 PASS</td><td class="num">45.0 GiB (22.5+22.5)</td></tr>
+              <tr><td><strong>2×3090</strong> Qwen4 32K / 128K</td><td>llama.cpp</td><td class="num">125.7 / 125.9</td><td class="num">4,636</td><td class="num">116.6 PASS</td><td class="num">106.5 PASS</td><td class="num">24.0 GiB (11.8+12.2)</td></tr>
+              <tr><td><strong>2×3090</strong> Gemma-4 32K / 128K</td><td>smiddy PP</td><td class="num">64.3 / 71.3</td><td class="num">1,620 (32K) / 840 (128K)</td><td class="num">47.6 PASS</td><td class="num">16.5 PASS</td><td class="num">20.8 GiB (128K)</td></tr>
+              <tr><td><strong>2×3090</strong> Gemma-4 32K / 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">81.6 / 105.1</td><td class="num">1,044 (32K) / 653 (128K)</td><td class="num hl">88.2 PASS</td><td class="num hl">36.2 PASS</td><td class="num">21.6 GiB (128K)</td></tr>
+              <tr><td><strong>2×3090</strong> Gemma-4 32K / 128K</td><td>llama.cpp</td><td class="num">39.4 / 39.4</td><td class="num">1,672 (32K) / 1,146 (128K)</td><td class="num">32.0 <span class="pill pill-fail">FAIL</span></td><td class="num">21.2 <span class="pill pill-fail">FAIL</span></td><td class="num">24.2 GiB (128K)</td></tr>
+              <tr><td><strong>2×3090</strong> Qwen3 32K</td><td>smiddy PP</td><td class="num">264.5 / 344.9</td><td class="num">2,844</td><td class="num">162.5 PASS</td><td class="num">—</td><td class="num">17.7 GiB (8.6+9.0)</td></tr>
+              <tr><td><strong>2×3090</strong> Qwen3 32K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">301.0 / 380.2</td><td class="num">3,367</td><td class="num hl">200.5 PASS</td><td class="num">—</td><td class="num">17.8 GiB (9.1+8.7)</td></tr>
+              <tr><td><strong>2×3090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">207.6 / 209.6</td><td class="num">5,338</td><td class="num">80.7 PASS</td><td class="num">—</td><td class="num">19.1 GiB (9.8+9.3)</td></tr>
+              <tr><td><strong>2×3060</strong> Qwen4 32K</td><td>smiddy PP (vs llama.cpp)</td><td class="num hl">156.1 (vs 67.3)</td><td class="num">1,666</td><td class="num hl">132.4 PASS</td><td class="num">—</td><td class="num">18.9 GiB (9.6+9.2)</td></tr>
+              <tr><td><strong>2×3060</strong> Gemma-4 32K</td><td>smiddy PP</td><td class="num hl">26.4 / 43.2</td><td class="num">651</td><td class="num hl">22.1 PASS</td><td class="num">—</td><td class="num">18.1 GiB (8.8+9.3)</td></tr>
+              <tr><td><strong>2×3060</strong> Gemma-4 32K</td><td>llama.cpp</td><td class="num">17.1</td><td class="num">726</td><td class="num">13.5 <span class="pill pill-fail">FAIL</span></td><td class="num">—</td><td class="num">—</td></tr>
+              <tr><td><strong>2×3060</strong> Qwen3 32K</td><td>smiddy PP (llama.cpp OOM)</td><td class="num hl">138.9 / 168.7</td><td class="num">1,161</td><td class="num hl">67.3 PASS</td><td class="num">—</td><td class="num">17.1 GiB (8.7+8.4)</td></tr>
+              <tr><td><strong>2×3060</strong> Glimmer 1.5 32K</td><td>smiddy PP</td><td class="num hl">15.1 / 15.1</td><td class="num">604</td><td class="num hl">60.1 PASS</td><td class="num">—</td><td class="num">15.3 GiB (7.5+7.7)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+
+      <details class="acc">
+        <summary>Glimmer 1.5 RTX 5090 Shootout (vs Basalt v0.12.0, llama.cpp &amp; Meta Stock)</summary>
+        <div class="table-wrap" style="margin-top:12px;">
+          <table>
+            <thead>
+              <tr><th>Engine (RTX 5090, 32 GB)</th><th class="num">32K Agent Wall / Edit</th><th class="num">480K Prefill</th><th class="num">480K Decode</th><th class="num">Peak VRAM</th><th class="num">Needles</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>smiddy v2.0.1</strong> (<code>K8V4</code>, 400W, HTTP)</td><td class="num hl">8.62s (1,986 edit)</td><td class="num hl">7,511 tok/s (600W: 10,690)</td><td class="num hl">271–369 tok/s</td><td class="num">19.5 GB (18.2 GiB)</td><td class="num"><span class="pill pill-ok" style="margin:0;">18/18</span></td></tr>
+              <tr><td><strong>Basalt v0.12.0</strong> (<code>int8</code>/<code>nvfp4</code>, 400W)</td><td class="num">14.96s (292 edit)</td><td class="num">3,105 tok/s</td><td class="num">145–200 tok/s</td><td class="num">21.3 GB (19.8 GiB)</td><td class="num">18/18</td></tr>
+              <tr><td><strong>llama.cpp b13714</strong> (<code>Q4_K</code>, <code>q4_1</code> KV)</td><td class="num">39.02s (142 edit)</td><td class="num">2,208 tok/s (240K)</td><td class="num">—</td><td class="num">19.0 GB (256K)</td><td class="num">12/12 (240K)</td></tr>
+              <tr><td><strong>Meta stock 0.1.0rc7</strong></td><td class="num">51.44s (193 edit)</td><td class="num">2,423 tok/s</td><td class="num">105–126 tok/s</td><td class="num">25.6 GB</td><td class="num">18/18</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Full methodology &amp; tables in <a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">ENGINE_COMPARISON_RESULTS.md</a>. Use <strong>Basalt</strong> for built-in web UI, multi-user batching, or video; use <strong>llama.cpp</strong> for Apple Silicon, CPUs, AMD, or arbitrary GGUFs.</p>
+      </details>
+
+      <details class="acc">
+        <summary>Build from source &amp; verify SLSA provenance</summary>
+        <pre><code># Build from source (CMake &gt;= 3.22, Ninja, CUDA 13.2, Rust stable, C++20 compiler)
 git clone https://github.com/rje/smiddy.git &amp;&amp; cd smiddy
 cmake -S native/smiddy-engine -B build-engine -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -607,18 +1165,21 @@ cargo build --release --manifest-path native/smiddy-serve/Cargo.toml
 # Verify GitHub SLSA provenance on release bundles (gh &gt;= 2.49)
 gh attestation verify smiddy-linux-x86_64-glibc235.tar.gz --repo rje/smiddy
 gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
-    </details>
+      </details>
 
-    <details id="changelog">
-      <summary>Release Changelog (v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
-      <ul class="change-list" style="margin-top: 10px;">
-        <li><strong><code>v3.1.0</code>:</strong> Added direct-SSD PLE streaming for Qwen4 (<code>--ple-stream auto|on|off</code>, default <code>auto</code>; <code>--ple-cache-mb &lt;N&gt;</code>, default <code>512</code> MB) using Linux <code>O_DIRECT</code> / Windows <code>FILE_FLAG_NO_BUFFERING</code> with a 16-thread read pool, direct-mapped Fibonacci-hashed hot cache, and prefill batch deduplication, plus incremental per-layer interior <code>MADV_DONTNEED</code> to eliminate the ~15 GiB load-time RSS spike across all modes. Verified on Vast.ai: <code>1×5080</code> (30 GB RAM, <code>auto</code>) cut RAM from <code>54.7 → 18.1 GiB</code> peak / <code>17.4 GiB</code> steady (<code>16.3K</code> prefill, <code>235 tok/s</code>, NIAH PASS); <code>1×5070 Ti</code> (63 GB RAM, <code>off</code> vs <code>on</code>) matched <code>775/775</code> exact chars, ran at <code>10.2K</code> prefill / <code>371 tok/s</code>, and passed <code>24K</code> NIAH.</li>
-        <li><strong><code>v3.0.0</code>:</strong> Added <code>GenericEngine</code> multi-model support &amp; one-command CLI auto-pull presets (<code>smiddy run qwen4|gemma4|qwen3|glimmer15</code>, <code>smiddy models</code>) with pure-Rust SHA-256 HF downloads and companion drafters; landed Sprint 9 headroom opts &amp; Gemma-4 <code>sm_120a</code> W4A16 outlier fix; added opt-in <code>SMIDDY_TP=1</code> dual-GPU TP=2/EP=2 (16-CTA ping-pong BF16 AllReduce, lockstep CUDA verify/commit graphs, rank-0 Gemma-4 <code>draft_kv</code>); completed full <code>3060→5090</code> single- and dual-card sweeps (<code>2×3060</code>, <code>2×3090</code>, <code>2×4090</code>, <code>2×5090</code>) vs QEngine TP=2, Basalt, and <code>llama.cpp</code>.</li>
-        <li><strong><code>v2.0.1</code>:</strong> Fixed SWA ring-buffer overwrite (<code>PM &lt;= ring_slack</code>) and same-thread reasoning-strip KV snapshots (32K cached TTFT <code>543 → 248 ms</code>); verified <code>18/18</code> needles &amp; <code>2.42×</code> 480K prefill vs Basalt <code>v0.12.0</code> on 400W RTX 5090.</li>
-        <li><strong><code>v2.0.0</code>:</strong> Rebranded to model-agnostic <code>smiddy</code> / <code>libsmiddy_engine</code>; added pre-download <code>sm_86+</code> &amp; driver ≥ 580 validation; raised default <code>max_tokens</code> to <code>8192</code>.</li>
-        <li><strong><code>v1.8</code>:</strong> Added zero-NCCL multi-GPU pipeline layer-split (<code>--gpu-split</code>), fused FP8 boundary handoff, and cross-stage <code>TidalDecode-3L</code>.</li>
-      </ul>
-    </details>
+      <details class="acc" id="changelog">
+        <summary>Release changelog (v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
+        <div class="acc-body">
+          <ul>
+            <li><strong><code>v3.1.0</code>:</strong> Added direct-SSD PLE streaming for Qwen4 (<code>--ple-stream auto|on|off</code>, <code>--ple-cache-mb &lt;N&gt;</code>) with Linux <code>O_DIRECT</code> / Windows <code>FILE_FLAG_NO_BUFFERING</code>, 16-thread read pool, 512 MB hot cache, and prefill batch dedup, plus incremental per-layer interior <code>MADV_DONTNEED</code> load-spike fix. Verified on Vast.ai: RTX 5080 (30 GB RAM, <code>auto</code>) cut peak RAM <code>54.7 → 18.1 GiB</code> (<code>17.4 GiB</code> steady, <code>16.3K</code> prefill, <code>153–235 tok/s</code>); forced A/B on RTX 5070 Ti (125 GiB host, 89 GiB avail.) matched <code>775/775</code> chars (<code>10.2K</code> prefill, <code>204–371 tok/s</code>).</li>
+            <li><strong><code>v3.0.0</code>:</strong> Added <code>GenericEngine</code> multi-model support, one-command CLI auto-pull presets, fused RMSNorm and NVFP4 <code>lm_head</code> optimizations, Gemma-4 <code>sm_120a</code> W4A16 outlier fix, opt-in <code>SMIDDY_TP=1</code> dual-GPU TP=2/EP=2, and full <code>3060→5090</code> single- and dual-card sweeps.</li>
+            <li><strong><code>v2.0.1</code>:</strong> Fixed SWA ring-buffer overwrite and reasoning-strip KV snapshots (32K cached TTFT <code>543 → 248 ms</code>); verified <code>18/18</code> needles &amp; <code>2.42×</code> 480K prefill vs Basalt <code>v0.12.0</code> on RTX 5090.</li>
+            <li><strong><code>v2.0.0</code>:</strong> Rebranded to model-agnostic <code>smiddy</code> / <code>libsmiddy_engine</code>; added pre-download <code>sm_86+</code> &amp; driver ≥ 580 validation; raised default <code>max_tokens</code> to <code>8192</code>.</li>
+            <li><strong><code>v1.8</code>:</strong> Added zero-NCCL multi-GPU pipeline layer-split (<code>--gpu-split</code>), fused FP8 boundary handoff, and cross-stage <code>TidalDecode-3L</code>.</li>
+          </ul>
+        </div>
+      </details>
+    </div>
   </div>
 </section>
 
@@ -626,150 +1187,844 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/smiddy">GitHub</a>
+      <a href="https://github.com/rje/smiddy/releases/tag/v3.1.0">Releases</a>
       <a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4">Qwen4-NVFP4</a>
       <a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4">Gemma-4-NVFP4</a>
       <a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4">Qwen3-FP4</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">Glimmer 1.5 Mirror</a>
       <a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">Engine Shootout</a>
     </div>
-    <p><strong>smiddy</strong> is Apache-2.0 licensed software. Meta, Muse, Glimmer, Qwen, and Gemma are trademarks of their respective owners; no affiliation implied.</p>
+    <p style="margin:0;"><strong>smiddy</strong> is Apache-2.0 licensed software. Zero <code>libcublas</code> · <code>sm_86 / sm_89 / sm_120a</code>. Meta, Muse, Glimmer, Qwen, and Gemma are trademarks of their respective owners; no affiliation implied.</p>
   </div>
 </footer>
 
 <script>
 (function () {
-  const DATA = {"gpus": [{"id": "1x3060", "gen": "RTX 30", "label": "3060", "vram_spec": "12 GB", "full": "1× RTX 3060 (12 GB)", "note": "Single 12 GB Ampere card (PCIe offload). Great MoE speeds with Qwen4 & Qwen3.", "rows": {"qwen4": ["Offload 32K", "11.4 GiB", "~18 GiB*", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB*)", "157 tok/s", "24K: 113", "2,162"], "gemma4": ["Offload 32K", "11.5 GiB", "~25 GB*", "Rec: 32 GB (~7 GB pinned + ~18 GB mmap)", "10–12 tok/s", "24K: 12", "340"], "qwen3": ["Offload 32K", "11.4 GiB", "~31 GB*", "Rec: 48–64 GB (~15 GB pinned + ~16 GB mmap)", "120–164 tok/s", "24K: 59", "1,248"], "glimmer15": ["Offload 32K", "9.9 GiB", "~19 GB*", "Rec: 24–32 GB (~5 GB pinned + ~14 GB mmap)", "6–25 tok/s", "24K: 25", "612"]}}, {"id": "1x3070", "gen": "RTX 30", "label": "3070", "vram_spec": "8 GB", "full": "1× RTX 3070 (8 GB)", "note": "Entry 8 GB Ampere card — all 4 models run via offload and pass NIAH; MoEs shine, dense models are slow.", "rows": {"qwen4": ["Offload 32K", "7.4 GiB", "~18 GiB*", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB*)", "92–93 tok/s", "24K: 53", "845"], "gemma4": ["Offload 32K", "7.4 GiB", "28.6 GiB", "Rec: 32–48 GB (10.9 pinned + 17.9 mmap)", "2.8–3.4 tok/s", "24K: 4.5", "183"], "qwen3": ["Offload 32K", "7.4 GiB", "31.3 GiB", "Rec: 48–64 GB (14.9 pinned + 16.4 mmap)", "38–41 tok/s", "24K: 24", "1,031"], "glimmer15": ["Offload 32K", "4.0 GiB", "24.9 GiB", "Rec: 32 GB (10.9 pinned + 14.1 mmap)", "1.2–4.8 tok/s", "24K: 4.8", "238"]}}, {"id": "1x3080ti", "gen": "RTX 30", "label": "3080 Ti", "vram_spec": "12 GB", "full": "1× RTX 3080 Ti (12 GB)", "note": "High-bandwidth 12 GB Ampere card. Measured host RAM directly via VmRSS.", "rows": {"qwen4": ["Offload 32K", "11.4 GiB", "~18 GiB*", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB*)", "167–194 tok/s", "24K: 110", "1,564"], "gemma4": ["Offload 32K", "11.5 GiB", "24.7 GiB", "Rec: 32 GB (~6.8 pinned + 17.9 mmap)", "5.7–6.4 tok/s", "24K: 7.8", "369"], "qwen3": ["Offload 32K", "11.4 GiB", "31.4 GiB", "Rec: 48–64 GB (~15.0 pinned + 16.4 mmap)", "162–169 tok/s", "24K: 96", "1,727"], "glimmer15": ["Offload 32K", "10.1 GiB", "19.0 GiB", "Rec: 24–32 GB (~4.9 pinned + 14.1 mmap)", "3.4–14 tok/s", "24K: 14", "676"]}}, {"id": "1x3090", "gen": "RTX 30", "label": "3090", "vram_spec": "24 GB", "full": "1× RTX 3090 (24 GB)", "note": "All 4 models fit 100% resident in VRAM — no PCIe offload needed.", "rows": {"qwen4": ["Resident 128K", "20.1 GiB", "~3–4 / 24 GB*", "Rec: 16 GB (SSD) · 32–64 GB (mmap)", "392–468 tok/s", "96K: 277", "5,192"], "gemma4": ["Resident 128K", "22.6 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM; 20.4 @ 32K)", "58–68 tok/s", "24K: 54 · 96K: 23", "1,046"], "qwen3": ["Resident 32K", "17.8 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "238–305 tok/s", "24K: 148", "2,708"], "glimmer15": ["Resident 32K", "14.9 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "34–125 tok/s", "24K: 125", "1,528"]}}, {"id": "1x4060ti", "gen": "RTX 40", "label": "4060 Ti", "vram_spec": "16 GB", "full": "1× RTX 4060 Ti (16 GB)", "note": "Popular 16 GB Ada card — light offload for Gemma-4 & Glimmer, fast MoEs.", "rows": {"qwen4": ["Offload 32K", "15.5 GiB", "~18 GiB*", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB*)", "197–207 tok/s", "24K: 125", "4,031"], "gemma4": ["Offload 32K", "15.5 GiB", "21.3 GiB", "Rec: 32 GB (3.4 pinned + 18.0 mmap)", "11.7–14 tok/s", "24K: 14", "596"], "qwen3": ["Offload 32K", "15.4 GiB", "31.4 GiB", "Rec: 48–64 GB (15.0 pinned + 16.4 mmap)", "134–167 tok/s", "24K: 88", "2,300"], "glimmer15": ["Offload 32K", "14.1 GiB", "14.7 GiB", "Rec: 16–32 GB (0.6 pinned + 14.1 mmap)", "18–21 tok/s", "24K: 77", "1,321"]}}, {"id": "1x4080", "gen": "RTX 40", "label": "4080", "vram_spec": "16 GB", "full": "1× RTX 4080 (16 GB)", "note": "Measured on a 31 GB RAM host (Qwen4 skipped in v3.0.0 before SSD streaming; v3.1.0 --ple-stream auto drops 16 GB offload RAM to ~18 GiB* so it now fits 32 GB hosts; Qwen3 ran at 26.7 GiB RSS).", "rows": {"qwen4": ["Offload 32K", "~15.5 GiB*", "~18 GiB*", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB*)", "~250–320*", "est. between 4060Ti & 5080", "—"], "gemma4": ["Offload 32K", "15.5 GiB", "21.3 GiB", "Rec: 32 GB (3.6 pinned + 17.9 mmap)", "13–15.5 tok/s", "24K: 17", "1,229"], "qwen3": ["Offload 32K", "15.4 GiB", "26.7 GiB", "Rec: 32–48 GB (15.0 pinned + 13.7 mmap)", "212–323 tok/s", "24K: 176", "5,248"], "glimmer15": ["Offload 32K", "14.2 GiB", "14.7 GiB", "Rec: 16–32 GB (0.6 pinned + 14.1 mmap)", "35–41 tok/s", "24K: 152", "3,089"]}}, {"id": "1x4090", "gen": "RTX 40", "label": "4090", "vram_spec": "24 GB", "full": "1× RTX 4090 (24 GB)", "note": "All 4 models fit 100% resident in VRAM with huge headroom.", "rows": {"qwen4": ["Resident 128K", "20.0 GiB", "~3–4 / 24 GB*", "Rec: 16 GB (SSD) · 32–64 GB (mmap)", "569–627 tok/s", "96K: 444", "8,696"], "gemma4": ["Resident 128K", "22.5 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM; 20.3 @ 32K)", "100–118 tok/s", "24K: 102 · 96K: 45", "2,229"], "qwen3": ["Resident 32K", "18.0 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "375–434 tok/s", "24K: 240", "6,476"], "glimmer15": ["Resident 32K", "15.0 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "63–259 tok/s", "24K: 259", "4,758"]}}, {"id": "1x5060ti", "gen": "RTX 50", "label": "5060 Ti", "vram_spec": "16 GB", "full": "1× RTX 5060 Ti (16 GB)", "note": "Native Blackwell FP4 on a budget 16 GB card — Qwen4 flies at 267–314 tok/s.", "rows": {"qwen4": ["Offload 32K", "15.2 GiB", "~18 GiB*", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB*)", "267–314 tok/s", "24K: 235", "8,516"], "gemma4": ["Offload 32K", "15.3 GiB", "21.5 GiB", "Rec: 32 GB (3.6 pinned + 18.0 mmap)", "18–22 tok/s", "24K: 24", "717"], "qwen3": ["Offload 32K", "15.2 GiB", "31.3 GiB", "Rec: 48–64 GB (15.0 pinned + 16.4 mmap)", "206–244 tok/s", "24K: 114", "3,644"], "glimmer15": ["Offload 32K", "14.1 GiB", "14.6 GiB", "Rec: 16–32 GB (0.5 pinned + 14.1 mmap)", "29–31 tok/s", "24K: 127", "3,042"]}}, {"id": "1x5070", "gen": "RTX 50", "label": "5070", "vram_spec": "12 GB", "full": "1× RTX 5070 (12 GB)", "note": "Native Blackwell FP4 on 12 GB — 229–240 tok/s on Qwen4 and 219–225 tok/s on Qwen3.", "rows": {"qwen4": ["Offload 32K", "11.3 GiB", "~18 GiB*", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB*)", "229–240 tok/s", "24K: 178", "1,738"], "gemma4": ["Offload 32K", "11.4 GiB", "25.1 GiB", "Rec: 32 GB (7.2 pinned + 18.0 mmap)", "7.2–8.1 tok/s", "24K: 9.7", "414"], "qwen3": ["Offload 32K", "11.3 GiB", "31.4 GiB", "Rec: 48–64 GB (15.1 pinned + 16.4 mmap)", "219–225 tok/s", "24K: 111", "1,977"], "glimmer15": ["Offload 32K", "10.0 GiB", "19.0 GiB", "Rec: 24–32 GB (4.9 pinned + 14.1 mmap)", "3.2–15 tok/s", "24K: 15", "734"]}}, {"id": "1x5070ti", "gen": "RTX 50", "label": "5070 Ti", "vram_spec": "16 GB", "full": "1× RTX 5070 Ti (16 GB)", "note": "Sweet-spot 16 GB Blackwell card: 356–410 tok/s Qwen4 (mmap) or 204–371 tok/s in 17.6–20.8 GiB RAM (v3.1.0 SSD streaming).", "rows": {"qwen4": ["Offload 32K", "15.2 GiB", "17.6–20.8 GiB", "Rec: 32 GB (SSD) · 64 GB (mmap)", "356–410 tok/s", "24K: 381 · SSD: 204–371", "13,124 (10.2K SSD)"], "gemma4": ["Offload 32K", "15.3 GiB", "21.5 GiB", "Rec: 32 GB (3.7 pinned + 18.0 mmap)", "18–24 tok/s", "24K: 7.4", "1,125"], "qwen3": ["Offload 32K", "15.2 GiB", "31.4 GiB", "Rec: 48–64 GB (15.1 pinned + 16.4 mmap)", "288–399 tok/s", "24K: 191", "6,336"], "glimmer15": ["Offload 32K", "14.2 GiB", "14.7 GiB", "Rec: 16–32 GB (0.6 pinned + 14.1 mmap)", "50–55 tok/s", "24K: 206", "5,279"]}}, {"id": "1x5080", "gen": "RTX 50", "label": "5080", "vram_spec": "16 GB", "full": "1× RTX 5080 (16 GB)", "note": "Verified v3.1.0 over HTTP. Native Blackwell FP4 hits 446–547 tok/s Qwen4 (mmap, 64 GB) or 153–235 tok/s in 18.1 GiB RAM (SSD auto-stream, 32 GB).", "rows": {"qwen4": ["Offload 32K", "15.2 GiB", "18.1 GiB", "Rec: 32 GB (SSD) · 64 GB (mmap, ~38 GiB)", "446–547 tok/s", "24K: 384 · SSD: 153–235", "16,891 (16.3K SSD)"], "gemma4": ["Offload 32K", "15.3 GiB", "21.5 GiB", "Rec: 32 GB (3.7 pinned + 18.0 mmap)", "20–26 tok/s", "24K: 31", "1,662"], "qwen3": ["Offload 32K", "15.2 GiB", "31.3 GiB", "Rec: 48–64 GB (15.0 pinned + 16.4 mmap)", "359–480 tok/s", "24K: 205", "7,950"], "glimmer15": ["Offload 32K", "14.2 GiB", "14.6 GiB", "Rec: 16–32 GB (0.5 pinned + 14.1 mmap)", "57–246 tok/s", "24K: 246 (52/60 SWE)", "6,392"]}}, {"id": "1x5090", "gen": "RTX 50", "label": "5090", "vram_spec": "32 GB", "full": "1× RTX 5090 (32 GB)", "note": "Fastest single-card setup — all 4 models fit 100% resident with 10–17 GiB VRAM to spare.", "rows": {"qwen4": ["Resident 128K", "20.0 GiB", "~3–4 / 24 GB*", "Rec: 16 GB (SSD) · 32–64 GB (mmap)", "688–860 tok/s", "96K: 600", "14,244"], "gemma4": ["Resident 128K", "20.7 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM; 18.6 @ 32K)", "175–220 tok/s", "24K: 168 · 96K: 57", "3,092"], "qwen3": ["Resident 32K", "17.6 GiB", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "546–767 tok/s", "24K: 350", "9,621"], "glimmer15": ["Resident 480K", "14.8–18.2 GiB", "~2–3 GB*", "Rec: 16 GB (14.8 @ 32K · 18.2 @ 480K)", "106–431 tok/s", "480K: 271–369", "9,207"]}}, {"id": "2x3060", "gen": "Dual-GPU", "label": "2× 3060", "vram_spec": "24 GB", "full": "2× RTX 3060 (24 GB total)", "note": "Eliminates CPU offloading completely — weights split ~7.5–9.6 GiB/GPU via default PP (--gpu-split all).", "rows": {"qwen4": ["PP res. 32K", "18.9 GiB (9.6+9.2)", "~3–4 / 24 GB*", "Rec: 16 GB (SSD) · 32–64 GB (mmap)", "156–172 tok/s", "24K: 132", "1,666"], "gemma4": ["PP res. 32K", "18.1 GiB (8.8+9.3)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "26–43 tok/s", "24K: 22", "651"], "qwen3": ["PP res. 32K", "17.1 GiB (8.7+8.4)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "139–169 tok/s", "24K: 67", "1,161"], "glimmer15": ["PP res. 32K", "15.3 GiB (7.5+7.7)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "15–60 tok/s", "24K: 60", "604"]}}, {"id": "2x3090", "gen": "Dual-GPU", "label": "2× 3090", "vram_spec": "48 GB", "full": "2× RTX 3090 (48 GB total)", "note": "No NVLink needed. Opt-in SMIDDY_TP=1 beats default PP across Qwen4, Gemma-4, and Qwen3. Weights split ~9–11.5 GiB/GPU.", "rows": {"qwen4": ["TP=2 128K", "20.6 GiB (10.6+10.0)", "~3–4 / 24 GB*", "Rec: 16 GB (SSD) · 32–64 GB (mmap)", "442–451 tok/s", "96K: 313 · PP: 373", "4,295"], "gemma4": ["TP=2 128K", "21.6 GiB (11.5+10.1)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "82–106 tok/s", "24K: 88 · 96K: 36", "1,044"], "qwen3": ["TP=2 32K", "17.8 GiB (9.1+8.7)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "301–380 tok/s", "24K: 201", "3,367"], "glimmer15": ["PP res.", "~15 GiB (~7.5/GPU)*", "~2–3 GB*", "Rec: 16 GB (not separately swept)", "—", "use 1×3090 or PP", "—"]}}, {"id": "2x4090", "gen": "Dual-GPU", "label": "2× 4090", "vram_spec": "48 GB", "full": "2× RTX 4090 (48 GB total)", "note": "Opt-in SMIDDY_TP=1 beats default PP on Qwen4, Gemma-4, and Qwen3. Weights split ~8–11.6 GiB/GPU (rest stays free).", "rows": {"qwen4": ["TP=2 128K", "20.9 GiB (10.7+10.2)", "~3–4 / 24 GB*", "Rec: 16 GB (SSD) · 32–64 GB (mmap)", "606 tok/s", "24K: 499 · 96K: 445", "6,198 (PP: 8,081)"], "gemma4": ["TP=2 128K", "21.9 GiB (11.6+10.3)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "142–165 tok/s", "24K: 149 · 96K: 70", "1,759 (PP: 4,131)"], "qwen3": ["TP=2 32K", "18.1 GiB (9.3+8.8)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "402–558 tok/s", "24K: 316", "5,020 (PP: 6,113)"], "glimmer15": ["PP res. 128K", "16.2 GiB (8.3+8.0)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "65–256 tok/s", "96K: 86", "4,414"]}}, {"id": "2x5090", "gen": "Dual-GPU", "label": "2× 5090", "vram_spec": "64 GB", "full": "2× RTX 5090 (64 GB total)", "note": "Without NVLink, default PP (--gpu-split all) beats SMIDDY_TP=1 because each 5090 step is already ~5 ms. Weights split ~8–11.2 GiB/GPU (leaving ~20+ GiB/GPU free).", "rows": {"qwen4": ["PP def. 128K", "20.7 GiB (10.1+10.6)", "~3–4 / 24 GB*", "Rec: 16 GB (SSD) · 32–64 GB (mmap)", "649–819 tok/s", "96K: 558", "12,493"], "gemma4": ["PP def. 128K", "21.3 GiB (10.2+11.2)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "174–218 tok/s", "24K: 169 · TP=2 96K: 78", "5,375"], "qwen3": ["PP def. 32K", "18.2 GiB (8.9+9.3)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "540–737 tok/s", "24K: 333", "8,442"], "glimmer15": ["PP res. 128K", "16.0 GiB (8.1+7.8)", "~2–3 GB*", "Rec: 16 GB (fully in VRAM)", "104–419 tok/s", "96K: 134", "10,755"]}}], "models": [{"id": "qwen4", "name": "Qwen4-35B-A3B", "slug": "qwen4", "badge": "Custom NVFP4", "badgeCls": "pill-custom", "info": "22 GB FP8 PLE n-gram table stays off VRAM (0 VRAM). In v3.1.0, --ple-stream auto streams it from SSD on 16–32 GB rigs (~17.4–18.1 GiB total RAM on 16 GB cards vs 54.7 GiB peak in v3.0.0); 64 GB+ hosts keep full RAM mmap."}, {"id": "gemma4", "name": "Gemma-4-31B-IT", "slug": "gemma4", "badge": "Custom NVFP4", "badgeCls": "pill-custom", "info": "No PLE table. Resident on 24 GB+ single GPUs or any 2×12 GB+ pair uses only ~2–3 GB RAM (16 GB system RAM plenty); offload on 8–16 GB maps 21–29 GiB."}, {"id": "qwen3", "name": "Qwen3-30B-A3B", "slug": "qwen3", "badge": "Stock FP4", "badgeCls": "pill-stock", "info": "No PLE table. Resident uses ~2–3 GB RAM (16 GB plenty); offload on 8–16 GB keeps ~15 GiB pinned + ~16 GiB mmap (~31.4 GiB peak RSS)."}, {"id": "glimmer15", "name": "Glimmer 1.5", "slug": "glimmer15", "badge": "Exact Meta INT4", "badgeCls": "pill-stock", "info": "Smallest VRAM footprint (4–18.2 GiB). Resident uses ~2–3 GB RAM (16 GB plenty); offload on 8–16 GB maps 14.6–24.9 GiB."}]};
-  const gpuPicker = document.getElementById('gpu-picker');
-  const gpuDetail = document.getElementById('gpu-detail');
-  const modelPicker = document.getElementById('model-picker');
-  const modelDetail = document.getElementById('model-detail');
-  const allDetail = document.getElementById('all-detail');
+  const MODELS = {
+    qwen4: {
+      id: "qwen4", name: "Qwen4 35B", shortName: "Qwen4", slug: "qwen4",
+      modelId: "qwen4-35b-a3b", role: "General-purpose MoE",
+      disk: "~43 GB", quant: "Custom NVFP4", drafter: "RadixArk/Qwen4-35B-A3B-Dflash2"
+    },
+    gemma4: {
+      id: "gemma4", name: "Gemma-4 31B", shortName: "Gemma-4", slug: "gemma4",
+      modelId: "gemma-4-31b-it", role: "Dense instruction",
+      disk: "~21 GB", quant: "Custom NVFP4 (W4A16 on sm_120a)", drafter: "google/gemma-4-31b-it-assistant (4L MTP)"
+    },
+    qwen3: {
+      id: "qwen3", name: "Qwen3 30B", shortName: "Qwen3", slug: "qwen3",
+      modelId: "qwen3-30b-a3b", role: "Smaller download",
+      disk: "~18 GB", quant: "Stock NVIDIA FP4", drafter: "RedHatAI/Qwen3-30B-A3B-speculator.dflash"
+    },
+    glimmer15: {
+      id: "glimmer15", name: "Glimmer 1.5", shortName: "Glimmer 1.5", slug: "glimmer15",
+      modelId: "glimmer_1_5", role: "Coding & long context",
+      disk: "~17.4 GB", quant: "NVFP4 (sm120 blob, repacked)", drafter: "DFlash-2 draft (built in)"
+    }
+  };
+  const MODEL_ORDER = ["qwen4", "gemma4", "qwen3", "glimmer15"];
 
-  let curView = 'by-gpu';
-  let curGpu = '1x5080';
-  let curModel = 'qwen4';
+  const STATUS_LABEL = {
+    "measured-3.1": "Measured (v3.1.0)",
+    "measured-3.0": "Measured (v3.0.0)",
+    "measured-2.0.1": "Measured (v2.0.1)",
+    "estimated": "Estimated",
+    "unmeasured": "Not swept"
+  };
 
-  function pillClass(mode) {
-    return (mode.indexOf('Offload') >= 0 || mode.indexOf('TP=2') >= 0) ? 'pill-mode' : 'pill-stock';
+  // Every config object pairs VRAM, RAM, context, and throughput from the exact same configuration.
+  // Peak RAM components from remote_card_bench.py are sampled independently (not strictly additive).
+  const GPUS = [
+    {
+      id: "1x5090", group: "RTX 50", label: "RTX 5090 · 32 GB", full: "1× RTX 5090 (32 GB)", totalVramGiB: 32, dual: false,
+      rows: {
+        qwen4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 20.0, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~20.0 GiB*", ramText: "~3–4 GiB*", ramRecGB: 16, ramDetail: "Estimated streaming footprint (PLE table off RAM)", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "22 GB FP8 PLE table in host RAM page cache", decodeMin: 688, decodeMax: 860, decodeText: "688–860 tok/s", depth: "96K: 600 tok/s", prefill: "14,244 tok/s", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 , pleFlag: "off"}
+        ]},
+        gemma4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 20.7, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM (32K run: 18.6 GiB, 3,092 prefill, 24K: 168 tok/s)", decodeMin: 175, decodeMax: 219, decodeText: "175–219 tok/s", depth: "96K: 57 tok/s", prefill: "1,437 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+        ]},
+        qwen3: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 17.6, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 546, decodeMax: 767, decodeText: "546–767 tok/s", depth: "24K: 350 tok/s", prefill: "9,621 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 14.8, vramText: "14.8 GiB (32K)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "14.8 GiB @ 32K (v3.0.0); 18.2 GiB @ 480K (v2.0.1)", decodeMin: 106, decodeMax: 106, decodeText: "106 tok/s (short)", depth: "480K: 271–369 tok/s (v2.0.1)", prefill: "9,207 tok/s (32K)", status: "measured-3.0", ctxLabel: "32K (v3.0.0) · 480K (v2.0.1)", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x5080", group: "RTX 50", label: "RTX 5080 · 16 GB", full: "1× RTX 5080 (16 GB)", totalVramGiB: 16, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
+          { mem: "ssd", label: "SSD streaming", vramGiB: 15.3, vramText: "15.3 GiB", ramText: "18.1 GiB peak", ramRecGB: 32, ramDetail: "17.4 GiB steady (steady file=89 MiB; peak shmem=16.5 GiB, anon=759 MiB)", decodeMin: 153, decodeMax: 235, decodeText: "153–235 tok/s", depth: "10.5K: 171 tok/s", prefill: "16,342 tok/s (@ 10.5K)", status: "measured-3.1", ctxLabel: "32K tested (auto stream)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", vramGiB: 15.2, vramText: "15.2 GiB", ramText: "54.7 GiB (v3.0 peak)", ramRecGB: 64, ramDetail: "v3.0.0 peak before load-spike fix (max shmem=16.5 GiB, max file=38.0 GiB sampled independently)", decodeMin: 446, decodeMax: 547, decodeText: "446–547 tok/s", depth: "24K: 384 tok/s", prefill: "16,891 tok/s (@ 24K)", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.3, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "21.5 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=3.3 GiB, file=18.0 GiB", decodeMin: 20, decodeMax: 26, decodeText: "20–26 tok/s", depth: "24K: 31 tok/s", prefill: "1,662 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "31.3 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.8 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 359, decodeMax: 480, decodeText: "359–480 tok/s", depth: "24K: 205 tok/s", prefill: "7,950 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.2, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "14.6 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.3 GiB, file=14.1 GiB (52/60 SWE-bench 256K subset, v2.0.1)", decodeMin: 57, decodeMax: 57, decodeText: "57 tok/s (short)", depth: "24K: 246 tok/s", prefill: "6,392 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x5070ti", group: "RTX 50", label: "RTX 5070 Ti · 16 GB", full: "1× RTX 5070 Ti (16 GB)", totalVramGiB: 16, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
+          { mem: "ssd", label: "SSD streaming (forced on)", vramGiB: 15.2, vramText: "15.2 GiB", ramText: "20.8 GiB peak", ramRecGB: 32, ramDetail: "17.6 GiB steady (file=342 MiB); tested forced --ple-stream on on a 125 GiB host (89 GiB avail.); 775/775 char parity vs off", decodeMin: 204, decodeMax: 371, decodeText: "204–371 tok/s", depth: "24K: 210 tok/s", prefill: "10,150 tok/s (@ 24K)", status: "measured-3.1", ctxLabel: "32K tested (forced on)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", vramGiB: 15.2, vramText: "15.2 GiB", ramText: "54.8 GiB (v3.0 peak)", ramRecGB: 64, ramDetail: "v3.0.0 warm baseline; v3.1.0 --ple-stream off cold run peaked at 20.8 GiB (149–266 tok/s, 9,289 prefill, 186 @ 24K)", decodeMin: 356, decodeMax: 410, decodeText: "356–410 tok/s", depth: "24K: 381 tok/s", prefill: "13,124 tok/s (@ 24K)", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.3, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "21.5 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=3.3 GiB, file=18.0 GiB", decodeMin: 18, decodeMax: 24, decodeText: "18–24 tok/s", depth: "24K: 7.4 tok/s", prefill: "1,125 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.9 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 288, decodeMax: 399, decodeText: "288–399 tok/s", depth: "24K: 191 tok/s", prefill: "6,336 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.2, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 50, decodeMax: 55, decodeText: "50–55 tok/s (short)", depth: "24K: 206 tok/s", prefill: "5,279 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x5070", group: "RTX 50", label: "RTX 5070 · 12 GB", full: "1× RTX 5070 (12 GB)", totalVramGiB: 12, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.3, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~11.3 GiB*", ramText: "~18 GiB*", ramRecGB: 32, ramDetail: "Estimated from measured 5080 (18.1 GiB) & 5070 Ti (20.8 GiB) SSD runs", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "54.7 GiB (v3.0 peak)", ramRecGB: 64, ramDetail: "Independently sampled maxima: shmem=16.5 GiB, file=38.0 GiB", decodeMin: 229, decodeMax: 240, decodeText: "229–240 tok/s", depth: "24K: 178 tok/s", prefill: "1,738 tok/s", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.4, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "25.1 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=6.8 GiB, file=18.0 GiB", decodeMin: 7.2, decodeMax: 8.1, decodeText: "7.2–8.1 tok/s", depth: "24K: 9.7 tok/s", prefill: "414 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.3, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.9 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 219, decodeMax: 225, decodeText: "219–225 tok/s", depth: "24K: 111 tok/s", prefill: "1,977 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 10.0, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "19.0 GiB", ramRecGB: 24, ramDetail: "Independently sampled maxima: shmem=4.7 GiB, file=14.1 GiB (24–32 GB rec.)", decodeMin: 3.2, decodeMax: 3.2, decodeText: "3.2 tok/s (short)", depth: "24K: 15 tok/s", prefill: "734 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x5060ti", group: "RTX 50", label: "RTX 5060 Ti · 16 GB", full: "1× RTX 5060 Ti (16 GB)", totalVramGiB: 16, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~15.2 GiB*", ramText: "~18 GiB*", ramRecGB: 32, ramDetail: "Estimated from measured 5080 (18.1 GiB) & 5070 Ti (20.8 GiB) SSD runs", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "54.7 GiB (v3.0 peak)", ramRecGB: 64, ramDetail: "Independently sampled maxima: shmem=16.5 GiB, file=38.0 GiB", decodeMin: 267, decodeMax: 314, decodeText: "267–314 tok/s", depth: "24K: 235 tok/s", prefill: "8,516 tok/s", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.3, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "21.5 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=3.2 GiB, file=18.0 GiB", decodeMin: 18, decodeMax: 22, decodeText: "18–22 tok/s", depth: "24K: 24 tok/s", prefill: "717 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "31.3 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.8 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 206, decodeMax: 244, decodeText: "206–244 tok/s", depth: "24K: 114 tok/s", prefill: "3,644 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.1, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "14.6 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.3 GiB, file=14.1 GiB", decodeMin: 29, decodeMax: 31, decodeText: "29–31 tok/s (short)", depth: "24K: 127 tok/s", prefill: "3,042 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x4090", group: "RTX 40", label: "RTX 4090 · 24 GB", full: "1× RTX 4090 (24 GB)", totalVramGiB: 24, dual: false,
+      rows: {
+        qwen4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 20.0, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~20.0 GiB*", ramText: "~3–4 GiB*", ramRecGB: 16, ramDetail: "Estimated streaming footprint (PLE table off RAM)", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "22 GB FP8 PLE table in host RAM page cache (32K run: 603–627 tok/s, 8,795 prefill)", decodeMin: 569, decodeMax: 586, decodeText: "569–586 tok/s", depth: "96K: 444 tok/s", prefill: "8,696 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 , pleFlag: "off"}
+        ]},
+        gemma4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 22.5, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM (32K run: 20.3 GiB, 2,229 prefill, 24K: 102 tok/s)", decodeMin: 100, decodeMax: 118, decodeText: "100–118 tok/s", depth: "96K: 45 tok/s", prefill: "1,134 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+        ]},
+        qwen3: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 18.0, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 375, decodeMax: 434, decodeText: "375–434 tok/s", depth: "24K: 240 tok/s", prefill: "6,476 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 15.0, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 63, decodeMax: 63, decodeText: "63 tok/s (short)", depth: "24K: 259 tok/s", prefill: "4,758 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x4080", group: "RTX 40", label: "RTX 4080 · 16 GB", full: "1× RTX 4080 (16 GB)", totalVramGiB: 16, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.5, vramText: "~15.5 GiB*", configs: [
+          { mem: "ssd", label: "SSD streaming", vramGiB: 15.5, vramText: "~15.5 GiB*", ramText: "~18 GiB*", ramRecGB: 32, ramDetail: "Not swept (v3.0.0 skipped on 31 GB host); estimated from 5080/5070 Ti", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept", prefill: "—", status: "estimated", ctxLabel: "Not swept (est.)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", vramGiB: 15.5, vramText: "~15.5 GiB*", ramText: "~55 GiB* (v3.0 est.)", ramRecGB: 64, ramDetail: "Not swept on the 31 GB Vast host; interpolated between 4060 Ti & 5080", decodeMin: 250, decodeMax: 320, decodeText: "~250–320 tok/s*", depth: "Not yet swept", prefill: "—", status: "estimated", ctxLabel: "Not swept (est.)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.5, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "21.3 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=3.2 GiB, file=17.9 GiB", decodeMin: 13, decodeMax: 15.5, decodeText: "13–15.5 tok/s", depth: "24K: 17 tok/s", prefill: "1,229 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.4, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "26.7 GiB", ramRecGB: 32, ramDetail: "Measured at 26.7 GiB on a 31 GB host (shmem=14.9 GiB, trimmed file=13.7 GiB); 48 GB recommended for headroom", decodeMin: 212, decodeMax: 323, decodeText: "212–323 tok/s", depth: "24K: 176 tok/s", prefill: "5,248 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.2, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 35, decodeMax: 41, decodeText: "35–41 tok/s (short)", depth: "24K: 152 tok/s", prefill: "3,089 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x4060ti", group: "RTX 40", label: "RTX 4060 Ti · 16 GB", full: "1× RTX 4060 Ti (16 GB)", totalVramGiB: 16, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.5, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~15.5 GiB*", ramText: "~18 GiB*", ramRecGB: 32, ramDetail: "Estimated from measured 5080 (18.1 GiB) & 5070 Ti (20.8 GiB) SSD runs", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "54.8 GiB (v3.0 peak)", ramRecGB: 64, ramDetail: "Independently sampled maxima: shmem=16.6 GiB, file=38.0 GiB", decodeMin: 197, decodeMax: 207, decodeText: "197–207 tok/s", depth: "24K: 125 tok/s", prefill: "4,031 tok/s", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.5, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "21.3 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=3.0 GiB, file=18.0 GiB", decodeMin: 11.7, decodeMax: 14, decodeText: "11.7–14 tok/s", depth: "24K: 14 tok/s", prefill: "596 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.4, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.9 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 134, decodeMax: 167, decodeText: "134–167 tok/s", depth: "24K: 88 tok/s", prefill: "2,300 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 14.1, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "14.7 GiB", ramRecGB: 16, ramDetail: "Independently sampled maxima: shmem=0.4 GiB, file=14.1 GiB", decodeMin: 18, decodeMax: 21, decodeText: "18–21 tok/s (short)", depth: "24K: 77 tok/s", prefill: "1,321 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x3090", group: "RTX 30", label: "RTX 3090 · 24 GB", full: "1× RTX 3090 (24 GB)", totalVramGiB: 24, dual: false,
+      rows: {
+        qwen4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 20.1, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~20.1 GiB*", ramText: "~3–4 GiB*", ramRecGB: 16, ramDetail: "Estimated streaming footprint (PLE table off RAM)", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "22 GB FP8 PLE table in host RAM page cache", decodeMin: 392, decodeMax: 468, decodeText: "392–468 tok/s", depth: "96K: 277 tok/s", prefill: "5,192 tok/s", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 , pleFlag: "off"}
+        ]},
+        gemma4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 22.6, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM (32K run: 20.4 GiB, 1,046 prefill, 24K: 54 tok/s)", decodeMin: 58, decodeMax: 68, decodeText: "58–68 tok/s", depth: "96K: 23 tok/s", prefill: "530 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+        ]},
+        qwen3: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 17.8, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 238, decodeMax: 305, decodeText: "238–305 tok/s", depth: "24K: 148 tok/s", prefill: "2,708 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 14.9, configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits 100% in VRAM", decodeMin: 34, decodeMax: 34, decodeText: "34 tok/s (short)", depth: "24K: 125 tok/s", prefill: "1,528 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x3080ti", group: "RTX 30", label: "RTX 3080 Ti · 12 GB", full: "1× RTX 3080 Ti (12 GB)", totalVramGiB: 12, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.4, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~11.4 GiB*", ramText: "~18 GiB*", ramRecGB: 32, ramDetail: "Estimated from measured 5080 (18.1 GiB) & 5070 Ti (20.8 GiB) SSD runs", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "47.6 GiB (v3.0 peak)", ramRecGB: 64, ramDetail: "Independently sampled maxima: shmem=16.5 GiB, file=30.9 GiB", decodeMin: 167, decodeMax: 194, decodeText: "167–194 tok/s", depth: "24K: 110 tok/s", prefill: "1,564 tok/s", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.5, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "24.7 GiB", ramRecGB: 32, ramDetail: "Estimated shmem ~6.8 GiB, file ~17.9 GiB", decodeMin: 5.7, decodeMax: 6.4, decodeText: "5.7–6.4 tok/s", depth: "24K: 7.8 tok/s", prefill: "369 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.4, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "31.4 GiB", ramRecGB: 48, ramDetail: "Estimated shmem ~15.0 GiB, file ~16.4 GiB (48–64 GB rec.)", decodeMin: 162, decodeMax: 169, decodeText: "162–169 tok/s", depth: "24K: 96 tok/s", prefill: "1,727 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 10.1, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "19.0 GiB", ramRecGB: 24, ramDetail: "Estimated shmem ~4.9 GiB, file ~14.1 GiB (24–32 GB rec.)", decodeMin: 3.4, decodeMax: 3.4, decodeText: "3.4 tok/s (short)", depth: "24K: 14 tok/s", prefill: "676 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x3070", group: "RTX 30", label: "RTX 3070 · 8 GB", full: "1× RTX 3070 (8 GB)", totalVramGiB: 8, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 7.4, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~7.4 GiB*", ramText: "~18 GiB*", ramRecGB: 32, ramDetail: "Estimated from measured 5080 (18.1 GiB) & 5070 Ti (20.8 GiB) SSD runs", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "54.7 GiB (v3.0 peak)", ramRecGB: 64, ramDetail: "Independently sampled maxima: shmem=16.5 GiB, file=38.0 GiB", decodeMin: 92, decodeMax: 93, decodeText: "92–93 tok/s", depth: "24K: 53 tok/s", prefill: "845 tok/s", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 7.4, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "28.6 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=10.5 GiB, file=17.9 GiB (32–48 GB rec.)", decodeMin: 2.8, decodeMax: 3.4, decodeText: "2.8–3.4 tok/s", depth: "24K: 4.5 tok/s", prefill: "183 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 7.4, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "31.3 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.8 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 38, decodeMax: 41, decodeText: "38–41 tok/s", depth: "24K: 24 tok/s", prefill: "1,031 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 4.0, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "24.9 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=10.6 GiB, file=14.1 GiB", decodeMin: 1.2, decodeMax: 1.2, decodeText: "1.2 tok/s (short)", depth: "24K: 4.8 tok/s", prefill: "238 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "1x3060", group: "RTX 30", label: "RTX 3060 · 12 GB", full: "1× RTX 3060 (12 GB)", totalVramGiB: 12, dual: false,
+      rows: {
+        qwen4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.4, configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~11.4 GiB*", ramText: "~18 GiB*", ramRecGB: 32, ramDetail: "Estimated from measured 5080 (18.1 GiB) & 5070 Ti (20.8 GiB) SSD runs", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768, pleFlag: "on" },
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~48 GB* (v3.0)", ramRecGB: 64, ramDetail: "22 GB PLE + ~16.5 GiB pinned (estimated)", decodeMin: 157, decodeMax: 157, decodeText: "157 tok/s", depth: "24K: 113 tok/s", prefill: "2,162 tok/s", status: "measured-3.0", ctxLabel: "32K tested (v3.0.0 mmap)", ctxArg: 32768, pleFlag: "off" }
+        ]},
+        gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.5, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "~25 GB*", ramRecGB: 32, ramDetail: "~7 GB pinned, ~18 GB mmap (estimated)", decodeMin: 10, decodeMax: 12, decodeText: "10–12 tok/s", depth: "24K: 12 tok/s", prefill: "340 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 11.4, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "~31 GB*", ramRecGB: 48, ramDetail: "~15 GB pinned, ~16 GB mmap (48–64 GB rec.)", decodeMin: 120, decodeMax: 164, decodeText: "120–164 tok/s", depth: "24K: 59 tok/s", prefill: "1,248 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 9.9, configs: [
+          { mem: "offload", label: "CPU offload", ramText: "~19 GB*", ramRecGB: 24, ramDetail: "~5 GB pinned, ~14 GB mmap (24–32 GB rec.)", decodeMin: 6, decodeMax: 6, decodeText: "6 tok/s (short)", depth: "24K: 25 tok/s", prefill: "612 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "2x5090", group: "Dual-GPU", label: "2× RTX 5090 · 64 GB total", full: "2× RTX 5090 (64 GB total)", totalVramGiB: 64, dual: true,
+      rows: {
+        qwen4: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 20.7, vramText: "20.7 GiB (10.1+10.6)", configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~20.7 GiB*", ramText: "~3–4 GiB*", ramRecGB: 16, ramDetail: "Estimated streaming footprint (PLE table off RAM)", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "Default PP (--gpu-split all) beats SMIDDY_TP=1 without NVLink", decodeMin: 649, decodeMax: 819, decodeText: "649–819 tok/s", depth: "96K: 558 tok/s", prefill: "12,493 tok/s", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 , pleFlag: "off"}
+        ]},
+        gemma4: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 21.3, vramText: "21.3 GiB (10.2+11.2)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs (32K run: 19.2 GiB, 5,375 prefill, 24K: 169; TP=2 96K: 77.9 tok/s)", decodeMin: 174, decodeMax: 218, decodeText: "174–218 tok/s", depth: "96K: 59.8 tok/s (PP)", prefill: "2,519 tok/s (128K; 32K: 5,375)", status: "measured-3.0", ctxLabel: "128K tested (PP)", ctxArg: 131072 }
+        ]},
+        qwen3: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 18.2, vramText: "18.2 GiB (8.9+9.3)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs", decodeMin: 540, decodeMax: 737, decodeText: "540–737 tok/s", depth: "24K: 333 tok/s", prefill: "8,442 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 16.0, vramText: "16.0 GiB (8.1+7.8)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "128K run: 16.0 GiB, 10,681 prefill (32K run: 15.5 GiB, 10,755 prefill, 24K: 419 tok/s)", decodeMin: 104, decodeMax: 126, decodeText: "104–126 tok/s (short)", depth: "96K: 134 tok/s (128K run)", prefill: "10,681 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+        ]}
+      }
+    },
+    {
+      id: "2x4090", group: "Dual-GPU", label: "2× RTX 4090 · 48 GB total", full: "2× RTX 4090 (48 GB total)", totalVramGiB: 48, dual: true,
+      rows: {
+        qwen4: { mode: "TP=2 (SMIDDY_TP=1)", context: "128K", ctxArg: 131072, vramGiB: 20.9, vramText: "20.9 GiB (10.7+10.2)", configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~20.9 GiB*", ramText: "~3–4 GiB*", ramRecGB: 16, ramDetail: "Estimated streaming footprint (PLE table off RAM)", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "Opt-in SMIDDY_TP=1 beats default PP on 2×4090 (PP: 575 tok/s; 32K run: 24K: 499 tok/s)", decodeMin: 606, decodeMax: 607, decodeText: "606 tok/s", depth: "96K: 445 tok/s", prefill: "6,198 tok/s (PP: 8,081)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 , pleFlag: "off"}
+        ]},
+        gemma4: { mode: "TP=2 (SMIDDY_TP=1)", context: "128K", ctxArg: 131072, vramGiB: 21.9, vramText: "21.9 GiB (11.6+10.3)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Opt-in SMIDDY_TP=1 beats default PP (32K run: 19.6 GiB, 1,759 prefill, 24K: 149 tok/s)", decodeMin: 141, decodeMax: 164, decodeText: "141–164 tok/s", depth: "96K: 70 tok/s", prefill: "1,275 tok/s (128K; PP: 2,194)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+        ]},
+        qwen3: { mode: "TP=2 (SMIDDY_TP=1)", context: "32K", ctxArg: 32768, vramGiB: 18.1, vramText: "18.1 GiB (9.3+8.8)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Opt-in SMIDDY_TP=1 beats default PP", decodeMin: 402, decodeMax: 558, decodeText: "402–558 tok/s", depth: "24K: 316 tok/s", prefill: "5,020 tok/s (PP: 6,113)", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 16.2, vramText: "16.2 GiB (8.3+8.0)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs (32K run: 4,414 prefill, 24K: 256 tok/s)", decodeMin: 65, decodeMax: 65, decodeText: "65 tok/s (short)", depth: "96K: 86 tok/s", prefill: "4,256 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+        ]}
+      }
+    },
+    {
+      id: "2x3090", group: "Dual-GPU", label: "2× RTX 3090 · 48 GB total", full: "2× RTX 3090 (48 GB total)", totalVramGiB: 48, dual: true,
+      rows: {
+        qwen4: { mode: "TP=2 (SMIDDY_TP=1)", context: "128K", ctxArg: 131072, vramGiB: 20.6, vramText: "20.6 GiB (10.6+10.0)", configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~20.6 GiB*", ramText: "~3–4 GiB*", ramRecGB: 16, ramDetail: "Estimated streaming footprint (PLE table off RAM)", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "No NVLink needed. SMIDDY_TP=1 beats default PP (373 tok/s; 32K run: 24K: 319 tok/s)", decodeMin: 442, decodeMax: 451, decodeText: "442–451 tok/s", depth: "96K: 313 tok/s", prefill: "4,295 tok/s", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 , pleFlag: "off"}
+        ]},
+        gemma4: { mode: "TP=2 (SMIDDY_TP=1)", context: "128K", ctxArg: 131072, vramGiB: 21.6, vramText: "21.6 GiB (11.5+10.1)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Opt-in SMIDDY_TP=1 beats default PP (32K run: 1,044 prefill, 24K: 88 tok/s)", decodeMin: 82, decodeMax: 105, decodeText: "82–105 tok/s", depth: "96K: 36 tok/s", prefill: "653 tok/s (128K; PP: 840)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 }
+        ]},
+        qwen3: { mode: "TP=2 (SMIDDY_TP=1)", context: "32K", ctxArg: 32768, vramGiB: 17.8, vramText: "17.8 GiB (9.1+8.7)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Opt-in SMIDDY_TP=1 beats default PP", decodeMin: 301, decodeMax: 380, decodeText: "301–380 tok/s", depth: "24K: 201 tok/s", prefill: "3,367 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 15.0, vramText: "~15 GiB (~7.5/GPU)*", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Not separately swept — refer to 1× RTX 3090 or run with --gpu-split all", decodeMin: null, decodeMax: null, decodeText: "Not swept", depth: "—", prefill: "—", status: "unmeasured", ctxLabel: "Not swept", ctxArg: 32768 }
+        ]}
+      }
+    },
+    {
+      id: "2x3060", group: "Dual-GPU", label: "2× RTX 3060 · 24 GB total", full: "2× RTX 3060 (24 GB total)", totalVramGiB: 24, dual: true,
+      rows: {
+        qwen4: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 18.9, vramText: "18.9 GiB (9.6+9.2)", configs: [
+          { mem: "ssd", label: "SSD streaming", vramText: "~18.9 GiB*", ramText: "~3–4 GiB*", ramRecGB: 16, ramDetail: "Estimated streaming footprint (PLE table off RAM)", decodeMin: null, decodeMax: null, decodeText: "NVMe-bound*", depth: "Not yet swept with SSD streaming", prefill: "—", status: "estimated", ctxLabel: "32K target (est.)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "Eliminates CPU offload via default PP (--gpu-split all)", decodeMin: 156, decodeMax: 172, decodeText: "156–172 tok/s", depth: "24K: 132 tok/s", prefill: "1,666 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 , pleFlag: "off"}
+        ]},
+        gemma4: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 18.1, vramText: "18.1 GiB (8.8+9.3)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs", decodeMin: 26, decodeMax: 43, decodeText: "26–43 tok/s", depth: "24K: 22 tok/s", prefill: "651 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        qwen3: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 17.1, vramText: "17.1 GiB (8.7+8.4)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs (llama.cpp OOMed here)", decodeMin: 139, decodeMax: 169, decodeText: "139–169 tok/s", depth: "24K: 67 tok/s", prefill: "1,161 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]},
+        glimmer15: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 15.3, vramText: "15.3 GiB (7.5+7.7)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs", decodeMin: 15, decodeMax: 15, decodeText: "15 tok/s (short)", depth: "24K: 60 tok/s", prefill: "604 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        ]}
+      }
+    }
+  ];
+
+  // State
+  let curGpu = "1x5080";
+  let curRam = 32;
+  let curOs = "linux";
+  let curCmp = "matrix";
+  let curQsModel = "qwen4";
+  let qsUserPinned = false;
+  let lastLiveMsg = "";
+  const expanded = {};
+  const copyTimers = new WeakMap();
+  const copySeq = new WeakMap();
+  let globalCopySeq = 0;
+
+  const params = new URLSearchParams(location.search);
+  if (params.get("gpu") && GPUS.some(g => g.id === params.get("gpu"))) curGpu = params.get("gpu");
+  const rp = Number(params.get("ram"));
+  if ([16, 24, 32, 48, 64].includes(rp)) curRam = rp;
+
+  const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const isMeasured = c => c.status === "measured-3.1" || c.status === "measured-3.0" || c.status === "measured-2.0.1";
+
+  function cmdFor(slug, os, isDual, mode, cfg) {
+    const bin = os === "win" ? ".\\smiddy.exe" : "./smiddy";
+    let prefix = "";
+    let args = " run " + slug;
+    if (isDual) {
+      if (mode && mode.indexOf("TP=2") >= 0) {
+        prefix = os === "win" ? "$env:SMIDDY_TP=1; " : "SMIDDY_TP=1 ";
+      }
+      args += " --gpu-split all";
+    }
+    if (cfg && cfg.ctxArg) args += " --context " + cfg.ctxArg;
+    if (cfg && cfg.pleFlag) args += " --ple-stream " + cfg.pleFlag;
+    return prefix + bin + args;
   }
 
-  function esc(s) {
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  function pickConfig(gpu, modelId, ramGB) {
+    const row = gpu.rows[modelId];
+    if (modelId === "qwen4" && row.configs.length === 2) {
+      const ssd = row.configs[0];
+      const mmap = row.configs[1];
+      const isResident = row.mode !== "Offload";
+      const useMmap = isResident ? ramGB >= 32 : ramGB >= 64;
+      return { cfg: useMmap ? mmap : ssd, alt: useMmap ? ssd : mmap, row };
+    }
+    return { cfg: row.configs[0], alt: null, row };
   }
 
-  function renderGpuPicker() {
-    const gens = ['RTX 30', 'RTX 40', 'RTX 50', 'Dual-GPU'];
-    gpuPicker.innerHTML = gens.map(function (gen) {
-      const items = DATA.gpus.filter(function (g) { return g.gen === gen; });
-      return '<div class="gpu-group"><span class="gpu-group-label">' + esc(gen) + '</span>' +
-        items.map(function (g) {
-          const act = g.id === curGpu ? ' active' : '';
-          return '<button type="button" class="gpu-chip' + act + '" data-gpu="' + g.id + '">' +
-            esc(g.label) + ' <span>' + esc(g.vram_spec) + '</span></button>';
-        }).join('') + '</div>';
-    }).join('');
-    gpuPicker.querySelectorAll('.gpu-chip').forEach(function (b) {
-      b.addEventListener('click', function () {
-        curGpu = b.dataset.gpu;
-        renderGpuPicker();
-        renderGpuDetail();
-      });
+  function bestModelFor(gpu, ramGB) {
+    const candidates = MODEL_ORDER.map(mid => {
+      const p = pickConfig(gpu, mid, ramGB);
+      return { mid, ...p, fitsRam: p.cfg.ramRecGB <= ramGB };
+    });
+    const fittingMeasured = candidates.filter(c => c.fitsRam && isMeasured(c.cfg) && c.cfg.decodeMin !== null);
+    if (!fittingMeasured.length) return null;
+    fittingMeasured.sort((a, b) => (b.cfg.decodeMax || b.cfg.decodeMin) - (a.cfg.decodeMax || a.cfg.decodeMin));
+    return fittingMeasured[0];
+  }
+
+  function populateGpuSelect() {
+    const sel = document.getElementById("gpu-select");
+    const groups = ["RTX 50", "RTX 40", "RTX 30", "Dual-GPU"];
+    sel.innerHTML = groups.map(grp => {
+      const opts = GPUS.filter(g => g.group === grp)
+        .map(g => `<option value="${g.id}"${g.id === curGpu ? " selected" : ""}>${esc(g.label)}</option>`)
+        .join("");
+      return `<optgroup label="${esc(grp)}">${opts}</optgroup>`;
+    }).join("");
+    document.getElementById("ram-select").value = String(curRam);
+  }
+
+  function syncUrl() {
+    try {
+      const u = new URL(location.href);
+      u.searchParams.set("gpu", curGpu);
+      u.searchParams.set("ram", String(curRam));
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+    } catch (_) {}
+  }
+
+  function updateQuickPickStates() {
+    document.querySelectorAll(".chip[data-quick]").forEach(btn => {
+      btn.setAttribute("aria-pressed", btn.dataset.quick === curGpu ? "true" : "false");
     });
   }
 
-  function renderGpuDetail() {
-    const g = DATA.gpus.find(function (x) { return x.id === curGpu; });
-    if (!g) return;
-    const rows = DATA.models.map(function (m) {
-      const r = g.rows[m.id];
-      const prefTxt = r[6] === '—' ? '—' : esc(r[6]) + ' tok/s';
-      return '<tr>' +
-        '<td><strong>' + esc(m.name) + '</strong> <span class="pill ' + m.badgeCls + '">' + esc(m.badge) + '</span><span class="sub"><code>smiddy run ' + esc(m.slug) + '</code></span></td>' +
-        '<td><span class="pill ' + pillClass(r[0]) + '" style="margin:0;">' + esc(r[0]) + '</span></td>' +
-        '<td class="num">' + esc(r[1]) + '</td>' +
-        '<td class="num"><strong>' + esc(r[2]) + '</strong><span class="sub">' + esc(r[3]) + '</span></td>' +
-        '<td class="num"><span class="hl">' + esc(r[4]) + '</span><span class="sub">' + esc(r[5]) + '</span></td>' +
-        '<td class="num">' + prefTxt + '</td></tr>';
-    }).join('');
-    gpuDetail.innerHTML =
-      '<h3 style="margin: 0 0 8px;">' + esc(g.full) + '</h3>' +
-      '<div class="mem-banner">' + esc(g.note) + '</div>' +
-      '<div class="table-wrap"><table><thead><tr>' +
-      '<th>Model</th><th>Mode</th><th>VRAM Used</th><th>System RAM (Needed / Rec.)</th><th>Decode</th><th>Prefill</th>' +
-      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  function chatRequestFor(modelId, os) {
+    if (os === "win") {
+      return `Invoke-RestMethod -Method Post http://127.0.0.1:8000/v1/chat/completions -ContentType "application/json" -Body '{"model":"${modelId}","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'`;
+    }
+    return `curl http://127.0.0.1:8000/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${modelId}","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'`;
   }
 
-  function renderModelPicker() {
-    modelPicker.innerHTML = DATA.models.map(function (m) {
-      const act = m.id === curModel ? ' active' : '';
-      return '<button type="button" class="tab-btn' + act + '" data-model="' + m.id + '">' +
-        esc(m.name) + '</button>';
-    }).join('');
-    modelPicker.querySelectorAll('.tab-btn').forEach(function (b) {
-      b.addEventListener('click', function () {
-        curModel = b.dataset.model;
-        renderModelPicker();
-        renderModelDetail();
-      });
+  function syncOsAndQuickstart() {
+    const g = GPUS.find(x => x.id === curGpu);
+    const m = MODELS[curQsModel] || MODELS.qwen4;
+    const picked = g ? pickConfig(g, m.id, curRam) : null;
+    const isDual = g ? g.dual : false;
+    const mode = picked ? picked.row.mode : "";
+    const cfg = picked ? picked.cfg : null;
+
+    document.getElementById("hero-prompt").textContent = curOs === "win" ? "PS>" : "$";
+    document.getElementById("hero-cmd").textContent = cmdFor("qwen4", curOs, false, "", null);
+    document.getElementById("qs-os-label").textContent = curOs === "win" ? "Windows PowerShell" : "Linux";
+    document.getElementById("qs-cmd").textContent = cmdFor(m.slug, curOs, isDual, mode, cfg);
+    document.getElementById("qs-model-select").value = m.id;
+    document.getElementById("qs-model-id").textContent = m.modelId;
+    document.getElementById("qs-disk-note").textContent = `Allow ${m.disk} of disk space for ${m.name}.`;
+
+    const healthCmd = curOs === "win"
+      ? "Invoke-RestMethod http://127.0.0.1:8000/v1/models"
+      : "curl http://127.0.0.1:8000/v1/models";
+    document.getElementById("health-cmd").textContent = healthCmd;
+    document.getElementById("health-copy").dataset.copyText = healthCmd;
+
+    const chatCmd = chatRequestFor(m.modelId, curOs);
+    document.getElementById("chat-os-label").textContent = curOs === "win" ? "Windows PowerShell" : "Linux (curl)";
+    document.getElementById("chat-cmd").textContent = chatCmd;
+    document.getElementById("chat-copy").dataset.copyText = chatCmd;
+
+    document.querySelectorAll(".os-btn[data-os]").forEach(btn => {
+      btn.setAttribute("aria-pressed", btn.dataset.os === curOs ? "true" : "false");
+    });
+
+    // Keep model-card launch commands synced to selected OS & GPU mode
+    document.querySelectorAll(".mc-cmd[data-model]").forEach(el => {
+      const mid = el.dataset.model;
+      const mcPick = g ? pickConfig(g, mid, curRam) : null;
+      const mcCmd = cmdFor(MODELS[mid].slug, curOs, isDual, mcPick ? mcPick.row.mode : "", mcPick ? mcPick.cfg : null);
+      el.textContent = mcCmd;
+      const btn = document.querySelector(`.mc-copy[data-model="${mid}"]`);
+      if (btn) btn.dataset.copyText = mcCmd;
+    });
+    document.querySelectorAll(".mc-os-lbl").forEach(el => {
+      el.textContent = curOs === "win" ? "PowerShell" : "Linux";
     });
   }
 
-  function renderModelDetail() {
-    const m = DATA.models.find(function (x) { return x.id === curModel; });
-    if (!m) return;
-    const rows = DATA.gpus.map(function (g) {
-      const r = g.rows[m.id];
-      const prefTxt = r[6] === '—' ? '—' : esc(r[6]) + ' tok/s';
-      return '<tr>' +
-        '<td><strong>' + esc(g.full) + '</strong></td>' +
-        '<td><span class="pill ' + pillClass(r[0]) + '" style="margin:0;">' + esc(r[0]) + '</span></td>' +
-        '<td class="num">' + esc(r[1]) + '</td>' +
-        '<td class="num"><strong>' + esc(r[2]) + '</strong><span class="sub">' + esc(r[3]) + '</span></td>' +
-        '<td class="num"><span class="hl">' + esc(r[4]) + '</span><span class="sub">' + esc(r[5]) + '</span></td>' +
-        '<td class="num">' + prefTxt + '</td></tr>';
-    }).join('');
-    const bannerCls = m.id === 'qwen4' ? 'mem-banner warn' : 'mem-banner';
-    modelDetail.innerHTML =
-      '<h3 style="margin: 0 0 8px;"><code>' + esc(m.slug) + '</code> — ' + esc(m.name) + ' <span class="pill ' + m.badgeCls + '">' + esc(m.badge) + '</span></h3>' +
-      '<div class="' + bannerCls + '">' + esc(m.info) + '</div>' +
-      '<div class="table-wrap"><table><thead><tr>' +
-      '<th>GPU Setup</th><th>Mode</th><th>VRAM Used</th><th>System RAM (Needed / Rec.)</th><th>Decode</th><th>Prefill</th>' +
-      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  function announceRecommendation(msg) {
+    if (msg !== lastLiveMsg) {
+      lastLiveMsg = msg;
+      document.getElementById("live-status").textContent = msg;
+    }
   }
 
-  function renderAllGpus() {
-    const rows = DATA.gpus.map(function (g) {
-      const cells = DATA.models.map(function (m) {
-        const r = g.rows[m.id];
-        return '<td class="num"><span class="hl">' + esc(r[4]) + '</span><span class="sub">' + esc(r[1]) + ' · RAM ' + esc(r[2]) + '</span></td>';
-      }).join('');
-      return '<tr><td><strong>' + esc(g.full) + '</strong></td>' + cells + '</tr>';
-    }).join('');
-    allDetail.innerHTML =
-      '<div class="table-wrap"><table><thead><tr>' +
-      '<th>GPU Setup</th><th>Qwen4</th><th>Gemma-4</th><th>Qwen3</th><th>Glimmer 1.5</th>' +
-      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  function renderMyGpu() {
+    const gpu = GPUS.find(g => g.id === curGpu) || GPUS[1];
+    const best = bestModelFor(gpu, curRam);
+    const fitsCount = MODEL_ORDER.filter(mid => pickConfig(gpu, mid, curRam).cfg.ramRecGB <= curRam).length;
+    const isResidentGpu = MODEL_ORDER.every(mid => gpu.rows[mid].mode !== "Offload");
+
+    if (!qsUserPinned) {
+      curQsModel = best ? best.mid : "qwen4";
+      document.getElementById("qs-sync-note").textContent = best
+        ? "Synced with your GPU explorer recommendation."
+        : "Pick a model below (note: selected RAM is tight for this GPU).";
+    }
+
+    if (best) {
+      const bm = MODELS[best.mid];
+      const bc = best.cfg;
+      const br = best.row;
+      const vNum = bc.vramGiB ?? br.vramGiB;
+      const vDisp = bc.vramText || br.vramText || `${vNum.toFixed(1)} GiB`;
+      const vramPct = Math.min(100, Math.round((vNum / gpu.totalVramGiB) * 100));
+      const recCmd = cmdFor(bm.slug, curOs, gpu.dual, br.mode, bc);
+
+      const verdictText = isResidentGpu
+        ? `Your <strong>${esc(gpu.full)}</strong> keeps all four models inside GPU memory. <strong>${esc(bm.shortName)}</strong> is the fastest measured option for <strong>${curRam} GB RAM</strong>.`
+        : `On <strong>${esc(gpu.full)}</strong> with <strong>${curRam} GB RAM</strong>, ${fitsCount} of 4 models fit within your RAM target. <strong>${esc(bm.shortName)}</strong> is the fastest measured fit.`;
+
+      const altNote = best.alt
+        ? (best.cfg.mem === "ssd"
+            ? `With ${best.alt.ramRecGB} GB+ RAM, warm-memory benchmarks reach <strong>${esc(best.alt.decodeText)}</strong> (${esc(best.alt.prefill)}).`
+            : `Use <code>--ple-stream on</code> to force SSD streaming (${esc(best.alt.ramText)}${best.alt.decodeMin !== null ? `, ${esc(best.alt.decodeText)}` : ""}); <code>auto</code> checks remaining free RAM after allocation.`)
+        : "";
+
+      document.getElementById("gpu-recommendation").innerHTML = `
+        <p class="verdict">${verdictText}</p>
+        <div class="rec-card">
+          <div class="rec-top">
+            <div>
+              <span class="rec-badge">Recommended · Fastest measured fit · ${esc(STATUS_LABEL[bc.status])}</span>
+              <h3 class="rec-title">${esc(bm.name)} <span class="pill pill-ok">Fits ${curRam} GB RAM</span></h3>
+              <p class="rec-sub">${esc(bm.role)} · ${esc(br.mode)} · ${esc(bc.ctxLabel)} · ${esc(bc.label)}</p>
+            </div>
+            <div class="rec-speed">
+              <div class="rec-speed-num">${esc(bc.decodeText)}</div>
+              <div class="rec-speed-lbl">${esc(bc.depth)}${bc.prefill !== "—" ? ` · ${esc(bc.prefill)} prefill` : ""}</div>
+            </div>
+          </div>
+          <div class="rec-metrics">
+            <div>
+              <div class="metric-label"><span>GPU memory used</span><span>${esc(vDisp)}</span></div>
+              <div class="meter"><div class="meter-fill ${vramPct > 92 ? "warn" : "pos"}" style="width:${vramPct}%"></div></div>
+            </div>
+            <div>
+              <div class="metric-label"><span>System memory</span><span>${esc(bc.ramText)}</span></div>
+              <div class="m-sub" style="margin:0;">${bc.ramRecGB} GB recommended</div>
+            </div>
+            <div>
+              <div class="metric-label"><span>Disk space</span><span>${esc(bm.disk)}</span></div>
+              <div class="m-sub" style="margin:0;">Auto-downloaded on first run</div>
+            </div>
+          </div>
+          <div class="cmd-box">
+            <div class="cmd-box-head">
+              <span>${curOs === "win" ? "Windows PowerShell" : "Linux"} · benchmark flags (sweeps also set SMIDDY_VRAM_HEADROOM_MB=256)</span>
+              <button type="button" class="copy-btn" data-copy-text="${esc(recCmd)}" aria-label="Copy recommended launch command for ${esc(bm.name)}">Copy</button>
+            </div>
+            <div class="cmd-box-body"><code>${esc(recCmd)}</code></div>
+          </div>
+          ${altNote ? `<p class="rec-footnote">${altNote}</p>` : ""}
+        </div>
+      `;
+      announceRecommendation(`Showing ${gpu.full} with ${curRam} GB RAM. Recommended: ${bm.name}, ${bc.decodeText}.`);
+    } else {
+      const minRec = Math.min(...MODEL_ORDER.map(mid => pickConfig(gpu, mid, curRam).cfg.ramRecGB));
+      const unlocked = MODEL_ORDER.filter(mid => pickConfig(gpu, mid, curRam).cfg.ramRecGB <= minRec).map(mid => MODELS[mid].shortName);
+      const unlockList = unlocked.length > 1 ? unlocked.slice(0, -1).join(", ") + " and " + unlocked[unlocked.length - 1] : unlocked[0];
+      document.getElementById("gpu-recommendation").innerHTML = `
+        <p class="verdict warn">No measured model fits comfortably inside <strong>${curRam} GB RAM</strong> with <strong>${esc(gpu.full)}</strong>. Upgrading to <strong>${minRec} GB RAM</strong> unlocks ${esc(unlockList)}.</p>
+        <div class="rec-card warn">
+          <div class="rec-top" style="margin-bottom:0;">
+            <div>
+              <span class="rec-badge warn">Insufficient RAM for tested configs</span>
+              <h3 class="rec-title">Select ${minRec} GB+ RAM to see a recommended fit</h3>
+              <p class="rec-sub">Every model below lists its actual recommended RAM target so you can plan an upgrade.</p>
+            </div>
+          </div>
+        </div>
+      `;
+      announceRecommendation(`Showing ${gpu.full} with ${curRam} GB RAM. No measured model fits comfortably inside ${curRam} GB RAM.`);
+    }
+
+    let maxDecode = 100;
+    MODEL_ORDER.forEach(mid => {
+      const p = pickConfig(gpu, mid, curRam);
+      const top = p.cfg.decodeMax || p.cfg.decodeMin || 0;
+      if (top > maxDecode) maxDecode = top;
+    });
+
+    document.getElementById("gpu-model-list").innerHTML = MODEL_ORDER.map(mid => {
+      const m = MODELS[mid];
+      const { cfg, alt, row } = pickConfig(gpu, mid, curRam);
+      const vNum = cfg.vramGiB ?? row.vramGiB;
+      const vDisp = cfg.vramText || row.vramText || `${vNum.toFixed(1)} GiB`;
+      const vPct = Math.min(100, Math.round((vNum / gpu.totalVramGiB) * 100));
+      const overRam = cfg.ramRecGB > curRam;
+      const isOpen = !!expanded[`${curGpu}:${mid}`];
+      const rowCmd = cmdFor(m.slug, curOs, gpu.dual, row.mode, cfg);
+      const isBest = best && mid === best.mid;
+      const showSubMode = cfg.label && cfg.label.toLowerCase() !== row.mode.toLowerCase() && !(row.mode === "Offload" && cfg.label === "CPU offload");
+      const roleLine = showSubMode ? `${m.role} · ${cfg.label}` : m.role;
+
+      let speedBarHtml = `<span class="m-sub">${cfg.status === "unmeasured" ? "Not separately swept" : "Scales with NVMe random-read speed"}</span>`;
+      if (cfg.decodeMin !== null) {
+        const loPct = Math.max(2, Math.round((cfg.decodeMin / maxDecode) * 100));
+        const hiPct = Math.max(loPct, Math.round(((cfg.decodeMax || cfg.decodeMin) / maxDecode) * 100));
+        speedBarHtml = `
+          <div class="meter">
+            <div class="meter-range" style="left:0;width:${hiPct}%"></div>
+            <div class="meter-fill" style="width:${loPct}%"></div>
+          </div>`;
+      }
+
+      return `
+        <div class="m-row">
+          <div class="m-row-main">
+            <div>
+              <div class="m-name">${esc(m.name)}${isBest ? `<span class="pill pill-ok">Best fit</span>` : ""}</div>
+              <div class="m-role">${esc(roleLine)}</div>
+            </div>
+            <div>
+              <div class="m-cell-label">GPU memory</div>
+              <div class="m-val">${esc(vDisp)}</div>
+              <div class="meter" style="margin-top:5px;"><div class="meter-fill ${vPct > 92 ? "warn" : "pos"}" style="width:${vPct}%"></div></div>
+            </div>
+            <div>
+              <div class="m-cell-label">System RAM</div>
+              <div class="m-val">${esc(cfg.ramText)}${overRam ? `<span class="pill pill-warn">${cfg.ramRecGB} GB+</span>` : ""}</div>
+              <div class="m-sub">${cfg.ramRecGB} GB rec.</div>
+            </div>
+            <div>
+              <div class="m-cell-label">Generation speed</div>
+              <div class="m-speed-val">${esc(cfg.decodeText)}</div>
+              ${speedBarHtml}
+            </div>
+            <div class="m-row-toggle-wrap">
+              <button type="button" class="m-toggle" data-expand="${mid}" aria-expanded="${isOpen ? "true" : "false"}" aria-label="${isOpen ? "Hide" : "Show"} details for ${esc(m.name)}">${isOpen ? "Hide ▴" : "Details ▸"}</button>
+            </div>
+          </div>
+          ${isOpen ? `
+            <dl class="m-detail">
+              <div><dt>Mode &amp; context</dt><dd>${esc(row.mode)} · ${esc(cfg.ctxLabel)}</dd></div>
+              <div><dt>Prefill speed</dt><dd>${esc(cfg.prefill)}</dd></div>
+              <div><dt>Long-context decode</dt><dd>${esc(cfg.depth)}</dd></div>
+              <div><dt>RAM notes</dt><dd>${esc(cfg.ramDetail)}</dd></div>
+              <div><dt>Benchmark status</dt><dd>${esc(STATUS_LABEL[cfg.status])}</dd></div>
+              <div><dt>Quant &amp; drafter</dt><dd>${esc(m.quant)} · <code>${esc(m.drafter)}</code></dd></div>
+              ${alt ? `<div class="m-detail-wide"><dt>Alternate RAM mode (${esc(alt.label)} · ${esc(STATUS_LABEL[alt.status])})</dt><dd>${esc(alt.ramText)} (${alt.ramRecGB} GB rec.) · ${esc(alt.decodeText)}${alt.prefill !== "—" ? ` · ${esc(alt.prefill)}` : ""}</dd></div>` : ""}
+              <div class="m-detail-wide cmd-box">
+                <div class="cmd-box-head">
+                  <span>Launch command (${curOs === "win" ? "PowerShell" : "Linux"})</span>
+                  <button type="button" class="copy-btn" data-copy-text="${esc(rowCmd)}" aria-label="Copy launch command for ${esc(m.name)}">Copy</button>
+                </div>
+                <div class="cmd-box-body"><code>${esc(rowCmd)}</code></div>
+              </div>
+            </dl>
+          ` : ""}
+        </div>`;
+    }).join("");
+
+    syncOsAndQuickstart();
+    updateQuickPickStates();
   }
 
-  document.querySelectorAll('.view-btn[data-view]').forEach(function (b) {
-    b.addEventListener('click', function () {
-      curView = b.dataset.view;
-      document.querySelectorAll('.view-btn[data-view]').forEach(function (x) {
-        const act = x.dataset.view === curView;
-        x.classList.toggle('active', act);
-        x.setAttribute('aria-selected', act ? 'true' : 'false');
-      });
-      document.getElementById('view-by-gpu').classList.toggle('hidden', curView !== 'by-gpu');
-      document.getElementById('view-by-model').classList.toggle('hidden', curView !== 'by-model');
-      document.getElementById('view-all-gpus').classList.toggle('hidden', curView !== 'all-gpus');
+  function renderCompare() {
+    const el = document.getElementById("compare-content");
+    document.querySelectorAll(".sub-tab[data-cmp]").forEach(btn => {
+      btn.setAttribute("aria-pressed", btn.dataset.cmp === curCmp ? "true" : "false");
+    });
+
+    if (curCmp === "matrix") {
+      const rows = GPUS.map(g => {
+        const cells = MODEL_ORDER.map(mid => {
+          const r = g.rows[mid];
+          const c = r.configs[r.configs.length - 1];
+          const v = c.vramText || r.vramText || `${(c.vramGiB ?? r.vramGiB).toFixed(1)} GiB`;
+          if (mid === "qwen4" && r.configs.length === 2) {
+            const ssd = r.configs[0];
+            const sv = ssd.vramText || r.vramText || `${(ssd.vramGiB ?? r.vramGiB).toFixed(1)} GiB`;
+            return `<td class="num">
+              <strong>mmap: ${esc(c.decodeText)}</strong><span class="sub">${esc(v)} · ${esc(c.ramText)}</span>
+              <span class="sub" style="margin-top:5px;"><strong>SSD: ${esc(ssd.decodeText)}</strong> · ${esc(sv)} · ${esc(ssd.ramText)}</span>
+            </td>`;
+          }
+          return `<td class="num"><strong>${esc(c.decodeText)}</strong><span class="sub">${esc(v)} · ${esc(c.ramText)}</span></td>`;
+        }).join("");
+        return `<tr><td><strong>${esc(g.full)}</strong></td>${cells}</tr>`;
+      }).join("");
+      el.innerHTML = `<div class="table-wrap"><table><thead><tr><th>GPU Setup</th><th class="num">Qwen4 (mmap / SSD separate)</th><th class="num">Gemma-4</th><th class="num">Qwen3</th><th class="num">Glimmer 1.5 (short)</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      return;
+    }
+
+    const mid = curCmp;
+    const rows = GPUS.map(g => {
+      const r = g.rows[mid];
+      return r.configs.map(c => {
+        const v = c.vramText || r.vramText || `${(c.vramGiB ?? r.vramGiB).toFixed(1)} GiB`;
+        const statusCls = isMeasured(c) ? "pill-ok" : "pill-warn";
+        return `
+          <tr>
+            <td><strong>${esc(g.full)}</strong></td>
+            <td>${esc(r.mode)} · ${esc(c.label)}<span class="sub"><span class="pill ${statusCls}" style="margin:2px 0 0;">${esc(STATUS_LABEL[c.status])}</span></span></td>
+            <td class="num">${esc(v)}</td>
+            <td class="num"><strong>${esc(c.ramText)}</strong><span class="sub">${c.ramRecGB} GB rec.</span></td>
+            <td class="num"><strong>${esc(c.decodeText)}</strong><span class="sub">${esc(c.depth)}</span></td>
+            <td class="num">${esc(c.prefill)}</td>
+          </tr>`;
+      }).join("");
+    }).join("");
+    el.innerHTML = `<div class="table-wrap"><table><thead><tr><th>GPU Setup</th><th>Config &amp; Status</th><th class="num">VRAM</th><th class="num">System RAM</th><th class="num">Decode</th><th class="num">Prefill</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  async function performCopy(btn, text) {
+    const seq = (copySeq.get(btn) || 0) + 1;
+    copySeq.set(btn, seq);
+    const gseq = ++globalCopySeq;
+    const prevTimer = copyTimers.get(btn);
+    if (prevTimer) clearTimeout(prevTimer);
+    if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+    } catch (_) {
+      ok = false;
+    }
+    if (copySeq.get(btn) !== seq) return;
+    btn.classList.remove("copied", "failed");
+    btn.textContent = ok ? "Copied" : "Copy failed";
+    btn.classList.add(ok ? "copied" : "failed");
+    if (globalCopySeq === gseq) {
+      document.getElementById("copy-status").textContent = ok ? "Command copied to clipboard." : "Could not copy command to clipboard.";
+    }
+    copyTimers.set(btn, setTimeout(() => {
+      if (copySeq.get(btn) !== seq) return;
+      btn.textContent = btn.dataset.origLabel;
+      btn.classList.remove("copied", "failed");
+    }, 1500));
+  }
+
+  document.addEventListener("click", ev => {
+    const copyBtn = ev.target.closest(".copy-btn");
+    if (copyBtn) {
+      let text = copyBtn.dataset.copyText || "";
+      if (copyBtn.id === "hero-copy") text = document.getElementById("hero-cmd").textContent;
+      if (copyBtn.id === "qs-copy") text = document.getElementById("qs-cmd").textContent;
+      performCopy(copyBtn, text);
+      return;
+    }
+
+    const osBtn = ev.target.closest(".os-btn[data-os]");
+    if (osBtn) {
+      curOs = osBtn.dataset.os;
+      syncOsAndQuickstart();
+      renderMyGpu();
+      return;
+    }
+
+    const chip = ev.target.closest(".chip[data-quick]");
+    if (chip) {
+      curGpu = chip.dataset.quick;
+      document.getElementById("gpu-select").value = curGpu;
+      qsUserPinned = false;
+      syncUrl();
+      renderMyGpu();
+      return;
+    }
+
+    const exp = ev.target.closest(".m-toggle[data-expand]");
+    if (exp) {
+      const mid = exp.dataset.expand;
+      const key = `${curGpu}:${mid}`;
+      expanded[key] = !expanded[key];
+      renderMyGpu();
+      const reopened = document.querySelector(`.m-toggle[data-expand="${mid}"]`);
+      if (reopened) reopened.focus();
+      return;
+    }
+
+    const subTab = ev.target.closest(".sub-tab[data-cmp]");
+    if (subTab) {
+      curCmp = subTab.dataset.cmp;
+      renderCompare();
+      return;
+    }
+  });
+
+  document.getElementById("gpu-select").addEventListener("change", ev => {
+    curGpu = ev.target.value;
+    qsUserPinned = false;
+    syncUrl();
+    renderMyGpu();
+  });
+  document.getElementById("ram-select").addEventListener("change", ev => {
+    curRam = Number(ev.target.value);
+    qsUserPinned = false;
+    syncUrl();
+    renderMyGpu();
+  });
+  document.getElementById("qs-model-select").addEventListener("change", ev => {
+    curQsModel = ev.target.value;
+    qsUserPinned = true;
+    document.getElementById("qs-sync-note").textContent = "Manually selected for quickstart.";
+    syncOsAndQuickstart();
+  });
+
+  // Primary tablist with WAI-ARIA roving tabindex
+  const tabMy = document.getElementById("tab-my-gpu");
+  const tabCmp = document.getElementById("tab-compare");
+  const panelMy = document.getElementById("panel-my-gpu");
+  const panelCmp = document.getElementById("panel-compare");
+  function activateTab(which) {
+    const isMy = which === "my";
+    tabMy.setAttribute("aria-selected", isMy ? "true" : "false");
+    tabMy.setAttribute("tabindex", isMy ? "0" : "-1");
+    tabCmp.setAttribute("aria-selected", isMy ? "false" : "true");
+    tabCmp.setAttribute("tabindex", isMy ? "-1" : "0");
+    panelMy.classList.toggle("hidden", !isMy);
+    panelCmp.classList.toggle("hidden", isMy);
+    if (!isMy) renderCompare();
+  }
+  tabMy.addEventListener("click", () => activateTab("my"));
+  tabCmp.addEventListener("click", () => activateTab("cmp"));
+  [tabMy, tabCmp].forEach(tab => {
+    tab.addEventListener("keydown", ev => {
+      if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        const next = tab === tabMy ? tabCmp : tabMy;
+        activateTab(next === tabMy ? "my" : "cmp");
+        next.focus();
+      }
     });
   });
 
-  renderGpuPicker();
-  renderGpuDetail();
-  renderModelPicker();
-  renderModelDetail();
-  renderAllGpus();
+  populateGpuSelect();
+  renderMyGpu();
 })();
 </script>
 </body>
