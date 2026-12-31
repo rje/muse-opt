@@ -422,10 +422,8 @@ struct GenericEngine::Impl {
           ce = cuda::generic_rmsnorm_bf16(C.o_out, L.norms.post_attn_ln, nullptr, C.o_out, M, H, C.mc.norm_eps, C.stream);
         }
         if (ce == cudaSuccess) {
-          ce = cuda::generic_residual_add_scale_bf16(C.x, C.o_out, C.x, int64_t(M) * H, 1.0f, nullptr, C.stream);
-        }
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_rmsnorm_bf16(C.x, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
+          ce = cuda::generic_residual_add_rmsnorm_bf16(
+              C.x, C.o_out, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
         }
         prof_end(p_norm);
         if (ce == cudaSuccess) {
@@ -1120,10 +1118,8 @@ struct GenericEngine::Impl {
                 cap = cuda::generic_rmsnorm_bf16(C.o_out, L.norms.post_attn_ln, nullptr, C.o_out, M, H, C.mc.norm_eps, C.stream);
               }
               if (cap == cudaSuccess) {
-                cap = cuda::generic_residual_add_scale_bf16(C.x, C.o_out, C.x, int64_t(M) * H, 1.0f, nullptr, C.stream);
-              }
-              if (cap == cudaSuccess) {
-                cap = cuda::generic_rmsnorm_bf16(C.x, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
+                cap = cuda::generic_residual_add_rmsnorm_bf16(
+                    C.x, C.o_out, L.norms.pre_ffn_ln, nullptr, C.h, M, H, C.mc.norm_eps, C.stream);
               }
             }
           }

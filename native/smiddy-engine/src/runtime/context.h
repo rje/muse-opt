@@ -339,6 +339,8 @@ struct RuntimeContext {
   __nv_bfloat16* shared_gate_buf = nullptr;
   __nv_bfloat16* shared_gate_tmp = nullptr;
   size_t shared_gate_tmp_elems = 0;
+  __nv_bfloat16* shared_mid_tmp = nullptr;
+  size_t shared_mid_tmp_elems = 0;
   __nv_bfloat16* qsa_qk_buf = nullptr;
   __nv_bfloat16* qsa_q_buf = nullptr;
   __nv_bfloat16* qsa_k_buf = nullptr;
@@ -450,6 +452,7 @@ struct RuntimeContext {
     f(d_wp_exp_off);
     f(d_verify_pack);
     f(shared_gate_tmp);
+    f(shared_mid_tmp);
     f(d_red_meta);
     f(d_moe_tile_meta);
     f(d_moe_tile_exp_ids);

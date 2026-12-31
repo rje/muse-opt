@@ -129,7 +129,10 @@ std::unique_ptr<RuntimeContext> build_runtime(
     cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, opt.device_id);
     I->is_sm120 = (cc_major == 12 && cc_minor == 0);
     I->is_sm89 = (cc_major == 8 && cc_minor == 9);
-    I->use_w4a4 = I->is_sm120;
+    // Gemma-4's extreme pre_ffn_ln/down_proj activation outliers (|w| up to 512, input_scale up to 0.41)
+    // corrupt sm_120a W4A4 prefill; default Gemma-4 to W4A16 (same speed-class at small M, 100% clean).
+    const bool is_gemma4 = (mc.model_type.find("gemma4") != std::string::npos);
+    I->use_w4a4 = I->is_sm120 && !is_gemma4;
     if (const char* we = std::getenv("SMIDDY_W4A4")) {
       if (std::string(we) == "0") I->use_w4a4 = false;
       else if (std::string(we) == "1" && I->is_sm120) I->use_w4a4 = true;
@@ -400,22 +403,29 @@ std::unique_ptr<RuntimeContext> build_runtime(
     if (lm_mode == "i8" || lm_mode == "nvfp4") {
       want_quant_tied = true;
     } else if (lm_mode != "bf16" && embed_bf16_bytes >= (256ULL << 20)) {
-      uint64_t text_bytes = 0;
-      for (const auto& te : archive.entries()) {
-        if (te.name.find("vision") != std::string::npos ||
-            te.name.find(".visual.") != std::string::npos ||
-            te.name.rfind("mtp.", 0) == 0 ||
-            te.name.find("ngram_embedding") != std::string::npos) {
-          continue;
+      if (raw_ptr && (is_bf16 || is_f32) &&
+          ((mc.vocab_size % 64) == 0) && ((mc.hidden_size % 64) == 0)) {
+        // Always quantize large (>=256 MiB) tied lm_head to NVFP4 unless BF16 is explicitly requested;
+        // cuts lm_head bandwidth ~4x on 24-32 GB cards and frees VRAM for KV/experts.
+        want_quant_tied = true;
+      } else {
+        uint64_t text_bytes = 0;
+        for (const auto& te : archive.entries()) {
+          if (te.name.find("vision") != std::string::npos ||
+              te.name.find(".visual.") != std::string::npos ||
+              te.name.rfind("mtp.", 0) == 0 ||
+              te.name.find("ngram_embedding") != std::string::npos) {
+            continue;
+          }
+          text_bytes += te.nbytes;
         }
-        text_bytes += te.nbytes;
-      }
-      size_t cur_free = 0, cur_total = 0;
-      if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess) {
-        uint64_t budget = (cur_free > base_reserve_bytes + total_kv_bytes)
-                              ? (uint64_t(cur_free) - base_reserve_bytes - total_kv_bytes)
-                              : 0ULL;
-        if (text_bytes > budget) want_quant_tied = true;
+        size_t cur_free = 0, cur_total = 0;
+        if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess) {
+          uint64_t budget = (cur_free > base_reserve_bytes + total_kv_bytes)
+                                ? (uint64_t(cur_free) - base_reserve_bytes - total_kv_bytes)
+                                : 0ULL;
+          if (text_bytes > budget) want_quant_tied = true;
+        }
       }
     }
     if (want_quant_tied) {
@@ -519,23 +529,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (lm_mode == "nvfp4") {
         want_quant_untied = true;
       } else if (lm_mode != "bf16" && uint64_t(elems) * 2ULL >= (256ULL << 20)) {
-        uint64_t text_bytes = 0;
-        for (const auto& te : archive.entries()) {
-          if (te.name.find("vision") != std::string::npos ||
-              te.name.find(".visual.") != std::string::npos ||
-              te.name.rfind("mtp.", 0) == 0 ||
-              te.name.find("ngram_embedding") != std::string::npos) {
-            continue;
-          }
-          text_bytes += te.nbytes;
-        }
-        size_t cur_free = 0, cur_total = 0;
-        if (cudaMemGetInfo(&cur_free, &cur_total) == cudaSuccess) {
-          uint64_t budget = (cur_free > base_reserve_bytes + remaining_kv_bytes)
-                                ? (uint64_t(cur_free) - base_reserve_bytes - remaining_kv_bytes)
-                                : 0ULL;
-          if (text_bytes > budget) want_quant_untied = true;
-        }
+        // Always quantize large (>=256 MiB) untied BF16/F32 lm_head to NVFP4 unless BF16 is requested.
+        want_quant_untied = true;
       }
     }
     if (want_quant_untied) {
@@ -1283,9 +1278,20 @@ std::unique_ptr<RuntimeContext> build_runtime(
   if (has_shared_exp) {
     size_t s_ffn_cap = static_cast<size_t>(std::max(1, std::min(I->max_ffn, 4096)));
     I->shared_gate_tmp_elems = static_cast<size_t>(RuntimeContext::kMaxVerifyM) * 2ULL * s_ffn_cap;
+    I->shared_mid_tmp_elems = static_cast<size_t>(RuntimeContext::kMaxVerifyM) * s_ffn_cap;
     q4_ok = q4_ok && alloc_b(I->shared_mlp_out, cm * mc.hidden_size) &&
             alloc_b(I->shared_gate_buf, cm) &&
-            alloc_b(I->shared_gate_tmp, I->shared_gate_tmp_elems);
+            alloc_b(I->shared_gate_tmp, I->shared_gate_tmp_elems) &&
+            alloc_b(I->shared_mid_tmp, I->shared_mid_tmp_elems);
+    if (q4_ok && !I->aux_stream) {
+      q4_ok = (cudaStreamCreateWithFlags(&I->aux_stream, cudaStreamNonBlocking) == cudaSuccess);
+    }
+    if (q4_ok && !I->router_done_ev) {
+      q4_ok = (cudaEventCreateWithFlags(&I->router_done_ev, cudaEventDisableTiming) == cudaSuccess);
+    }
+    if (q4_ok && !I->shared_done_ev) {
+      q4_ok = (cudaEventCreateWithFlags(&I->shared_done_ev, cudaEventDisableTiming) == cudaSuccess);
+    }
   }
   if (has_qsa) {
     I->qsa_budget = mc.indexer_budget;
@@ -1482,8 +1488,8 @@ std::unique_ptr<RuntimeContext> build_runtime(
         size_t cache_bytes = slots * static_cast<size_t>(max_exp_packed_stride);
         if (cudaMalloc(&I->d_exp_cache, cache_bytes) == cudaSuccess &&
             cudaEventCreateWithFlags(&I->cache_evict_ev, cudaEventDisableTiming) == cudaSuccess &&
-            cudaEventCreateWithFlags(&I->router_done_ev, cudaEventDisableTiming) == cudaSuccess &&
-            cudaEventCreateWithFlags(&I->shared_done_ev, cudaEventDisableTiming) == cudaSuccess) {
+            (I->router_done_ev != nullptr || cudaEventCreateWithFlags(&I->router_done_ev, cudaEventDisableTiming) == cudaSuccess) &&
+            (I->shared_done_ev != nullptr || cudaEventCreateWithFlags(&I->shared_done_ev, cudaEventDisableTiming) == cudaSuccess)) {
           const int ev_count = I->max_top_k * (has_drafter ? RuntimeContext::kMaxVerifyM : 1);
           I->exp_dma_ev.assign(ev_count, nullptr);
           bool ev_ok = true;

@@ -24,6 +24,19 @@ cudaError_t generic_rmsnorm_bf16(
     float eps,
     cudaStream_t stream);
 
+// Sprint 9: Fused x_inout += res; y_norm = rmsnorm(x_inout, w, eps).
+// Writes BF16-rounded sum back to x_inout before normalizing so output matches sequential ops.
+cudaError_t generic_residual_add_rmsnorm_bf16(
+    __nv_bfloat16* x_inout,
+    const __nv_bfloat16* res,
+    const __nv_bfloat16* w_bf16,
+    const float* w_f32,
+    __nv_bfloat16* y_norm,
+    int M,
+    int K,
+    float eps,
+    cudaStream_t stream);
+
 // Embedding lookup from a BF16 table [vocab_size, hidden_size] with optional scale factor
 // (e.g. sqrt(hidden_size) for Gemma 4, 1.0f otherwise). Out-of-range token ids clamp to 0.
 cudaError_t generic_embed_bf16(
@@ -1238,6 +1251,25 @@ cudaError_t generic_moe_gpu_pack_verify(
     int32_t* d_miss_log_cnt,
     int miss_log_cap,
     cudaStream_t stream);
+
+// Sprint 9: Fused router softmax + top-K + resident MoE verify bitonic pack (single <<<1, 128>>>).
+// Supports M in [2, 8], E <= 256 (multiple of 32), top_k <= 16, M * top_k <= 128.
+cudaError_t generic_moe_router_topk_pack_verify(
+    const __nv_bfloat16* router_logits,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int M,
+    int E,
+    int top_k,
+    bool norm_topk_prob,
+    int32_t* d_exp_row_ids,
+    int32_t* d_exp_slot_ids,
+    int32_t* d_tile_meta,
+    int32_t* d_tile_exp_ids,
+    int32_t* d_n_tiles,
+    cudaStream_t stream,
+    int32_t* host_topk_ids = nullptr,
+    float* host_topk_weights = nullptr);
 
 // Sprint 8A: Row-wise BF16 -> FP8 (E4M3FN) activation quantizer for Ada (sm_89) W4A8 Marlin GEMM.
 cudaError_t generic_quant_bf16_to_fp8_e4m3(
