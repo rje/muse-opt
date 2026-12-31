@@ -9,6 +9,7 @@
 #include "smiddy/ops_sm120.h"
 
 #include <algorithm>
+#include <atomic>
 #include <vector>
 
 namespace smiddy::runtime {
@@ -1621,7 +1622,7 @@ cudaError_t RoutedMoeMlp::run(
             total_tiles = n_hit_tiles;
             pack_grouped(misses, n_miss, n_hit, total_tiles);
             if (use_zc_pack) {
-              __atomic_thread_fence(__ATOMIC_RELEASE);
+              std::atomic_thread_fence(std::memory_order_release);
               d_rows_base = ctx.d_verify_pack_host + vp_off;
             } else {
               // Copy contiguous [rows(n_assign), slots(n_assign), meta(3*n_assign), teid(total_tiles)].
