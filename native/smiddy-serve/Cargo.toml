@@ -1,6 +1,6 @@
 [package]
 name = "smiddy"
-version = "2.0.1"
+version = "3.0.0"
 edition = "2021"
 description = "Hand-tuned zero-Python CUDA inference engine & OpenAI-compatible server for everyday RTX GPUs"
 repository = "https://github.com/rje/smiddy"
