@@ -185,7 +185,7 @@ struct ServeArgs {
     /// Force dense global attention above 16K context for `--backend native`
     #[arg(long)]
     no_tidal: bool,
-    /// KV cache dtype for `--backend native`: `auto` (k8v4 on >=22 GB, nvfp4 on <22 GB), `nvfp4`, `k8v4`, or `bf16`
+    /// KV cache dtype for `--backend native`: `auto` (k8v4 on >=22 GB Ada/Blackwell, nvfp4 on Ampere/sm_86 or <22 GB), `nvfp4`, `k8v4`, or `bf16`
     #[arg(long, default_value = "auto")]
     kv_dtype: String,
     /// Optional repo/directory to pre-index into persistent Repo-SAM (0 VRAM, lossless coding acceleration)
@@ -313,10 +313,14 @@ fn resolve_use_native(spec: &str, engine_lib_exists: bool) -> Result<bool, Strin
     }
 }
 
-fn resolve_native_kv_dtype(spec: &str, vram_total_mib: u64) -> Result<(i32, &'static str), String> {
+fn resolve_native_kv_dtype(
+    spec: &str,
+    arch: Arch,
+    vram_total_mib: u64,
+) -> Result<(i32, &'static str), String> {
     match spec.to_ascii_lowercase().as_str() {
         "auto" => {
-            if vram_total_mib >= 22_000 {
+            if vram_total_mib >= 22_000 && arch != Arch::Sm86 {
                 Ok((2, "k8v4"))
             } else {
                 Ok((1, "nvfp4"))
@@ -683,7 +687,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pos_embed_path: Some(&model_dir.join("pos_embed.bin")),
             });
             let eff_vram = if split.devices.len() > 1 { split.effective_vram_mib } else { gpu.vram_total_mib };
-            let (kv_dtype, kv_label) = resolve_native_kv_dtype("auto", eff_vram)
+            let (kv_dtype, kv_label) = resolve_native_kv_dtype("auto", arch, eff_vram)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let native_offload = if split.devices.len() > 1 && split.effective_vram_mib >= 19_500 {
                 0
@@ -953,7 +957,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let want_vis = args.vision || args.vision_path.is_some();
                 let multi_gpu = split.devices.len() > 1;
                 let eff_vram = if multi_gpu { split.effective_vram_mib } else { gpu.vram_total_mib };
-                let (kv_dtype, kv_label) = resolve_native_kv_dtype(&args.kv_dtype, eff_vram)?;
+                let (kv_dtype, kv_label) = resolve_native_kv_dtype(&args.kv_dtype, arch, eff_vram)?;
                 let auto_offload = if is_generic_hf_model(&data_path)
                     || (multi_gpu && split.effective_vram_mib >= 19_500)
                 {
@@ -1086,14 +1090,16 @@ mod tests {
 
     #[test]
     fn kv_dtype_auto_and_explicit() {
-        assert_eq!(resolve_native_kv_dtype("auto", 32_607).unwrap(), (2, "k8v4"));
-        assert_eq!(resolve_native_kv_dtype("auto", 24_576).unwrap(), (2, "k8v4"));
-        assert_eq!(resolve_native_kv_dtype("auto", 16_303).unwrap(), (1, "nvfp4"));
-        assert_eq!(resolve_native_kv_dtype("auto", 12_288).unwrap(), (1, "nvfp4"));
-        assert_eq!(resolve_native_kv_dtype("nvfp4", 32_607).unwrap(), (1, "nvfp4"));
-        assert_eq!(resolve_native_kv_dtype("k8v4", 16_303).unwrap(), (2, "k8v4"));
-        assert_eq!(resolve_native_kv_dtype("bf16", 24_576).unwrap(), (0, "bf16"));
-        assert!(resolve_native_kv_dtype("int8", 24_576).is_err());
+        assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm120, 32_607).unwrap(), (2, "k8v4"));
+        assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm89, 24_576).unwrap(), (2, "k8v4"));
+        assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm86, 24_576).unwrap(), (1, "nvfp4"));
+        assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm120, 16_303).unwrap(), (1, "nvfp4"));
+        assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm86, 12_288).unwrap(), (1, "nvfp4"));
+        assert_eq!(resolve_native_kv_dtype("nvfp4", Arch::Sm120, 32_607).unwrap(), (1, "nvfp4"));
+        assert_eq!(resolve_native_kv_dtype("k8v4", Arch::Sm86, 24_576).unwrap(), (2, "k8v4"));
+        assert_eq!(resolve_native_kv_dtype("k8v4", Arch::Sm120, 16_303).unwrap(), (2, "k8v4"));
+        assert_eq!(resolve_native_kv_dtype("bf16", Arch::Sm89, 24_576).unwrap(), (0, "bf16"));
+        assert!(resolve_native_kv_dtype("int8", Arch::Sm120, 24_576).is_err());
     }
 
     #[test]

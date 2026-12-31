@@ -3339,6 +3339,14 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
     delete E; return nullptr;
   }
 
+  std::vector<std::pair<const void*, size_t>> archive_keep_ranges;
+  archive_keep_ranges.emplace_back(E->embed_q, uint64_t(mc.vocab_size) * (mc.hidden_size / 2));
+  archive_keep_ranges.emplace_back(E->embed_s, uint64_t(mc.vocab_size) * (mc.hidden_size / 16));
+  if (E->has_draft_selector) {
+    archive_keep_ranges.emplace_back(E->pred_cb, uint64_t(mc.vocab_size) * kDraftSelectorRank * 2);
+    archive_keep_ranges.emplace_back(E->succ_cb, uint64_t(mc.vocab_size) * kDraftSelectorRank * 2);
+  }
+
   auto fail = [&]() -> SmiddyEngine* { delete E; return nullptr; };
   if (cudaStreamCreate(&E->stream) != cudaSuccess ||
       cudaStreamCreateWithFlags(&E->dma_stream, cudaStreamNonBlocking) != cudaSuccess ||
@@ -3800,6 +3808,8 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
   cudaStreamSynchronize(E->stream);
   if (sq) cudaFree(sq); if (ss) cudaFree(ss); if (tb) cudaFree(tb); if (ts) cudaFree(ts);
   sq = ss = tb = ts = nullptr;
+  E->archive.advise_dontneed(archive_keep_ranges);
+  if (E->draft_archive.is_open()) E->draft_archive.advise_dontneed();
 
   bool has_prepacked_tgt = (E->archive.find("layers.0.mlp.gate_up_proj.b_pack") != nullptr) &&
                            (E->archive.find("layers.0.mlp.down_proj.b_pack") != nullptr) &&
@@ -3916,6 +3926,10 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
             !load_std(E->archive, p + ".mlp.down_proj", mc.hidden_size, mc.hidden_size, mc.ffn_dim, st.tgt_mlp_mode, false, true, L.offloaded, ssq, sss, stb, sts, st.stream, L.down, err_buf, err_cap, marlin_mode_from_int(mc.mlp_marlin_mode), true, E->enable_s6b)) {
           if (ssq) cudaFree(ssq); if (sss) cudaFree(sss); if (stb) cudaFree(stb); if (sts) cudaFree(sts); return fail();
         }
+      }
+      if (((i + 1) % 8) == 0) {
+        cudaStreamSynchronize(st.stream);
+        E->archive.advise_dontneed(archive_keep_ranges);
       }
     }
     if (s + 1 < E->stages.size()) {
@@ -4461,6 +4475,8 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
 
   topk16_bf16(E->logits, 15, mc.vocab_size, mc.vocab_padded, E->d_topk_vals, E->d_topk_ids, E->stream);
   cudaStreamSynchronize(E->stream);
+  E->archive.advise_dontneed(archive_keep_ranges);
+  if (E->draft_archive.is_open()) E->draft_archive.advise_dontneed();
   E->load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return E;
 }
