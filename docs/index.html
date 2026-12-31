@@ -204,6 +204,39 @@
     .change-list li { margin-bottom: 5px; }
     .change-list strong { color: var(--text); }
 
+    /* Per-model GPU tabs */
+    .model-tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px;
+    }
+    .tab-btn {
+      appearance: none; cursor: pointer;
+      padding: 8px 14px; border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted);
+      font-family: inherit; font-size: 0.87rem; font-weight: 600;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .tab-btn:hover { color: var(--text); border-color: var(--accent); }
+    .tab-btn.active {
+      background: var(--accent); color: #fff; border-color: transparent;
+    }
+    .model-panel { margin-bottom: 18px; }
+    .model-panel.hidden { display: none; }
+    .model-panel h3 {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      margin: 6px 0 8px; font-size: 1.08rem;
+    }
+    .mem-banner {
+      background: color-mix(in srgb, var(--surface-2) 75%, var(--surface));
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 11px 14px;
+      font-size: 0.88rem; color: var(--muted); margin: 0 0 12px;
+      line-height: 1.5;
+    }
+    .mem-banner.warn { border-left-color: var(--warn); }
+    .mem-banner strong { color: var(--text); }
+
     footer {
       border-top: 1px solid var(--border); padding: 28px 0 40px;
       color: var(--muted); font-size: 0.85rem;
@@ -275,7 +308,7 @@
         <div class="model-meta">
           <div><span>Disk</span><strong>~43 GB</strong></div>
           <div><span>VRAM (Res.)</span><strong>20.0 GiB (12G+ off.)</strong></div>
-          <div><span>Host RAM</span><strong>64 GB+ rec.*</strong></div>
+          <div><span>Host RAM</span><strong>32 GB min · 64 GB rec.*</strong></div>
         </div>
         <code class="cmd-chip">smiddy run qwen4</code>
       </div>
@@ -287,8 +320,8 @@
         </p>
         <div class="model-meta">
           <div><span>Disk</span><strong>~21 GB</strong></div>
-          <div><span>VRAM (Res.)</span><strong>18.6–20.7 GiB (12G+ off.)</strong></div>
-          <div><span>Host RAM</span><strong>32 GB+ (64 rec.)</strong></div>
+          <div><span>VRAM (Res.)</span><strong>18.6–22.6 GiB (12G+ off.)</strong></div>
+          <div><span>Host RAM</span><strong>16 GB (32 GB offload)</strong></div>
         </div>
         <code class="cmd-chip">smiddy run gemma4</code>
       </div>
@@ -300,8 +333,8 @@
         </p>
         <div class="model-meta">
           <div><span>Disk</span><strong>~18 GB</strong></div>
-          <div><span>VRAM (Res.)</span><strong>17.6 GiB (12G+ off.)</strong></div>
-          <div><span>Host RAM</span><strong>32 GB+ (64 rec.)</strong></div>
+          <div><span>VRAM (Res.)</span><strong>17.6–18.1 GiB (12G+ off.)</strong></div>
+          <div><span>Host RAM</span><strong>16 GB (32 GB offload)</strong></div>
         </div>
         <code class="cmd-chip">smiddy run qwen3</code>
       </div>
@@ -313,8 +346,8 @@
         </p>
         <div class="model-meta">
           <div><span>Disk</span><strong>~17.4 GB (19.1 vis.)</strong></div>
-          <div><span>VRAM (Res.)</span><strong>17.1–18.2 GiB (10G+ off.)</strong></div>
-          <div><span>Host RAM</span><strong>16–32 GB</strong></div>
+          <div><span>VRAM (Res.)</span><strong>14.9–18.2 GiB (10G+ off.)</strong></div>
+          <div><span>Host RAM</span><strong>16 GB (16–32 GB off.)</strong></div>
         </div>
         <code class="cmd-chip">smiddy run glimmer15</code>
       </div>
@@ -329,98 +362,391 @@
   <div class="wrap">
     <h2>What to Expect on Your GPU</h2>
     <p class="sec-sub">
-      One glance across every verified single- and dual-card RTX setup (decode <strong>tok/s</strong>, greedy <code>temp=0</code>, Q4 KV cache). Every <strong>smiddy</strong> run passed long-context NIAH recall. On dual GPUs, <strong>PP</strong> is default (<code>--gpu-split all</code>); <strong>TP=2</strong> is opt-in (<code>SMIDDY_TP=1</code>).
+      Memory and speed vary a lot by model, so pick a model below for exact <strong>VRAM used</strong>, <strong>System RAM needed</strong>, decode speed, and prefill (greedy <code>temp=0</code>, Q4 KV cache). Every <strong>smiddy</strong> run passed long-context NIAH recall. On dual GPUs, weights split across both cards (<strong>~8–11 GiB per GPU</strong>, leaving the rest free for OS/context/other apps); <strong>PP</strong> is default (<code>--gpu-split all</code>) and <strong>TP=2</strong> is opt-in (<code>SMIDDY_TP=1</code>).
     </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>GPU Setup</th>
-            <th>VRAM / Host RAM</th>
-            <th>Qwen4<span class="sub">35B-A3B</span></th>
-            <th>Gemma-4<span class="sub">31B dense</span></th>
-            <th>Qwen3<span class="sub">30B-A3B</span></th>
-            <th>Glimmer 1.5<span class="sub">30B dense</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>1× RTX 3060</strong> (12 GB)<span class="sub"><span class="pill pill-mode">offload</span> · 32K</span></td>
-            <td class="num">11.5 GiB<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">157 tok/s</span><span class="sub">18× llama.cpp</span></td>
-            <td class="num">10–12 tok/s<span class="sub">5.4× llama.cpp</span></td>
-            <td class="num"><span class="hl">121–167 tok/s</span><span class="sub">9.8× llama.cpp</span></td>
-            <td class="num">6–25 tok/s<span class="sub">32K edit: 31.5</span></td>
-          </tr>
-          <tr>
-            <td><strong>1× RTX 5080</strong> (16 GB)<span class="sub"><span class="pill pill-mode">offload</span> · local probe</span></td>
-            <td class="num">15.3 GiB<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">187 tok/s</span><span class="sub">96K: 114 tok/s</span></td>
-            <td class="num">60 tok/s<span class="sub">24K: 39 tok/s</span></td>
-            <td class="num">104 tok/s<span class="sub">24K: 66 tok/s</span></td>
-            <td class="num"><span class="hl">274–743 tok/s</span><span class="sub">52/60 SWE-bench</span></td>
-          </tr>
-          <tr>
-            <td><strong>1× RTX 3090</strong> (24 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · 32K–128K</span></td>
-            <td class="num">18–23 GiB<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">392 tok/s</span><span class="sub">96K: 277 tok/s</span></td>
-            <td class="num">59–68 tok/s<span class="sub">24K: 54 tok/s</span></td>
-            <td class="num"><span class="hl">238–305 tok/s</span><span class="sub">24K: 148 tok/s</span></td>
-            <td class="num">34–125 tok/s<span class="sub">NVFP4 edit: 317</span></td>
-          </tr>
-          <tr>
-            <td><strong>1× RTX 4090</strong> (24 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · 32K–128K</span></td>
-            <td class="num">18–23 GiB<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">603–627 tok/s</span><span class="sub">96K: 444 tok/s</span></td>
-            <td class="num">100–118 tok/s<span class="sub">24K: 102 tok/s</span></td>
-            <td class="num"><span class="hl">375–434 tok/s</span><span class="sub">24K: 240 tok/s</span></td>
-            <td class="num">63–259 tok/s<span class="sub">32K edit: 640</span></td>
-          </tr>
-          <tr>
-            <td><strong>1× RTX 5090</strong> (32 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · 32K–128K</span></td>
-            <td class="num">18–21 GiB<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">688–860 tok/s</span><span class="sub">96K: 600 tok/s</span></td>
-            <td class="num"><span class="hl">175–220 tok/s</span><span class="sub">24K: 168 tok/s</span></td>
-            <td class="num"><span class="hl">546–767 tok/s</span><span class="sub">24K: 350 tok/s</span></td>
-            <td class="num"><span class="hl">106–431 tok/s</span><span class="sub">256K edit: 1,091</span></td>
-          </tr>
-          <tr>
-            <td><strong>2× RTX 3060</strong> (24 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP 32K</span></td>
-            <td class="num">~9.5 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">156 tok/s</span><span class="sub">2.3× llama.cpp</span></td>
-            <td class="num">26–43 tok/s<span class="sub">1.5–2.5× llama.cpp</span></td>
-            <td class="num"><span class="hl">139–169 tok/s</span><span class="sub">llama.cpp OOM</span></td>
-            <td class="num">15–60 tok/s<span class="sub">24K: 60 tok/s</span></td>
-          </tr>
-          <tr>
-            <td><strong>2× RTX 3090</strong> (48 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP / TP=2</span></td>
-            <td class="num">~10.5 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">442 tok/s</span> TP=2<span class="sub">PP: 373 · 96K: 313</span></td>
-            <td class="num"><span class="hl">82–106 tok/s</span> TP=2<span class="sub">PP: 65 · 96K: 2.2× PP</span></td>
-            <td class="num"><span class="hl">301–380 tok/s</span> TP=2<span class="sub">PP: 264 · 24K: 201</span></td>
-            <td class="num">—<span class="sub">(use 1×3090 / .ptd)</span></td>
-          </tr>
-          <tr>
-            <td><strong>2× RTX 4090</strong> (48 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP / TP=2</span></td>
-            <td class="num">~10.8 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">606 tok/s</span> TP=2<span class="sub">PP: 575 · 24K: 499</span></td>
-            <td class="num"><span class="hl">142–165 tok/s</span> TP=2<span class="sub">PP: 116 · 24K: 149</span></td>
-            <td class="num"><span class="hl">402–558 tok/s</span> TP=2<span class="sub">PP: 371 · 24K: 316</span></td>
-            <td class="num">65–256 tok/s<span class="sub">PP · 128K: 86</span></td>
-          </tr>
-          <tr>
-            <td><strong>2× RTX 5090</strong> (64 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP best*</span></td>
-            <td class="num">~10.5 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
-            <td class="num"><span class="hl">649–819 tok/s</span> PP<span class="sub">96K: 558 (beats QEng)</span></td>
-            <td class="num"><span class="hl">174–218 tok/s</span> PP<span class="sub">TP=2 96K: 78 (+30%)</span></td>
-            <td class="num"><span class="hl">540–737 tok/s</span> PP<span class="sub">24K: 333 tok/s</span></td>
-            <td class="num"><span class="hl">104–419 tok/s</span> PP<span class="sub">128K: 134 tok/s</span></td>
-          </tr>
-        </tbody>
-      </table>
+
+    <div class="model-tabs" role="tablist" aria-label="Select model hardware table">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="qwen4">Qwen4 (35B-A3B)</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="gemma4">Gemma-4 (31B)</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="qwen3">Qwen3 (30B-A3B)</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="glimmer15">Glimmer 1.5 (30B)</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="all">Show All 4</button>
     </div>
+
+    <div class="model-panel" data-panel="qwen4">
+      <h3><code>qwen4</code> — Qwen4-35B-A3B <span class="pill pill-custom">Custom NVFP4</span></h3>
+      <div class="mem-banner warn">
+        <strong>Why Qwen4 wants 32–64 GB System RAM even on 1×/2× 5090:</strong> Qwen4’s <strong>22 GB FP8 PLE n-gram table</strong> stays memory-mapped in host RAM page cache (0 VRAM) on <em>every</em> GPU setup. The transformer weights + KV fit in <strong>~20 GiB total VRAM</strong> (so 2×5090 uses ~10.1 + 10.6 GiB/GPU). 32 GB RAM is the floor when resident; <strong>64 GB+</strong> keeps lookups hot and covers CPU-offloaded experts on 12–16 GB cards.
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>GPU Setup</th>
+              <th>Mode</th>
+              <th>VRAM Used</th>
+              <th>System RAM</th>
+              <th>Decode Speed</th>
+              <th>Prefill</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1× RTX 3060</strong> (12 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 32K</td>
+              <td class="num">11.4 GiB</td>
+              <td class="num">64 GB rec.<span class="sub">22 GB PLE + ~9 GB off.</span></td>
+              <td class="num"><span class="hl">157 tok/s</span><span class="sub">24K: 131 tok/s</span></td>
+              <td class="num">2,153 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5080</strong> (16 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 128K probe</td>
+              <td class="num">15.3 GiB</td>
+              <td class="num">64 GB rec.<span class="sub">22 GB PLE + ~5 GB off.</span></td>
+              <td class="num"><span class="hl">187 tok/s</span><span class="sub">96K: 114 tok/s</span></td>
+              <td class="num">3,772 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 3090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 128K</td>
+              <td class="num">20.1 GiB<span class="sub">19.5 GiB @ 32K</span></td>
+              <td class="num">32–64 GB<span class="sub">22 GB PLE in RAM</span></td>
+              <td class="num"><span class="hl">392–468 tok/s</span><span class="sub">96K: 277 tok/s</span></td>
+              <td class="num">5,192 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 4090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 128K</td>
+              <td class="num">20.0 GiB<span class="sub">19.4 GiB @ 32K</span></td>
+              <td class="num">32–64 GB<span class="sub">22 GB PLE in RAM</span></td>
+              <td class="num"><span class="hl">569–627 tok/s</span><span class="sub">96K: 444 tok/s</span></td>
+              <td class="num">8,696 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5090</strong> (32 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 128K</td>
+              <td class="num">20.0 GiB<span class="sub">19.5 GiB @ 32K</span></td>
+              <td class="num">32–64 GB<span class="sub">22 GB PLE in RAM</span></td>
+              <td class="num"><span class="hl">688–860 tok/s</span><span class="sub">96K: 600 tok/s</span></td>
+              <td class="num">14,244 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 3060</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP res.</span> 32K</td>
+              <td class="num">18.9 GiB total<span class="sub">9.6 + 9.2 GiB / GPU</span></td>
+              <td class="num">32–64 GB<span class="sub">22 GB PLE in RAM</span></td>
+              <td class="num"><span class="hl">156–172 tok/s</span><span class="sub">24K: 132 tok/s</span></td>
+              <td class="num">1,666 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 3090</strong> (48 GB)</td>
+              <td><span class="pill pill-mode">TP=2</span> 128K</td>
+              <td class="num">20.6 GiB total<span class="sub">10.6 + 10.0 GiB / GPU</span></td>
+              <td class="num">32–64 GB<span class="sub">22 GB PLE in RAM</span></td>
+              <td class="num"><span class="hl">442–451 tok/s</span><span class="sub">96K: 313 · PP: 373</span></td>
+              <td class="num">4,295 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 4090</strong> (48 GB)</td>
+              <td><span class="pill pill-mode">TP=2</span> 128K</td>
+              <td class="num">20.9 GiB total<span class="sub">10.7 + 10.2 GiB / GPU</span></td>
+              <td class="num">32–64 GB<span class="sub">22 GB PLE in RAM</span></td>
+              <td class="num"><span class="hl">606 tok/s</span><span class="sub">24K: 499 · 96K: 445</span></td>
+              <td class="num">6,198 tok/s<span class="sub">PP: 8,081</span></td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 5090</strong> (64 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP default</span> 128K</td>
+              <td class="num">20.7 GiB total<span class="sub">10.1 + 10.6 GiB / GPU</span></td>
+              <td class="num">32–64 GB<span class="sub">22 GB PLE in RAM</span></td>
+              <td class="num"><span class="hl">649–819 tok/s</span><span class="sub">96K: 558 tok/s</span></td>
+              <td class="num">12,493 tok/s</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="model-panel" data-panel="gemma4">
+      <h3><code>gemma4</code> — Gemma-4-31B-IT <span class="pill pill-custom">Custom NVFP4</span></h3>
+      <div class="mem-banner">
+        <strong>No PLE table — 16 GB System RAM is plenty when resident.</strong> Gemma-4 fits in <strong>~18.6–22.6 GiB total VRAM</strong> (so dual-GPU setups put ~9–11.6 GiB on each card and leave the rest free). When resident on 24 GB+ single cards or any 2×12 GB+ pair, host RAM usage is only <strong>~2–3 GB</strong>. You only need <strong>32 GB RAM</strong> when offloading layers on 12–16 GB single GPUs.
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>GPU Setup</th>
+              <th>Mode</th>
+              <th>VRAM Used</th>
+              <th>System RAM</th>
+              <th>Decode Speed</th>
+              <th>Prefill</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1× RTX 3060</strong> (12 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 32K</td>
+              <td class="num">11.5 GiB</td>
+              <td class="num">32 GB<span class="sub">~10 GB offloaded</span></td>
+              <td class="num">10–12 tok/s<span class="sub">24K: 12 tok/s</span></td>
+              <td class="num">340 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5080</strong> (16 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 32K probe</td>
+              <td class="num">15.3 GiB</td>
+              <td class="num">32 GB<span class="sub">~6 GB offloaded</span></td>
+              <td class="num">60 tok/s<span class="sub">24K: 39 tok/s</span></td>
+              <td class="num">1,099 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 3090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K / 128K</td>
+              <td class="num">20.4 / 22.6 GiB</td>
+              <td class="num">16 GB<span class="sub">~2–3 GB used</span></td>
+              <td class="num">59–68 tok/s<span class="sub">24K: 54 · 96K: 23</span></td>
+              <td class="num">1,046 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 4090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K / 128K</td>
+              <td class="num">20.3 / 22.5 GiB</td>
+              <td class="num">16 GB<span class="sub">~2–3 GB used</span></td>
+              <td class="num">100–118 tok/s<span class="sub">24K: 102 · 96K: 45</span></td>
+              <td class="num">2,229 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5090</strong> (32 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K / 128K</td>
+              <td class="num">18.6 / 20.7 GiB</td>
+              <td class="num">16 GB<span class="sub">~2–3 GB used</span></td>
+              <td class="num"><span class="hl">175–220 tok/s</span><span class="sub">24K: 168 · 96K: 57</span></td>
+              <td class="num">3,092 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 3060</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP res.</span> 32K</td>
+              <td class="num">18.1 GiB total<span class="sub">8.8 + 9.3 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~2–3 GB used</span></td>
+              <td class="num">26–43 tok/s<span class="sub">24K: 22 tok/s</span></td>
+              <td class="num">651 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 3090</strong> (48 GB)</td>
+              <td><span class="pill pill-mode">TP=2</span> 128K</td>
+              <td class="num">21.6 GiB total<span class="sub">11.5 + 10.1 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~2–3 GB used</span></td>
+              <td class="num"><span class="hl">82–106 tok/s</span><span class="sub">24K: 88 · 96K: 36</span></td>
+              <td class="num">1,044 tok/s<span class="sub">PP: 1,620</span></td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 4090</strong> (48 GB)</td>
+              <td><span class="pill pill-mode">TP=2</span> 128K</td>
+              <td class="num">21.9 GiB total<span class="sub">11.6 + 10.3 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~2–3 GB used</span></td>
+              <td class="num"><span class="hl">142–165 tok/s</span><span class="sub">24K: 149 · 96K: 70</span></td>
+              <td class="num">1,759 tok/s<span class="sub">PP: 4,131</span></td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 5090</strong> (64 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP default</span> 128K</td>
+              <td class="num">21.3 GiB total<span class="sub">10.2 + 11.2 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~2–3 GB used</span></td>
+              <td class="num"><span class="hl">174–218 tok/s</span><span class="sub">24K: 169 · TP=2 96K: 78</span></td>
+              <td class="num">5,375 tok/s</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="model-panel" data-panel="qwen3">
+      <h3><code>qwen3</code> — Qwen3-30B-A3B <span class="pill pill-stock">Stock FP4</span></h3>
+      <div class="mem-banner">
+        <strong>No PLE table — 16 GB System RAM is plenty when resident.</strong> Qwen3 fits in <strong>~17.1–18.2 GiB total VRAM</strong> (~8.4–9.3 GiB per GPU on dual-card rigs). Resident single-card (24 GB+) and dual-GPU runs only use <strong>~1–2 GB host RAM</strong>; <strong>32 GB RAM</strong> is only needed when offloading experts on 12–16 GB single GPUs.
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>GPU Setup</th>
+              <th>Mode</th>
+              <th>VRAM Used</th>
+              <th>System RAM</th>
+              <th>Decode Speed</th>
+              <th>Prefill</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1× RTX 3060</strong> (12 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 32K</td>
+              <td class="num">11.4 GiB</td>
+              <td class="num">32 GB<span class="sub">~7 GB experts off.</span></td>
+              <td class="num"><span class="hl">121–167 tok/s</span><span class="sub">24K: 59 tok/s</span></td>
+              <td class="num">1,248 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5080</strong> (16 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 32K probe</td>
+              <td class="num">15.3 GiB</td>
+              <td class="num">32 GB<span class="sub">~3 GB experts off.</span></td>
+              <td class="num">104–111 tok/s<span class="sub">24K: 66 tok/s</span></td>
+              <td class="num">3,063 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 3090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K</td>
+              <td class="num">17.8 GiB</td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">238–305 tok/s</span><span class="sub">24K: 148 tok/s</span></td>
+              <td class="num">2,708 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 4090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K</td>
+              <td class="num">18.0 GiB</td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">375–434 tok/s</span><span class="sub">24K: 240 tok/s</span></td>
+              <td class="num">6,476 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5090</strong> (32 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K</td>
+              <td class="num">17.6 GiB</td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">546–767 tok/s</span><span class="sub">24K: 350 tok/s</span></td>
+              <td class="num">9,621 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 3060</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP res.</span> 32K</td>
+              <td class="num">17.1 GiB total<span class="sub">8.7 + 8.4 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">139–169 tok/s</span><span class="sub">24K: 67 tok/s</span></td>
+              <td class="num">1,161 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 3090</strong> (48 GB)</td>
+              <td><span class="pill pill-mode">TP=2</span> 32K</td>
+              <td class="num">17.8 GiB total<span class="sub">9.1 + 8.7 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">301–380 tok/s</span><span class="sub">24K: 201 tok/s</span></td>
+              <td class="num">3,367 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 4090</strong> (48 GB)</td>
+              <td><span class="pill pill-mode">TP=2</span> 32K</td>
+              <td class="num">18.1 GiB total<span class="sub">9.3 + 8.8 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">402–558 tok/s</span><span class="sub">24K: 316 tok/s</span></td>
+              <td class="num">5,020 tok/s<span class="sub">PP: 6,113</span></td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 5090</strong> (64 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP default</span> 32K</td>
+              <td class="num">18.2 GiB total<span class="sub">8.9 + 9.3 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">540–737 tok/s</span><span class="sub">24K: 333 tok/s</span></td>
+              <td class="num">8,442 tok/s</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="model-panel" data-panel="glimmer15">
+      <h3><code>glimmer15</code> — Muse Glimmer 1.5 (30B) <span class="pill pill-stock">Exact Meta INT4</span></h3>
+      <div class="mem-banner">
+        <strong>Smallest VRAM footprint — 16 GB System RAM is plenty when resident.</strong> Glimmer 1.5 fits in <strong>~14.8–16.2 GiB total VRAM</strong> at 32K–128K (<strong>18.2 GiB</strong> at 480K on 1×5090), splitting to <strong>~7.5–8.3 GiB per GPU</strong> on dual rigs. Host RAM stays at <strong>~1–2 GB</strong> when resident; <strong>16–32 GB</strong> covers offloading on 12–16 GB single cards. <em>(<code>2×3090</code> was not separately benchmarked — fits resident in ~8 GiB/GPU PP or on a single 3090.)</em>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>GPU Setup</th>
+              <th>Mode</th>
+              <th>VRAM Used</th>
+              <th>System RAM</th>
+              <th>Decode Speed</th>
+              <th>Prefill</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1× RTX 3060</strong> (12 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 32K</td>
+              <td class="num">9.9 GiB</td>
+              <td class="num">16–32 GB<span class="sub">~7 GB offloaded</span></td>
+              <td class="num">6–25 tok/s<span class="sub">32K edit: 31.5</span></td>
+              <td class="num">612 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5080</strong> (16 GB)</td>
+              <td><span class="pill pill-mode">offload</span> 32K–128K</td>
+              <td class="num">15.3 GiB</td>
+              <td class="num">16–32 GB<span class="sub">~3 GB offloaded</span></td>
+              <td class="num"><span class="hl">274–743 tok/s</span><span class="sub">52/60 SWE-bench</span></td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 3090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K</td>
+              <td class="num">14.9 GiB</td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num">34–125 tok/s<span class="sub">edit: 317</span></td>
+              <td class="num">1,528 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 4090</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K</td>
+              <td class="num">15.0 GiB</td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num">63–259 tok/s<span class="sub">edit: 640</span></td>
+              <td class="num">4,758 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>1× RTX 5090</strong> (32 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">resident</span> 32K / 480K</td>
+              <td class="num">14.8 / 18.2 GiB</td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">106–431 tok/s</span><span class="sub">480K: 271–369</span></td>
+              <td class="num">9,207 tok/s<span class="sub">480K: 7,511</span></td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 3060</strong> (24 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP res.</span> 32K</td>
+              <td class="num">15.3 GiB total<span class="sub">7.5 + 7.7 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num">15–60 tok/s<span class="sub">24K: 60 tok/s</span></td>
+              <td class="num">604 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 4090</strong> (48 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP res.</span> 128K</td>
+              <td class="num">16.2 GiB total<span class="sub">8.3 + 8.0 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num">65–256 tok/s<span class="sub">96K: 86 tok/s</span></td>
+              <td class="num">4,414 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>2× RTX 5090</strong> (64 GB)</td>
+              <td><span class="pill pill-stock" style="margin:0;">PP res.</span> 128K</td>
+              <td class="num">16.0 GiB total<span class="sub">8.1 + 7.8 GiB / GPU</span></td>
+              <td class="num">16 GB<span class="sub">~1–2 GB used</span></td>
+              <td class="num"><span class="hl">104–419 tok/s</span><span class="sub">96K: 134 tok/s</span></td>
+              <td class="num">10,755 tok/s</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <p class="note">
-      <strong>Requirements:</strong> NVIDIA RTX 30/40/50 (<code>sm_86+</code>; A6000/L40S covered), <strong>driver ≥ 580</strong> (595+ rec.), AVX2 CPU, Linux <code>glibc ≥ 2.35</code> or Windows x64. <strong>PCIe lanes:</strong> critical on 12–16 GB offload cards and <code>SMIDDY_TP=1</code> (no NVLink — mapped pinned host bounce); zero impact on 24–32 GB resident single-card or PP. *On <code>2×5090</code> without NVLink, default PP beats <code>SMIDDY_TP=1</code> on short/prefill/MoE because each 5090 step is already ~5 ms. <strong>Desktop GPU tip:</strong> start with <code>--context 32768</code> if a display shares a 12–16 GB card.
+      <strong>Requirements:</strong> NVIDIA RTX 30/40/50 (<code>sm_86+</code>; A6000/L40S covered), <strong>driver ≥ 580</strong> (595+ rec.), AVX2 CPU, Linux <code>glibc ≥ 2.35</code> or Windows x64. <strong>PCIe lanes:</strong> critical on 12–16 GB offload cards and <code>SMIDDY_TP=1</code> (no NVLink — mapped pinned host bounce); zero impact on 24–32 GB resident single-card or PP. On <code>2×5090</code> without NVLink, default PP beats <code>SMIDDY_TP=1</code> on short/prefill/MoE because each 5090 step is already ~5 ms. <strong>Desktop GPU tip:</strong> start with <code>--context 32768</code> if a display shares a 12–16 GB card.
     </p>
   </div>
 </section>
@@ -610,5 +936,26 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   </div>
 </footer>
 
+<script>
+  (function () {
+    const btns = document.querySelectorAll('.tab-btn[data-tab]');
+    const panels = document.querySelectorAll('.model-panel[data-panel]');
+    function selectTab(id) {
+      btns.forEach(function (b) {
+        const active = b.dataset.tab === id;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      panels.forEach(function (p) {
+        const show = id === 'all' || p.dataset.panel === id;
+        p.classList.toggle('hidden', !show);
+      });
+    }
+    btns.forEach(function (b) {
+      b.addEventListener('click', function () { selectTab(b.dataset.tab); });
+    });
+    selectTab('qwen4');
+  })();
+</script>
 </body>
 </html>
