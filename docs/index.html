@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>smiddy — Fast Zero-Python CUDA Inference for Qwen4, Gemma-4, Qwen3 &amp; Glimmer 1.5</title>
-  <meta name="description" content="Zero-Python C++/CUDA + Rust inference engine for Qwen4-35B-A3B, Gemma-4-31B-IT, Qwen3-30B-A3B, and Muse Glimmer 1.5 on single and dual NVIDIA RTX 30/40/50 GPUs." />
+  <title>smiddy — Simple, Fast Local Inference for Everyday RTX GPUs</title>
+  <meta name="description" content="Zero-Python C++/CUDA + Rust inference engine for Qwen4-35B-A3B, Gemma-4-31B-IT, Qwen3-30B-A3B, and Muse Glimmer 1.5 across RTX 3060 to dual RTX 5090 rigs." />
   <style>
     :root {
       --bg: #0b0f17;
@@ -18,7 +18,7 @@
       --warn: #fbbf24;
       --danger: #f87171;
       --radius: 14px;
-      --maxw: 1140px;
+      --maxw: 1120px;
     }
     @media (prefers-color-scheme: light) {
       :root {
@@ -69,7 +69,7 @@
     .nav-links a:hover { color: var(--text); text-decoration: none; }
 
     /* Hero */
-    .hero { padding: 54px 0 38px; }
+    .hero { padding: 52px 0 36px; }
     .badge {
       display: inline-block; padding: 4px 12px; border-radius: 999px;
       background: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -78,15 +78,15 @@
       margin-bottom: 14px;
     }
     h1 {
-      font-size: clamp(1.95rem, 4.2vw, 2.9rem);
+      font-size: clamp(1.95rem, 4.2vw, 2.85rem);
       line-height: 1.12; letter-spacing: -0.03em; margin: 0 0 14px;
-      max-width: 860px;
+      max-width: 840px;
     }
     .lead {
       font-size: clamp(1.02rem, 1.6vw, 1.15rem);
-      color: var(--muted); max-width: 780px; margin: 0 0 24px;
+      color: var(--muted); max-width: 760px; margin: 0 0 24px;
     }
-    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 26px; }
     .btn {
       display: inline-flex; align-items: center; gap: 8px;
       padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 0.93rem;
@@ -103,23 +103,23 @@
     }
     .stat {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 15px 17px;
+      border-radius: var(--radius); padding: 14px 16px;
     }
-    .stat-num { font-size: 1.42rem; font-weight: 800; letter-spacing: -0.02em; color: var(--accent-2); }
+    .stat-num { font-size: 1.4rem; font-weight: 800; letter-spacing: -0.02em; color: var(--accent-2); }
     .stat-label { font-size: 0.84rem; color: var(--muted); margin-top: 3px; }
 
     /* Sections */
-    section { padding: 42px 0; border-top: 1px solid var(--border); }
-    h2 { font-size: clamp(1.38rem, 2.4vw, 1.82rem); letter-spacing: -0.02em; margin: 0 0 10px; }
-    h3 { margin: 22px 0 8px; font-size: 1.05rem; }
-    .sec-sub { color: var(--muted); max-width: 860px; margin: 0 0 18px; font-size: 0.96rem; }
+    section { padding: 40px 0; border-top: 1px solid var(--border); }
+    h2 { font-size: clamp(1.38rem, 2.4vw, 1.8rem); letter-spacing: -0.02em; margin: 0 0 8px; }
+    h3 { margin: 20px 0 8px; font-size: 1.04rem; }
+    .sec-sub { color: var(--muted); max-width: 820px; margin: 0 0 18px; font-size: 0.95rem; }
     .note { color: var(--muted); font-size: 0.84rem; margin: 10px 0 0; line-height: 1.5; }
 
     /* Pills */
     .pill {
       display: inline-block; padding: 2px 8px; border-radius: 999px;
-      font-size: 0.72rem; font-weight: 700; letter-spacing: 0.02em;
-      vertical-align: middle; margin-left: 6px;
+      font-size: 0.71rem; font-weight: 700; letter-spacing: 0.02em;
+      vertical-align: middle;
     }
     .pill-custom {
       background: color-mix(in srgb, var(--warn) 18%, transparent);
@@ -131,6 +131,11 @@
       color: var(--accent-2);
       border: 1px solid color-mix(in srgb, var(--accent-2) 32%, transparent);
     }
+    .pill-mode {
+      background: color-mix(in srgb, var(--accent) 14%, transparent);
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    }
     .pill-pass { color: var(--accent-2); font-weight: 700; }
     .pill-fail { color: var(--danger); font-weight: 700; }
 
@@ -140,31 +145,40 @@
       background: var(--surface); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 18px 20px;
     }
-    .card h3 { margin: 0 0 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+    .card h3 { margin: 0 0 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .card p, .card ul { margin: 0; color: var(--muted); font-size: 0.91rem; }
     .card ul { padding-left: 18px; }
     .card li { margin-bottom: 5px; }
     .card strong { color: var(--text); }
+    .cmd-chip {
+      display: block; margin-top: 12px; padding: 8px 11px;
+      background: #0d1320; color: #e2e8f0; border: 1px solid #253047;
+      border-radius: 9px; font-size: 0.82rem;
+    }
     .model-meta {
       display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
       font-size: 0.8rem;
     }
-    .model-meta div span { display: block; color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .model-meta div span { display: block; color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; }
     .model-meta div strong { color: var(--text); }
 
     /* Tables */
     .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-    th, td { padding: 10px 11px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { padding: 11px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
     th {
-      background: var(--surface-2); font-size: 0.74rem; text-transform: uppercase;
+      background: var(--surface-2); font-size: 0.73rem; text-transform: uppercase;
       letter-spacing: 0.04em; color: var(--muted); white-space: nowrap;
     }
     td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
     tr:last-child td { border-bottom: none; }
     .hl { font-weight: 700; color: var(--accent-2); }
     .sub { display: block; font-size: 0.76rem; color: var(--muted); margin-top: 2px; font-weight: 400; white-space: normal; }
+
+    /* Compact details tables */
+    details table { font-size: 0.83rem; }
+    details th, details td { padding: 9px 10px; }
 
     /* Code & Callouts */
     pre {
@@ -175,7 +189,7 @@
     .callout {
       background: color-mix(in srgb, var(--accent) 8%, var(--surface));
       border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
-      border-radius: var(--radius); padding: 14px 17px; font-size: 0.9rem; color: var(--text);
+      border-radius: var(--radius); padding: 13px 16px; font-size: 0.89rem; color: var(--text);
     }
     .callout-warn {
       background: color-mix(in srgb, var(--warn) 9%, var(--surface));
@@ -183,10 +197,10 @@
     }
     details {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 13px 17px; margin-top: 14px;
+      border-radius: var(--radius); padding: 13px 17px; margin-top: 12px;
     }
-    summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 0.93rem; }
-    .change-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.9rem; }
+    summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 0.94rem; }
+    .change-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.89rem; }
     .change-list li { margin-bottom: 5px; }
     .change-list strong { color: var(--text); }
 
@@ -204,11 +218,9 @@
     <a class="brand" href="#">smiddy · v3.0.0</a>
     <div class="nav-links">
       <a href="#models">Models</a>
+      <a href="#expect">Your GPU</a>
       <a href="#quickstart">Quickstart</a>
-      <a href="#hardware">Hardware</a>
-      <a href="#benchmarks">Benchmarks</a>
-      <a href="#multigpu">Multi-GPU</a>
-      <a href="#compare">Comparisons</a>
+      <a href="#details">Detailed Benchmarks</a>
       <a href="#changelog">Changelog</a>
     </div>
   </div>
@@ -217,32 +229,32 @@
 <header class="hero">
   <div class="wrap">
     <span class="badge">v3.0.0 · Apache-2.0 · Zero libcublas · sm_86 / sm_89 / sm_120a · Linux &amp; Windows</span>
-    <h1>One-command, zero-Python CUDA inference for 30B–35B models on everyday RTX GPUs.</h1>
+    <h1>Fast, zero-Python CUDA inference for 30B–35B models on everyday RTX GPUs.</h1>
     <p class="lead">
-      <strong>smiddy</strong> is a standalone C++/CUDA engine and Rust OpenAI-compatible server with hand-tuned Marlin NVFP4/INT4 kernels, speculative drafting, and zero-NCCL multi-GPU scaling. Run <strong>Qwen4-35B-A3B</strong>, <strong>Gemma-4-31B-IT</strong>, <strong>Qwen3-30B-A3B</strong>, and <strong>Muse Glimmer 1.5</strong> from a single binary — no Python, PyTorch, or CUDA toolkit install required.
+      Pick a model, run one command. <strong>smiddy</strong> downloads the weights, tokenizer, and speculative drafter, then serves an OpenAI-compatible API across single or dual RTX 30/40/50 GPUs — no Python, PyTorch, or CUDA toolkit needed.
     </p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="#quickstart">Quickstart</a>
+      <a class="btn btn-primary" href="#expect">What to Expect on Your GPU</a>
+      <a class="btn" href="#quickstart">Quickstart</a>
       <a class="btn" href="#models">Supported Models</a>
-      <a class="btn" href="#benchmarks">Benchmarks</a>
-      <a class="btn" href="https://github.com/rje/smiddy">GitHub Repo</a>
+      <a class="btn" href="https://github.com/rje/smiddy">GitHub</a>
     </div>
     <div class="hero-stats">
       <div class="stat">
         <div class="stat-num">4 Built-In Models</div>
-        <div class="stat-label"><code>smiddy run qwen4 | gemma4 | qwen3 | glimmer15</code> auto-downloads weights, tokenizers &amp; companion drafters</div>
-      </div>
-      <div class="stat">
-        <div class="stat-num">Up to 860 tok/s</div>
-        <div class="stat-label">Qwen4-35B-A3B 128K on RTX 5090 (688 med / 860 bat, 600.4 @ 96K NIAH PASS, 14,244 tok/s prefill)</div>
+        <div class="stat-label"><code>qwen4</code>, <code>gemma4</code>, <code>qwen3</code>, and <code>glimmer15</code> — auto-downloaded with drafters</div>
       </div>
       <div class="stat">
         <div class="stat-num">157 tok/s on 12 GB</div>
-        <div class="stat-label">Qwen4 on a single RTX 3060 (18× faster than <code>llama.cpp</code>’s 8.7 tok/s) via hot-expert LRU pooling</div>
+        <div class="stat-label">Qwen4-35B-A3B on a single RTX 3060 (<strong>18× faster</strong> than <code>llama.cpp</code>)</div>
       </div>
       <div class="stat">
-        <div class="stat-num">PP + Opt-In TP=2</div>
-        <div class="stat-label">Zero-NCCL multi-GPU over PCIe; <code>SMIDDY_TP=1</code> boosts 2×3090 to 442 Qwen4 / 88 Gemma-4 @ 24K / 301 Qwen3</div>
+        <div class="stat-num">688–860 tok/s</div>
+        <div class="stat-label">Qwen4-35B-A3B 128K on RTX 5090 (<code>600 tok/s</code> @ 96K depth, <code>14.2K</code> prefill)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-num">100% NIAH PASS</div>
+        <div class="stat-label">Every model passed needle recall from <code>1×3060</code> to <code>2×5090</code> (no NVLink needed)</div>
       </div>
     </div>
   </div>
@@ -250,127 +262,165 @@
 
 <section id="models">
   <div class="wrap">
-    <h2>Supported Models &amp; What to Expect</h2>
+    <h2>Supported Models</h2>
     <p class="sec-sub">
-      <code>smiddy v3.0.0</code> standardizes on <strong>NVFP4 / 4-bit weights</strong> with custom CUDA kernels across Ampere (<code>sm_86</code>), Ada (<code>sm_89</code>), and Blackwell (<code>sm_120a</code>). Where upstream projects only publish BF16/FP8 checkpoints, we maintain reproducible custom NVFP4 quantizations on HuggingFace and note them explicitly below.
+      We standardize on <strong>NVFP4 / 4-bit weights</strong> for maximum speed on RTX 30/40/50 cards. Models where upstream only published BF16/FP8 use our custom NVFP4 quantizations, marked clearly below.
     </p>
-
     <div class="grid-2">
       <div class="card">
         <h3><code>qwen4</code> — Qwen4-35B-A3B <span class="pill pill-custom">Custom NVFP4</span></h3>
         <p>
-          Hybrid 35B-A3B MoE combining GatedDeltaNet linear attention, QSA sparse full attention, 4-stream hyper-connections, and a 22 GB host-mmap FP8 PLE n-gram table. Auto-pairs with <strong><code>RadixArk/Qwen4-35B-A3B-Dflash2</code></strong> speculative drafter.
+          Fastest all-rounder (hybrid GatedDeltaNet + sparse QSA attention + MoE). Custom quant at <a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4"><code>rjevans/Qwen4-35B-A3B-NVFP4</code></a> + DFlash2 drafter; tokenizer auto-pulled from <code>Qwen/Qwen4-35B-A3B</code>.
         </p>
-        <ul style="margin-top: 8px;">
-          <li><strong>Speed range:</strong> <code>157 tok/s</code> (1×3060) · <code>187</code> (1×5080) · <code>392</code> (1×3090) · <code>442</code> (2×3090 TP=2) · <code>603</code> (1×4090) · <strong><code>688–860</code> (1×5090)</strong></li>
-          <li><strong>Long context:</strong> 100% NIAH PASS up to 128K on every tested rig (<code>600.4 tok/s</code> @ 96K on 5090).</li>
-          <li><strong>Quant note:</strong> Custom quant at <code>rjevans/Qwen4-35B-A3B-NVFP4</code>; tokenizer &amp; chat template auto-pulled from <code>Qwen/Qwen4-35B-A3B</code> (<code>tokenizer-compat/</code>).</li>
-        </ul>
         <div class="model-meta">
           <div><span>Disk</span><strong>~43 GB</strong></div>
-          <div><span>VRAM</span><strong>12 GB+ (20.0 GiB res.)</strong></div>
-          <div><span>Host RAM</span><strong>64 GB+ rec.</strong></div>
+          <div><span>VRAM (Res.)</span><strong>20.0 GiB (12G+ off.)</strong></div>
+          <div><span>Host RAM</span><strong>64 GB+ rec.*</strong></div>
         </div>
+        <code class="cmd-chip">smiddy run qwen4</code>
       </div>
 
       <div class="card">
         <h3><code>gemma4</code> — Gemma-4-31B-IT <span class="pill pill-custom">Custom NVFP4</span></h3>
         <p>
-          Dense 31B transformer (60 layers, 5:1 sliding/global attention) paired with <strong><code>google/gemma-4-31b-it-assistant</code></strong> (4-layer MTP drafter). Defaults to W4A16 on <code>sm_120a</code> to protect extreme activation outliers.
+          Dense 31B quality powerhouse with 4L MTP drafter. Custom quant at <a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4"><code>rjevans/Gemma-4-31B-IT-NVFP4</code></a> (W4A16 on <code>sm_120a</code> protects outliers; passes NIAH where <code>llama.cpp</code> Q4_K_M failed).
         </p>
-        <ul style="margin-top: 8px;">
-          <li><strong>Speed range:</strong> <code>9.7 tok/s</code> (1×3060) · <code>26.4</code> (2×3060 PP) · <code>58.5</code> (1×3090) · <code>60.0</code> (1×5080) · <code>82.0 / 88.2 @ 24K</code> (2×3090 TP=2) · <code>100.0</code> (1×4090) · <strong><code>175–220</code> (1×5090)</strong></li>
-          <li><strong>Long context:</strong> 100% NIAH PASS across every card (32K–128K). <em><code>llama.cpp</code> Q4_K_M failed Gemma-4 NIAH on every card tested.</em></li>
-          <li><strong>Quant note:</strong> Custom quant at <code>rjevans/Gemma-4-31B-IT-NVFP4</code> because upstream only shipped BF16/FP8.</li>
-        </ul>
         <div class="model-meta">
           <div><span>Disk</span><strong>~21 GB</strong></div>
-          <div><span>VRAM</span><strong>12 GB+ (18.6–20.7 GiB res.)</strong></div>
+          <div><span>VRAM (Res.)</span><strong>18.6–20.7 GiB (12G+ off.)</strong></div>
           <div><span>Host RAM</span><strong>32 GB+ (64 rec.)</strong></div>
         </div>
+        <code class="cmd-chip">smiddy run gemma4</code>
       </div>
 
       <div class="card">
-        <h3><code>qwen3</code> — Qwen3-30B-A3B <span class="pill pill-stock">Stock Upstream FP4</span></h3>
+        <h3><code>qwen3</code> — Qwen3-30B-A3B <span class="pill pill-stock">Stock FP4</span></h3>
         <p>
-          30B-A3B MoE (128 experts, top-8 active) paired with <strong><code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code></strong> (5-layer DFlash drafter). Zero custom requantization required.
+          Lightweight 30B-A3B MoE (128 experts, top-8) using unmodified <a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a> weights + 5-layer RedHatAI DFlash drafter.
         </p>
-        <ul style="margin-top: 8px;">
-          <li><strong>Speed range:</strong> <code>121 tok/s</code> (1×3060) · <code>104</code> (1×5080) · <code>139</code> (2×3060 PP) · <code>238</code> (1×3090) · <code>301</code> (2×3090 TP=2) · <code>375</code> (1×4090) · <strong><code>546–767</code> (1×5090)</strong></li>
-          <li><strong>Long context:</strong> 100% NIAH PASS @ 32K across all tested cards (<code>349.7 tok/s</code> @ 24K on 5090).</li>
-          <li><strong>Quant note:</strong> Uses unmodified stock <code>nvidia/Qwen3-30B-A3B-FP4</code> weights.</li>
-        </ul>
         <div class="model-meta">
           <div><span>Disk</span><strong>~18 GB</strong></div>
-          <div><span>VRAM</span><strong>12 GB+ (17.6 GiB res.)</strong></div>
+          <div><span>VRAM (Res.)</span><strong>17.6 GiB (12G+ off.)</strong></div>
           <div><span>Host RAM</span><strong>32 GB+ (64 rec.)</strong></div>
         </div>
+        <code class="cmd-chip">smiddy run qwen3</code>
       </div>
 
       <div class="card">
         <h3><code>glimmer15</code> — Muse Glimmer 1.5 (30B) <span class="pill pill-stock">Exact Meta INT4</span></h3>
         <p>
-          Meta’s dense 30B coding &amp; reasoning model (52 layers, DFlash-2 tree + Repo-SAM, optional <code>--vision</code>) up to <strong>480K context</strong>. Uses Meta’s exact INT4 target weights repacked into native CUDA <code>.ptd</code> format.
+          Meta’s dense 30B coding &amp; reasoning specialist (up to <strong>480K context</strong>, optional <code>--vision</code> &amp; Repo-SAM). Exact Meta INT4 weights (<a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">mirror</a>); <strong>52/60 (86.7%) SWE-bench Verified</strong> on RTX 5080.
         </p>
-        <ul style="margin-top: 8px;">
-          <li><strong>Speed range:</strong> <code>6.1–31.5 tok/s</code> (1×3060) · <code>34–317</code> (1×3090) · <code>274–743</code> (1×5080) · <code>63–640</code> (1×4090) · <strong><code>106–1,091</code> (1×5090)</strong></li>
-          <li><strong>Coding quality:</strong> <strong><code>52/60</code> (86.7%) SWE-bench Verified</strong> subset @ 256K on a 16 GB RTX 5080; <code>7,511–10,690 tok/s</code> 480K prefill on 5090.</li>
-          <li><strong>Quant note:</strong> Repacked mirror at <code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code> + stock <code>meta-models/Muse-Glimmer-1.5-30B-INT4</code> tokenizer.</li>
-        </ul>
         <div class="model-meta">
-          <div><span>Disk</span><strong>~17.4 GB (19.1 w/ vision)</strong></div>
-          <div><span>VRAM</span><strong>10 GB+ (17.1–18.2 GiB res.)</strong></div>
+          <div><span>Disk</span><strong>~17.4 GB (19.1 vis.)</strong></div>
+          <div><span>VRAM (Res.)</span><strong>17.1–18.2 GiB (10G+ off.)</strong></div>
           <div><span>Host RAM</span><strong>16–32 GB</strong></div>
         </div>
+        <code class="cmd-chip">smiddy run glimmer15</code>
       </div>
     </div>
+    <p class="note">
+      *<strong>Why Qwen4 needs ~43 GB disk &amp; 64 GB RAM:</strong> its 22 GB FP8 PLE n-gram table stays memory-mapped in host RAM page cache (0 VRAM). 32 GB RAM is tight; 64 GB+ keeps lookups hot.
+    </p>
+  </div>
+</section>
 
-    <h3>Quantization &amp; Artifact Provenance</h3>
+<section id="expect">
+  <div class="wrap">
+    <h2>What to Expect on Your GPU</h2>
+    <p class="sec-sub">
+      One glance across every verified single- and dual-card RTX setup (decode <strong>tok/s</strong>, greedy <code>temp=0</code>, Q4 KV cache). Every <strong>smiddy</strong> run passed long-context NIAH recall. On dual GPUs, <strong>PP</strong> is default (<code>--gpu-split all</code>); <strong>TP=2</strong> is opt-in (<code>SMIDDY_TP=1</code>).
+    </p>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>Preset</th>
-            <th>Target Weights Repo</th>
-            <th>Status</th>
-            <th>Companion Drafter / Tokenizer</th>
-            <th>Why This Format</th>
+            <th>GPU Setup</th>
+            <th>VRAM / Host RAM</th>
+            <th>Qwen4<span class="sub">35B-A3B</span></th>
+            <th>Gemma-4<span class="sub">31B dense</span></th>
+            <th>Qwen3<span class="sub">30B-A3B</span></th>
+            <th>Glimmer 1.5<span class="sub">30B dense</span></th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td><code>qwen4</code></td>
-            <td><a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4"><code>rjevans/Qwen4-35B-A3B-NVFP4</code></a></td>
-            <td><span class="pill pill-custom" style="margin-left:0;">Custom NVFP4</span></td>
-            <td><code>RadixArk/Qwen4-35B-A3B-Dflash2</code><span class="sub">+ <code>Qwen/Qwen4-35B-A3B</code> tokenizer-compat/</span></td>
-            <td>Upstream shipped BF16/FP8 only; NVFP4 cuts active weight bandwidth ~2× vs FP8 and fits 24 GB GPUs resident (PLE table stays host-mmap FP8).</td>
+            <td><strong>1× RTX 3060</strong> (12 GB)<span class="sub"><span class="pill pill-mode">offload</span> · 32K</span></td>
+            <td class="num">11.5 GiB<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">157 tok/s</span><span class="sub">18× llama.cpp</span></td>
+            <td class="num">10–12 tok/s<span class="sub">5.4× llama.cpp</span></td>
+            <td class="num"><span class="hl">121–167 tok/s</span><span class="sub">9.8× llama.cpp</span></td>
+            <td class="num">6–25 tok/s<span class="sub">32K edit: 31.5</span></td>
           </tr>
           <tr>
-            <td><code>gemma4</code></td>
-            <td><a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4"><code>rjevans/Gemma-4-31B-IT-NVFP4</code></a></td>
-            <td><span class="pill pill-custom" style="margin-left:0;">Custom NVFP4</span></td>
-            <td><code>google/gemma-4-31b-it-assistant</code><span class="sub">4-layer MTP drafter</span></td>
-            <td>Upstream shipped BF16/FP8 only; runs W4A16 on <code>sm_120a</code> to preserve activation outliers (100% NIAH pass vs <code>llama.cpp</code> failures).</td>
+            <td><strong>1× RTX 5080</strong> (16 GB)<span class="sub"><span class="pill pill-mode">offload</span> · local probe</span></td>
+            <td class="num">15.3 GiB<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">187 tok/s</span><span class="sub">96K: 114 tok/s</span></td>
+            <td class="num">60 tok/s<span class="sub">24K: 39 tok/s</span></td>
+            <td class="num">104 tok/s<span class="sub">24K: 66 tok/s</span></td>
+            <td class="num"><span class="hl">274–743 tok/s</span><span class="sub">52/60 SWE-bench</span></td>
           </tr>
           <tr>
-            <td><code>qwen3</code></td>
-            <td><a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a></td>
-            <td><span class="pill pill-stock" style="margin-left:0;">Stock Upstream</span></td>
-            <td><code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code><span class="sub">5-layer DFlash drafter</span></td>
-            <td>Direct stock NVIDIA NVFP4 checkpoint — no custom requantization needed.</td>
+            <td><strong>1× RTX 3090</strong> (24 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · 32K–128K</span></td>
+            <td class="num">18–23 GiB<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">392 tok/s</span><span class="sub">96K: 277 tok/s</span></td>
+            <td class="num">59–68 tok/s<span class="sub">24K: 54 tok/s</span></td>
+            <td class="num"><span class="hl">238–305 tok/s</span><span class="sub">24K: 148 tok/s</span></td>
+            <td class="num">34–125 tok/s<span class="sub">NVFP4 edit: 317</span></td>
           </tr>
           <tr>
-            <td><code>glimmer15</code></td>
-            <td><a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"><code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code></a></td>
-            <td><span class="pill pill-stock" style="margin-left:0;">Exact Meta INT4</span></td>
-            <td><code>meta-models/Muse-Glimmer-1.5-30B-INT4</code><span class="sub">tokenizer + built-in DFlash-2 draft</span></td>
-            <td>Exact Meta INT4 target weights repacked for native CUDA; KV cache uses <code>K8V4</code>/<code>NVFP4</code> + TidalDecode-3L above 16K.</td>
+            <td><strong>1× RTX 4090</strong> (24 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · 32K–128K</span></td>
+            <td class="num">18–23 GiB<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">603–627 tok/s</span><span class="sub">96K: 444 tok/s</span></td>
+            <td class="num">100–118 tok/s<span class="sub">24K: 102 tok/s</span></td>
+            <td class="num"><span class="hl">375–434 tok/s</span><span class="sub">24K: 240 tok/s</span></td>
+            <td class="num">63–259 tok/s<span class="sub">32K edit: 640</span></td>
+          </tr>
+          <tr>
+            <td><strong>1× RTX 5090</strong> (32 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · 32K–128K</span></td>
+            <td class="num">18–21 GiB<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">688–860 tok/s</span><span class="sub">96K: 600 tok/s</span></td>
+            <td class="num"><span class="hl">175–220 tok/s</span><span class="sub">24K: 168 tok/s</span></td>
+            <td class="num"><span class="hl">546–767 tok/s</span><span class="sub">24K: 350 tok/s</span></td>
+            <td class="num"><span class="hl">106–431 tok/s</span><span class="sub">256K edit: 1,091</span></td>
+          </tr>
+          <tr>
+            <td><strong>2× RTX 3060</strong> (24 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP 32K</span></td>
+            <td class="num">~9.5 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">156 tok/s</span><span class="sub">2.3× llama.cpp</span></td>
+            <td class="num">26–43 tok/s<span class="sub">1.5–2.5× llama.cpp</span></td>
+            <td class="num"><span class="hl">139–169 tok/s</span><span class="sub">llama.cpp OOM</span></td>
+            <td class="num">15–60 tok/s<span class="sub">24K: 60 tok/s</span></td>
+          </tr>
+          <tr>
+            <td><strong>2× RTX 3090</strong> (48 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP / TP=2</span></td>
+            <td class="num">~10.5 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">442 tok/s</span> TP=2<span class="sub">PP: 373 · 96K: 313</span></td>
+            <td class="num"><span class="hl">82–106 tok/s</span> TP=2<span class="sub">PP: 65 · 96K: 2.2× PP</span></td>
+            <td class="num"><span class="hl">301–380 tok/s</span> TP=2<span class="sub">PP: 264 · 24K: 201</span></td>
+            <td class="num">—<span class="sub">(use 1×3090 / .ptd)</span></td>
+          </tr>
+          <tr>
+            <td><strong>2× RTX 4090</strong> (48 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP / TP=2</span></td>
+            <td class="num">~10.8 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">606 tok/s</span> TP=2<span class="sub">PP: 575 · 24K: 499</span></td>
+            <td class="num"><span class="hl">142–165 tok/s</span> TP=2<span class="sub">PP: 116 · 24K: 149</span></td>
+            <td class="num"><span class="hl">402–558 tok/s</span> TP=2<span class="sub">PP: 371 · 24K: 316</span></td>
+            <td class="num">65–256 tok/s<span class="sub">PP · 128K: 86</span></td>
+          </tr>
+          <tr>
+            <td><strong>2× RTX 5090</strong> (64 GB)<span class="sub"><span class="pill pill-stock" style="margin:0;">resident</span> · PP best*</span></td>
+            <td class="num">~10.5 GiB / GPU<span class="sub">32–64 GB RAM</span></td>
+            <td class="num"><span class="hl">649–819 tok/s</span> PP<span class="sub">96K: 558 (beats QEng)</span></td>
+            <td class="num"><span class="hl">174–218 tok/s</span> PP<span class="sub">TP=2 96K: 78 (+30%)</span></td>
+            <td class="num"><span class="hl">540–737 tok/s</span> PP<span class="sub">24K: 333 tok/s</span></td>
+            <td class="num"><span class="hl">104–419 tok/s</span> PP<span class="sub">128K: 134 tok/s</span></td>
           </tr>
         </tbody>
       </table>
     </div>
     <p class="note">
-      <strong>Note on Qwen4 host RAM:</strong> Qwen4’s 22 GB FP8 PLE n-gram table is memory-mapped in host RAM (0 VRAM), which is why a 35B MoE model totals ~43 GB on disk while needing only ~20 GiB of VRAM resident. Give Qwen4 <strong>64 GB+ system RAM</strong> for smooth page-cache hit rates; 32 GB is tight.
+      <strong>Requirements:</strong> NVIDIA RTX 30/40/50 (<code>sm_86+</code>; A6000/L40S covered), <strong>driver ≥ 580</strong> (595+ rec.), AVX2 CPU, Linux <code>glibc ≥ 2.35</code> or Windows x64. <strong>PCIe lanes:</strong> critical on 12–16 GB offload cards and <code>SMIDDY_TP=1</code> (no NVLink — mapped pinned host bounce); zero impact on 24–32 GB resident single-card or PP. *On <code>2×5090</code> without NVLink, default PP beats <code>SMIDDY_TP=1</code> on short/prefill/MoE because each 5090 step is already ~5 ms. <strong>Desktop GPU tip:</strong> start with <code>--context 32768</code> if a display shares a 12–16 GB card.
     </p>
   </div>
 </section>
@@ -379,55 +429,147 @@
   <div class="wrap">
     <h2>Quickstart</h2>
     <p class="sec-sub">
-      <code>smiddy run</code> (alias for <code>smiddy serve</code>) automatically detects your GPU &amp; driver, pulls the preset weights and companion drafter from HuggingFace with SHA-256 verification, and starts an OpenAI-compatible server at <code>http://127.0.0.1:8000/v1</code>.
+      <code>smiddy run</code> (alias for <code>smiddy serve</code>) auto-checks your GPU &amp; driver, pulls weights into <code>~/.cache/smiddy</code> (or <code>%LOCALAPPDATA%\smiddy</code>), and starts an OpenAI-compatible server at <code>http://127.0.0.1:8000/v1</code>.
     </p>
-    <pre><code># List all built-in model presets and requirements
+    <pre><code># List presets &amp; requirements
 ./smiddy models
 
-# Run any of the 4 models (auto-downloads target + drafter on first run)
-./smiddy run qwen4                 # model id: qwen4-35b-a3b (32K-128K; 64 GB RAM rec.)
-./smiddy run gemma4                # model id: gemma-4-31b-it (32K-128K)
-./smiddy run qwen3                 # model id: qwen3-30b-a3b (32K)
-./smiddy run glimmer15             # model id: glimmer_1_5 (up to 480K; supports --vision)
+# Run any of the 4 models (auto-downloads target + drafter)
+./smiddy run qwen4                                # model id: qwen4-35b-a3b (64 GB RAM rec.)
+./smiddy run gemma4                               # model id: gemma-4-31b-it
+./smiddy run qwen3                                # model id: qwen3-30b-a3b
+./smiddy run glimmer15                            # model id: glimmer_1_5 (--vision, --sam-repo)
 
-# Useful overrides
-./smiddy run qwen4 --context 131072 --no-assistant     # disable companion drafter
-./smiddy run qwen4 --gpu-split all                     # dual-GPU pipeline layer-split (default)
-SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all         # opt-in dual-GPU TP=2 / EP=2
+# Dual-GPU options
+./smiddy run qwen4 --gpu-split all                # pipeline layer-split PP (default, best on 2×5090)
+SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all    # opt-in TP=2 / EP=2 (best on 2×3090 &amp; 2×4090)
 
-# Query with curl (replace model ID to match preset)
+# Test with curl
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen4-35b-a3b",
-    "max_tokens": 4096,
-    "messages": [{"role": "user", "content": "Write a thread-safe LRU cache in Rust."}]
-  }'</code></pre>
-
-    <div class="grid-2">
-      <div class="card">
-        <h3>OpenAI Client Notes</h3>
-        <ul>
-          <li><strong>Base URL:</strong> <code>http://127.0.0.1:8000/v1</code> · API key: <code>dummy</code> (no auth enforced).</li>
-          <li><strong>Model IDs:</strong> <code>qwen4-35b-a3b</code>, <code>gemma-4-31b-it</code>, <code>qwen3-30b-a3b</code>, <code>glimmer_1_5</code>.</li>
-          <li><strong>Cache location:</strong> <code>~/.cache/smiddy</code> (Linux) or <code>%LOCALAPPDATA%\smiddy</code> (Windows). Override with <code>--home &lt;DIR&gt;</code> or <code>SMIDDY_HOME</code>. Optional <code>HF_TOKEN</code> lifts HF anonymous rate limits.</li>
-          <li><strong>Glimmer 1.5 extras:</strong> <code>--reasoning-effort low|medium|high|xhigh</code>, <code>--sam-repo /path</code> (live suffix matching), <code>--kv-cache-ram-mb 4096</code>, and <code>--vision</code> (base64 data URIs).</li>
-        </ul>
-      </div>
-      <div class="card">
-        <h3>Common Environment Flags</h3>
-        <ul>
-          <li><strong><code>SMIDDY_TP=1</code>:</strong> Opt-in dual-GPU tensor/expert parallelism in <code>GenericEngine</code> (Qwen4, Gemma-4, Qwen3, Safetensors Glimmer). Default is pipeline layer-split (PP).</li>
-          <li><strong><code>SMIDDY_TP_AR_CTAS=16</code>:</strong> Tuning knob (<code>1..32</code>) for TP=2 disjoint-slice ping-pong BF16 AllReduce.</li>
-          <li><strong><code>SMIDDY_W4A4=0|1</code>:</strong> Override <code>sm_120a</code> W4A4 activations (auto-disabled for Gemma-4 to protect outliers).</li>
-          <li><strong><code>SMIDDY_KV_Q4=0</code>:</strong> Switch <code>GenericEngine</code> KV cache from default Q4 to INT8 if desired.</li>
-        </ul>
-      </div>
+  -d '{"model":"qwen4-35b-a3b","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'</code></pre>
+    <div class="callout">
+      <strong>Common flags &amp; knobs:</strong> <code>--context &lt;N&gt;</code> · <code>--no-assistant</code> (disable drafter) · <code>--home &lt;DIR&gt;</code> / <code>SMIDDY_HOME</code> · <code>HF_TOKEN</code> (higher HF download limits) · <code>SMIDDY_TP=1</code> (opt-in dual-GPU TP=2, tunable via <code>SMIDDY_TP_AR_CTAS=16</code>) · <code>SMIDDY_KV_Q4=0</code> (INT8 KV instead of Q4) · <code>SMIDDY_W4A4=0|1</code> (auto-off on Gemma-4 <code>sm_120a</code>).
     </div>
+  </div>
+</section>
+
+<section id="details">
+  <div class="wrap">
+    <h2>Deep-Dive Benchmarks, Provenance &amp; Build</h2>
+    <p class="sec-sub">Expand any section below for full prefill, long-context NIAH, competitor comparisons (QEngine, Basalt, <code>llama.cpp</code>, Meta stock), and source build commands.</p>
 
     <details>
-      <summary>Build from source &amp; verify SLSA provenance</summary>
-      <pre><code># Build from source (CMake &gt;= 3.22, Ninja, CUDA 13.2, Rust stable, C++20 compiler)
+      <summary>Quantization &amp; Artifact Provenance (Custom NVFP4 vs Stock)</summary>
+      <div class="table-wrap" style="margin-top: 12px;">
+        <table>
+          <thead>
+            <tr><th>Preset</th><th>Target Weights Repo</th><th>Type</th><th>Drafter / Tokenizer</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>qwen4</code></td>
+              <td><a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4"><code>rjevans/Qwen4-35B-A3B-NVFP4</code></a></td>
+              <td><span class="pill pill-custom">Custom NVFP4</span></td>
+              <td><code>RadixArk/Qwen4-35B-A3B-Dflash2</code> + <code>Qwen/Qwen4-35B-A3B</code></td>
+              <td>Upstream BF16/FP8 only; PLE table remains host-mmap FP8 (22 GB RAM).</td>
+            </tr>
+            <tr>
+              <td><code>gemma4</code></td>
+              <td><a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4"><code>rjevans/Gemma-4-31B-IT-NVFP4</code></a></td>
+              <td><span class="pill pill-custom">Custom NVFP4</span></td>
+              <td><code>google/gemma-4-31b-it-assistant</code> (4L MTP)</td>
+              <td>Upstream BF16/FP8 only; defaults to W4A16 on <code>sm_120a</code> for outliers.</td>
+            </tr>
+            <tr>
+              <td><code>qwen3</code></td>
+              <td><a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a></td>
+              <td><span class="pill pill-stock">Stock FP4</span></td>
+              <td><code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code></td>
+              <td>Unmodified upstream NVIDIA NVFP4 checkpoint.</td>
+            </tr>
+            <tr>
+              <td><code>glimmer15</code></td>
+              <td><a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"><code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code></a></td>
+              <td><span class="pill pill-stock">Exact Meta INT4</span></td>
+              <td><code>meta-models/Muse-Glimmer-1.5-30B-INT4</code> tokenizer</td>
+              <td>Repacked Meta INT4 target weights + DFlash-2 draft; optional <code>--vision</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+
+    <details>
+      <summary>Full Dual-GPU Matrix: PP vs SMIDDY_TP=1 vs QEngine TP=2 vs llama.cpp</summary>
+      <div class="table-wrap" style="margin-top: 12px;">
+        <table>
+          <thead>
+            <tr><th>Rig &amp; Model</th><th>Engine</th><th>Short med / bat</th><th>Prefill</th><th>d@24K</th><th>d@96K</th><th>VRAM (Total: G0+G1)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td><strong>smiddy PP</strong></td><td class="num hl">648.8 / 819.4</td><td class="num hl">12,493</td><td class="num hl">581.4 PASS</td><td class="num hl">557.5 PASS</td><td class="num">20.7 GiB (10.1+10.6)</td></tr>
+            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td>smiddy TP=2</td><td class="num">572.9 / 572.9</td><td class="num">2,826</td><td class="num">469.3 PASS</td><td class="num">399.4 PASS</td><td class="num">21.0 GiB (10.8+10.2)</td></tr>
+            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td>QEngine TP=2</td><td class="num">572.1 / 572.1</td><td class="num">11,944</td><td class="num">320.9 PASS</td><td class="num">302.7 PASS</td><td class="num">60.3 GiB (30.2+30.2)</td></tr>
+            <tr><td><strong>2×5090</strong> Qwen4 128K</td><td>llama.cpp</td><td class="num">198.1 / 205.6</td><td class="num">10,050</td><td class="num">188.2 PASS</td><td class="num">171.1 PASS</td><td class="num">24.5 GiB (12.1+12.5)</td></tr>
+            <tr><td><strong>2×5090</strong> Gemma-4 32K/128K</td><td><strong>smiddy PP</strong></td><td class="num hl">174.2 / 217.7</td><td class="num hl">5,375</td><td class="num hl">169.4 PASS</td><td class="num">59.8 PASS</td><td class="num">21.3 GiB (10.2+11.2)</td></tr>
+            <tr><td><strong>2×5090</strong> Gemma-4 32K/128K</td><td>smiddy TP=2</td><td class="num">126.1 / 211.8</td><td class="num">714</td><td class="num">147.2 PASS</td><td class="num hl">77.9 PASS</td><td class="num">22.1 GiB (11.7+10.4)</td></tr>
+            <tr><td><strong>2×5090</strong> Gemma-4 32K/128K</td><td>llama.cpp</td><td class="num">72.1 / 72.0</td><td class="num">5,271</td><td class="num">59.1 <span class="pill-fail">FAIL</span></td><td class="num">38.6 <span class="pill-fail">FAIL</span></td><td class="num">24.7 GiB (12.3+12.5)</td></tr>
+            <tr><td><strong>2×5090</strong> Qwen3 32K</td><td><strong>smiddy PP</strong></td><td class="num hl">540.0 / 737.3</td><td class="num">8,442</td><td class="num hl">333.2 PASS</td><td class="num">—</td><td class="num">18.2 GiB (8.9+9.3)</td></tr>
+            <tr><td><strong>2×5090</strong> Qwen3 32K</td><td>smiddy TP=2</td><td class="num">349.4 / 444.9</td><td class="num">2,278</td><td class="num">277.6 PASS</td><td class="num">—</td><td class="num">18.3 GiB (9.4+9.0)</td></tr>
+            <tr><td><strong>2×5090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">338.3 / 338.3</td><td class="num">16,847</td><td class="num">176.9 PASS</td><td class="num">—</td><td class="num">19.7 GiB (10.1+9.6)</td></tr>
+            <tr><td><strong>2×5090</strong> Glimmer 1.5 32K/128K</td><td>smiddy PP</td><td class="num hl">104.5 / 126.0</td><td class="num">10,755</td><td class="num hl">419.1 PASS</td><td class="num hl">134.3 PASS</td><td class="num">16.0 GiB (8.1+7.8)</td></tr>
+            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td>smiddy PP</td><td class="num">575.2 / 575.2</td><td class="num">8,081</td><td class="num">383.0 PASS</td><td class="num">427.7 PASS</td><td class="num">20.5 GiB (10.0+10.5)</td></tr>
+            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">605.6 / 606.9</td><td class="num">6,198</td><td class="num hl">498.6 PASS</td><td class="num hl">445.0 PASS</td><td class="num">20.9 GiB (10.7+10.2)</td></tr>
+            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td>QEngine TP=2</td><td class="num">690.5 / 690.5</td><td class="num">15,180</td><td class="num">348.8 PASS</td><td class="num">412.1 PASS</td><td class="num">44.9 GiB (22.5+22.5)</td></tr>
+            <tr><td><strong>2×4090</strong> Qwen4 128K</td><td>llama.cpp</td><td class="num">150.5 / 150.5</td><td class="num">9,202</td><td class="num">140.2 PASS</td><td class="num">129.4 PASS</td><td class="num">24.3 GiB (11.9+12.3)</td></tr>
+            <tr><td><strong>2×4090</strong> Gemma-4 32K/128K</td><td>smiddy PP</td><td class="num">115.5 / 152.3</td><td class="num">4,131</td><td class="num">100.8 PASS</td><td class="num">47.2 PASS</td><td class="num">21.1 GiB (10.0+11.1)</td></tr>
+            <tr><td><strong>2×4090</strong> Gemma-4 32K/128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">141.8 / 165.0</td><td class="num">1,759</td><td class="num hl">149.3 PASS</td><td class="num hl">69.5 PASS</td><td class="num">21.9 GiB (11.6+10.3)</td></tr>
+            <tr><td><strong>2×4090</strong> Gemma-4 32K/128K</td><td>llama.cpp</td><td class="num">44.7 / 44.7</td><td class="num">3,968</td><td class="num">36.5 <span class="pill-fail">FAIL</span></td><td class="num">23.9 <span class="pill-fail">FAIL</span></td><td class="num">24.5 GiB (12.1+12.4)</td></tr>
+            <tr><td><strong>2×4090</strong> Qwen3 32K</td><td>smiddy PP</td><td class="num">370.8 / 449.1</td><td class="num">6,113</td><td class="num">244.9 PASS</td><td class="num">—</td><td class="num">18.0 GiB (8.8+9.2)</td></tr>
+            <tr><td><strong>2×4090</strong> Qwen3 32K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">402.4 / 557.6</td><td class="num">5,020</td><td class="num hl">315.6 PASS</td><td class="num">—</td><td class="num">18.1 GiB (9.3+8.8)</td></tr>
+            <tr><td><strong>2×4090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">251.5 / 251.5</td><td class="num">12,880</td><td class="num">136.3 PASS</td><td class="num">—</td><td class="num">19.4 GiB (9.9+9.5)</td></tr>
+            <tr><td><strong>2×4090</strong> Glimmer 1.5 32K/128K</td><td>smiddy PP</td><td class="num hl">64.8 / 64.8</td><td class="num">4,414</td><td class="num hl">255.8 PASS</td><td class="num hl">85.7 PASS</td><td class="num">16.2 GiB (8.3+8.0)</td></tr>
+            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td>smiddy PP</td><td class="num">373.0 / 382.3</td><td class="num">4,293</td><td class="num">322.4 PASS</td><td class="num">306.9 PASS</td><td class="num">20.2 GiB (9.8+10.3)</td></tr>
+            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">442.1 / 450.8</td><td class="num">4,295</td><td class="num hl">318.7 PASS</td><td class="num hl">312.8 PASS</td><td class="num">20.6 GiB (10.6+10.0)</td></tr>
+            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td>QEngine TP=2</td><td class="num">523.6 / 523.6</td><td class="num">5,693</td><td class="num">276.9 PASS</td><td class="num">299.1 PASS</td><td class="num">45.0 GiB (22.5+22.5)</td></tr>
+            <tr><td><strong>2×3090</strong> Qwen4 128K</td><td>llama.cpp</td><td class="num">125.7 / 125.9</td><td class="num">4,636</td><td class="num">116.6 PASS</td><td class="num">106.5 PASS</td><td class="num">24.0 GiB (11.8+12.2)</td></tr>
+            <tr><td><strong>2×3090</strong> Gemma-4 32K/128K</td><td>smiddy PP</td><td class="num">64.7 / 72.1</td><td class="num">1,620</td><td class="num">47.6 PASS</td><td class="num">16.5 PASS</td><td class="num">20.8 GiB (9.9+10.9)</td></tr>
+            <tr><td><strong>2×3090</strong> Gemma-4 32K/128K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">82.0 / 105.7</td><td class="num">1,044</td><td class="num hl">88.2 PASS</td><td class="num hl">36.2 PASS</td><td class="num">21.6 GiB (11.5+10.1)</td></tr>
+            <tr><td><strong>2×3090</strong> Gemma-4 32K/128K</td><td>llama.cpp</td><td class="num">39.5 / 39.5</td><td class="num">1,672</td><td class="num">32.0 <span class="pill-fail">FAIL</span></td><td class="num">21.2 <span class="pill-fail">FAIL</span></td><td class="num">24.2 GiB (12.0+12.2)</td></tr>
+            <tr><td><strong>2×3090</strong> Qwen3 32K</td><td>smiddy PP</td><td class="num">264.5 / 344.9</td><td class="num">2,844</td><td class="num">162.5 PASS</td><td class="num">—</td><td class="num">17.7 GiB (8.6+9.0)</td></tr>
+            <tr><td><strong>2×3090</strong> Qwen3 32K</td><td><strong>smiddy TP=2</strong></td><td class="num hl">301.0 / 380.2</td><td class="num">3,367</td><td class="num hl">200.5 PASS</td><td class="num">—</td><td class="num">17.8 GiB (9.1+8.7)</td></tr>
+            <tr><td><strong>2×3090</strong> Qwen3 32K</td><td>llama.cpp</td><td class="num">207.6 / 209.6</td><td class="num">5,338</td><td class="num">80.7 PASS</td><td class="num">—</td><td class="num">19.1 GiB (9.8+9.3)</td></tr>
+            <tr><td><strong>2×3060</strong> Qwen4 32K</td><td>smiddy PP (vs llama.cpp)</td><td class="num hl">156.1 (vs 67.3)</td><td class="num">1,666</td><td class="num hl">132.4 PASS</td><td class="num">—</td><td class="num">18.9 GiB (9.6+9.2)</td></tr>
+            <tr><td><strong>2×3060</strong> Gemma-4 32K</td><td>smiddy PP (vs llama.cpp)</td><td class="num hl">26.4 / 43.2 (vs 17.1)</td><td class="num">651</td><td class="num hl">22.1 PASS</td><td class="num">—</td><td class="num">18.1 GiB (8.8+9.3)</td></tr>
+            <tr><td><strong>2×3060</strong> Qwen3 32K</td><td>smiddy PP (llama.cpp OOM)</td><td class="num hl">138.9 / 168.7</td><td class="num">1,161</td><td class="num hl">67.3 PASS</td><td class="num">—</td><td class="num">17.1 GiB (8.7+8.4)</td></tr>
+            <tr><td><strong>2×3060</strong> Glimmer 1.5 32K</td><td>smiddy PP</td><td class="num hl">15.1 / 15.1</td><td class="num">604</td><td class="num hl">60.1 PASS</td><td class="num">—</td><td class="num">15.3 GiB (7.5+7.7)</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+
+    <details>
+      <summary>Glimmer 1.5 RTX 5090 Shootout (vs Basalt v0.12.0, llama.cpp &amp; Meta Stock)</summary>
+      <div class="table-wrap" style="margin-top: 12px;">
+        <table>
+          <thead>
+            <tr><th>Engine (RTX 5090, 32 GB)</th><th>32K Agent Wall / Edit</th><th>480K Prefill</th><th>480K Decode</th><th>Peak VRAM</th><th>Needles</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>smiddy</strong> (<code>K8V4</code>, 400W, HTTP)</td><td class="num hl">8.62s (1,986 edit)</td><td class="num hl">7,511 tok/s (600W: 10,690)</td><td class="num hl">271–369 tok/s</td><td class="num">19.5 GB (18.2 GiB)</td><td><span class="pill-pass">18/18</span></td></tr>
+            <tr><td><strong>Basalt v0.12.0</strong> (<code>int8</code>/<code>nvfp4</code>, 400W)</td><td class="num">14.96s (292 edit)</td><td class="num">3,105 tok/s</td><td class="num">145–200 tok/s</td><td class="num">21.3 GB (19.8 GiB)</td><td>18/18</td></tr>
+            <tr><td><strong>llama.cpp b13714</strong> (<code>Q4_K</code>, <code>q4_1</code> KV)</td><td class="num">39.02s (142 edit)</td><td class="num">2,208 tok/s (240K)</td><td class="num">—</td><td class="num">19.0 GB (256K)</td><td>12/12 (240K)</td></tr>
+            <tr><td><strong>Meta stock 0.1.0rc7</strong></td><td class="num">51.44s (193 edit)</td><td class="num">2,423 tok/s</td><td class="num">105–126 tok/s</td><td class="num">25.6 GB</td><td>18/18</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Full methodology &amp; tables in <a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">ENGINE_COMPARISON_RESULTS.md</a>. Use <strong>Basalt</strong> for built-in web UI / multi-user batching / video; use <strong>llama.cpp</strong> for Apple Silicon, CPUs, AMD, or arbitrary GGUFs.</p>
+    </details>
+
+    <details>
+      <summary>Build from Source &amp; Verify SLSA Provenance</summary>
+      <pre style="margin-top: 12px;"><code># Build from source (CMake &gt;= 3.22, Ninja, CUDA 13.2, Rust stable, C++20 compiler)
 git clone https://github.com/rje/smiddy.git &amp;&amp; cd smiddy
 cmake -S native/smiddy-engine -B build-engine -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -440,379 +582,16 @@ cargo build --release --manifest-path native/smiddy-serve/Cargo.toml
 # Verify GitHub SLSA provenance on release bundles (gh &gt;= 2.49)
 gh attestation verify smiddy-linux-x86_64-glibc235.tar.gz --repo rje/smiddy
 gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
-      <p class="note">
-        Always pass <code>-DCMAKE_CUDA_ARCHITECTURES="86;89;120a"</code> when building a fat binary for RTX 30/40/50 (<code>CMakeLists.txt</code> defaults to <code>120a</code> if omitted). Zero <code>libcublas</code> linkage required.
-      </p>
     </details>
-  </div>
-</section>
 
-<section id="hardware">
-  <div class="wrap">
-    <h2>Hardware Requirements by Card Tier</h2>
-    <p class="sec-sub">
-      Requires NVIDIA RTX 30/40/50 (<code>sm_86+</code>; A6000 &amp; L40S covered), <strong>driver &gt;= 580</strong> (595+ recommended), Linux <code>glibc &gt;= 2.35</code> or Windows x64 (VC++ Redist 2015–2022), and AVX2 CPU. RTX 20-series (<code>sm_75</code>), A100 (<code>sm_80</code>), and AMD GPUs are not supported by the prebuilt fat binary.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Tier</th>
-            <th>Example Cards</th>
-            <th>Residency Mode</th>
-            <th>Host RAM (Min / Rec.)</th>
-            <th>PCIe Lane Impact</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>12 GB</strong></td>
-            <td>RTX 3060, 4070, 4070 Super, 5070, 3080 Ti</td>
-            <td>Hot-expert LRU pool (MoE) / async MLP offload (dense); 32K–128K</td>
-            <td class="num">32 GB / <strong>64 GB</strong><span class="sub">64 GB req. for smooth Qwen4</span></td>
-            <td><strong>High</strong> — offload streams over PCIe; Gen4 x16 &gt; Gen3 x16 / x4</td>
-          </tr>
-          <tr>
-            <td><strong>16 GB</strong></td>
-            <td>RTX 4060 Ti 16G, 5060 Ti 16G, 5070 Ti, 5080</td>
-            <td>Partial offload pool; 32K–128K (256K Glimmer 1.5)</td>
-            <td class="num">32 GB / <strong>64 GB</strong><span class="sub">64 GB rec. for Qwen4</span></td>
-            <td><strong>Moderate–High</strong> — Gen5 x16 ≈ 2× Gen4 x16 on offloaded steps</td>
-          </tr>
-          <tr>
-            <td><strong>24 GB</strong></td>
-            <td>RTX 3090, 3090 Ti, 4090, 4090 D</td>
-            <td><strong>100% VRAM-resident</strong> across all 4 models (32K–128K; 256K Glimmer)</td>
-            <td class="num">32 GB / <strong>64 GB</strong><span class="sub">64 GB rec. for Qwen4 (22 GB PLE)</span></td>
-            <td><strong>None</strong> for decode (all weights resident)</td>
-          </tr>
-          <tr>
-            <td><strong>32 GB</strong></td>
-            <td>RTX 5090, 5090 D</td>
-            <td><strong>100% VRAM-resident</strong> + full headroom (128K Qwen4/Gemma-4, 480K Glimmer)</td>
-            <td class="num">32 GB / <strong>64 GB</strong><span class="sub">64 GB rec. for Qwen4 (22 GB PLE)</span></td>
-            <td><strong>None</strong> for decode (all weights resident)</td>
-          </tr>
-          <tr>
-            <td><strong>Dual 12 GB</strong></td>
-            <td>2× RTX 3060 (24 GB total)</td>
-            <td>PP: full 32K resident (<code>8.7–9.6 GiB/GPU</code>); TP=2 tight at 32K</td>
-            <td class="num">32 GB / <strong>64 GB</strong><span class="sub">64 GB rec. for Qwen4</span></td>
-            <td><strong>Low</strong> for PP · <strong>High</strong> for <code>SMIDDY_TP=1</code> (no NVLink)</td>
-          </tr>
-          <tr>
-            <td><strong>Dual 24 GB+</strong></td>
-            <td>2× RTX 3090 / 4090 / 5090 (48–64 GB)</td>
-            <td><strong>100% resident</strong> up to 128K+ in both PP and <code>SMIDDY_TP=1</code></td>
-            <td class="num">32 GB / <strong>64 GB</strong><span class="sub">64 GB rec. for Qwen4</span></td>
-            <td><strong>None</strong> for PP · <strong>Moderate</strong> for TP=2 (x16 &gt; x8 pinned host)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="callout callout-warn" style="margin-top: 14px;">
-      <strong>Desktop GPU tip:</strong> When a compositor, browser, or IDE shares a 12–16 GB card, start with <code>--context 32768</code> (or <code>65536</code> for Glimmer 1.5) to avoid squeezing VRAM below 200 MiB free.
-    </div>
-  </div>
-</section>
-
-<section id="benchmarks">
-  <div class="wrap">
-    <h2>Single-GPU Multi-Model Benchmarks</h2>
-    <p class="sec-sub">
-      All metrics measured directly on real RTX hardware (greedy <code>temp=0</code>, Q4 KV cache). Format: <strong>short med / bat tok/s</strong> (with <strong>prefill</strong> and <strong>NIAH deep decode @ 24K or 96K</strong>). Every <strong>smiddy</strong> run below scored <span class="pill-pass">PASS</span> on NIAH recall.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>GPU (VRAM)</th>
-            <th>Qwen4-35B-A3B (128K*)</th>
-            <th>Gemma-4-31B-IT (32K / 128K)</th>
-            <th>Qwen3-30B-A3B (32K)</th>
-            <th>Glimmer 1.5 (32K)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>RTX 5090</strong><span class="sub">32 GB · Sprint 9 clean</span></td>
-            <td class="num"><span class="hl">688.4 / 859.6</span><span class="sub">pref 14,244 · d@96K <strong>600.4</strong> <span class="pill-pass">PASS</span> · 20.0 GiB</span><span class="sub">vs llama.cpp: 202.1 · d@96K 168.0</span></td>
-            <td class="num"><span class="hl">175.4 / 219.7</span><span class="sub">pref 3,092 · d@24K <strong>168.2</strong> · d@96K 57.4 <span class="pill-pass">PASS</span></span><span class="sub">18.6 / 20.7 GiB · llama.cpp <span class="pill-fail">NIAH FAIL</span></span></td>
-            <td class="num"><span class="hl">545.8 / 766.7</span><span class="sub">pref 9,621 · d@24K <strong>349.7</strong> <span class="pill-pass">PASS</span> · 17.6 GiB</span><span class="sub">vs llama.cpp: 286.7 · d@24K 73.4</span></td>
-            <td class="num"><span class="hl">105.5 / 121.2</span><span class="sub">pref 9,207 · d@24K <strong>431.1</strong> <span class="pill-pass">PASS</span> · 14.8 GiB</span><span class="sub">(256K Edit: 1,091 tok/s)</span></td>
-          </tr>
-          <tr>
-            <td><strong>RTX 4090</strong><span class="sub">24 GB · final sweep</span></td>
-            <td class="num"><span class="hl">603.4 / 627.5</span><span class="sub">pref 8,795 · d@24K 403.0 · d@96K <strong>444.3</strong> <span class="pill-pass">PASS</span></span><span class="sub">19.4 / 20.0 GiB · llama.cpp: 154.2 · 135.1</span></td>
-            <td class="num"><span class="hl">100.0 / 118.2</span><span class="sub">pref 2,229 · d@24K <strong>101.7</strong> · d@96K 45.2 <span class="pill-pass">PASS</span></span><span class="sub">20.3 / 22.5 GiB · llama.cpp <span class="pill-fail">NIAH FAIL</span></span></td>
-            <td class="num"><span class="hl">374.6 / 433.9</span><span class="sub">pref 6,476 · d@24K <strong>239.6</strong> <span class="pill-pass">PASS</span> · 18.0 GiB</span><span class="sub">vs llama.cpp: 260.5 · d@24K 138.4</span></td>
-            <td class="num"><span class="hl">62.6 / 64.9</span><span class="sub">pref 4,758 · d@24K <strong>259.1</strong> <span class="pill-pass">PASS</span> · 15.0 GiB</span><span class="sub">(32K Edit: 640 tok/s)</span></td>
-          </tr>
-          <tr>
-            <td><strong>RTX 3090</strong><span class="sub">24 GB · final/fill sweep</span></td>
-            <td class="num"><span class="hl">391.7</span><span class="sub">pref 5,193 · d@96K <strong>277.3</strong> <span class="pill-pass">PASS</span> · 20.1 GiB</span><span class="sub">vs llama.cpp: 132.9 · d@96K 113.1</span></td>
-            <td class="num"><span class="hl">58.5 / 68.4</span><span class="sub">pref 1,046 · d@24K <strong>53.6</strong> · d@96K 23.0 <span class="pill-pass">PASS</span></span><span class="sub">20.4 / 22.6 GiB · llama.cpp <span class="pill-fail">NIAH FAIL</span></span></td>
-            <td class="num"><span class="hl">238.4 / 305.1</span><span class="sub">pref 2,708 · d@24K <strong>148.2</strong> <span class="pill-pass">PASS</span> · 17.8 GiB</span><span class="sub">vs llama.cpp: 219.9 · d@24K 83.5</span></td>
-            <td class="num"><span class="hl">34.1 / 34.8</span><span class="sub">pref 1,528 · d@24K <strong>124.9</strong> <span class="pill-pass">PASS</span> · 14.9 GiB</span><span class="sub">(NVFP4 Edit: 317 tok/s)</span></td>
-          </tr>
-          <tr>
-            <td><strong>RTX 5080</strong><span class="sub">16 GB · local probe*</span></td>
-            <td class="num"><span class="hl">187.4</span><span class="sub">pref 3,772 · d@24K 133.2 · d@96K 114.4</span><span class="sub">(spec probe; partial offload)</span></td>
-            <td class="num"><span class="hl">60.0</span><span class="sub">pref 1,099 · d@24K 39.1</span><span class="sub">(spec probe; partial offload)</span></td>
-            <td class="num"><span class="hl">103.6</span><span class="sub">pref 3,063 · d@24K 65.8</span><span class="sub">(spec probe; partial offload)</span></td>
-            <td class="num"><span class="hl">274–743</span><span class="sub">256K off=15 · 15.3 GiB</span><span class="sub">SWE-bench: <strong>52/60 (86.7%)</strong></span></td>
-          </tr>
-          <tr>
-            <td><strong>RTX 3060</strong><span class="sub">12 GB · 32K*</span></td>
-            <td class="num"><span class="hl">156.8</span><span class="sub">pref 2,153 · d@24K <strong>130.5</strong> <span class="pill-pass">PASS</span> · 11.4 GiB</span><span class="sub">vs llama.cpp: 8.7 (<strong>18.0× faster</strong>)</span></td>
-            <td class="num"><span class="hl">9.7 / 12.1</span><span class="sub">pref 340 · d@24K <strong>11.9</strong> <span class="pill-pass">PASS</span> · 11.5 GiB</span><span class="sub">vs llama.cpp: 1.8 · <span class="pill-fail">NIAH FAIL</span></span></td>
-            <td class="num"><span class="hl">121.3 / 166.5</span><span class="sub">pref 1,248 · d@24K <strong>58.8</strong> <span class="pill-pass">PASS</span> · 11.4 GiB</span><span class="sub">vs llama.cpp: 12.4 (<strong>9.8× faster</strong>)</span></td>
-            <td class="num"><span class="hl">6.1 / 6.6</span><span class="sub">pref 612 · d@24K <strong>25.0</strong> <span class="pill-pass">PASS</span> · 9.9 GiB</span><span class="sub">(128K Edit/Code: 31.5 / 14.6)</span></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">
-      *RTX 3060 ran at <code>32K</code> context; RTX 5080 rows use our direct C-API <code>probe_spec_stats.py</code> harness (code prompt + NIAH depth) instead of HTTP server sweeps. Glimmer 1.5 parenthetical Edit/Code/Prose/Reason numbers are from our <code>v2.0.1</code> <code>bench_muse</code> suite (9-card matrix in <a href="https://github.com/rje/smiddy/blob/main/docs/HARDWARE_MATRIX_V13.md">HARDWARE_MATRIX_V13.md</a>). All Gemma-4 <code>llama.cpp</code> runs used Q4_K_M and failed needle recall at 24K and 96K on every card tested.
-    </p>
-  </div>
-</section>
-
-<section id="multigpu">
-  <div class="wrap">
-    <h2>Dual-GPU Benchmarks: Pipeline Split (PP) vs Opt-In TP=2 (<code>SMIDDY_TP=1</code>)</h2>
-    <p class="sec-sub">
-      <code>--gpu-split all</code> defaults to zero-NCCL pipeline layer-split (works on any PCIe link, mixed VRAM, asymmetric splits). Setting <strong><code>SMIDDY_TP=1</code></strong> enables opt-in tensor/expert parallelism in <code>GenericEngine</code> using our 16-CTA disjoint-slice ping-pong BF16 AllReduce (<code>st.release.sys</code> / <code>ld.acquire.sys</code>) — beating PP across every model even on an <code>x8/x8</code> PCIe <code>pinned_host</code> host with no NVLink.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Rig &amp; Model</th>
-            <th>Engine</th>
-            <th>Short med / bat</th>
-            <th>Prefill</th>
-            <th>d@24K</th>
-            <th>d@96K</th>
-            <th>Peak VRAM (GPU 0 + GPU 1)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>2×3090</strong> · Qwen4 128K</td>
-            <td>smiddy PP (default)</td>
-            <td class="num">373.0 / 382.3</td>
-            <td class="num">4,293</td>
-            <td class="num">322.4 <span class="pill-pass">PASS</span></td>
-            <td class="num">306.9 <span class="pill-pass">PASS</span></td>
-            <td class="num">20.2 GiB (9.8 + 10.3)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Qwen4 128K</td>
-            <td><strong>smiddy TP=2</strong> (<code>SMIDDY_TP=1</code>)</td>
-            <td class="num"><span class="hl">442.1 / 450.8</span></td>
-            <td class="num">4,295</td>
-            <td class="num"><span class="hl">318.7</span> <span class="pill-pass">PASS</span></td>
-            <td class="num"><span class="hl">312.8</span> <span class="pill-pass">PASS</span></td>
-            <td class="num"><strong>20.6 GiB</strong> (10.6 + 10.0)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Qwen4 128K</td>
-            <td>QEngine TP=2 (CUDA 13.0)</td>
-            <td class="num">523.6 / 523.6</td>
-            <td class="num">5,693</td>
-            <td class="num">276.9 <span class="pill-pass">PASS</span></td>
-            <td class="num">299.1 <span class="pill-pass">PASS</span></td>
-            <td class="num">45.0 GiB (22.5 + 22.5)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Qwen4 128K</td>
-            <td>llama.cpp (<code>-sm layer</code>)</td>
-            <td class="num">125.7 / 125.9</td>
-            <td class="num">4,636</td>
-            <td class="num">116.6 <span class="pill-pass">PASS</span></td>
-            <td class="num">106.5 <span class="pill-pass">PASS</span></td>
-            <td class="num">24.0 GiB (11.8 + 12.2)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Gemma-4 32K/128K</td>
-            <td>smiddy PP (default)</td>
-            <td class="num">64.7 / 72.1</td>
-            <td class="num">1,620</td>
-            <td class="num">47.6 <span class="pill-pass">PASS</span></td>
-            <td class="num">16.5 <span class="pill-pass">PASS</span></td>
-            <td class="num">20.8 GiB (9.9 + 10.9)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Gemma-4 32K/128K</td>
-            <td><strong>smiddy TP=2</strong> (<code>SMIDDY_TP=1</code>)</td>
-            <td class="num"><span class="hl">82.0 / 105.7</span></td>
-            <td class="num">1,044</td>
-            <td class="num"><span class="hl">88.2</span> <span class="pill-pass">PASS</span></td>
-            <td class="num"><span class="hl">36.2</span> <span class="pill-pass">PASS</span></td>
-            <td class="num"><strong>21.6 GiB</strong> (11.5 + 10.1)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Gemma-4 32K/128K</td>
-            <td>llama.cpp (<code>-sm layer</code>)</td>
-            <td class="num">39.5 / 39.5</td>
-            <td class="num">1,672</td>
-            <td class="num">32.0 <span class="pill-fail">FAIL</span></td>
-            <td class="num">21.2 <span class="pill-fail">FAIL</span></td>
-            <td class="num">24.2 GiB (12.0 + 12.2)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Qwen3 32K</td>
-            <td>smiddy PP (default)</td>
-            <td class="num">264.5 / 344.9</td>
-            <td class="num">2,844</td>
-            <td class="num">162.5 <span class="pill-pass">PASS</span></td>
-            <td class="num">—</td>
-            <td class="num">17.7 GiB (8.6 + 9.0)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Qwen3 32K</td>
-            <td><strong>smiddy TP=2</strong> (<code>SMIDDY_TP=1</code>)</td>
-            <td class="num"><span class="hl">301.0 / 380.2</span></td>
-            <td class="num"><span class="hl">3,367</span></td>
-            <td class="num"><span class="hl">200.5</span> <span class="pill-pass">PASS</span></td>
-            <td class="num">—</td>
-            <td class="num"><strong>17.8 GiB</strong> (9.1 + 8.7)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3090</strong> · Qwen3 32K</td>
-            <td>llama.cpp (<code>-sm layer</code>)</td>
-            <td class="num">207.6 / 209.6</td>
-            <td class="num">5,338</td>
-            <td class="num">80.7 <span class="pill-pass">PASS</span></td>
-            <td class="num">—</td>
-            <td class="num">19.1 GiB (9.8 + 9.3)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3060</strong> · Qwen4 32K</td>
-            <td>smiddy PP (vs llama.cpp)</td>
-            <td class="num"><span class="hl">156.1</span> <span class="sub">(vs 67.3)</span></td>
-            <td class="num">1,666</td>
-            <td class="num"><span class="hl">132.4</span> <span class="pill-pass">PASS</span> <span class="sub">(vs 63.5)</span></td>
-            <td class="num">—</td>
-            <td class="num">18.9 GiB (9.6 + 9.2)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3060</strong> · Gemma-4 32K</td>
-            <td>smiddy PP (vs llama.cpp)</td>
-            <td class="num"><span class="hl">26.4 / 43.2</span> <span class="sub">(vs 17.1)</span></td>
-            <td class="num">651</td>
-            <td class="num"><span class="hl">22.1</span> <span class="pill-pass">PASS</span> <span class="sub">(llama.cpp <span class="pill-fail">FAIL</span>)</span></td>
-            <td class="num">—</td>
-            <td class="num">18.1 GiB (8.8 + 9.3)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3060</strong> · Qwen3 32K</td>
-            <td>smiddy PP (llama.cpp OOM)</td>
-            <td class="num"><span class="hl">138.9 / 168.7</span></td>
-            <td class="num">1,161</td>
-            <td class="num"><span class="hl">67.3</span> <span class="pill-pass">PASS</span></td>
-            <td class="num">—</td>
-            <td class="num">17.1 GiB (8.7 + 8.4)</td>
-          </tr>
-          <tr>
-            <td><strong>2×3060</strong> · Glimmer 1.5 32K</td>
-            <td>smiddy PP</td>
-            <td class="num"><span class="hl">15.1</span></td>
-            <td class="num">604</td>
-            <td class="num"><span class="hl">60.1</span> <span class="pill-pass">PASS</span></td>
-            <td class="num">—</td>
-            <td class="num">15.3 GiB (7.5 + 7.7)</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">
-      <strong>Key TP=2 takeaway:</strong> On 2×3090, <code>SMIDDY_TP=1</code> beats QEngine TP=2 at both 24K and 96K depth while using <strong>under half the VRAM</strong> (20.6 vs 45.0 GiB) — and delivers <strong>+85.4%</strong> @ 24K and <strong>2.2×</strong> @ 96K on Gemma-4. (Note: Gemma-4 TP=2 keeps a tiny rank-0 full-KV sidecar on its 2 tapped MTP layers so draft acceptance stays at <code>3.73–7.47</code>.)
-    </p>
-  </div>
-</section>
-
-<section id="compare">
-  <div class="wrap">
-    <h2>Glimmer 1.5 RTX 5090 Shootout (vs Basalt, llama.cpp &amp; Meta Stock)</h2>
-    <p class="sec-sub">
-      Consistent HTTP benchmark suite on RTX 5090 (32 GB, decimal <strong>GB</strong>; full tables in <a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">ENGINE_COMPARISON_RESULTS.md</a>). <strong>smiddy</strong> and <strong>Basalt v0.12.0</strong> ran back-to-back on the exact same <code>400W</code>-capped RTX 5090.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Engine (RTX 5090, 32 GB)</th>
-            <th>32K Agent Wall / Edit</th>
-            <th>480K Prefill</th>
-            <th>480K Decode</th>
-            <th>Peak VRAM</th>
-            <th>Needles</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>smiddy</strong> (<code>K8V4</code>, 400W, HTTP)</td>
-            <td class="num"><span class="hl">8.62s</span><span class="sub">1,986 tok/s edit</span></td>
-            <td class="num"><span class="hl">7,511 tok/s</span><span class="sub">63.9s (600W: 10,690)</span></td>
-            <td class="num"><span class="hl">271–369 tok/s</span><span class="sub">19.9 ms/step</span></td>
-            <td class="num"><strong>19.5 GB</strong><span class="sub">18.2 GiB @ 480K</span></td>
-            <td><span class="pill-pass">18/18</span></td>
-          </tr>
-          <tr>
-            <td><strong>Basalt v0.12.0</strong> (<code>int8</code>/<code>nvfp4</code>, 400W)</td>
-            <td class="num">14.96s<span class="sub">292 tok/s edit</span></td>
-            <td class="num">3,105 tok/s<span class="sub">154.7s</span></td>
-            <td class="num">145–200 tok/s<span class="sub">33.1 ms/step</span></td>
-            <td class="num">21.3 GB<span class="sub">19.8 GiB @ 480K</span></td>
-            <td>18/18</td>
-          </tr>
-          <tr>
-            <td><strong>llama.cpp b13714</strong> (<code>Q4_K</code>, <code>q4_1</code> KV)</td>
-            <td class="num">39.02s<span class="sub">142 tok/s edit</span></td>
-            <td class="num">2,208 tok/s<span class="sub">at 240K</span></td>
-            <td class="num">—</td>
-            <td class="num">19.0 GB<span class="sub">at 256K</span></td>
-            <td>12/12 (240K)</td>
-          </tr>
-          <tr>
-            <td><strong>Meta stock 0.1.0rc7</strong> (<code>muse-inference</code>)</td>
-            <td class="num">51.44s<span class="sub">193 tok/s edit</span></td>
-            <td class="num">2,423 tok/s</td>
-            <td class="num">105–126 tok/s</td>
-            <td class="num">25.6 GB</td>
-            <td>18/18</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="grid-2" style="margin-top: 18px;">
-      <div class="card">
-        <h3>When to pick Basalt or llama.cpp</h3>
-        <p><strong>Basalt</strong> shines for a built-in web UI, multi-user batching, video input, or ultra-small STQ quants. <strong>llama.cpp</strong> is the best universal choice for Apple Silicon, CPUs, AMD/Intel GPUs, and arbitrary GGUF models.</p>
-      </div>
-      <div class="card">
-        <h3>When to pick smiddy</h3>
-        <p>You have one or two <strong>NVIDIA RTX 30/40/50 GPUs (12–32 GB)</strong> and want fast NVFP4/INT4 inference across Qwen4, Gemma-4, Qwen3, and Glimmer 1.5 with speculative drafting, strong long-context accuracy, and zero Python.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section id="changelog">
-  <div class="wrap">
-    <h2>Technical Changelog</h2>
-    <details>
-      <summary>Show release history (v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
-      <div class="card" style="margin-top: 14px;">
-        <ul class="change-list">
-          <li><strong><code>v3.0.0</code> Multi-Model Expansion, Sprint 9 Headroom &amp; Opt-In TP=2:</strong> Added <code>GenericEngine</code> support and one-command CLI auto-pull presets (<code>smiddy run qwen4|gemma4|qwen3|glimmer15</code>, <code>smiddy models</code>) with pure-Rust SHA-256 HF downloader and companion drafters (DFlash2, 4L MTP, 5L DFlash); landed Sprint 9 5090 headroom optimizations (auto NVFP4 quantized large <code>lm_head</code>, vectorized residual+RMSNorm, Gemma-4 <code>sm_120a</code> W4A16 default fixing NIAH &amp; freeing 1.90 GiB VRAM); added opt-in <code>SMIDDY_TP=1</code> dual-GPU TP=2/EP=2 with 16-CTA ping-pong BF16 AllReduce, lockstep CUDA verify/commit graphs, and rank-0 Gemma-4 <code>draft_kv</code>; completed single-card (<code>3060→5090</code>) and dual-card (<code>2×3060</code>, <code>2×3090</code> PP &amp; TP=2) sweeps with <code>nsys</code> traces.</li>
-          <li><strong><code>v2.0.1</code> SWA Ring-Buffer Fix, KV Snapshot Fix &amp; 5090 HTTP Shootout:</strong> Enforced <code>PM &lt;= ring_slack</code> invariant; fixed same-thread reasoning-strip KV snapshots (32K cached TTFT <code>543 → 248 ms</code>); verified <code>18/18</code> needles &amp; <code>2.42×</code> 480K prefill vs Basalt <code>v0.12.0</code> on 400W RTX 5090.</li>
-          <li><strong><code>v2.0.0</code> Rebrand &amp; Safety Fixes:</strong> Model-agnostic <code>smiddy</code> / <code>libsmiddy_engine</code> rename, pre-download GPU <code>sm_86+</code> &amp; driver <code>&gt;= 580</code> checks, omitted <code>max_tokens</code> default raised to <code>8192</code>, Windows <code>nvidia-smi</code> fallback.</li>
-          <li><strong><code>v1.8</code> Multi-GPU Layer-Split PP:</strong> Zero-NCCL, zero-NVLink <code>--gpu-split</code>, fused FP8 boundary handoff, cross-stage <code>TidalDecode-3L</code>, PCIe P2P + host-RAM bounce, per-stage CUDA graphs.</li>
-        </ul>
-      </div>
+    <details id="changelog">
+      <summary>Release Changelog (v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
+      <ul class="change-list" style="margin-top: 10px;">
+        <li><strong><code>v3.0.0</code>:</strong> Added <code>GenericEngine</code> multi-model support &amp; one-command CLI auto-pull presets (<code>smiddy run qwen4|gemma4|qwen3|glimmer15</code>, <code>smiddy models</code>) with pure-Rust SHA-256 HF downloads and companion drafters; landed Sprint 9 headroom opts &amp; Gemma-4 <code>sm_120a</code> W4A16 outlier fix; added opt-in <code>SMIDDY_TP=1</code> dual-GPU TP=2/EP=2 (16-CTA ping-pong BF16 AllReduce, lockstep CUDA verify/commit graphs, rank-0 Gemma-4 <code>draft_kv</code>); completed full <code>3060→5090</code> single- and dual-card sweeps (<code>2×3060</code>, <code>2×3090</code>, <code>2×4090</code>, <code>2×5090</code>) vs QEngine TP=2, Basalt, and <code>llama.cpp</code>.</li>
+        <li><strong><code>v2.0.1</code>:</strong> Fixed SWA ring-buffer overwrite (<code>PM &lt;= ring_slack</code>) and same-thread reasoning-strip KV snapshots (32K cached TTFT <code>543 → 248 ms</code>); verified <code>18/18</code> needles &amp; <code>2.42×</code> 480K prefill vs Basalt <code>v0.12.0</code> on 400W RTX 5090.</li>
+        <li><strong><code>v2.0.0</code>:</strong> Rebranded to model-agnostic <code>smiddy</code> / <code>libsmiddy_engine</code>; added pre-download <code>sm_86+</code> &amp; driver ≥ 580 validation; raised default <code>max_tokens</code> to <code>8192</code>.</li>
+        <li><strong><code>v1.8</code>:</strong> Added zero-NCCL multi-GPU pipeline layer-split (<code>--gpu-split</code>), fused FP8 boundary handoff, and cross-stage <code>TidalDecode-3L</code>.</li>
+      </ul>
     </details>
   </div>
 </section>
