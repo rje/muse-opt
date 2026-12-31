@@ -13,6 +13,8 @@ struct StageBuildOptions {
   bool is_first_stage = true;
   bool is_last_stage = true;
   int chunk_m_override = 0;
+  int tp_rank = 0;
+  int tp_size = 1;
 };
 
 std::unique_ptr<RuntimeContext> build_runtime(

@@ -355,6 +355,215 @@ bool load_quantized_nvfp4_fused_proj_raw(
       raw0, is_f32_0, N0, raw1, is_f32_1, N1, K, st, out, resident_bytes, err_buf, err_cap);
 }
 
+bool load_linear_proj_sliced(
+    const WeightArchive& ar,
+    const std::string& prefix,
+    const WeightSlice& slice,
+    bool force_offload,
+    uint64_t reserve_bytes,
+    uint64_t* resident_bytes,
+    uint64_t* offloaded_bytes,
+    uint64_t* max_stage_b,
+    uint64_t* max_stage_s,
+    uint64_t* max_stage_bf16,
+    cudaStream_t st,
+    LinearProj& out,
+    char* err_buf,
+    size_t err_cap) {
+  (void)force_offload;
+  (void)reserve_bytes;
+  (void)offloaded_bytes;
+  (void)max_stage_b;
+  (void)max_stage_s;
+  (void)max_stage_bf16;
+  std::vector<std::pair<int, int>> ranges = slice.row_ranges;
+  if (ranges.empty()) ranges.emplace_back(0, slice.full_N);
+  int N = 0;
+  for (const auto& rg : ranges) N += rg.second;
+  const int k_off = slice.k_off;
+  const int K = (slice.k_len > 0) ? slice.k_len : slice.full_K;
+  if (N <= 0 || K <= 0 || k_off < 0 || k_off + K > slice.full_K) {
+    set_err(err_buf, err_cap, "invalid WeightSlice for " + prefix);
+    return false;
+  }
+  out.N = N;
+  out.K = K;
+  out.offloaded = false;
+
+  if (slice.load_bias && ar.find(prefix + ".bias") != nullptr) {
+    const TensorInfo* bti = ar.find(prefix + ".bias");
+    const uint8_t* braw = bti ? ar.data_ptr(*bti) : nullptr;
+    if (!braw) {
+      out.free_all();
+      set_err(err_buf, err_cap, "null bias pointer for " + prefix);
+      return false;
+    }
+    std::vector<__nv_bfloat16> hb(static_cast<size_t>(N));
+    size_t dst_r = 0;
+    for (const auto& rg : ranges) {
+      if (bti->dtype == "F32" && bti->nbytes == static_cast<size_t>(slice.full_N) * 4) {
+        const float* fp = reinterpret_cast<const float*>(braw) + rg.first;
+        for (int i = 0; i < rg.second; ++i) hb[dst_r + i] = __float2bfloat16_rn(fp[i]);
+      } else if (bti->nbytes == static_cast<size_t>(slice.full_N) * 2) {
+        std::memcpy(hb.data() + dst_r, reinterpret_cast<const __nv_bfloat16*>(braw) + rg.first,
+                    static_cast<size_t>(rg.second) * 2);
+      } else {
+        out.free_all();
+        set_err(err_buf, err_cap, "unexpected bias size for " + prefix);
+        return false;
+      }
+      dst_r += static_cast<size_t>(rg.second);
+    }
+    if (cudaMalloc(&out.bias, static_cast<size_t>(N) * 2) != cudaSuccess ||
+        cudaMemcpyAsync(out.bias, hb.data(), static_cast<size_t>(N) * 2, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+      out.free_all();
+      set_err(err_buf, err_cap, "OOM uploading sliced bias for " + prefix);
+      return false;
+    }
+  }
+
+  std::string err;
+  if (ar.find(prefix + ".weight_scale_2") != nullptr) {
+    if ((k_off & 15) != 0 || (K & 15) != 0 || (slice.full_K & 15) != 0) {
+      out.free_all();
+      set_err(err_buf, err_cap, "NVFP4 K-slice must be 16-aligned for " + prefix);
+      return false;
+    }
+    out.is_nvfp4 = true;
+    const uint64_t full_qb = static_cast<uint64_t>(slice.full_N) * (slice.full_K / 2);
+    const uint64_t full_sb = static_cast<uint64_t>(slice.full_N) * (slice.full_K / 16);
+    const uint8_t* qh_full = ar.require_tensor(prefix + ".weight", full_qb, &err);
+    const uint8_t* sh_full = ar.require_tensor(prefix + ".weight_scale", full_sb, &err);
+    const uint8_t* s2h = ar.require_tensor(prefix + ".weight_scale_2", 4, &err);
+    if (!qh_full || !sh_full || !s2h) {
+      out.free_all();
+      set_err(err_buf, err_cap, "missing ModelOpt NVFP4 tensor for " + prefix + ": " + err);
+      return false;
+    }
+    const size_t full_qrow = static_cast<size_t>(slice.full_K / 2);
+    const size_t full_srow = static_cast<size_t>(slice.full_K / 16);
+    const size_t loc_qrow = static_cast<size_t>(K / 2);
+    const size_t loc_srow = static_cast<size_t>(K / 16);
+    const uint64_t q_bytes = static_cast<uint64_t>(N) * loc_qrow;
+    const uint64_t s_raw_bytes = static_cast<uint64_t>(N) * loc_srow;
+    std::vector<uint8_t> q_cat(q_bytes);
+    std::vector<uint8_t> s_cat(s_raw_bytes);
+    size_t dst_row = 0;
+    for (const auto& rg : ranges) {
+      for (int r = 0; r < rg.second; ++r) {
+        size_t src_row = static_cast<size_t>(rg.first + r);
+        std::memcpy(q_cat.data() + dst_row * loc_qrow,
+                    qh_full + src_row * full_qrow + static_cast<size_t>(k_off / 2), loc_qrow);
+        std::memcpy(s_cat.data() + dst_row * loc_srow,
+                    sh_full + src_row * full_srow + static_cast<size_t>(k_off / 16), loc_srow);
+        ++dst_row;
+      }
+    }
+    int s_base = -1;
+    if ((s_raw_bytes % 64) == 0 && cuda::marlin_can_pack_s6b_raw(s_cat.data(), s_raw_bytes, &s_base, false)) {
+      s_base = std::min<int>(s_base, 192);
+    } else {
+      s_base = -1;
+    }
+    const uint64_t s_store_bytes = (s_base >= 0) ? ((s_raw_bytes / 4) * 3) : s_raw_bytes;
+    out.s_base = s_base;
+    out.b_bytes = q_bytes;
+    out.s_bytes = s_store_bytes;
+    uint8_t *sq = nullptr, *ss = nullptr, *db = nullptr, *ds_raw = nullptr, *ds = nullptr;
+    if (cudaMalloc(&sq, q_bytes) != cudaSuccess ||
+        cudaMalloc(&ss, s_raw_bytes) != cudaSuccess ||
+        cudaMalloc(&db, q_bytes) != cudaSuccess ||
+        cudaMalloc(&ds_raw, s_raw_bytes) != cudaSuccess ||
+        (s_base >= 0 && cudaMalloc(&ds, s_store_bytes) != cudaSuccess) ||
+        cudaMalloc(&out.w_pts, 4) != cudaSuccess) {
+      if (sq) cudaFree(sq);
+      if (ss) cudaFree(ss);
+      if (db) cudaFree(db);
+      if (ds_raw) cudaFree(ds_raw);
+      if (ds) cudaFree(ds);
+      out.free_all();
+      set_err(err_buf, err_cap, "OOM allocating sliced NVFP4 LinearProj: " + prefix);
+      return false;
+    }
+    cudaError_t ce = cudaMemcpyAsync(sq, q_cat.data(), q_bytes, cudaMemcpyHostToDevice, st);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(ss, s_cat.data(), s_raw_bytes, cudaMemcpyHostToDevice, st);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(out.w_pts, s2h, 4, cudaMemcpyHostToDevice, st);
+    const bool use_w4a4 = use_w4a4_for_shape(N, K);
+    const bool use_w4a8 = use_w4a8_for_shape(N, K);
+    out.is_w4a4 = use_w4a4;
+    out.is_w4a8 = use_w4a8;
+    if (ce == cudaSuccess) {
+      ce = cuda::marlin_repack_nvfp4(
+          sq, ss, db, ds_raw, N, K,
+          use_w4a4 ? MarlinMode::W4A4 : (use_w4a8 ? MarlinMode::W4A8 : MarlinMode::W4A16), false, st);
+    }
+    if (ce == cudaSuccess && s_base >= 0) {
+      ce = cuda::marlin_pack_s6b_device(ds_raw, s_raw_bytes, ds, s_base, false, st);
+    }
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(st);
+    cudaFree(sq);
+    cudaFree(ss);
+    uint8_t* ds_final = (s_base >= 0) ? ds : ds_raw;
+    if (s_base >= 0) cudaFree(ds_raw);
+    if (ce != cudaSuccess) {
+      cudaFree(db);
+      cudaFree(ds_final);
+      out.free_all();
+      set_err(err_buf, err_cap, std::string("CUDA error repacking sliced ") + prefix + ": " + cudaGetErrorString(ce));
+      return false;
+    }
+    out.b = db;
+    out.s = ds_final;
+    *resident_bytes += q_bytes + s_store_bytes;
+    return true;
+  }
+
+  // BF16 / F32 sliced linear projection.
+  out.is_nvfp4 = false;
+  const TensorInfo* ti = ar.find(prefix + ".weight");
+  const uint8_t* raw = ti ? ar.data_ptr(*ti) : nullptr;
+  const size_t full_elems = static_cast<size_t>(slice.full_N) * slice.full_K;
+  if (!ti || !raw) {
+    out.free_all();
+    set_err(err_buf, err_cap, "missing sliced BF16 weight: " + prefix + ".weight");
+    return false;
+  }
+  const bool is_f32 = (ti->dtype == "F32" && ti->nbytes == full_elems * 4);
+  if (!is_f32 && ti->nbytes != full_elems * 2) {
+    out.free_all();
+    set_err(err_buf, err_cap, "size mismatch for sliced weight: " + prefix + ".weight");
+    return false;
+  }
+  const size_t elems = static_cast<size_t>(N) * K;
+  const uint64_t bytes = static_cast<uint64_t>(elems) * sizeof(__nv_bfloat16);
+  out.bf16_bytes = bytes;
+  std::vector<__nv_bfloat16> hbuf(elems);
+  size_t dst_row = 0;
+  for (const auto& rg : ranges) {
+    for (int r = 0; r < rg.second; ++r) {
+      size_t src_off = static_cast<size_t>(rg.first + r) * slice.full_K + k_off;
+      __nv_bfloat16* dst_p = hbuf.data() + dst_row * K;
+      if (is_f32) {
+        const float* fp = reinterpret_cast<const float*>(raw) + src_off;
+        for (int k = 0; k < K; ++k) dst_p[k] = __float2bfloat16_rn(fp[k]);
+      } else {
+        std::memcpy(dst_p, reinterpret_cast<const __nv_bfloat16*>(raw) + src_off,
+                    static_cast<size_t>(K) * 2);
+      }
+      ++dst_row;
+    }
+  }
+  if (cudaMalloc(&out.w_bf16, bytes) != cudaSuccess ||
+      cudaMemcpyAsync(out.w_bf16, hbuf.data(), bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    out.free_all();
+    set_err(err_buf, err_cap, "OOM/error uploading sliced BF16 weight: " + prefix);
+    return false;
+  }
+  *resident_bytes += bytes;
+  return true;
+}
+
 bool load_linear_proj(
     const WeightArchive& ar,
     const std::string& prefix,
@@ -791,21 +1000,31 @@ bool load_moe_block(
     cudaStream_t st,
     MoEBlock& out,
     char* err_buf,
-    size_t err_cap) {
+    size_t err_cap,
+    int ep_begin,
+    int ep_end) {
+  const int e_lo = (ep_end > ep_begin) ? ep_begin : 0;
+  const int e_hi = (ep_end > ep_begin) ? ep_end : E;
+  const int E_global = E;
+  const int E_local = e_hi - e_lo;
   out.enabled = true;
-  out.E = E;
+  out.E = E_local;
+  out.E_global = E_global;
+  out.ep_begin = e_lo;
+  out.ep_end = e_hi;
   out.top_k = top_k;
   out.H = H;
   out.moe_ffn = moe_ffn;
 
   if (!out.router_w) {
-    out.router_w = load_bf16_tensor(ar, layer_pfx + ".mlp.gate.weight", size_t(E) * H, st, err_buf, err_cap);
+    out.router_w = load_bf16_tensor(ar, layer_pfx + ".mlp.gate.weight", size_t(E_global) * H, st, err_buf, err_cap);
     if (!out.router_w) {
       out.free_all();
       return false;
     }
-    *resident_bytes += uint64_t(E) * H * sizeof(__nv_bfloat16);
+    *resident_bytes += uint64_t(E_global) * H * sizeof(__nv_bfloat16);
   }
+  E = E_local;
 
   const std::string e0_pfx = layer_pfx + ".mlp.experts.0";
   out.is_nvfp4 = (ar.find(e0_pfx + ".gate_proj.weight_scale_2") != nullptr);
@@ -819,8 +1038,8 @@ bool load_moe_block(
     uint64_t dn_b = uint64_t(H) * (moe_ffn / 2);
     uint64_t dn_s_raw = uint64_t(H) * (moe_ffn / 16);
 
-    for (int e = 0; e < E; ++e) {
-      std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e);
+    for (int le = 0; le < E; ++le) {
+      std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e_lo + le);
       if (can_fuse) {
         const uint8_t* sg2 = ar.require_tensor(ep + ".gate_proj.weight_scale_2", 4, &serr);
         const uint8_t* su2 = ar.require_tensor(ep + ".up_proj.weight_scale_2", 4, &serr);
@@ -963,7 +1182,7 @@ bool load_moe_block(
       const cuda::MarlinMode moe_mm = use_moe_w4a4 ? cuda::MarlinMode::W4A4 : cuda::MarlinMode::W4A16;
       out.is_w4a4 = use_moe_w4a4;
       for (int e = 0; e < E && ok; ++e) {
-        std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e);
+        std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e_lo + e);
         size_t es = static_cast<size_t>(e);
         const uint8_t* gq = ar.require_tensor(ep + ".gate_proj.weight", single_gu_b, &err);
         const uint8_t* gs = ar.require_tensor(ep + ".gate_proj.weight_scale", single_gu_s_raw, &err);
@@ -1163,7 +1382,7 @@ bool load_moe_block(
 
     bool ok = true;
     for (int e = 0; e < E && ok; ++e) {
-      std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e);
+      std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e_lo + e);
       size_t e_sz = static_cast<size_t>(e);
       ok = repack_one(ep + ".gate_proj", moe_ffn, H, out.gu_b_bytes, single_gu_s_raw, out.gu_s_bytes,
                       out.g_s_base,
@@ -1268,7 +1487,7 @@ bool load_moe_block(
   };
   bool ok = true;
   for (int e = 0; e < E && ok; ++e) {
-    std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e);
+    std::string ep = layer_pfx + ".mlp.experts." + std::to_string(e_lo + e);
     size_t gu_off = static_cast<size_t>(e) * (size_t(moe_ffn) * H);
     size_t dn_off = static_cast<size_t>(e) * (size_t(H) * moe_ffn);
     ok = copy_bf16(ep + ".gate_proj.weight", out.gu_bf16_bytes, out.gate_bf16 ? out.gate_bf16 + gu_off : nullptr, out.h_gate_bf16 ? out.h_gate_bf16 + gu_off : nullptr) &&

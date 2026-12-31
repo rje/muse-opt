@@ -60,6 +60,10 @@ void AttentionMixer::free_all() {
   v_proj.free_all();
   o_proj.free_all();
   kv.free_all();
+  has_draft_kv = false;
+  draft_k_proj.free_all();
+  draft_v_proj.free_all();
+  draft_kv.free_all();
   qsa.free_all();
 }
 
@@ -69,7 +73,9 @@ void AttentionMixer::reset_state(cudaStream_t st) {
 
 bool AttentionMixer::has_offloaded_weights() const {
   return q_proj.offloaded || k_proj.offloaded || v_proj.offloaded ||
-         qkv_proj.offloaded || kv_proj.offloaded || o_proj.offloaded || qsa.index_qk_proj.offloaded;
+         qkv_proj.offloaded || kv_proj.offloaded || o_proj.offloaded ||
+         draft_k_proj.offloaded || draft_v_proj.offloaded ||
+         qsa.index_qk_proj.offloaded;
 }
 
 bool AttentionMixer::has_offloaded_dense_weights() const {
@@ -371,6 +377,20 @@ cudaError_t AttentionMixer::run(
           ctx.q_rope, ctx.attn_out,
           M, ctx.mc.num_heads, start_pos, scale,
           ctx.stream, d_pos_opt, max_seq_hint);
+    }
+  }
+  if (ce == cudaSuccess && has_draft_kv) {
+    ce = run_linear(ctx, draft_k_proj, ctx.h, ctx.k_buf, M);
+    if (ce == cudaSuccess && !draft_kv.k_eq_v) {
+      ce = run_linear(ctx, draft_v_proj, ctx.h, ctx.v_buf, M);
+    }
+    if (ce == cudaSuccess) {
+      ce = draft_kv.write_and_rope(
+          ctx.q_buf, ctx.k_buf, draft_kv.k_eq_v ? nullptr : ctx.v_buf,
+          q_norm, k_norm, inv_freq, ctx.q_rope,
+          M, ctx.mc.num_heads, start_pos,
+          ctx.mc.use_v_norm, ctx.mc.norm_eps,
+          ctx.stream, d_pos_opt, norm_1plus, rotary_dim);
     }
   }
   if (ce == cudaSuccess) {

@@ -25,7 +25,8 @@
 namespace smiddy::runtime {
 
 KvLayerView TargetDraftContext::kv_layer(int li) const {
-  return (*layers)[li].seq_mixer.attn.kv.view();
+  const auto& a = (*layers)[li].seq_mixer.attn;
+  return a.has_draft_kv ? a.draft_kv.view() : a.kv.view();
 }
 
 cudaError_t TargetDraftContext::run_target_lm_head(

@@ -214,7 +214,10 @@ cudaError_t generic_moe_reduce_weighted_bf16(
     cudaStream_t stream,
     int M = 1,
     const __nv_bfloat16* shared_out = nullptr,
-    const __nv_bfloat16* shared_gate = nullptr);
+    const __nv_bfloat16* shared_gate = nullptr,
+    const int32_t* topk_ids = nullptr,
+    int ep_begin = 0,
+    int ep_end = -1);
 
 // Split concatenated [M, q_dim + 2*kv_dim] BF16 QKV buffer into contiguous q, k, v buffers.
 cudaError_t generic_split_qkv_bf16(
@@ -1250,10 +1253,12 @@ cudaError_t generic_moe_gpu_pack_verify(
     int32_t* d_miss_log,
     int32_t* d_miss_log_cnt,
     int miss_log_cap,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int ep_begin = 0,
+    int ep_end = -1);
 
 // Sprint 9: Fused router softmax + top-K + resident MoE verify bitonic pack (single <<<1, 128>>>).
-// Supports M in [2, 8], E <= 256 (multiple of 32), top_k <= 16, M * top_k <= 128.
+// Supports M in [2, 8] (or [1, 8] when EP filtering is enabled), E <= 256 (multiple of 32), top_k <= 16, M * top_k <= 128.
 cudaError_t generic_moe_router_topk_pack_verify(
     const __nv_bfloat16* router_logits,
     int32_t* topk_ids,
@@ -1269,7 +1274,28 @@ cudaError_t generic_moe_router_topk_pack_verify(
     int32_t* d_n_tiles,
     cudaStream_t stream,
     int32_t* host_topk_ids = nullptr,
-    float* host_topk_weights = nullptr);
+    float* host_topk_weights = nullptr,
+    int ep_begin = 0,
+    int ep_end = -1);
+
+// TP=2 zero-dependency ping-pong BF16 AllReduce (CUDA-graph safe, P2P or mapped pinned host buffers).
+struct Tp2AllReduceDesc {
+  __nv_bfloat16* my_buf[2] = {nullptr, nullptr};
+  __nv_bfloat16* peer_buf[2] = {nullptr, nullptr};
+  uint32_t* my_ready_flag = nullptr;
+  uint32_t* peer_ready_flag = nullptr;
+  uint32_t* my_done_flag = nullptr;
+  uint32_t* peer_done_flag = nullptr;
+  uint32_t* d_seq = nullptr;
+  size_t max_elems = 0;
+  int n_ctas = 1;  // 1..32 independent CTAs (flag offset b*32, d_seq[b], disjoint slice b*per_cta_cap)
+};
+
+cudaError_t generic_tp2_allreduce_bf16(
+    __nv_bfloat16* in_out,
+    int64_t n_elems,
+    const Tp2AllReduceDesc& desc,
+    cudaStream_t stream);
 
 // Sprint 8A: Row-wise BF16 -> FP8 (E4M3FN) activation quantizer for Ada (sm_89) W4A8 Marlin GEMM.
 cudaError_t generic_quant_bf16_to_fp8_e4m3(

@@ -52,6 +52,10 @@ struct AttentionMixer {
   LinearProj v_proj;
   LinearProj o_proj;
   KvLayerCache kv;
+  bool has_draft_kv = false;
+  LinearProj draft_k_proj;
+  LinearProj draft_v_proj;
+  KvLayerCache draft_kv;
   QsaIndexer qsa;
 
   void free_all();

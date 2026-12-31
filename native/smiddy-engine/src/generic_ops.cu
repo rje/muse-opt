@@ -367,14 +367,22 @@ __global__ void generic_moe_reduce_weighted_bf16_kernel(
     int top_k,
     int H,
     const __nv_bfloat16* __restrict__ shared_out,
-    const __nv_bfloat16* __restrict__ shared_gate) {
+    const __nv_bfloat16* __restrict__ shared_gate,
+    const int32_t* __restrict__ topk_ids,
+    int ep_begin,
+    int ep_end) {
   int m = blockIdx.y;
   int h = blockIdx.x * blockDim.x + threadIdx.x;
   if (h < H) {
     const float* wm = topk_weights + static_cast<size_t>(m) * top_k;
+    const int32_t* idm = topk_ids ? (topk_ids + static_cast<size_t>(m) * top_k) : nullptr;
     const __nv_bfloat16* em = exp_out + static_cast<size_t>(m) * top_k * H + h;
     float acc = 0.0f;
     for (int k = 0; k < top_k; ++k) {
+      if (idm != nullptr) {
+        int eid = idm[k];
+        if (eid < ep_begin || eid >= ep_end) continue;
+      }
       acc += wm[k] * __bfloat162float(em[static_cast<size_t>(k) * H]);
     }
     if (shared_out != nullptr) {
@@ -396,14 +404,22 @@ __global__ void generic_moe_reduce_weighted_bf16_u4_kernel(
     int top_k,
     int H8,
     const uint4* __restrict__ shared_out,
-    const __nv_bfloat16* __restrict__ shared_gate) {
+    const __nv_bfloat16* __restrict__ shared_gate,
+    const int32_t* __restrict__ topk_ids,
+    int ep_begin,
+    int ep_end) {
   const int m = blockIdx.y;
   const int h8 = blockIdx.x * blockDim.x + threadIdx.x;
   if (h8 >= H8) return;
   const float* wm = topk_weights + static_cast<size_t>(m) * top_k;
+  const int32_t* idm = topk_ids ? (topk_ids + static_cast<size_t>(m) * top_k) : nullptr;
   const uint4* em = exp_out + static_cast<size_t>(m) * top_k * H8 + h8;
   float acc[8] = {};
   for (int k = 0; k < top_k; ++k) {
+    if (idm != nullptr) {
+      int eid = idm[k];
+      if (eid < ep_begin || eid >= ep_end) continue;
+    }
     const float w = wm[k];
     uint4 v = em[static_cast<size_t>(k) * H8];
     const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
@@ -5399,7 +5415,10 @@ cudaError_t generic_moe_reduce_weighted_bf16(
     cudaStream_t stream,
     int M,
     const __nv_bfloat16* shared_out,
-    const __nv_bfloat16* shared_gate) {
+    const __nv_bfloat16* shared_gate,
+    const int32_t* topk_ids,
+    int ep_begin,
+    int ep_end) {
   if (top_k <= 0 || H <= 0 || M <= 0) return cudaErrorInvalidValue;
   const bool al16 = ((reinterpret_cast<uintptr_t>(exp_out) |
                       reinterpret_cast<uintptr_t>(out) |
@@ -5414,12 +5433,14 @@ cudaError_t generic_moe_reduce_weighted_bf16(
         reinterpret_cast<uint4*>(out),
         top_k, H8,
         reinterpret_cast<const uint4*>(shared_out),
-        shared_gate);
+        shared_gate,
+        topk_ids, ep_begin, ep_end);
     return cudaGetLastError();
   }
   dim3 blocks((H + threads - 1) / threads, M);
   generic_moe_reduce_weighted_bf16_kernel<<<blocks, threads, 0, stream>>>(
-      exp_out, topk_weights, out, top_k, H, shared_out, shared_gate);
+      exp_out, topk_weights, out, top_k, H, shared_out, shared_gate,
+      topk_ids, ep_begin, ep_end);
   return cudaGetLastError();
 }
 
@@ -17660,7 +17681,9 @@ __global__ void generic_moe_gpu_pack_verify_kernel(
     int32_t* __restrict__ d_n_tiles,
     int32_t* __restrict__ d_miss_log,
     int32_t* __restrict__ d_miss_log_cnt,
-    int miss_log_cap) {
+    int miss_log_cap,
+    int ep_begin,
+    int ep_end) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -17670,13 +17693,21 @@ __global__ void generic_moe_gpu_pack_verify_kernel(
   __shared__ int32_t s_grp_e[128];
   __shared__ int32_t w_sum[4];
   __shared__ int32_t w_sum2[4];
+  __shared__ int32_t s_valid_cnt[4];
   __shared__ int32_t s_n_uniq;
+  __shared__ int32_t s_n_valid;
 
-  // Pack (expert_id << 8 | assign_idx) so bitonic sort groups by expert and keeps
-  // original assignment order inside each expert group. Padding slots sort last.
-  s_keys[tid] = (tid < n_assign)
-      ? ((static_cast<uint32_t>(d_topk_ids[tid]) << 8) | static_cast<uint32_t>(tid))
-      : 0xFFFFFFFFu;
+  // Pack (local_expert_id << 8 | assign_idx) so bitonic sort groups by expert and keeps
+  // original assignment order inside each expert group. Padding / out-of-EP slots sort last.
+  uint32_t init_key = 0xFFFFFFFFu;
+  if (tid < n_assign) {
+    int eid = d_topk_ids[tid];
+    if (ep_end <= 0 || (eid >= ep_begin && eid < ep_end)) {
+      int le = (ep_end > 0) ? (eid - ep_begin) : eid;
+      init_key = (static_cast<uint32_t>(le) << 8) | static_cast<uint32_t>(tid);
+    }
+  }
+  s_keys[tid] = init_key;
   __syncthreads();
 
   for (int k = 2; k <= 128; k <<= 1) {
@@ -17697,14 +17728,18 @@ __global__ void generic_moe_gpu_pack_verify_kernel(
 
   uint32_t key = s_keys[tid];
   uint32_t prev_key = (tid > 0) ? s_keys[tid - 1] : 0xFFFFFFFFu;
+  const bool valid = (key != 0xFFFFFFFFu);
   int e_here = static_cast<int>(key >> 8);
-  if (tid < n_assign) {
+  if (valid) {
     int a = static_cast<int>(key & 0xFFu);
     d_exp_row_ids[tid] = a / top_k;
     d_exp_slot_ids[tid] = a;
   }
 
-  int is_start = (tid < n_assign && (tid == 0 || e_here != static_cast<int>(prev_key >> 8))) ? 1 : 0;
+  unsigned vmask = __ballot_sync(0xFFFFFFFFu, valid);
+  if (lane == 31) s_valid_cnt[warp] = __popc(vmask);
+
+  int is_start = (valid && (tid == 0 || e_here != static_cast<int>(prev_key >> 8))) ? 1 : 0;
   unsigned mask = __ballot_sync(0xFFFFFFFFu, is_start != 0);
   int prefix_in_warp = __popc(mask & ((1u << lane) - 1u));
   if (lane == 31) w_sum[warp] = __popc(mask);
@@ -17719,14 +17754,16 @@ __global__ void generic_moe_gpu_pack_verify_kernel(
   }
   if (tid == 0) {
     s_n_uniq = w_sum[0] + w_sum[1] + w_sum[2] + w_sum[3];
+    s_n_valid = s_valid_cnt[0] + s_valid_cnt[1] + s_valid_cnt[2] + s_valid_cnt[3];
   }
   __syncthreads();
 
   int n_uniq = s_n_uniq;
+  int n_valid = s_n_valid;
   int cnt = 0;
   int nt = 0;
   if (tid < n_uniq) {
-    cnt = ((tid + 1 < n_uniq) ? s_grp_off[tid + 1] : n_assign) - s_grp_off[tid];
+    cnt = ((tid + 1 < n_uniq) ? s_grp_off[tid + 1] : n_valid) - s_grp_off[tid];
     nt = (cnt + 15) >> 4;
   }
 
@@ -17782,7 +17819,9 @@ cudaError_t generic_moe_gpu_pack_verify(
     int32_t* d_miss_log,
     int32_t* d_miss_log_cnt,
     int miss_log_cap,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int ep_begin,
+    int ep_end) {
   if (!d_topk_ids || !d_exp_row_ids || !d_exp_slot_ids ||
       !d_tile_meta || !d_tile_exp_ids || !d_n_tiles ||
       n_assign <= 0 || n_assign > 128 || top_k <= 0) {
@@ -17791,7 +17830,7 @@ cudaError_t generic_moe_gpu_pack_verify(
   generic_moe_gpu_pack_verify_kernel<<<1, 128, 0, stream>>>(
       d_topk_ids, d_exp_to_slot_layer, n_assign, top_k, layer_idx,
       d_exp_row_ids, d_exp_slot_ids, d_tile_meta, d_tile_exp_ids, d_n_tiles,
-      d_miss_log, d_miss_log_cnt, miss_log_cap);
+      d_miss_log, d_miss_log_cnt, miss_log_cap, ep_begin, ep_end);
   return cudaGetLastError();
 }
 
@@ -17810,18 +17849,21 @@ generic_moe_router_topk_pack_verify_kernel(
     int32_t* __restrict__ d_tile_exp_ids,
     int32_t* __restrict__ d_n_tiles,
     int32_t* __restrict__ host_topk_ids,
-    float* __restrict__ host_topk_weights) {
+    float* __restrict__ host_topk_weights,
+    int ep_begin,
+    int ep_end) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int n_assign = M * top_k;
 
   __shared__ uint32_t s_keys[128];
   __shared__ int32_t s_grp_off[128];
   __shared__ int32_t s_grp_e[128];
   __shared__ int32_t w_sum[4];
   __shared__ int32_t w_sum2[4];
+  __shared__ int32_t s_valid_cnt[4];
   __shared__ int32_t s_n_uniq;
+  __shared__ int32_t s_n_valid;
 
   s_keys[tid] = 0xFFFFFFFFu;
   __syncthreads();
@@ -17916,7 +17958,10 @@ generic_moe_router_topk_pack_verify_kernel(
         if (hout_id) hout_id[k] = id;
         if (hout_w) hout_w[k] = ww;
         int a = m * top_k + k;
-        s_keys[a] = (static_cast<uint32_t>(id) << 8) | static_cast<uint32_t>(a);
+        if (ep_end <= 0 || (id >= ep_begin && id < ep_end)) {
+          int le = (ep_end > 0) ? (id - ep_begin) : id;
+          s_keys[a] = (static_cast<uint32_t>(le) << 8) | static_cast<uint32_t>(a);
+        }
       }
     }
   }
@@ -17941,14 +17986,18 @@ generic_moe_router_topk_pack_verify_kernel(
 
   uint32_t key = s_keys[tid];
   uint32_t prev_key = (tid > 0) ? s_keys[tid - 1] : 0xFFFFFFFFu;
+  const bool valid = (key != 0xFFFFFFFFu);
   int e_here = static_cast<int>(key >> 8);
-  if (tid < n_assign) {
+  if (valid) {
     int a = static_cast<int>(key & 0xFFu);
     d_exp_row_ids[tid] = a / top_k;
     d_exp_slot_ids[tid] = a;
   }
 
-  int is_start = (tid < n_assign && (tid == 0 || e_here != static_cast<int>(prev_key >> 8))) ? 1 : 0;
+  unsigned vmask = __ballot_sync(0xFFFFFFFFu, valid);
+  if (lane == 31) s_valid_cnt[warp] = __popc(vmask);
+
+  int is_start = (valid && (tid == 0 || e_here != static_cast<int>(prev_key >> 8))) ? 1 : 0;
   unsigned mask = __ballot_sync(0xFFFFFFFFu, is_start != 0);
   int prefix_in_warp = __popc(mask & ((1u << lane) - 1u));
   if (lane == 31) w_sum[warp] = __popc(mask);
@@ -17963,14 +18012,16 @@ generic_moe_router_topk_pack_verify_kernel(
   }
   if (tid == 0) {
     s_n_uniq = w_sum[0] + w_sum[1] + w_sum[2] + w_sum[3];
+    s_n_valid = s_valid_cnt[0] + s_valid_cnt[1] + s_valid_cnt[2] + s_valid_cnt[3];
   }
   __syncthreads();
 
   int n_uniq = s_n_uniq;
+  int n_valid = s_n_valid;
   int cnt = 0;
   int nt = 0;
   if (tid < n_uniq) {
-    cnt = ((tid + 1 < n_uniq) ? s_grp_off[tid + 1] : n_assign) - s_grp_off[tid];
+    cnt = ((tid + 1 < n_uniq) ? s_grp_off[tid + 1] : n_valid) - s_grp_off[tid];
     nt = (cnt + 15) >> 4;
   }
 
@@ -18019,18 +18070,181 @@ cudaError_t generic_moe_router_topk_pack_verify(
     int32_t* d_n_tiles,
     cudaStream_t stream,
     int32_t* host_topk_ids,
-    float* host_topk_weights) {
+    float* host_topk_weights,
+    int ep_begin,
+    int ep_end) {
+  const int min_m = (ep_end > 0) ? 1 : 2;
   if (!router_logits || !topk_ids || !topk_weights ||
       !d_exp_row_ids || !d_exp_slot_ids || !d_tile_meta || !d_tile_exp_ids || !d_n_tiles ||
-      M < 2 || M > 8 || E <= 0 || E > 256 || (E & 31) != 0 ||
+      M < min_m || M > 8 || E <= 0 || E > 256 || (E & 31) != 0 ||
       top_k <= 0 || top_k > 16 || M * top_k > 128) {
     return cudaErrorInvalidValue;
   }
   generic_moe_router_topk_pack_verify_kernel<<<1, 128, 0, stream>>>(
       router_logits, topk_ids, topk_weights, M, E, top_k, norm_topk_prob,
       d_exp_row_ids, d_exp_slot_ids, d_tile_meta, d_tile_exp_ids, d_n_tiles,
-      host_topk_ids, host_topk_weights);
+      host_topk_ids, host_topk_weights, ep_begin, ep_end);
   return cudaGetLastError();
+}
+
+__device__ __forceinline__ void tp2_st_rel_sys_u32(uint32_t* p, uint32_t v) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t tp2_ld_acq_sys_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+__global__ void __launch_bounds__(256)
+generic_tp2_allreduce_bf16_kernel(
+    __nv_bfloat16* __restrict__ in_out,
+    int64_t n_elems,
+    int64_t per_cta_cap,
+    int n_ctas,
+    __nv_bfloat16* __restrict__ my_buf0,
+    __nv_bfloat16* __restrict__ my_buf1,
+    const __nv_bfloat16* __restrict__ peer_buf0,
+    const __nv_bfloat16* __restrict__ peer_buf1,
+    uint32_t* __restrict__ my_ready_flag,
+    const uint32_t* __restrict__ peer_ready_flag,
+    uint32_t* __restrict__ my_done_flag,
+    const uint32_t* __restrict__ peer_done_flag,
+    uint32_t* __restrict__ d_seq) {
+  __shared__ uint32_t sh_s;
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
+  uint32_t* my_rf = my_ready_flag + b * 32;
+  const uint32_t* peer_rf = peer_ready_flag + b * 32;
+  uint32_t* my_df = my_done_flag + b * 32;
+  const uint32_t* peer_df = peer_done_flag + b * 32;
+  uint32_t* seq_p = d_seq + b;
+  constexpr int64_t kMaxWaitCycles = 8000000000LL;
+  if (tid == 0) {
+    uint32_t s = (*seq_p) + 1u;
+    *seq_p = s;
+    if (s > 2u) {
+      int64_t t0 = clock64();
+      while (tp2_ld_acq_sys_u32(peer_df) < s - 2u) {
+        if (clock64() - t0 > kMaxWaitCycles) {
+          printf("[tp2_ar TIMEOUT done] b=%d s=%u my_r=%u peer_r=%u my_d=%u peer_d=%u n=%lld\n",
+                 b, s, *my_rf, *peer_rf, *my_df, *peer_df, (long long)n_elems);
+          break;
+        }
+      }
+    }
+    sh_s = s;
+  }
+  __syncthreads();
+  const uint32_t s = sh_s;
+  const int slot = static_cast<int>(s & 1u);
+  const int64_t blk_elems = (((n_elems + n_ctas - 1) / n_ctas) + 7LL) & ~7LL;
+  const int64_t e0 = min(n_elems, int64_t(b) * blk_elems);
+  const int64_t e1 = min(n_elems, e0 + blk_elems);
+  const int64_t cnt = e1 - e0;
+  __nv_bfloat16* io_b = in_out + e0;
+  __nv_bfloat16* my_b = (slot ? my_buf1 : my_buf0) + int64_t(b) * per_cta_cap;
+  const __nv_bfloat16* peer_b = (slot ? peer_buf1 : peer_buf0) + int64_t(b) * per_cta_cap;
+
+  const bool al16 = (cnt > 0) && (((reinterpret_cast<uintptr_t>(io_b) |
+                                    reinterpret_cast<uintptr_t>(my_b) |
+                                    reinterpret_cast<uintptr_t>(peer_b)) & 15u) == 0);
+  if (cnt > 0) {
+    if (al16) {
+      const int64_t n8 = cnt >> 3;
+      const uint4* src4 = reinterpret_cast<const uint4*>(io_b);
+      uint4* dst4 = reinterpret_cast<uint4*>(my_b);
+      for (int64_t i = tid; i < n8; i += 256) {
+        dst4[i] = src4[i];
+      }
+      for (int64_t i = (n8 << 3) + tid; i < cnt; i += 256) {
+        my_b[i] = io_b[i];
+      }
+    } else {
+      for (int64_t i = tid; i < cnt; i += 256) {
+        my_b[i] = io_b[i];
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    tp2_st_rel_sys_u32(my_rf, s);
+    int64_t t0 = clock64();
+    while (tp2_ld_acq_sys_u32(peer_rf) < s) {
+      if (clock64() - t0 > kMaxWaitCycles) {
+        printf("[tp2_ar TIMEOUT ready] b=%d s=%u my_r=%u peer_r=%u my_d=%u peer_d=%u n=%lld\n",
+               b, s, *my_rf, *peer_rf, *my_df, *peer_df, (long long)n_elems);
+        break;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (cnt > 0) {
+    if (al16) {
+      const int64_t n8 = cnt >> 3;
+      uint4* io4 = reinterpret_cast<uint4*>(io_b);
+      const uint4* pb4 = reinterpret_cast<const uint4*>(peer_b);
+      for (int64_t i = tid; i < n8; i += 256) {
+        uint4 va = io4[i];
+        uint4 vb = pb4[i];
+        uint4 vo;
+        const __nv_bfloat162* ba = reinterpret_cast<const __nv_bfloat162*>(&va);
+        const __nv_bfloat162* bb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+        __nv_bfloat162* bo = reinterpret_cast<__nv_bfloat162*>(&vo);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float2 fa = __bfloat1622float2(ba[j]);
+          float2 fb = __bfloat1622float2(bb[j]);
+          bo[j] = __float22bfloat162_rn(make_float2(fa.x + fb.x, fa.y + fb.y));
+        }
+        io4[i] = vo;
+      }
+      for (int64_t i = (n8 << 3) + tid; i < cnt; i += 256) {
+        io_b[i] = __float2bfloat16_rn(__bfloat162float(io_b[i]) + __bfloat162float(peer_b[i]));
+      }
+    } else {
+      for (int64_t i = tid; i < cnt; i += 256) {
+        io_b[i] = __float2bfloat16_rn(__bfloat162float(io_b[i]) + __bfloat162float(peer_b[i]));
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    tp2_st_rel_sys_u32(my_df, s);
+  }
+}
+
+cudaError_t generic_tp2_allreduce_bf16(
+    __nv_bfloat16* in_out,
+    int64_t n_elems,
+    const Tp2AllReduceDesc& desc,
+    cudaStream_t stream) {
+  if (!in_out || n_elems <= 0 || desc.max_elems == 0 ||
+      !desc.my_buf[0] || !desc.my_buf[1] || !desc.peer_buf[0] || !desc.peer_buf[1] ||
+      !desc.my_ready_flag || !desc.peer_ready_flag ||
+      !desc.my_done_flag || !desc.peer_done_flag || !desc.d_seq) {
+    return cudaErrorInvalidValue;
+  }
+  int n_ctas = (desc.n_ctas >= 1 && desc.n_ctas <= 32) ? desc.n_ctas : 1;
+  int64_t per_cta_cap = (static_cast<int64_t>(desc.max_elems) / n_ctas) & ~7LL;
+  if (per_cta_cap <= 0) {
+    n_ctas = 1;
+    per_cta_cap = static_cast<int64_t>(desc.max_elems);
+  }
+  const int64_t chunk = per_cta_cap * n_ctas;
+  for (int64_t off = 0; off < n_elems; off += chunk) {
+    int64_t cur = (n_elems - off < chunk) ? (n_elems - off) : chunk;
+    generic_tp2_allreduce_bf16_kernel<<<n_ctas, 256, 0, stream>>>(
+        in_out + off, cur, per_cta_cap, n_ctas,
+        desc.my_buf[0], desc.my_buf[1], desc.peer_buf[0], desc.peer_buf[1],
+        desc.my_ready_flag, desc.peer_ready_flag,
+        desc.my_done_flag, desc.peer_done_flag, desc.d_seq);
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) return ce;
+  }
+  return cudaSuccess;
 }
 
 __device__ __forceinline__ uint16_t g_cvt_f32x2_to_e4m3x2(float a, float b) {

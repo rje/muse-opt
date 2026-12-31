@@ -8,6 +8,7 @@
 #include "runtime/types.h"
 
 #include "smiddy/cpu_nvfp4.h"
+#include "smiddy/generic_ops.h"
 #include "smiddy/smiddy_engine_c.h"
 
 #include <cuda_fp8.h>
@@ -48,6 +49,9 @@ struct RuntimeContext {
   int li_end = 0;
   bool is_first_stage = true;
   bool is_last_stage = true;
+  int tp_rank = 0;
+  int tp_size = 1;
+  cuda::Tp2AllReduceDesc tp_ar{};
   cudaEvent_t pp_done_ev = nullptr;
   __nv_bfloat16* tap_recv_buf = nullptr;
 

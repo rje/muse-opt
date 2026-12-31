@@ -69,6 +69,31 @@ bool load_quantized_nvfp4_fused_proj_raw(
     char* err_buf,
     size_t err_cap);
 
+struct WeightSlice {
+  int full_N = 0;
+  int full_K = 0;
+  std::vector<std::pair<int, int>> row_ranges;  // list of (n_off, n_len); empty => [0, full_N)
+  int k_off = 0;
+  int k_len = 0;  // 0 => [0, full_K)
+  bool load_bias = true;
+};
+
+bool load_linear_proj_sliced(
+    const WeightArchive& ar,
+    const std::string& prefix,
+    const WeightSlice& slice,
+    bool force_offload,
+    uint64_t reserve_bytes,
+    uint64_t* resident_bytes,
+    uint64_t* offloaded_bytes,
+    uint64_t* max_stage_b,
+    uint64_t* max_stage_s,
+    uint64_t* max_stage_bf16,
+    cudaStream_t st,
+    LinearProj& out,
+    char* err_buf,
+    size_t err_cap);
+
 bool load_linear_proj(
     const WeightArchive& ar,
     const std::string& prefix,
@@ -123,7 +148,9 @@ bool load_moe_block(
     cudaStream_t st,
     MoEBlock& out,
     char* err_buf,
-    size_t err_cap);
+    size_t err_cap,
+    int ep_begin = 0,
+    int ep_end = -1);
 
 cudaError_t run_linear(
     RuntimeContext& ctx,

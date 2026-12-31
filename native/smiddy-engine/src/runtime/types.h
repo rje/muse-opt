@@ -228,9 +228,14 @@ struct MoEBlock {
   bool fused_gate_up = false;
   bool is_w4a4 = false;
   int E = 0;
+  int E_global = 0;
+  int ep_begin = 0;
+  int ep_end = 0;
   int top_k = 0;
   int H = 0;
   int moe_ffn = 0;
+  bool is_ep() const { return ep_end > ep_begin && E_global > 0 && (ep_begin > 0 || ep_end < E_global); }
+  int router_E() const { return (E_global > 0) ? E_global : E; }
   int g_s_base = -1;
   int u_s_base = -1;
   int gu_s_base = -1;
