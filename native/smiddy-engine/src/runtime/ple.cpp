@@ -6,10 +6,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
-#ifdef __linux__
+#include <unordered_map>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <malloc.h>
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -33,7 +44,14 @@ inline void smiddy_prefetch_nta(const void* p) {
 }
 
 inline uint64_t read_mem_available_bytes() {
-#ifdef __linux__
+#ifdef _WIN32
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms)) {
+    return static_cast<uint64_t>(ms.ullAvailPhys);
+  }
+  return 0;
+#elif defined(__linux__)
   FILE* f = std::fopen("/proc/meminfo", "r");
   if (!f) return 0;
   char line[256];
@@ -46,6 +64,36 @@ inline uint64_t read_mem_available_bytes() {
 #else
   return 0;
 #endif
+}
+
+inline void* alloc_aligned_4k(size_t bytes) {
+#ifdef _WIN32
+  return _aligned_malloc(bytes, 4096);
+#else
+  void* p = nullptr;
+  if (posix_memalign(&p, 4096, bytes) != 0) return nullptr;
+  return p;
+#endif
+}
+
+inline void free_aligned_4k(void* p) {
+  if (!p) return;
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  std::free(p);
+#endif
+}
+
+inline std::string lower_ascii(const char* s) {
+  std::string out;
+  if (!s) return out;
+  for (; *s; ++s) {
+    char c = *s;
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    out.push_back(c);
+  }
+  return out;
 }
 
 inline void advise_random_mmap(const void* ptr, size_t bytes) {
@@ -97,6 +145,291 @@ bool read_i64_tensor(
 }
 
 }  // namespace
+
+struct PleNgramModule::DiskStreamer {
+  struct MissReq {
+    uint64_t gid = 0;
+    uint32_t shard_idx = 0;
+    int64_t lrow = 0;
+  };
+  struct SlotRef {
+    int32_t m = 0;
+    int32_t hi = 0;
+    uint32_t miss_idx = 0;
+    uint32_t shard_idx = 0;
+    uint64_t gid = 0;
+  };
+
+#ifdef _WIN32
+  std::vector<HANDLE> fds;
+#else
+  std::vector<int> fds;
+#endif
+  bool used_direct = false;
+  int head_dim = 128;
+  size_t slot_stride = 128;
+  size_t bounce_cap = 8192;
+  int cache_mb = 512;
+  int io_threads = 16;
+
+  // Direct-mapped hot n-gram RAM cache (single-threaded lookup/update in prepare_host_cpu).
+  size_t cache_mask = 0;
+  std::vector<uint64_t> cache_tags;
+  std::vector<uint8_t> cache_data;
+
+  // Reusable per-step scratch buffers (avoid heap churn in decode loop).
+  std::vector<MissReq> miss_reqs;
+  std::vector<SlotRef> miss_refs;
+  std::vector<uint8_t> miss_buf;
+  std::unordered_map<uint64_t, uint32_t> dedup_map;
+
+  // Persistent async I/O worker pool (each worker owns a 4 KB-aligned bounce buffer).
+  const std::vector<ShardView>* cur_shards = nullptr;
+  std::mutex mu;
+  std::condition_variable cv_work;
+  std::condition_variable cv_done;
+  uint64_t gen = 0;
+  int remaining = 0;
+  bool stop = false;
+  std::vector<std::thread> workers;
+  std::vector<void*> bounces;
+
+  ~DiskStreamer() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+      ++gen;
+    }
+    cv_work.notify_all();
+    for (auto& th : workers) {
+      if (th.joinable()) th.join();
+    }
+    for (void* b : bounces) free_aligned_4k(b);
+#ifdef _WIN32
+    for (HANDLE h : fds) {
+      if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+#else
+    for (int fd : fds) {
+      if (fd >= 0) ::close(fd);
+    }
+#endif
+  }
+
+  bool init(
+      const WeightArchive& ar,
+      const std::vector<ShardView>& sh,
+      int hd,
+      int req_cache_mb,
+      int req_threads) {
+    head_dim = hd;
+    size_t max_row_b = 128;
+    size_t max_ar_idx = 0;
+    for (const auto& sv : sh) {
+      size_t rb = static_cast<size_t>(head_dim) * (sv.is_fp8 ? 1ULL : 2ULL);
+      if (rb > max_row_b) max_row_b = rb;
+      if (sv.archive_shard_idx > max_ar_idx) max_ar_idx = sv.archive_shard_idx;
+    }
+    slot_stride = max_row_b;
+    bounce_cap = std::max<size_t>(8192, ((max_row_b + 4095ULL) + 4095ULL) & ~4095ULL);
+    io_threads = std::clamp(req_threads, 1, 64);
+    cache_mb = std::max(0, req_cache_mb);
+
+#ifdef _WIN32
+    fds.assign(max_ar_idx + 1, INVALID_HANDLE_VALUE);
+#else
+    fds.assign(max_ar_idx + 1, -1);
+#endif
+    bool any_direct = false;
+    bool all_direct = true;
+    for (const auto& sv : sh) {
+      size_t ai = sv.archive_shard_idx;
+#ifdef _WIN32
+      if (fds[ai] != INVALID_HANDLE_VALUE) continue;
+      const std::string& p = ar.shard_path(ai);
+      if (p.empty()) return false;
+      int wlen = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
+      if (wlen <= 0) return false;
+      std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+      MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, wpath.data(), wlen);
+      HANDLE h = CreateFileW(
+          wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_NO_BUFFERING, nullptr);
+      if (h != INVALID_HANDLE_VALUE) {
+        any_direct = true;
+      } else {
+        all_direct = false;
+        h = CreateFileW(
+            wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+      }
+      if (h == INVALID_HANDLE_VALUE) return false;
+      fds[ai] = h;
+#else
+      if (fds[ai] >= 0) continue;
+      const std::string& p = ar.shard_path(ai);
+      if (p.empty()) return false;
+      int fd = -1;
+#ifdef O_DIRECT
+      fd = ::open(p.c_str(), O_RDONLY | O_DIRECT);
+      if (fd >= 0) {
+        any_direct = true;
+      } else {
+        all_direct = false;
+        fd = ::open(p.c_str(), O_RDONLY);
+      }
+#else
+      all_direct = false;
+      fd = ::open(p.c_str(), O_RDONLY);
+#endif
+      if (fd < 0) return false;
+      fds[ai] = fd;
+#endif
+    }
+    used_direct = any_direct && all_direct;
+
+    // Initialize direct-mapped hot n-gram cache (power-of-two slots).
+    if (cache_mb > 0 && slot_stride > 0) {
+      size_t budget = static_cast<size_t>(cache_mb) << 20;
+      size_t max_slots = budget / slot_stride;
+      size_t n_slots = 1;
+      while ((n_slots << 1) <= max_slots && n_slots < (1ULL << 26)) n_slots <<= 1;
+      if (n_slots >= 1024) {
+        try {
+          cache_tags.assign(n_slots, UINT64_MAX);
+          cache_data.resize(n_slots * slot_stride);
+          cache_mask = n_slots - 1;
+        } catch (...) {
+          cache_tags.clear();
+          cache_data.clear();
+          cache_mask = 0;
+          cache_mb = 0;
+        }
+      } else {
+        cache_mb = 0;
+      }
+    }
+
+    bounces.assign(io_threads, nullptr);
+    for (int t = 0; t < io_threads; ++t) {
+      bounces[t] = alloc_aligned_4k(bounce_cap);
+      if (!bounces[t]) return false;
+    }
+    workers.reserve(io_threads);
+    for (int t = 0; t < io_threads; ++t) {
+      workers.emplace_back([this, t]() { worker_loop(t); });
+    }
+    return true;
+  }
+
+  void read_row(const ShardView& sv, int64_t lrow, uint8_t* dst, uint8_t* bounce) const {
+    const uint64_t row_bytes = static_cast<uint64_t>(head_dim) * (sv.is_fp8 ? 1ULL : 2ULL);
+    const uint64_t abs_off = sv.file_offset + static_cast<uint64_t>(lrow) * row_bytes;
+    const uint64_t aligned_off = abs_off & ~4095ULL;
+    const uint64_t intra = abs_off - aligned_off;
+    const uint64_t read_len = (intra + row_bytes + 4095ULL) & ~4095ULL;
+    bool ok = false;
+    if (read_len <= bounce_cap && sv.archive_shard_idx < fds.size()) {
+#ifdef _WIN32
+      HANDLE h = fds[sv.archive_shard_idx];
+      OVERLAPPED ov{};
+      ov.Offset = static_cast<DWORD>(aligned_off & 0xFFFFFFFFULL);
+      ov.OffsetHigh = static_cast<DWORD>(aligned_off >> 32);
+      DWORD got = 0;
+      if (ReadFile(h, bounce, static_cast<DWORD>(read_len), &got, &ov) &&
+          static_cast<uint64_t>(got) >= intra + row_bytes) {
+        std::memcpy(dst, bounce + intra, static_cast<size_t>(row_bytes));
+        ok = true;
+      }
+#else
+      int fd = fds[sv.archive_shard_idx];
+      uint64_t got = 0;
+      while (got < read_len) {
+        ssize_t n = ::pread(
+            fd, bounce + got, static_cast<size_t>(read_len - got),
+            static_cast<off_t>(aligned_off + got));
+        if (n > 0) {
+          got += static_cast<uint64_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+          continue;
+        } else {
+          break;
+        }
+      }
+      if (got >= intra + row_bytes) {
+        std::memcpy(dst, bounce + intra, static_cast<size_t>(row_bytes));
+        ok = true;
+      }
+#endif
+    }
+    if (!ok && sv.data != nullptr) {
+      std::memcpy(dst, sv.data + static_cast<size_t>(lrow) * row_bytes, static_cast<size_t>(row_bytes));
+    }
+  }
+
+  void worker_loop(int tid) {
+    uint64_t my_gen = 0;
+    uint8_t* bounce = static_cast<uint8_t*>(bounces[tid]);
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_work.wait(lk, [&]() { return gen != my_gen; });
+        my_gen = gen;
+        if (stop) return;
+      }
+      const size_t n = miss_reqs.size();
+      const auto& sh = *cur_shards;
+      for (size_t i = static_cast<size_t>(tid); i < n; i += static_cast<size_t>(io_threads)) {
+        const MissReq& req = miss_reqs[i];
+        read_row(sh[req.shard_idx], req.lrow, miss_buf.data() + i * slot_stride, bounce);
+      }
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (--remaining == 0) cv_done.notify_one();
+      }
+    }
+  }
+
+  void dispatch_misses(const std::vector<ShardView>& sh) {
+    if (miss_reqs.empty()) return;
+    const size_t n = miss_reqs.size();
+    cur_shards = &sh;
+    if (n <= 2) {
+      uint8_t* bounce = static_cast<uint8_t*>(bounces[0]);
+      for (size_t i = 0; i < n; ++i) {
+        const MissReq& req = miss_reqs[i];
+        read_row(sh[req.shard_idx], req.lrow, miss_buf.data() + i * slot_stride, bounce);
+      }
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      remaining = io_threads;
+      ++gen;
+    }
+    cv_work.notify_all();
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv_done.wait(lk, [&]() { return remaining == 0; });
+    }
+  }
+
+  inline const uint8_t* cache_lookup(uint64_t gid) const {
+    if (cache_tags.empty()) return nullptr;
+    size_t s = static_cast<size_t>((gid * 11400714819323198485ULL) & cache_mask);
+    if (cache_tags[s] == gid) {
+      return cache_data.data() + s * slot_stride;
+    }
+    return nullptr;
+  }
+
+  inline void cache_insert(uint64_t gid, const uint8_t* row, size_t row_bytes) {
+    if (cache_tags.empty()) return;
+    size_t s = static_cast<size_t>((gid * 11400714819323198485ULL) & cache_mask);
+    cache_tags[s] = gid;
+    std::memcpy(cache_data.data() + s * slot_stride, row, row_bytes);
+  }
+};
 
 bool PleNgramModule::load(
     const WeightArchive& ar,
@@ -161,6 +494,8 @@ bool PleNgramModule::load(
     sv.data = ptr;
     sv.rows = ti->shape[0];
     sv.row_start = row_cursor;
+    sv.archive_shard_idx = ti->shard_idx;
+    sv.file_offset = ti->file_offset;
     if (ti->dtype == "F8_E4M3") {
       sv.is_fp8 = true;
       const TensorInfo* sti = ar.find(ep + ".ngram_embedding.shard_" + std::to_string(si) + ".weight_scale");
@@ -194,6 +529,8 @@ bool PleNgramModule::load(
     sv.data = ptr;
     sv.rows = ti->shape[0];
     sv.row_start = 0;
+    sv.archive_shard_idx = ti->shard_idx;
+    sv.file_offset = ti->file_offset;
     if (ti->dtype == "F8_E4M3") {
       sv.is_fp8 = true;
       const TensorInfo* sti = ar.find(ep + ".ngram_embedding.weight_scale");
@@ -211,74 +548,9 @@ bool PleNgramModule::load(
     }
     shards.push_back(sv);
   }
-  {
-    uint64_t total_ple_bytes = 0;
-    std::vector<std::pair<const uint8_t*, size_t>> ranges;
-    ranges.reserve(shards.size());
-    for (const auto& sv : shards) {
-      size_t sbytes = static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL);
-      advise_random_mmap(sv.data, sbytes);
-      total_ple_bytes += sbytes;
-      ranges.emplace_back(sv.data, sbytes);
-    }
-    const bool allow_prewarm =
-        !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
-    int nt = 2;
-    if (const char* pwt = std::getenv("SMIDDY_PLE_PREWARM_THREADS")) {
-      nt = std::max(0, std::atoi(pwt));
-    }
-    nt = std::min<int>(nt, static_cast<int>(ranges.size()));
-    const uint64_t mem_avail = read_mem_available_bytes();
-    if (allow_prewarm && nt > 0 && mem_avail > total_ple_bytes + (4ULL << 30)) {
-      prefault_worker = std::make_unique<PrefaultWorker>();
-      PrefaultWorker* pw = prefault_worker.get();
-      pw->ths.reserve(static_cast<size_t>(nt));
-      for (int t = 0; t < nt; ++t) {
-        pw->ths.emplace_back([pw, ranges, t, nt]() {
-#ifdef __linux__
-          setpriority(PRIO_PROCESS, 0, 10);
-          long pg = sysconf(_SC_PAGESIZE);
-          if (pg <= 0) pg = 4096;
-          const size_t pg_mask = static_cast<size_t>(pg) - 1ULL;
-          constexpr size_t kChunkBytes = 16ULL * 1024ULL * 1024ULL;
-#ifdef MADV_POPULATE_READ
-          for (size_t idx = static_cast<size_t>(t); idx < ranges.size(); idx += static_cast<size_t>(nt)) {
-            if (pw->stop.load(std::memory_order_relaxed)) return;
-            const auto& [base, len] = ranges[idx];
-            uintptr_t addr = reinterpret_cast<uintptr_t>(base);
-            uintptr_t aligned = addr & ~static_cast<uintptr_t>(pg_mask);
-            size_t full_len = (addr - aligned) + len;
-            for (size_t off = 0; off < full_len; off += kChunkBytes) {
-              if (pw->stop.load(std::memory_order_relaxed)) return;
-              size_t clen = std::min<size_t>(kChunkBytes, full_len - off);
-              if (madvise(reinterpret_cast<void*>(aligned + off), clen, MADV_POPULATE_READ) != 0) {
-                madvise(reinterpret_cast<void*>(aligned + off), clen, MADV_WILLNEED);
-              }
-            }
-          }
-#else
-          (void)pg_mask;
-          (void)kChunkBytes;
-          volatile uint8_t sink = 0;
-          size_t pages = 0;
-          for (size_t idx = static_cast<size_t>(t); idx < ranges.size(); idx += static_cast<size_t>(nt)) {
-            const auto& [base, len] = ranges[idx];
-            for (size_t off = 0; off < len; off += 4096ULL) {
-              if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
-              sink = static_cast<uint8_t>(sink + base[off]);
-              ++pages;
-            }
-          }
-#endif
-#else
-          (void)pw;
-          (void)ranges;
-          (void)t;
-          (void)nt;
-#endif
-        });
-      }
-    }
+  for (const auto& sv : shards) {
+    size_t sbytes = static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL);
+    advise_random_mmap(sv.data, sbytes);
   }
 
   // GPU projections, norms, conv1d weight, and conv state.
@@ -318,8 +590,130 @@ bool PleNgramModule::load(
   return true;
 }
 
+void PleNgramModule::finalize_storage_mode(const WeightArchive& ar) {
+  if (!enabled || shards.empty()) return;
+  uint64_t total_ple_bytes = 0;
+  std::vector<std::pair<const uint8_t*, size_t>> ranges;
+  ranges.reserve(shards.size());
+  for (const auto& sv : shards) {
+    size_t sbytes = static_cast<size_t>(sv.rows) * head_dim * (sv.is_fp8 ? 1ULL : 2ULL);
+    total_ple_bytes += sbytes;
+    ranges.emplace_back(sv.data, sbytes);
+  }
+  const uint64_t mem_avail = read_mem_available_bytes();
+  const std::string mode = lower_ascii(std::getenv("SMIDDY_PLE_STREAM"));
+  bool want_stream = false;
+  const char* mode_label = "auto";
+  if (mode == "1" || mode == "on" || mode == "true") {
+    want_stream = true;
+    mode_label = "on";
+  } else if (mode == "0" || mode == "off" || mode == "false") {
+    want_stream = false;
+    mode_label = "off";
+  } else {
+    want_stream = (mem_avail > 0 && mem_avail < total_ple_bytes + (4ULL << 30));
+    mode_label = "auto";
+  }
+
+  if (want_stream) {
+    int cache_mb = 512;
+    if (const char* cm = std::getenv("SMIDDY_PLE_CACHE_MB")) {
+      cache_mb = std::max(0, std::atoi(cm));
+    }
+    int io_threads = 16;
+    if (const char* it = std::getenv("SMIDDY_PLE_IO_THREADS")) {
+      io_threads = std::clamp(std::atoi(it), 1, 64);
+    }
+    auto ds = std::make_unique<DiskStreamer>();
+    if (ds->init(ar, shards, head_dim, cache_mb, io_threads)) {
+      disk_streamer = std::move(ds);
+      streaming = true;
+      std::fprintf(stderr,
+                   "[smiddy] PLE: streaming from SSD (mode=%s, direct=%d, io_threads=%d, cache=%d MB, MemAvail=%.1f GiB, table=%.1f GiB)\n",
+                   mode_label, disk_streamer->used_direct ? 1 : 0,
+                   disk_streamer->io_threads, disk_streamer->cache_mb,
+                   double(mem_avail) / (1024.0 * 1024.0 * 1024.0),
+                   double(total_ple_bytes) / (1024.0 * 1024.0 * 1024.0));
+      return;
+    }
+    std::fprintf(stderr, "[smiddy] warn: PLE SSD streaming init failed; falling back to host RAM mmap\n");
+  }
+
+  streaming = false;
+  disk_streamer.reset();
+  std::fprintf(stderr,
+               "[smiddy] PLE: host RAM mmap (mode=%s, MemAvail=%.1f GiB, table=%.1f GiB)\n",
+               mode_label,
+               double(mem_avail) / (1024.0 * 1024.0 * 1024.0),
+               double(total_ple_bytes) / (1024.0 * 1024.0 * 1024.0));
+  const bool allow_prewarm =
+      !(std::getenv("SMIDDY_PLE_PREWARM") && std::string(std::getenv("SMIDDY_PLE_PREWARM")) == "0");
+  int nt = 2;
+  if (const char* pwt = std::getenv("SMIDDY_PLE_PREWARM_THREADS")) {
+    nt = std::max(0, std::atoi(pwt));
+  }
+  nt = std::min<int>(nt, static_cast<int>(ranges.size()));
+  if (allow_prewarm && nt > 0 && mem_avail > total_ple_bytes + (4ULL << 30)) {
+    prefault_worker = std::make_unique<PrefaultWorker>();
+    PrefaultWorker* pw = prefault_worker.get();
+    pw->ths.reserve(static_cast<size_t>(nt));
+    for (int t = 0; t < nt; ++t) {
+      pw->ths.emplace_back([pw, ranges, t, nt]() {
+#ifdef __linux__
+        setpriority(PRIO_PROCESS, 0, 10);
+        long pg = sysconf(_SC_PAGESIZE);
+        if (pg <= 0) pg = 4096;
+        const size_t pg_mask = static_cast<size_t>(pg) - 1ULL;
+        constexpr size_t kChunkBytes = 16ULL * 1024ULL * 1024ULL;
+#ifdef MADV_POPULATE_READ
+        for (size_t idx = static_cast<size_t>(t); idx < ranges.size(); idx += static_cast<size_t>(nt)) {
+          if (pw->stop.load(std::memory_order_relaxed)) return;
+          const auto& [base, len] = ranges[idx];
+          uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+          uintptr_t aligned = addr & ~static_cast<uintptr_t>(pg_mask);
+          size_t full_len = (addr - aligned) + len;
+          for (size_t off = 0; off < full_len; off += kChunkBytes) {
+            if (pw->stop.load(std::memory_order_relaxed)) return;
+            size_t clen = std::min<size_t>(kChunkBytes, full_len - off);
+            if (madvise(reinterpret_cast<void*>(aligned + off), clen, MADV_POPULATE_READ) != 0) {
+              madvise(reinterpret_cast<void*>(aligned + off), clen, MADV_WILLNEED);
+            }
+          }
+        }
+#else
+        (void)pg_mask;
+        (void)kChunkBytes;
+        volatile uint8_t sink = 0;
+        size_t pages = 0;
+        for (size_t idx = static_cast<size_t>(t); idx < ranges.size(); idx += static_cast<size_t>(nt)) {
+          const auto& [base, len] = ranges[idx];
+          for (size_t off = 0; off < len; off += 4096ULL) {
+            if ((pages & 1023u) == 0 && pw->stop.load(std::memory_order_relaxed)) return;
+            sink = static_cast<uint8_t>(sink + base[off]);
+            ++pages;
+          }
+        }
+#endif
+#else
+        (void)pw;
+        (void)ranges;
+        (void)t;
+        (void)nt;
+#endif
+      });
+    }
+  }
+}
+
+PleNgramModule::PleNgramModule() = default;
+PleNgramModule::~PleNgramModule() = default;
+PleNgramModule::PleNgramModule(PleNgramModule&&) noexcept = default;
+PleNgramModule& PleNgramModule::operator=(PleNgramModule&&) noexcept = default;
+
 void PleNgramModule::free_all() {
   prefault_worker.reset();
+  disk_streamer.reset();
+  streaming = false;
   auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
   key_proj.free_all();
   value_proj.free_all();
@@ -378,7 +772,109 @@ cudaError_t PleNgramModule::prepare_host_cpu(
     if (hist[i] == eos_token_id) last_eos = i;
   }
 
-  auto gather_range = [&](int m0, int m1) {
+  if (streaming && disk_streamer) {
+    DiskStreamer& ds = *disk_streamer;
+    ds.miss_reqs.clear();
+    ds.miss_refs.clear();
+    const bool use_dedup = (M >= 16);
+    if (use_dedup) {
+      ds.dedup_map.clear();
+      ds.dedup_map.reserve(static_cast<size_t>(M) * ngram_heads);
+    }
+    const size_t n_shards = shards.size();
+    for (int m = 0; m < M; ++m) {
+      int p = context_len + m;
+      int64_t shifted[8];
+      for (int s = 0; s < ngram_size && s < 8; ++s) {
+        int pos_in_seg = p - seg_start[p];
+        if (pos_in_seg >= s && p - s >= 0) shifted[s] = static_cast<int64_t>(hist[p - s]);
+        else shifted[s] = static_cast<int64_t>(eos_token_id);
+      }
+      __nv_bfloat16* row_dst = h_ple_pin + static_cast<size_t>(m) * ple_embed_dim;
+      int n_issued = 0;
+      for (int ng = 2; ng <= ngram_size; ++ng) {
+        uint64_t mixed = static_cast<uint64_t>(shifted[0]) * static_cast<uint64_t>(multipliers[0]);
+        for (int s = 1; s < ng; ++s) {
+          mixed ^= static_cast<uint64_t>(shifted[s]) * static_cast<uint64_t>(multipliers[s]);
+        }
+        int64_t smixed = static_cast<int64_t>(mixed);
+        int h0 = (ng - 2) * heads_per_ngram;
+        for (int hi = h0; hi < h0 + heads_per_ngram; ++hi) {
+          int64_t vsz = head_vocab_sizes[hi];
+          int64_t rem = smixed % vsz;
+          if (rem < 0) rem += vsz;
+          int64_t gid = rem + head_offsets[hi];
+          size_t sidx = 0;
+          if (n_shards > 1) {
+            size_t est = static_cast<size_t>(gid / std::max<int64_t>(1, shards[0].rows));
+            if (est >= n_shards) est = n_shards - 1;
+            while (est > 0 && gid < shards[est].row_start) --est;
+            while (est + 1 < n_shards && gid >= shards[est].row_start + shards[est].rows) ++est;
+            sidx = est;
+          }
+          const ShardView& sv = shards[sidx];
+          int64_t lrow = gid - sv.row_start;
+          if (lrow < 0 || lrow >= sv.rows) lrow = 0;
+          if (hi < ngram_heads) {
+            uint64_t ugid = static_cast<uint64_t>(gid);
+            if (const uint8_t* cached = ds.cache_lookup(ugid)) {
+              __nv_bfloat16* hd_dst = row_dst + static_cast<size_t>(hi) * head_dim;
+              if (sv.is_fp8) {
+                uint16_t* hd16 = reinterpret_cast<uint16_t*>(hd_dst);
+                const uint16_t* lut = sv.bf16_lut;
+                for (int d = 0; d < head_dim; ++d) hd16[d] = lut[cached[d]];
+              } else {
+                std::memcpy(hd_dst, cached, static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+              }
+            } else {
+              uint32_t midx = 0;
+              if (use_dedup) {
+                auto [it, inserted] = ds.dedup_map.emplace(ugid, static_cast<uint32_t>(ds.miss_reqs.size()));
+                if (inserted) {
+                  ds.miss_reqs.push_back({ugid, static_cast<uint32_t>(sidx), lrow});
+                }
+                midx = it->second;
+              } else {
+                midx = static_cast<uint32_t>(ds.miss_reqs.size());
+                ds.miss_reqs.push_back({ugid, static_cast<uint32_t>(sidx), lrow});
+              }
+              ds.miss_refs.push_back({m, hi, midx, static_cast<uint32_t>(sidx), ugid});
+            }
+            ++n_issued;
+          }
+        }
+      }
+      for (int hi = std::min(ngram_heads, n_issued); hi < ngram_heads; ++hi) {
+        std::memset(row_dst + static_cast<size_t>(hi) * head_dim, 0,
+                    static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+      }
+    }
+    if (!ds.miss_reqs.empty()) {
+      const size_t need_bytes = ds.miss_reqs.size() * ds.slot_stride;
+      if (ds.miss_buf.size() < need_bytes) ds.miss_buf.resize(need_bytes);
+      ds.dispatch_misses(shards);
+      for (size_t i = 0; i < ds.miss_reqs.size(); ++i) {
+        const auto& req = ds.miss_reqs[i];
+        const ShardView& sv = shards[req.shard_idx];
+        size_t rb = static_cast<size_t>(head_dim) * (sv.is_fp8 ? 1ULL : 2ULL);
+        ds.cache_insert(req.gid, ds.miss_buf.data() + i * ds.slot_stride, rb);
+      }
+      for (const auto& ref : ds.miss_refs) {
+        const ShardView& sv = shards[ref.shard_idx];
+        const uint8_t* src = ds.miss_buf.data() + static_cast<size_t>(ref.miss_idx) * ds.slot_stride;
+        __nv_bfloat16* hd_dst = h_ple_pin + static_cast<size_t>(ref.m) * ple_embed_dim +
+                                static_cast<size_t>(ref.hi) * head_dim;
+        if (sv.is_fp8) {
+          uint16_t* hd16 = reinterpret_cast<uint16_t*>(hd_dst);
+          const uint16_t* lut = sv.bf16_lut;
+          for (int d = 0; d < head_dim; ++d) hd16[d] = lut[src[d]];
+        } else {
+          std::memcpy(hd_dst, src, static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+        }
+      }
+    }
+  } else {
+    auto gather_range = [&](int m0, int m1) {
     constexpr int kMaxHeads = 32;
     const uint8_t* src_ptrs[kMaxHeads];
     bool src_fp8[kMaxHeads];
@@ -459,6 +955,7 @@ cudaError_t PleNgramModule::prepare_host_cpu(
     for (auto& w : workers) w.join();
   } else {
     gather_range(0, M);
+  }
   }
 
   // Persist last context_len tokens unless inside speculative verify (committed later).

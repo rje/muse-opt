@@ -684,6 +684,7 @@ bool load_linear_proj(
         set_err(err_buf, err_cap, std::string("CUDA D2H offload failed for ") + prefix + ": " + cudaGetErrorString(ce));
         return false;
       }
+      if (q_bytes >= (1ULL << 20)) ar.advise_dontneed_range(qh, q_bytes);
       *offloaded_bytes += q_bytes + s_store_bytes;
       *max_stage_b = std::max(*max_stage_b, q_bytes);
       *max_stage_s = std::max(*max_stage_s, s_store_bytes);
@@ -733,6 +734,7 @@ bool load_linear_proj(
       set_err(err_buf, err_cap, "size mismatch for offloaded BF16 weight: " + prefix + ".weight");
       return false;
     }
+    if (bytes >= (1ULL << 20)) ar.advise_dontneed_range(raw, bytes);
     *offloaded_bytes += bytes;
     *max_stage_bf16 = std::max(*max_stage_bf16, bytes);
     return true;
@@ -1249,6 +1251,10 @@ bool load_moe_block(
         if (ce != cudaSuccess) {
           set_err(err_buf, err_cap, std::string("CUDA error repacking fused MoE ") + ep + ": " + cudaGetErrorString(ce));
           ok = false;
+        } else {
+          ar.advise_dontneed_range(gq, single_gu_b);
+          ar.advise_dontneed_range(uq, single_gu_b);
+          ar.advise_dontneed_range(dq, out.dn_b_bytes);
         }
       }
       cudaFree(sq);
@@ -1377,6 +1383,7 @@ bool load_moe_block(
         set_err(err_buf, err_cap, std::string("CUDA error repacking MoE ") + pfx + ": " + cudaGetErrorString(ce));
         return false;
       }
+      ar.advise_dontneed_range(qh, qb);
       return true;
     };
 
@@ -1482,6 +1489,9 @@ bool load_moe_block(
     } else if (cudaMemcpyAsync(d_dst, raw, bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
       set_err(err_buf, err_cap, "CUDA H2D failed for BF16 MoE tensor " + name);
       return false;
+    }
+    if (out.offloaded && bytes >= (1ULL << 20)) {
+      ar.advise_dontneed_range(raw, bytes);
     }
     return true;
   };

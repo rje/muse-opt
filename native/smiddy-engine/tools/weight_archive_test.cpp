@@ -250,6 +250,11 @@ int main() {
           mc.draft_tap_layers[0] == 2 && mc.draft_tap_layers[1] == 14 &&
           mc.draft_tap_layers[2] == 26 && mc.draft_tap_layers[3] == 38 &&
           mc.draft_tap_layers[4] == 50, "draft target_layer_ids mapped to +1");
+    check(dar.shard_path(0) == (ddir / "model.safetensors").string(), "shard_path(0) matches");
+    check(dar.shard_path(99).empty(), "shard_path(oob) empty");
+    const auto* ti = dar.find("encoder.fc.weight_scale_2");
+    check(ti != nullptr && ti->shard_idx == 0, "tensor shard_idx populated");
+    dar.advise_dontneed_range(dar.data_ptr(*ti), ti->nbytes);
   }
 
   fs::remove_all(tmp, ec);

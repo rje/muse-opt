@@ -12,7 +12,7 @@
 
 | Preset | Model | Target Weights | Quant | Disk | VRAM (Min / Res.) | Host RAM | Command |
 |---|---|---|---|---|---|---|---|
-| **`qwen4`** | Qwen4-35B-A3B | [`rjevans/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~43 GB` | `8G+` / `20.0 GiB` | **`~24 GB` res. / `48–55 GB` off.** *(Rec: `64 GB`)* | `smiddy run qwen4` |
+| **`qwen4`** | Qwen4-35B-A3B | [`rjevans/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~43 GB` | `8G+` / `20.0 GiB` | **`~18 GB` (`--ple-stream on`) / `24+ GB` mmap** *(Rec: `32 GB` SSD · `64 GB` mmap)* | `smiddy run qwen4` |
 | **`gemma4`** | Gemma-4-31B-IT | [`rjevans/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~21 GB` | `8G+` / `18.6–22.6 GiB` | **`~2–3 GB` res. / `21–29 GB` off.** *(Rec: `16 GB` / `32 GB`)* | `smiddy run gemma4` |
 | **`qwen3`** | Qwen3-30B-A3B | [`nvidia/Qwen3-30B-A3B-FP4`](https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4) | **Stock FP4** | `~18 GB` | `8G+` / `17.6–18.1 GiB` | **`~2–3 GB` res. / `31 GB` off.** *(Rec: `16 GB` / `48–64 GB`)* | `smiddy run qwen3` |
 | **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `8G+` / `14.9–18.2 GiB` | **`~2–3 GB` res. / `15–25 GB` off.** *(Rec: `16 GB` / `24–32 GB`)* | `smiddy run glimmer15` |
@@ -102,7 +102,9 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 
 ```bash
 ./smiddy models                                  # list presets & hardware requirements
-./smiddy run qwen4                               # model id: qwen4-35b-a3b
+./smiddy run qwen4                               # auto PLE streaming (SSD on 32 GB, mmap on 64 GB+)
+./smiddy run qwen4 --ple-stream on               # force Direct-SSD PLE streaming (512 MB hot cache)
+./smiddy run qwen4 --ple-stream off              # force full host RAM mmap
 ./smiddy run gemma4                              # model id: gemma-4-31b-it
 ./smiddy run qwen3                               # model id: qwen3-30b-a3b
 ./smiddy run glimmer15                           # model id: glimmer_1_5 (--vision, --sam-repo)
@@ -117,7 +119,17 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'
 ```
 
-**Useful knobs:** `--context <N>` · `--no-assistant` · `--home <DIR>` / `SMIDDY_HOME` · `HF_TOKEN` · `SMIDDY_TP=1` (`SMIDDY_TP_AR_CTAS=16`) · `SMIDDY_KV_Q4=0` (INT8 KV) · `SMIDDY_W4A4=0|1` (auto-off on Gemma-4 `sm_120a`).
+**Useful knobs:** `--context <N>` · `--ple-stream auto|on|off` (Qwen4 SSD PLE streaming, default `auto`) · `--ple-cache-mb <N>` (default `512`) · `--no-assistant` · `--home <DIR>` / `SMIDDY_HOME` · `HF_TOKEN` · `SMIDDY_TP=1` (`SMIDDY_TP_AR_CTAS=16`) · `SMIDDY_KV_Q4=0` (INT8 KV) · `SMIDDY_W4A4=0|1` (auto-off on Gemma-4 `sm_120a`).
+
+### Low-RAM Qwen4 (`--ple-stream`, `v3.1.0`)
+
+Verified on real `16 GB` GPUs over HTTP (`O_DIRECT` 16-thread `pread` + `512 MB` hot n-gram cache + per-layer interior `MADV_DONTNEED` during load):
+
+| Host & Mode | Peak `VmRSS` | Steady `VmRSS` (`RssFile`) | Short Decode | Long Prefill / Decode | Parity / NIAH |
+|---|---:|---:|---:|---:|---|
+| **RTX 5080 / 30 GB RAM** `--ple-stream auto` | **`18.1 GiB`** *(was `54.7`)* | **`17.4 GiB`** (`89 MiB`) | `153–235 tok/s` | `16,342` / `171 tok/s` (`10.5K`) | **PASS** |
+| **RTX 5070 Ti / 63 GB RAM** `--ple-stream off` | `20.8 GiB` *(was `54.8`)* | `18.7 GiB` (`2.0 GiB`) | `149–266 tok/s` | `9,289` / `186 tok/s` (`24K`) | **PASS** |
+| **RTX 5070 Ti / 63 GB RAM** `--ple-stream on` | `20.8 GiB` | **`17.6 GiB`** (`342 MiB`) | **`204–371 tok/s`** | **`10,150`** / **`210 tok/s`** (`24K`) | **775/775 exact** · PASS |
 
 ---
 

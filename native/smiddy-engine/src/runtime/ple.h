@@ -41,9 +41,14 @@ struct PleNgramModule {
     float scale = 1.0f;
     int64_t rows = 0;
     int64_t row_start = 0;
+    size_t archive_shard_idx = 0;
+    uint64_t file_offset = 0;
     uint16_t bf16_lut[256] = {};
   };
   std::vector<ShardView> shards;
+  bool streaming = false;
+  struct DiskStreamer;
+  std::unique_ptr<DiskStreamer> disk_streamer;
   struct PrefaultWorker {
     std::atomic<bool> stop{false};
     std::vector<std::thread> ths;
@@ -85,6 +90,13 @@ struct PleNgramModule {
       char* err_buf,
       size_t err_cap);
 
+  void finalize_storage_mode(const WeightArchive& ar);
+  PleNgramModule();
+  ~PleNgramModule();
+  PleNgramModule(PleNgramModule&&) noexcept;
+  PleNgramModule& operator=(PleNgramModule&&) noexcept;
+  PleNgramModule(const PleNgramModule&) = delete;
+  PleNgramModule& operator=(const PleNgramModule&) = delete;
   void free_all();
   void reset_state(cudaStream_t st);
 

@@ -39,12 +39,14 @@ class WeightArchive {
   void close() noexcept;
   void advise_dontneed(
       const std::vector<std::pair<const void*, size_t>>& keep_ranges = {}) const noexcept;
+  void advise_dontneed_range(const void* ptr, size_t bytes) const noexcept;
 
   bool is_open() const noexcept { return format_ != ArchiveFormat::None; }
   ArchiveFormat format() const noexcept { return format_; }
   const char* format_name() const noexcept;
   uint64_t file_size() const noexcept;
   size_t num_shards() const noexcept { return st_shards_.size(); }
+  const std::string& shard_path(size_t shard_idx) const noexcept;
   bool has_config_json() const noexcept { return !config_json_.empty(); }
   const std::string& config_json() const noexcept { return config_json_; }
 

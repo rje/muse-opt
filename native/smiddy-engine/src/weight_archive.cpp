@@ -352,6 +352,32 @@ void WeightArchive::advise_dontneed(
 #endif
 }
 
+const std::string& WeightArchive::shard_path(size_t shard_idx) const noexcept {
+  static const std::string kEmpty;
+  if (shard_idx >= st_shards_.size()) return kEmpty;
+  return st_shards_[shard_idx].path();
+}
+
+void WeightArchive::advise_dontneed_range(const void* ptr, size_t bytes) const noexcept {
+#ifdef __linux__
+  if (!ptr || bytes == 0) return;
+  long pg_l = sysconf(_SC_PAGESIZE);
+  if (pg_l <= 0) return;
+  const uintptr_t pg = static_cast<uintptr_t>(pg_l);
+  const uintptr_t pg_mask = pg - uintptr_t{1};
+  const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+  const uintptr_t end = base + bytes;
+  const uintptr_t base_al = (base + pg_mask) & ~pg_mask;
+  const uintptr_t end_al = end & ~pg_mask;
+  if (end_al > base_al) {
+    madvise(reinterpret_cast<void*>(base_al), end_al - base_al, MADV_DONTNEED);
+  }
+#else
+  (void)ptr;
+  (void)bytes;
+#endif
+}
+
 static std::string read_text_file_opt(const std::filesystem::path& p) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(p, ec)) return {};

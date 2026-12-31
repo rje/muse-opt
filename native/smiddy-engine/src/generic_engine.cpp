@@ -1854,6 +1854,15 @@ GenericEngine* GenericEngine::create(
     }
   }
 
+  for (const auto& st_ptr : I->stages) {
+    auto& S = *st_ptr;
+    for (int l = S.li_begin; l < S.li_end; ++l) {
+      if (S.layers[l].ple.enabled) {
+        S.layers[l].ple.finalize_storage_mode(I->archive);
+      }
+    }
+  }
+
   {
     std::vector<std::pair<const void*, size_t>> keep_ranges;
     for (const auto& st_ptr : I->stages) {
@@ -1866,7 +1875,7 @@ GenericEngine* GenericEngine::create(
       }
       for (int l = S.li_begin; l < S.li_end; ++l) {
         const auto& ple = S.layers[l].ple;
-        if (!ple.enabled) continue;
+        if (!ple.enabled || ple.streaming) continue;
         for (const auto& sv : ple.shards) {
           size_t esz = sv.is_fp8 ? 1ULL : 2ULL;
           keep_ranges.emplace_back(sv.data, static_cast<size_t>(sv.rows) * ple.head_dim * esz);

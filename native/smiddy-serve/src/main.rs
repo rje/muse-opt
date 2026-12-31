@@ -194,6 +194,12 @@ struct ServeArgs {
     /// Host-RAM multi-slot LRU KV prefix cache budget in MiB for `--backend native` (0 disables)
     #[arg(long, default_value_t = 4096)]
     kv_cache_ram_mb: usize,
+    /// Stream Qwen4's 22 GB PLE n-gram table from SSD instead of RAM: `auto`, `on`, or `off`
+    #[arg(long, default_value = "auto")]
+    ple_stream: String,
+    /// Hot n-gram RAM cache budget in MiB when `--ple-stream` is active (default: 512)
+    #[arg(long)]
+    ple_cache_mb: Option<u32>,
     /// Multi-GPU layer-split pipeline parallelism: `auto`, `all`, `single`, or explicit counts like `26,26` / `0:24,1:28`
     #[arg(long, default_value = "auto")]
     gpu_split: String,
@@ -962,6 +968,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let req_tree = args.tree_verify.unwrap_or(default_tree);
                 let tree_size = if req_tree >= 64 { 64 } else if req_tree >= 32 { 32 } else { 16 };
                 let sam_in_tree = true;
+                let ple_mode = args.ple_stream.trim().to_ascii_lowercase();
+                if !matches!(ple_mode.as_str(), "auto" | "on" | "off") {
+                    return Err(format!(
+                        "invalid --ple-stream `{}` (expected: auto, on, or off)",
+                        args.ple_stream
+                    )
+                    .into());
+                }
+                if ple_mode != "auto" || std::env::var_os("SMIDDY_PLE_STREAM").is_none() {
+                    std::env::set_var("SMIDDY_PLE_STREAM", &ple_mode);
+                }
+                if let Some(mb) = args.ple_cache_mb {
+                    std::env::set_var("SMIDDY_PLE_CACHE_MB", mb.to_string());
+                }
                 let use_tidal = !args.no_tidal && (args.tidal || max_ctx > 16_384);
                 let vis_pos = if want_vis && resolved_vision_path.is_none() {
                     pos_embed_path.clone().filter(|p| p.is_file())
@@ -1234,9 +1254,23 @@ mod tests {
             Some(Commands::Serve(a)) => {
                 assert_eq!(a.preset.as_deref(), Some("gemma4"));
                 assert_eq!(a.port, 8081);
+                assert_eq!(a.ple_stream, "auto");
+                assert_eq!(a.ple_cache_mb, None);
             }
             _ => panic!("expected serve via run alias"),
         }
+        let c_ple = Cli::try_parse_from([
+            "smiddy", "serve", "qwen4", "--ple-stream", "on", "--ple-cache-mb", "256",
+        ])
+        .unwrap();
+        match c_ple.command {
+            Some(Commands::Serve(a)) => {
+                assert_eq!(a.ple_stream, "on");
+                assert_eq!(a.ple_cache_mb, Some(256));
+            }
+            _ => panic!("expected serve"),
+        }
+        assert!(!matches!("invalid", "auto" | "on" | "off"));
         let c3 = Cli::try_parse_from(["smiddy", "pull", "qwen3", "--no-assistant"]).unwrap();
         match c3.command {
             Some(Commands::Pull(a)) => {

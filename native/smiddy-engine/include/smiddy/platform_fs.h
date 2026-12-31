@@ -80,6 +80,7 @@ class MappedFile {
       return false;
     }
     data_ = static_cast<const uint8_t*>(ptr);
+    path_ = path;
     return true;
 #else
     fd_ = ::open(path.c_str(), O_RDONLY);
@@ -101,6 +102,7 @@ class MappedFile {
       return false;
     }
     data_ = static_cast<const uint8_t*>(ptr);
+    path_ = path;
     return true;
 #endif
   }
@@ -130,18 +132,22 @@ class MappedFile {
     }
 #endif
     size_ = 0;
+    path_.clear();
   }
 
   bool is_open() const noexcept { return data_ != nullptr; }
   const uint8_t* data() const noexcept { return data_; }
   size_t size() const noexcept { return size_; }
+  const std::string& path() const noexcept { return path_; }
 
  private:
   void move_from(MappedFile& other) noexcept {
     data_ = other.data_;
     size_ = other.size_;
+    path_ = std::move(other.path_);
     other.data_ = nullptr;
     other.size_ = 0;
+    other.path_.clear();
 #ifdef _WIN32
     file_handle_ = other.file_handle_;
     mapping_handle_ = other.mapping_handle_;
@@ -155,6 +161,7 @@ class MappedFile {
 
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;
+  std::string path_;
 #ifdef _WIN32
   HANDLE file_handle_ = INVALID_HANDLE_VALUE;
   HANDLE mapping_handle_ = nullptr;
