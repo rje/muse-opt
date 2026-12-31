@@ -12,85 +12,89 @@
 
 | Preset | Model | Target Weights | Quant | Disk | VRAM (Min / Res.) | Host RAM | Command |
 |---|---|---|---|---|---|---|---|
-| **`qwen4`** | Qwen4-35B-A3B | [`rjevans/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~43 GB` | `12G+` / `20.0 GiB` | `32–64 GB`* | `smiddy run qwen4` |
-| **`gemma4`** | Gemma-4-31B-IT | [`rjevans/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~21 GB` | `12G+` / `18.6–22.6 GiB` | `16 GB` (`32 GB` offload) | `smiddy run gemma4` |
-| **`qwen3`** | Qwen3-30B-A3B | [`nvidia/Qwen3-30B-A3B-FP4`](https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4) | **Stock FP4** | `~18 GB` | `12G+` / `17.6–18.1 GiB` | `16 GB` (`32 GB` offload) | `smiddy run qwen3` |
-| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `10G+` / `14.9–18.2 GiB` | `16 GB` (`16–32 GB` off.) | `smiddy run glimmer15` |
+| **`qwen4`** | Qwen4-35B-A3B | [`rjevans/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~43 GB` | `8G+` / `20.0 GiB` | **`~24 GB` res. / `48–55 GB` off.** *(Rec: `64 GB`)* | `smiddy run qwen4` |
+| **`gemma4`** | Gemma-4-31B-IT | [`rjevans/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~21 GB` | `8G+` / `18.6–22.6 GiB` | **`~2–3 GB` res. / `21–29 GB` off.** *(Rec: `16 GB` / `32 GB`)* | `smiddy run gemma4` |
+| **`qwen3`** | Qwen3-30B-A3B | [`nvidia/Qwen3-30B-A3B-FP4`](https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4) | **Stock FP4** | `~18 GB` | `8G+` / `17.6–18.1 GiB` | **`~2–3 GB` res. / `31 GB` off.** *(Rec: `16 GB` / `48–64 GB`)* | `smiddy run qwen3` |
+| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `8G+` / `14.9–18.2 GiB` | **`~2–3 GB` res. / `15–25 GB` off.** *(Rec: `16 GB` / `24–32 GB`)* | `smiddy run glimmer15` |
 
-*\*Qwen4's 22 GB FP8 PLE n-gram table stays memory-mapped in host RAM page cache (0 VRAM). 32 GB RAM is tight; **64 GB+ RAM** is strongly recommended. Companion drafters auto-pull: `RadixArk/Qwen4-35B-A3B-Dflash2`, `google/gemma-4-31b-it-assistant` (4L MTP), and `RedHatAI/Qwen3-30B-A3B-speculator.dflash` (5L DFlash).*
+*\*Qwen4's 22 GB FP8 PLE n-gram table stays memory-mapped in host RAM page cache (0 VRAM) on every GPU, plus ~16.5 GiB pinned host buffers when offloading on 8–16 GB cards (`48–55 GiB` mapped RSS). Companion drafters auto-pull: `RadixArk/Qwen4-35B-A3B-Dflash2`, `google/gemma-4-31b-it-assistant` (4L MTP), and `RedHatAI/Qwen3-30B-A3B-speculator.dflash` (5L DFlash).*
 
 ---
 
-## What to Expect on Your GPU
+## What Can My GPU Run?
 
-Memory and speed vary significantly by model (greedy `temp=0`, Q4 KV cache). Every **smiddy** run scored **100% NIAH PASS**. On dual GPUs, weights split across both cards (**~8–11 GiB per GPU**, leaving the rest free); **PP** is default (`--gpu-split all`) and **TP=2** is opt-in (`SMIDDY_TP=1`).
+Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(with recommended total system RAM in italics)*, and approximate **smiddy `v3.0.0`** throughput (greedy `temp=0`, Q4 KV cache, **100% NIAH PASS**). Offload RAM numbers were measured directly via Linux `VmRSS` (`RssAnon + RssShmem + RssFile`, where `RssShmem` is non-evictable pinned CUDA host memory and `RssFile` is mmap page cache).
 
-### Qwen4-35B-A3B (`qwen4` — Custom NVFP4)
+| GPU Setup | Model | Mode | VRAM Used | Model RAM *(Rec. System)* | Decode | Prefill |
+|---|---|---|---|---|---|---|
+| **1× RTX 3060 (12 GB)** | `qwen4` | Offload 32K | `11.4 GiB` | **`~48 GB*`** *(Rec 64 GB (22 GB PLE + ~16.5 GB pinned))* | **`157 tok/s`** *(24K: 113)* | `2,162` |
+|  | `gemma4` | Offload 32K | `11.5 GiB` | **`~25 GB*`** *(Rec 32 GB (~7 GB pinned + ~18 GB mmap))* | **`10–12 tok/s`** *(24K: 12)* | `340` |
+|  | `qwen3` | Offload 32K | `11.4 GiB` | **`~31 GB*`** *(Rec 48–64 GB (~15 GB pinned + ~16 GB mmap))* | **`120–164 tok/s`** *(24K: 59)* | `1,248` |
+|  | `glimmer15` | Offload 32K | `9.9 GiB` | **`~19 GB*`** *(Rec 24–32 GB (~5 GB pinned + ~14 GB mmap))* | **`6–25 tok/s`** *(24K: 25)* | `612` |
+| **1× RTX 3070 (8 GB)** | `qwen4` | Offload 32K | `7.4 GiB` | **`54.7 GiB`** *(Rec 64 GB (16.7 pinned + 38.0 mmap))* | **`92–93 tok/s`** *(24K: 53)* | `845` |
+|  | `gemma4` | Offload 32K | `7.4 GiB` | **`28.6 GiB`** *(Rec 32–48 GB (10.9 pinned + 17.9 mmap))* | **`2.8–3.4 tok/s`** *(24K: 4.5)* | `183` |
+|  | `qwen3` | Offload 32K | `7.4 GiB` | **`31.3 GiB`** *(Rec 48–64 GB (14.9 pinned + 16.4 mmap))* | **`38–41 tok/s`** *(24K: 24)* | `1,031` |
+|  | `glimmer15` | Offload 32K | `4.0 GiB` | **`24.9 GiB`** *(Rec 32 GB (10.9 pinned + 14.1 mmap))* | **`1.2–4.8 tok/s`** *(24K: 4.8)* | `238` |
+| **1× RTX 3080 Ti (12 GB)** | `qwen4` | Offload 32K | `11.4 GiB` | **`47.6 GiB`** *(Rec 64 GB (16.7 pinned + 30.9 mmap))* | **`167–194 tok/s`** *(24K: 110)* | `1,564` |
+|  | `gemma4` | Offload 32K | `11.5 GiB` | **`24.7 GiB`** *(Rec 32 GB (~6.8 pinned + 17.9 mmap))* | **`5.7–6.4 tok/s`** *(24K: 7.8)* | `369` |
+|  | `qwen3` | Offload 32K | `11.4 GiB` | **`31.4 GiB`** *(Rec 48–64 GB (~15.0 pinned + 16.4 mmap))* | **`162–169 tok/s`** *(24K: 96)* | `1,727` |
+|  | `glimmer15` | Offload 32K | `10.1 GiB` | **`19.0 GiB`** *(Rec 24–32 GB (~4.9 pinned + 14.1 mmap))* | **`3.4–14 tok/s`** *(24K: 14)* | `676` |
+| **1× RTX 3090 (24 GB)** | `qwen4` | Resident 128K | `20.1 GiB` | **`~24 GB*`** *(Rec 32–64 GB (22 GB PLE mmap in RAM))* | **`392–468 tok/s`** *(96K: 277)* | `5,192` |
+|  | `gemma4` | Resident 128K | `22.6 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM; 20.4 @ 32K))* | **`58–68 tok/s`** *(24K: 54 · 96K: 23)* | `1,046` |
+|  | `qwen3` | Resident 32K | `17.8 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`238–305 tok/s`** *(24K: 148)* | `2,708` |
+|  | `glimmer15` | Resident 32K | `14.9 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`34–125 tok/s`** *(24K: 125)* | `1,528` |
+| **1× RTX 4060 Ti (16 GB)** | `qwen4` | Offload 32K | `15.5 GiB` | **`54.8 GiB`** *(Rec 64 GB (16.8 pinned + 38.0 mmap))* | **`197–207 tok/s`** *(24K: 125)* | `4,031` |
+|  | `gemma4` | Offload 32K | `15.5 GiB` | **`21.3 GiB`** *(Rec 32 GB (3.4 pinned + 18.0 mmap))* | **`11.7–14 tok/s`** *(24K: 14)* | `596` |
+|  | `qwen3` | Offload 32K | `15.4 GiB` | **`31.4 GiB`** *(Rec 48–64 GB (15.0 pinned + 16.4 mmap))* | **`134–167 tok/s`** *(24K: 88)* | `2,300` |
+|  | `glimmer15` | Offload 32K | `14.1 GiB` | **`14.7 GiB`** *(Rec 16–32 GB (0.6 pinned + 14.1 mmap))* | **`18–21 tok/s`** *(24K: 77)* | `1,321` |
+| **1× RTX 4080 (16 GB)** | `qwen4` | Offload 32K | `~15.5 GiB*` | **`~55 GiB*`** *(Rec 64 GB (not tested on 31 GB host))* | **`~250–320*`** *(est. between 4060Ti & 5080)* | — |
+|  | `gemma4` | Offload 32K | `15.5 GiB` | **`21.3 GiB`** *(Rec 32 GB (3.6 pinned + 17.9 mmap))* | **`13–15.5 tok/s`** *(24K: 17)* | `1,229` |
+|  | `qwen3` | Offload 32K | `15.4 GiB` | **`26.7 GiB`** *(Rec 32–48 GB (15.0 pinned + 13.7 mmap))* | **`212–323 tok/s`** *(24K: 176)* | `5,248` |
+|  | `glimmer15` | Offload 32K | `14.2 GiB` | **`14.7 GiB`** *(Rec 16–32 GB (0.6 pinned + 14.1 mmap))* | **`35–41 tok/s`** *(24K: 152)* | `3,089` |
+| **1× RTX 4090 (24 GB)** | `qwen4` | Resident 128K | `20.0 GiB` | **`~24 GB*`** *(Rec 32–64 GB (22 GB PLE mmap in RAM))* | **`569–627 tok/s`** *(96K: 444)* | `8,696` |
+|  | `gemma4` | Resident 128K | `22.5 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM; 20.3 @ 32K))* | **`100–118 tok/s`** *(24K: 102 · 96K: 45)* | `2,229` |
+|  | `qwen3` | Resident 32K | `18.0 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`375–434 tok/s`** *(24K: 240)* | `6,476` |
+|  | `glimmer15` | Resident 32K | `15.0 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`63–259 tok/s`** *(24K: 259)* | `4,758` |
+| **1× RTX 5060 Ti (16 GB)** | `qwen4` | Offload 32K | `15.2 GiB` | **`54.7 GiB`** *(Rec 64 GB (16.7 pinned + 38.0 mmap))* | **`267–314 tok/s`** *(24K: 235)* | `8,516` |
+|  | `gemma4` | Offload 32K | `15.3 GiB` | **`21.5 GiB`** *(Rec 32 GB (3.6 pinned + 18.0 mmap))* | **`18–22 tok/s`** *(24K: 24)* | `717` |
+|  | `qwen3` | Offload 32K | `15.2 GiB` | **`31.3 GiB`** *(Rec 48–64 GB (15.0 pinned + 16.4 mmap))* | **`206–244 tok/s`** *(24K: 114)* | `3,644` |
+|  | `glimmer15` | Offload 32K | `14.1 GiB` | **`14.6 GiB`** *(Rec 16–32 GB (0.5 pinned + 14.1 mmap))* | **`29–31 tok/s`** *(24K: 127)* | `3,042` |
+| **1× RTX 5070 (12 GB)** | `qwen4` | Offload 32K | `11.3 GiB` | **`54.7 GiB`** *(Rec 64 GB (16.7 pinned + 38.0 mmap))* | **`229–240 tok/s`** *(24K: 178)* | `1,738` |
+|  | `gemma4` | Offload 32K | `11.4 GiB` | **`25.1 GiB`** *(Rec 32 GB (7.2 pinned + 18.0 mmap))* | **`7.2–8.1 tok/s`** *(24K: 9.7)* | `414` |
+|  | `qwen3` | Offload 32K | `11.3 GiB` | **`31.4 GiB`** *(Rec 48–64 GB (15.1 pinned + 16.4 mmap))* | **`219–225 tok/s`** *(24K: 111)* | `1,977` |
+|  | `glimmer15` | Offload 32K | `10.0 GiB` | **`19.0 GiB`** *(Rec 24–32 GB (4.9 pinned + 14.1 mmap))* | **`3.2–15 tok/s`** *(24K: 15)* | `734` |
+| **1× RTX 5070 Ti (16 GB)** | `qwen4` | Offload 32K | `15.2 GiB` | **`54.8 GiB`** *(Rec 64 GB (16.7 pinned + 38.0 mmap))* | **`356–410 tok/s`** *(24K: 381)* | `13,124` |
+|  | `gemma4` | Offload 32K | `15.3 GiB` | **`21.5 GiB`** *(Rec 32 GB (3.7 pinned + 18.0 mmap))* | **`18–24 tok/s`** *(24K: 7.4)* | `1,125` |
+|  | `qwen3` | Offload 32K | `15.2 GiB` | **`31.4 GiB`** *(Rec 48–64 GB (15.1 pinned + 16.4 mmap))* | **`288–399 tok/s`** *(24K: 191)* | `6,336` |
+|  | `glimmer15` | Offload 32K | `14.2 GiB` | **`14.7 GiB`** *(Rec 16–32 GB (0.6 pinned + 14.1 mmap))* | **`50–55 tok/s`** *(24K: 206)* | `5,279` |
+| **1× RTX 5080 (16 GB)** | `qwen4` | Offload 32K | `15.2 GiB` | **`54.7 GiB`** *(Rec 64 GB (16.7 pinned + 38.0 mmap))* | **`446–547 tok/s`** *(24K: 384)* | `16,891` |
+|  | `gemma4` | Offload 32K | `15.3 GiB` | **`21.5 GiB`** *(Rec 32 GB (3.7 pinned + 18.0 mmap))* | **`20–26 tok/s`** *(24K: 31)* | `1,662` |
+|  | `qwen3` | Offload 32K | `15.2 GiB` | **`31.3 GiB`** *(Rec 48–64 GB (15.0 pinned + 16.4 mmap))* | **`359–480 tok/s`** *(24K: 205)* | `7,950` |
+|  | `glimmer15` | Offload 32K | `14.2 GiB` | **`14.6 GiB`** *(Rec 16–32 GB (0.5 pinned + 14.1 mmap))* | **`57–246 tok/s`** *(24K: 246 (52/60 SWE))* | `6,392` |
+| **1× RTX 5090 (32 GB)** | `qwen4` | Resident 128K | `20.0 GiB` | **`~24 GB*`** *(Rec 32–64 GB (22 GB PLE mmap in RAM))* | **`688–860 tok/s`** *(96K: 600)* | `14,244` |
+|  | `gemma4` | Resident 128K | `20.7 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM; 18.6 @ 32K))* | **`175–220 tok/s`** *(24K: 168 · 96K: 57)* | `3,092` |
+|  | `qwen3` | Resident 32K | `17.6 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`546–767 tok/s`** *(24K: 350)* | `9,621` |
+|  | `glimmer15` | Resident 480K | `14.8–18.2 GiB` | **`~2–3 GB*`** *(Rec 16 GB (14.8 @ 32K · 18.2 @ 480K))* | **`106–431 tok/s`** *(480K: 271–369)* | `9,207` |
+| **2× RTX 3060 (24 GB total)** | `qwen4` | PP res. 32K | `18.9 GiB (9.6+9.2)` | **`~24 GB*`** *(Rec 32–64 GB (22 GB PLE in RAM))* | **`156–172 tok/s`** *(24K: 132)* | `1,666` |
+|  | `gemma4` | PP res. 32K | `18.1 GiB (8.8+9.3)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`26–43 tok/s`** *(24K: 22)* | `651` |
+|  | `qwen3` | PP res. 32K | `17.1 GiB (8.7+8.4)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`139–169 tok/s`** *(24K: 67)* | `1,161` |
+|  | `glimmer15` | PP res. 32K | `15.3 GiB (7.5+7.7)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`15–60 tok/s`** *(24K: 60)* | `604` |
+| **2× RTX 3090 (48 GB total)** | `qwen4` | TP=2 128K | `20.6 GiB (10.6+10.0)` | **`~24 GB*`** *(Rec 32–64 GB (22 GB PLE in RAM))* | **`442–451 tok/s`** *(96K: 313 · PP: 373)* | `4,295` |
+|  | `gemma4` | TP=2 128K | `21.6 GiB (11.5+10.1)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`82–106 tok/s`** *(24K: 88 · 96K: 36)* | `1,044` |
+|  | `qwen3` | TP=2 32K | `17.8 GiB (9.1+8.7)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`301–380 tok/s`** *(24K: 201)* | `3,367` |
+|  | `glimmer15` | PP res. | `~15 GiB (~7.5/GPU)*` | **`~2–3 GB*`** *(Rec 16 GB (not separately swept))* | **`—`** *(use 1×3090 or PP)* | — |
+| **2× RTX 4090 (48 GB total)** | `qwen4` | TP=2 128K | `20.9 GiB (10.7+10.2)` | **`~24 GB*`** *(Rec 32–64 GB (22 GB PLE in RAM))* | **`606 tok/s`** *(24K: 499 · 96K: 445)* | `6,198 (PP: 8,081)` |
+|  | `gemma4` | TP=2 128K | `21.9 GiB (11.6+10.3)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`142–165 tok/s`** *(24K: 149 · 96K: 70)* | `1,759 (PP: 4,131)` |
+|  | `qwen3` | TP=2 32K | `18.1 GiB (9.3+8.8)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`402–558 tok/s`** *(24K: 316)* | `5,020 (PP: 6,113)` |
+|  | `glimmer15` | PP res. 128K | `16.2 GiB (8.3+8.0)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`65–256 tok/s`** *(96K: 86)* | `4,414` |
+| **2× RTX 5090 (64 GB total)** | `qwen4` | PP def. 128K | `20.7 GiB (10.1+10.6)` | **`~24 GB*`** *(Rec 32–64 GB (22 GB PLE in RAM))* | **`649–819 tok/s`** *(96K: 558)* | `12,493` |
+|  | `gemma4` | PP def. 128K | `21.3 GiB (10.2+11.2)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`174–218 tok/s`** *(24K: 169 · TP=2 96K: 78)* | `5,375` |
+|  | `qwen3` | PP def. 32K | `18.2 GiB (8.9+9.3)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`540–737 tok/s`** *(24K: 333)* | `8,442` |
+|  | `glimmer15` | PP res. 128K | `16.0 GiB (8.1+7.8)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`104–419 tok/s`** *(96K: 134)* | `10,755` |
 
-*Why Qwen4 needs **32–64 GB System RAM** even on `1×`/`2× 5090`: its **22 GB FP8 PLE n-gram table** stays memory-mapped in host RAM page cache (0 VRAM) on every GPU setup. Transformer weights + KV fit in **~20 GiB total VRAM** (`~10.1 + 10.6 GiB/GPU` on `2×5090`).*
+*\*RAM values marked `*` are estimates for resident/earlier sweeps without `VmRSS` polling. `RTX 3080 (10 GB)` and `RTX 4070 Super (12 GB)` had no eligible Vast hosts at sweep time and fall between adjacent tested cards. On dual GPUs, **PP** (`--gpu-split all`) is default and **TP=2** (`SMIDDY_TP=1`) is opt-in (wins on `2×3090`/`2×4090`, default PP wins on `2×5090`).*
 
-| GPU Setup | Mode | VRAM Used | System RAM | Decode | Prefill |
-|---|---|---|---|---|---|
-| **1× RTX 3060** (12 GB) | Offload (32K) | `11.4 GiB` | `64 GB rec.` *(22 GB PLE + ~9 GB off.)* | **`157 tok/s`** *(24K: 131)* | `2,153 tok/s` |
-| **1× RTX 5080** (16 GB) | Offload (128K probe*) | `15.3 GiB` | `64 GB rec.` *(22 GB PLE + ~5 GB off.)* | **`187 tok/s`** *(96K: 114)* | `3,772 tok/s` |
-| **1× RTX 3090** (24 GB) | Resident (128K) | `20.1 GiB` *(19.5 @ 32K)* | `32–64 GB` *(22 GB PLE in RAM)* | **`392–468 tok/s`** *(96K: 277)* | `5,192 tok/s` |
-| **1× RTX 4090** (24 GB) | Resident (128K) | `20.0 GiB` *(19.4 @ 32K)* | `32–64 GB` *(22 GB PLE in RAM)* | **`569–627 tok/s`** *(96K: 444)* | `8,696 tok/s` |
-| **1× RTX 5090** (32 GB) | Resident (128K) | `20.0 GiB` *(19.5 @ 32K)* | `32–64 GB` *(22 GB PLE in RAM)* | **`688–860 tok/s`** *(96K: 600)* | `14,244 tok/s` |
-| **2× RTX 3060** (24 GB) | PP resident (32K) | `18.9 GiB` *(`9.6 + 9.2`/GPU)* | `32–64 GB` *(22 GB PLE in RAM)* | **`156–172 tok/s`** *(24K: 132)* | `1,666 tok/s` |
-| **2× RTX 3090** (48 GB) | TP=2 (`SMIDDY_TP=1`, 128K) | `20.6 GiB` *(`10.6 + 10.0`/GPU)* | `32–64 GB` *(22 GB PLE in RAM)* | **`442–451 tok/s`** *(96K: 313 · PP: 373)* | `4,295 tok/s` |
-| **2× RTX 4090** (48 GB) | TP=2 (`SMIDDY_TP=1`, 128K) | `20.9 GiB` *(`10.7 + 10.2`/GPU)* | `32–64 GB` *(22 GB PLE in RAM)* | **`606 tok/s`** *(24K: 499 · 96K: 445)* | `6,198 tok/s` *(PP: 8,081)* |
-| **2× RTX 5090** (64 GB) | PP default (128K**) | `20.7 GiB` *(`10.1 + 10.6`/GPU)* | `32–64 GB` *(22 GB PLE in RAM)* | **`649–819 tok/s`** *(96K: 558)* | `12,493 tok/s` |
-
-### Gemma-4-31B-IT (`gemma4` — Custom NVFP4)
-
-*No PLE table — **16 GB System RAM** is plenty when resident (`~2–3 GB` used). Weights + KV fit in **~18.6–22.6 GiB total VRAM** (`~9–11.6 GiB/GPU` on dual rigs). **32 GB RAM** is only needed when offloading on 12–16 GB single GPUs.*
-
-| GPU Setup | Mode | VRAM Used | System RAM | Decode | Prefill |
-|---|---|---|---|---|---|
-| **1× RTX 3060** (12 GB) | Offload (32K) | `11.5 GiB` | `32 GB` *(~10 GB offloaded)* | `10–12 tok/s` *(24K: 12)* | `340 tok/s` |
-| **1× RTX 5080** (16 GB) | Offload (32K probe*) | `15.3 GiB` | `32 GB` *(~6 GB offloaded)* | `60 tok/s` *(24K: 39)* | `1,099 tok/s` |
-| **1× RTX 3090** (24 GB) | Resident (32K / 128K) | `20.4 / 22.6 GiB` | `16 GB` *(~2–3 GB used)* | `59–68 tok/s` *(24K: 54 · 96K: 23)* | `1,046 tok/s` |
-| **1× RTX 4090** (24 GB) | Resident (32K / 128K) | `20.3 / 22.5 GiB` | `16 GB` *(~2–3 GB used)* | `100–118 tok/s` *(24K: 102 · 96K: 45)* | `2,229 tok/s` |
-| **1× RTX 5090** (32 GB) | Resident (32K / 128K) | `18.6 / 20.7 GiB` | `16 GB` *(~2–3 GB used)* | **`175–220 tok/s`** *(24K: 168 · 96K: 57)* | `3,092 tok/s` |
-| **2× RTX 3060** (24 GB) | PP resident (32K) | `18.1 GiB` *(`8.8 + 9.3`/GPU)* | `16 GB` *(~2–3 GB used)* | `26–43 tok/s` *(24K: 22)* | `651 tok/s` |
-| **2× RTX 3090** (48 GB) | TP=2 (`SMIDDY_TP=1`, 128K) | `21.6 GiB` *(`11.5 + 10.1`/GPU)* | `16 GB` *(~2–3 GB used)* | **`82–106 tok/s`** *(24K: 88 · 96K: 36)* | `1,044 tok/s` *(PP: 1,620)* |
-| **2× RTX 4090** (48 GB) | TP=2 (`SMIDDY_TP=1`, 128K) | `21.9 GiB` *(`11.6 + 10.3`/GPU)* | `16 GB` *(~2–3 GB used)* | **`142–165 tok/s`** *(24K: 149 · 96K: 70)* | `1,759 tok/s` *(PP: 4,131)* |
-| **2× RTX 5090** (64 GB) | PP default (128K**) | `21.3 GiB` *(`10.2 + 11.2`/GPU)* | `16 GB` *(~2–3 GB used)* | **`174–218 tok/s`** *(24K: 169 · TP=2 96K: 78)* | `5,375 tok/s` |
-
-### Qwen3-30B-A3B (`qwen3` — Stock FP4)
-
-*No PLE table — **16 GB System RAM** is plenty when resident (`~1–2 GB` used). Weights + KV fit in **~17.1–18.2 GiB total VRAM** (`~8.4–9.3 GiB/GPU` on dual rigs). **32 GB RAM** is only needed when offloading experts on 12–16 GB single GPUs.*
-
-| GPU Setup | Mode | VRAM Used | System RAM | Decode | Prefill |
-|---|---|---|---|---|---|
-| **1× RTX 3060** (12 GB) | Offload (32K) | `11.4 GiB` | `32 GB` *(~7 GB experts off.)* | **`121–167 tok/s`** *(24K: 59)* | `1,248 tok/s` |
-| **1× RTX 5080** (16 GB) | Offload (32K probe*) | `15.3 GiB` | `32 GB` *(~3 GB experts off.)* | `104–111 tok/s` *(24K: 66)* | `3,063 tok/s` |
-| **1× RTX 3090** (24 GB) | Resident (32K) | `17.8 GiB` | `16 GB` *(~1–2 GB used)* | **`238–305 tok/s`** *(24K: 148)* | `2,708 tok/s` |
-| **1× RTX 4090** (24 GB) | Resident (32K) | `18.0 GiB` | `16 GB` *(~1–2 GB used)* | **`375–434 tok/s`** *(24K: 240)* | `6,476 tok/s` |
-| **1× RTX 5090** (32 GB) | Resident (32K) | `17.6 GiB` | `16 GB` *(~1–2 GB used)* | **`546–767 tok/s`** *(24K: 350)* | `9,621 tok/s` |
-| **2× RTX 3060** (24 GB) | PP resident (32K) | `17.1 GiB` *(`8.7 + 8.4`/GPU)* | `16 GB` *(~1–2 GB used)* | **`139–169 tok/s`** *(24K: 67)* | `1,161 tok/s` |
-| **2× RTX 3090** (48 GB) | TP=2 (`SMIDDY_TP=1`, 32K) | `17.8 GiB` *(`9.1 + 8.7`/GPU)* | `16 GB` *(~1–2 GB used)* | **`301–380 tok/s`** *(24K: 201)* | `3,367 tok/s` |
-| **2× RTX 4090** (48 GB) | TP=2 (`SMIDDY_TP=1`, 32K) | `18.1 GiB` *(`9.3 + 8.8`/GPU)* | `16 GB` *(~1–2 GB used)* | **`402–558 tok/s`** *(24K: 316)* | `5,020 tok/s` *(PP: 6,113)* |
-| **2× RTX 5090** (64 GB) | PP default (32K**) | `18.2 GiB` *(`8.9 + 9.3`/GPU)* | `16 GB` *(~1–2 GB used)* | **`540–737 tok/s`** *(24K: 333)* | `8,442 tok/s` |
-
-### Muse Glimmer 1.5 (`glimmer15` — Exact Meta INT4)
-
-*Smallest VRAM footprint — **16 GB System RAM** is plenty when resident (`~1–2 GB` used). Fits in **~14.8–16.2 GiB total VRAM** at 32K–128K (`18.2 GiB` at 480K on `1×5090`), splitting to **`~7.5–8.3 GiB/GPU`** on dual rigs. `2×3090` was not separately benchmarked (fits resident in `~8 GiB/GPU` PP or on a single 3090).*
-
-| GPU Setup | Mode | VRAM Used | System RAM | Decode | Prefill |
-|---|---|---|---|---|---|
-| **1× RTX 3060** (12 GB) | Offload (32K) | `9.9 GiB` | `16–32 GB` *(~7 GB offloaded)* | `6–25 tok/s` *(32K edit: 31.5)* | `612 tok/s` |
-| **1× RTX 5080** (16 GB) | Offload (32K–128K) | `15.3 GiB` | `16–32 GB` *(~3 GB offloaded)* | **`274–743 tok/s`** *(52/60 SWE-bench)* | — |
-| **1× RTX 3090** (24 GB) | Resident (32K) | `14.9 GiB` | `16 GB` *(~1–2 GB used)* | `34–125 tok/s` *(edit: 317)* | `1,528 tok/s` |
-| **1× RTX 4090** (24 GB) | Resident (32K) | `15.0 GiB` | `16 GB` *(~1–2 GB used)* | `63–259 tok/s` *(edit: 640)* | `4,758 tok/s` |
-| **1× RTX 5090** (32 GB) | Resident (32K / 480K) | `14.8 / 18.2 GiB` | `16 GB` *(~1–2 GB used)* | **`106–431 tok/s`** *(480K: 271–369)* | `9,207 tok/s` *(480K: 7,511)* |
-| **2× RTX 3060** (24 GB) | PP resident (32K) | `15.3 GiB` *(`7.5 + 7.7`/GPU)* | `16 GB` *(~1–2 GB used)* | `15–60 tok/s` *(24K: 60)* | `604 tok/s` |
-| **2× RTX 4090** (48 GB) | PP resident (128K) | `16.2 GiB` *(`8.3 + 8.0`/GPU)* | `16 GB` *(~1–2 GB used)* | `65–256 tok/s` *(96K: 86)* | `4,414 tok/s` |
-| **2× RTX 5090** (64 GB) | PP resident (128K) | `16.0 GiB` *(`8.1 + 7.8`/GPU)* | `16 GB` *(~1–2 GB used)* | **`104–419 tok/s`** *(96K: 134)* | `10,755 tok/s` |
-
-*\*RTX 5080 Qwen4/Gemma-4/Qwen3 numbers use the direct C-API `probe_spec_stats.py` harness. \*\*On `2×5090` over PCIe without NVLink, default PP beats `SMIDDY_TP=1` because each 5090 step is already ~5 ms; on `2×3090` and `2×4090`, opt-in `SMIDDY_TP=1` wins across all 3 models.*
-
-**System requirements:** NVIDIA RTX 30/40/50 (`sm_86+`; A6000/L40S covered), **driver `>= 580`** (`595+` rec.), AVX2 CPU, Linux `glibc >= 2.35` or Windows x64 (VC++ Redist 2015–2022). PCIe lanes matter on 12–16 GB offload cards and `SMIDDY_TP=1` (mapped pinned host bounce); no impact on 24–32 GB resident single-card or PP.
+**System requirements:** NVIDIA RTX 30/40/50 (`sm_86+`; A6000/L40S covered), **driver `>= 580`** (`595+` rec.), AVX2 CPU, Linux `glibc >= 2.35` or Windows x64 (VC++ Redist 2015–2022). PCIe lanes matter on 8–16 GB offload cards and `SMIDDY_TP=1` (mapped pinned host bounce); no impact on 24–32 GB resident single-card or PP.
 
 ---
 
