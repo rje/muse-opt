@@ -6,6 +6,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef _MSC_VER
+#define SMIDDY_RESTRICT __restrict
+#else
+#define SMIDDY_RESTRICT __restrict__
+#endif
+
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #define SMIDDY_CPU_AVX2 1
@@ -107,10 +113,10 @@ SMIDDY_AVX2_TARGET static inline float hsum_m256(__m256 v) {
 // Computes raw dot(x_f32[0..K), row_w[0..K)) * w_pts for a single NVFP4 row.
 // Requires K % 16 == 0.
 SMIDDY_AVX2_TARGET static float nvfp4_dot_row_avx2(
-    const float* __restrict__ x,
-    const uint8_t* __restrict__ b_row,
-    const uint8_t* __restrict__ s_row,
-    const float* __restrict__ lut,
+    const float* SMIDDY_RESTRICT x,
+    const uint8_t* SMIDDY_RESTRICT b_row,
+    const uint8_t* SMIDDY_RESTRICT s_row,
+    const float* SMIDDY_RESTRICT lut,
     float half_w_pts,
     int K) {
   const __m128i v_lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kFp4X2));
@@ -140,14 +146,14 @@ SMIDDY_AVX2_TARGET static float nvfp4_dot_row_avx2(
 
 // Paired 2-row dot for fused gate+up (reads x_f32 once per 16-block).
 SMIDDY_AVX2_TARGET static void nvfp4_dot_pair_avx2(
-    const float* __restrict__ x,
-    const uint8_t* __restrict__ b0,
-    const uint8_t* __restrict__ s0,
+    const float* SMIDDY_RESTRICT x,
+    const uint8_t* SMIDDY_RESTRICT b0,
+    const uint8_t* SMIDDY_RESTRICT s0,
     float half_pts0,
-    const uint8_t* __restrict__ b1,
-    const uint8_t* __restrict__ s1,
+    const uint8_t* SMIDDY_RESTRICT b1,
+    const uint8_t* SMIDDY_RESTRICT s1,
     float half_pts1,
-    const float* __restrict__ lut,
+    const float* SMIDDY_RESTRICT lut,
     int K,
     float* out0,
     float* out1) {
@@ -191,10 +197,10 @@ SMIDDY_AVX2_TARGET static void nvfp4_dot_pair_avx2(
 #endif
 
 inline float nvfp4_dot_row_scalar(
-    const float* __restrict__ x,
-    const uint8_t* __restrict__ b_row,
-    const uint8_t* __restrict__ s_row,
-    const float* __restrict__ lut,
+    const float* SMIDDY_RESTRICT x,
+    const uint8_t* SMIDDY_RESTRICT b_row,
+    const uint8_t* SMIDDY_RESTRICT s_row,
+    const float* SMIDDY_RESTRICT lut,
     float half_w_pts,
     int K) {
   float acc = 0.0f;
@@ -223,11 +229,11 @@ inline float nvfp4_dot_row_scalar(
 }
 
 inline void nvfp4_dot_row_batch_scalar(
-    const float* __restrict__ x,
+    const float* SMIDDY_RESTRICT x,
     int M,
-    const uint8_t* __restrict__ b_row,
-    const uint8_t* __restrict__ s_row,
-    const float* __restrict__ lut,
+    const uint8_t* SMIDDY_RESTRICT b_row,
+    const uint8_t* SMIDDY_RESTRICT s_row,
+    const float* SMIDDY_RESTRICT lut,
     float half_w_pts,
     int K,
     float* out_m) {
@@ -238,11 +244,11 @@ inline void nvfp4_dot_row_batch_scalar(
 
 #if SMIDDY_CPU_AVX2
 SMIDDY_AVX2_TARGET static void nvfp4_dot_row_batch_avx2(
-    const float* __restrict__ x,
+    const float* SMIDDY_RESTRICT x,
     int M,
-    const uint8_t* __restrict__ b_row,
-    const uint8_t* __restrict__ s_row,
-    const float* __restrict__ lut,
+    const uint8_t* SMIDDY_RESTRICT b_row,
+    const uint8_t* SMIDDY_RESTRICT s_row,
+    const float* SMIDDY_RESTRICT lut,
     float half_w_pts,
     int K,
     float* out_m) {
@@ -274,15 +280,15 @@ SMIDDY_AVX2_TARGET static void nvfp4_dot_row_batch_avx2(
 }
 
 SMIDDY_AVX2_TARGET static void nvfp4_dot_pair_batch_avx2(
-    const float* __restrict__ x,
+    const float* SMIDDY_RESTRICT x,
     int M,
-    const uint8_t* __restrict__ b0,
-    const uint8_t* __restrict__ s0,
+    const uint8_t* SMIDDY_RESTRICT b0,
+    const uint8_t* SMIDDY_RESTRICT s0,
     float half_pts0,
-    const uint8_t* __restrict__ b1,
-    const uint8_t* __restrict__ s1,
+    const uint8_t* SMIDDY_RESTRICT b1,
+    const uint8_t* SMIDDY_RESTRICT s1,
     float half_pts1,
-    const float* __restrict__ lut,
+    const float* SMIDDY_RESTRICT lut,
     int K,
     float* out0,
     float* out1) {
@@ -332,11 +338,11 @@ SMIDDY_AVX2_TARGET static void nvfp4_dot_pair_batch_avx2(
 #endif
 
 inline void nvfp4_dot_row_batch(
-    const float* __restrict__ x,
+    const float* SMIDDY_RESTRICT x,
     int M,
-    const uint8_t* __restrict__ b_row,
-    const uint8_t* __restrict__ s_row,
-    const float* __restrict__ lut,
+    const uint8_t* SMIDDY_RESTRICT b_row,
+    const uint8_t* SMIDDY_RESTRICT s_row,
+    const float* SMIDDY_RESTRICT lut,
     float half_w_pts,
     int K,
     float* out_m) {
@@ -350,15 +356,15 @@ inline void nvfp4_dot_row_batch(
 }
 
 inline void nvfp4_dot_pair_batch(
-    const float* __restrict__ x,
+    const float* SMIDDY_RESTRICT x,
     int M,
-    const uint8_t* __restrict__ b0,
-    const uint8_t* __restrict__ s0,
+    const uint8_t* SMIDDY_RESTRICT b0,
+    const uint8_t* SMIDDY_RESTRICT s0,
     float half_pts0,
-    const uint8_t* __restrict__ b1,
-    const uint8_t* __restrict__ s1,
+    const uint8_t* SMIDDY_RESTRICT b1,
+    const uint8_t* SMIDDY_RESTRICT s1,
     float half_pts1,
-    const float* __restrict__ lut,
+    const float* SMIDDY_RESTRICT lut,
     int K,
     float* out0,
     float* out1) {
@@ -375,10 +381,10 @@ inline void nvfp4_dot_pair_batch(
 }
 
 inline float nvfp4_dot_row(
-    const float* __restrict__ x,
-    const uint8_t* __restrict__ b_row,
-    const uint8_t* __restrict__ s_row,
-    const float* __restrict__ lut,
+    const float* SMIDDY_RESTRICT x,
+    const uint8_t* SMIDDY_RESTRICT b_row,
+    const uint8_t* SMIDDY_RESTRICT s_row,
+    const float* SMIDDY_RESTRICT lut,
     float half_w_pts,
     int K) {
 #if SMIDDY_CPU_AVX2
@@ -390,14 +396,14 @@ inline float nvfp4_dot_row(
 }
 
 inline void nvfp4_dot_pair(
-    const float* __restrict__ x,
-    const uint8_t* __restrict__ b0,
-    const uint8_t* __restrict__ s0,
+    const float* SMIDDY_RESTRICT x,
+    const uint8_t* SMIDDY_RESTRICT b0,
+    const uint8_t* SMIDDY_RESTRICT s0,
     float half_pts0,
-    const uint8_t* __restrict__ b1,
-    const uint8_t* __restrict__ s1,
+    const uint8_t* SMIDDY_RESTRICT b1,
+    const uint8_t* SMIDDY_RESTRICT s1,
     float half_pts1,
-    const float* __restrict__ lut,
+    const float* SMIDDY_RESTRICT lut,
     int K,
     float* out0,
     float* out1) {

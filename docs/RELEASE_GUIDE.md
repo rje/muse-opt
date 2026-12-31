@@ -2,7 +2,7 @@
 
 Checklist for publishing an attested Linux & Windows release of **`smiddy`** (`https://github.com/rje/smiddy`).
 
-## 1. Release Artifacts (`v2.0.1`)
+## 1. Release Artifacts (`v3.0.0`)
 
 Built strictly via manual `workflow_dispatch` in [release-native.yml](../.github/workflows/release-native.yml) (`sm_86;89;120a`, static `cudart`, `GLIBC <= 2.35`, zero Python):
 
@@ -12,9 +12,10 @@ Built strictly via manual `workflow_dispatch` in [release-native.yml](../.github
 | `smiddy-windows-x86_64.zip` | Windows x64 (VC++ Redist 2015–2022) | `smiddy.exe`, `smiddy_engine.dll`, `SHA256SUMS` |
 | `SMIDDY_SHA256SUMS` | All | Combined SHA-256 manifest + GitHub SLSA attestation |
 
-**Model weights (auto-downloaded on first `smiddy serve`):**
-- HuggingFace mirror: https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA (`sm120/aoti_cuda_blob.ptd`, `17.4 GB`; `sm120-vision/aoti_cuda_blob.ptd`, `19.1 GB` with `--vision`)
-- Tokenizer: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4 (`tokenizer.json`, `28 MB`)
+**Model weights (auto-downloaded on first `smiddy run <preset>`):**
+- Four first-class presets via `smiddy models` / `smiddy run qwen4|gemma4|qwen3|glimmer15` (pure `.safetensors` for Qwen4/Gemma4/Qwen3; `.ptd` archive for Glimmer 1.5 with optional `--vision`).
+- Glimmer 1.5 mirror: https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA (`sm120/aoti_cuda_blob.ptd`, `17.4 GB`; `sm120-vision/aoti_cuda_blob.ptd`, `19.1 GB` with `--vision`)
+- Glimmer 1.5 tokenizer: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4 (`tokenizer.json`, `28 MB`)
 
 ## 2. Pre-Release Verification Checklist
 
@@ -35,7 +36,7 @@ Built strictly via manual `workflow_dispatch` in [release-native.yml](../.github
 Trigger the manual workflow on `main`:
 ```bash
 gh workflow run release-native.yml --ref main \
-  -f release_tag=v2.0.1 \
+  -f release_tag=v3.0.0 \
   -f publish_release=true \
   -f cuda_archs="86;89;120a"
 ```

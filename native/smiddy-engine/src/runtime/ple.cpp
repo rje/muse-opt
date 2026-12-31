@@ -14,10 +14,23 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 namespace smiddy::runtime {
 
 namespace {
+
+inline void smiddy_prefetch_nta(const void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_NTA);
+#else
+  (void)p;
+#endif
+}
 
 inline uint64_t read_mem_available_bytes() {
 #ifdef __linux__
@@ -409,8 +422,8 @@ cudaError_t PleNgramModule::prepare_host_cpu(
             src_ptrs[hi] = src;
             src_fp8[hi] = sv->is_fp8;
             src_luts[hi] = sv->bf16_lut;
-            __builtin_prefetch(src, 0, 0);
-            if (head_dim > 64) __builtin_prefetch(src + 64, 0, 0);
+            smiddy_prefetch_nta(src);
+            if (head_dim > 64) smiddy_prefetch_nta(src + 64);
             ++n_issued;
           }
         }

@@ -21,8 +21,21 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 namespace smiddy::runtime {
+
+static inline void smiddy_prefetch_nta(const void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p, 0, 0);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_NTA);
+#else
+  (void)p;
+#endif
+}
 
 KvLayerView TargetDraftContext::kv_layer(int li) const {
   const auto& a = (*layers)[li].seq_mixer.attn;
@@ -1027,12 +1040,12 @@ class DFlashDrafter final : public IDrafter {
           if (c + 1 < K) {
             int32_t ncid = ti[c + 1];
             if (ncid < 0 || ncid >= target_vocab_size_) ncid = 0;
-            __builtin_prefetch(succ_cb_mmap_ + static_cast<size_t>(ncid) * R, 0, 0);
+            smiddy_prefetch_nta(succ_cb_mmap_ + static_cast<size_t>(ncid) * R);
           }
           if (c + 2 < K) {
             int32_t ncid2 = ti[c + 2];
             if (ncid2 < 0 || ncid2 >= target_vocab_size_) ncid2 = 0;
-            __builtin_prefetch(succ_cb_mmap_ + static_cast<size_t>(ncid2) * R, 0, 0);
+            smiddy_prefetch_nta(succ_cb_mmap_ + static_cast<size_t>(ncid2) * R);
           }
           int32_t cid = ti[c];
           if (cid < 0 || cid >= target_vocab_size_) cid = 0;
