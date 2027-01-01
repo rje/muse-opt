@@ -660,9 +660,9 @@
     <div class="hero-grid">
       <div>
         <span class="eyebrow">Local AI for NVIDIA RTX · v3.1.2</span>
-        <h1>Run a 35B model on the GPU you already own.</h1>
+        <h1>Run Muse Glimmer 1.5 on the GPU you already own.</h1>
         <p class="lead">
-          Run Qwen, Gemma, and Glimmer locally on RTX 30, 40, and 50 cards. One command downloads your model and starts an OpenAI-compatible API — no Python or CUDA toolkit required.
+          Run Meta’s 30B Glimmer 1.5 — plus Qwen4, Gemma-4, and Qwen3 — locally on RTX 30, 40, and 50 cards. One command downloads your model and starts an OpenAI-compatible API — no Python or CUDA toolkit required.
         </p>
         <div class="cta-row">
           <a class="btn btn-primary" href="#expect">Check my GPU →</a>
@@ -675,7 +675,7 @@
         <div class="term-head">
           <div class="term-head-left">
             <span class="term-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <span class="term-title">Example · RTX 5080 · 32 GB RAM</span>
+            <span class="term-title">Example · RTX 5080 · 16 GB RAM</span>
           </div>
           <div class="os-toggle" role="group" aria-label="Hero terminal operating system">
             <button type="button" class="os-btn" data-os="linux" aria-pressed="true">Linux</button>
@@ -684,12 +684,12 @@
         </div>
         <div class="term-body">
           <div class="term-cmd-bar">
-            <div class="term-cmd-scroll"><span class="term-prompt" id="hero-prompt">$</span><span class="term-cmd" id="hero-cmd">./smiddy run qwen4</span></div>
-            <button type="button" class="copy-btn" id="hero-copy" aria-label="Copy example Qwen4 launch command">Copy</button>
+            <div class="term-cmd-scroll"><span class="term-prompt" id="hero-prompt">$</span><span class="term-cmd" id="hero-cmd">./smiddy run glimmer15</span></div>
+            <button type="button" class="copy-btn" id="hero-copy" aria-label="Copy example Glimmer 1.5 launch command">Copy</button>
           </div>
           <div class="term-logs">
-            <div class="term-line">GPU: RTX 5080 (16 GB) · RAM: 32 GB</div>
-            <div class="term-line">PLE: streaming from SSD (mode=auto, cache=512 MB)</div>
+            <div class="term-line">GPU: RTX 5080 (16 GB) · KV: nvfp4 · DFlash-2: 5L active</div>
+            <div class="term-line">Peak RAM: 2.7 GiB (mmap evicted to 244 MiB)</div>
             <div class="term-line">Worker ready (supports_image=false)</div>
             <div class="term-line ok">smiddy listening on http://127.0.0.1:8000/v1</div>
           </div>
@@ -771,10 +771,10 @@
     <div class="explorer hidden" id="panel-compare" role="tabpanel" aria-labelledby="tab-compare">
       <div class="sub-tabs" role="group" aria-label="Comparison view">
         <button type="button" class="sub-tab" data-cmp="matrix" aria-pressed="true">All 16 GPUs</button>
+        <button type="button" class="sub-tab" data-cmp="glimmer15" aria-pressed="false">Glimmer 1.5</button>
         <button type="button" class="sub-tab" data-cmp="qwen4" aria-pressed="false">Qwen4</button>
         <button type="button" class="sub-tab" data-cmp="gemma4" aria-pressed="false">Gemma-4</button>
         <button type="button" class="sub-tab" data-cmp="qwen3" aria-pressed="false">Qwen3</button>
-        <button type="button" class="sub-tab" data-cmp="glimmer15" aria-pressed="false">Glimmer 1.5</button>
       </div>
       <div id="compare-content"></div>
       <p class="note">
@@ -792,10 +792,10 @@
     <div class="qs-bar">
       <label for="qs-model-select"><strong>Quickstart model:</strong></label>
       <select id="qs-model-select">
+        <option value="glimmer15">Muse Glimmer 1.5</option>
         <option value="qwen4">Qwen4 35B</option>
         <option value="gemma4">Gemma-4 31B</option>
         <option value="qwen3">Qwen3 30B</option>
-        <option value="glimmer15">Muse Glimmer 1.5</option>
       </select>
       <span id="qs-sync-note">Synced with your GPU explorer recommendation.</span>
     </div>
@@ -828,10 +828,10 @@
             </div>
           </div>
           <div class="cmd-box-body">
-            <code id="qs-cmd">./smiddy run qwen4 --context 32768</code>
+            <code id="qs-cmd">./smiddy run glimmer15 --context 32768</code>
           </div>
         </div>
-        <p id="qs-disk-note" style="font-size:0.8rem;">Allow ~43 GB of disk space for Qwen4 35B.</p>
+        <p id="qs-disk-note" style="font-size:0.8rem;">Allow ~17.4 GB of disk space for Muse Glimmer 1.5.</p>
       </div>
 
       <div class="step">
@@ -841,7 +841,7 @@
         <table class="kv-mini">
           <tbody>
             <tr><td class="muted">Base URL</td><td><code>http://127.0.0.1:8000/v1</code></td></tr>
-            <tr><td class="muted">Model</td><td><code id="qs-model-id">qwen4-35b-a3b</code></td></tr>
+            <tr><td class="muted">Model</td><td><code id="qs-model-id">glimmer_1_5</code></td></tr>
           </tbody>
         </table>
         <div class="cmd-box">
@@ -873,9 +873,10 @@
         <summary>Dual GPUs, SSD streaming, and advanced flags</summary>
         <div class="acc-body">
           <pre><code>./smiddy models                                         # list presets &amp; requirements
+./smiddy run glimmer15 --vision --sam-repo &lt;REPO&gt;       # flagship with vision &amp; Repo-SAM
 ./smiddy run qwen4 --ple-stream on --ple-cache-mb 512   # force Direct-SSD PLE streaming
 ./smiddy run qwen4 --ple-stream off                     # force full host RAM mmap
-./smiddy run qwen4 --gpu-split all                      # dual-GPU PP (default; best on 2×5090)
+./smiddy run glimmer15 --gpu-split all                  # dual-GPU PP (default; best on 2×5090)
 SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2×3090 &amp; 2×4090)</code></pre>
           <p class="note">
             Additional knobs: <code>--context &lt;N&gt;</code> · <code>--no-assistant</code> · <code>--vision</code> / <code>--sam-repo</code> (Glimmer 1.5) · <code>--home &lt;DIR&gt;</code> / <code>SMIDDY_HOME</code> · <code>HF_TOKEN</code> · <code>SMIDDY_TP_AR_CTAS=16</code> · <code>SMIDDY_KV_Q4=0</code> (INT8 KV) · <code>SMIDDY_W4A4=0|1</code>. Note: CLI defaults use 131K–262K context and 384–512 MiB VRAM headroom; sweeps set <code>SMIDDY_VRAM_HEADROOM_MB=256</code> and explicit <code>--context</code>.
@@ -892,6 +893,32 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
     <p class="sec-sub">Pick a starting point or specialist below. All required files download automatically on first run.</p>
 
     <div class="grid-2">
+      <article class="model-card" data-card="glimmer15">
+        <div class="mc-head">
+          <h3>Muse Glimmer 1.5</h3>
+          <span class="mc-role">Flagship · Coding &amp; long context</span>
+        </div>
+        <p class="mc-desc">Meta’s 30B coding and reasoning model with optional image support and context windows tested up to 480K tokens on RTX 5090.</p>
+        <div class="mc-stats">
+          <div class="mc-stat"><span>Disk</span><strong>~17.4 GB</strong></div>
+          <div class="mc-stat"><span>Min VRAM</span><strong>8 GB with offload</strong></div>
+          <div class="mc-stat"><span>Tested context</span><strong>Up to 480K</strong></div>
+        </div>
+        <div class="mc-bottom">
+          <div class="cmd-box">
+            <div class="cmd-box-head">
+              <span class="mc-os-lbl">Launch</span>
+              <button type="button" class="copy-btn mc-copy" data-model="glimmer15" aria-label="Copy launch command for Muse Glimmer 1.5">Copy</button>
+            </div>
+            <div class="cmd-box-body"><code class="mc-cmd" data-model="glimmer15">./smiddy run glimmer15</code></div>
+          </div>
+          <details class="mc-spec">
+            <summary>Technical specifications</summary>
+            <p>NVFP4 <code>sm120</code> archive (<code>aoti_cuda_blob.ptd</code>, repacked by <code>libsmiddy_engine</code> for <code>sm_86/sm_89/sm_120a</code>) at <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"><code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code></a> (~19.1 GB with <code>--vision</code>) + DFlash-2 draft; tokenizer from <code>meta-models/Muse-Glimmer-1.5-30B-INT4</code>. Scored 52/60 (86.7%) on the 60-task SWE-bench Verified subset at 256K context (RTX 5080, v2.0.1); optional Repo-SAM via <code>--sam-repo</code>.</p>
+          </details>
+        </div>
+      </article>
+
       <article class="model-card" data-card="qwen4">
         <div class="mc-head">
           <h3>Qwen4 35B</h3>
@@ -969,32 +996,6 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
           </details>
         </div>
       </article>
-
-      <article class="model-card" data-card="glimmer15">
-        <div class="mc-head">
-          <h3>Muse Glimmer 1.5</h3>
-          <span class="mc-role">Coding &amp; long context</span>
-        </div>
-        <p class="mc-desc">Meta’s 30B coding and reasoning model with optional image support and context windows tested up to 480K tokens on RTX 5090.</p>
-        <div class="mc-stats">
-          <div class="mc-stat"><span>Disk</span><strong>~17.4 GB</strong></div>
-          <div class="mc-stat"><span>Min VRAM</span><strong>8 GB with offload</strong></div>
-          <div class="mc-stat"><span>Tested context</span><strong>Up to 480K</strong></div>
-        </div>
-        <div class="mc-bottom">
-          <div class="cmd-box">
-            <div class="cmd-box-head">
-              <span class="mc-os-lbl">Launch</span>
-              <button type="button" class="copy-btn mc-copy" data-model="glimmer15" aria-label="Copy launch command for Muse Glimmer 1.5">Copy</button>
-            </div>
-            <div class="cmd-box-body"><code class="mc-cmd" data-model="glimmer15">./smiddy run glimmer15</code></div>
-          </div>
-          <details class="mc-spec">
-            <summary>Technical specifications</summary>
-            <p>NVFP4 <code>sm120</code> archive (<code>aoti_cuda_blob.ptd</code>, repacked by <code>libsmiddy_engine</code> for <code>sm_86/sm_89/sm_120a</code>) at <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA"><code>rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA</code></a> (~19.1 GB with <code>--vision</code>) + DFlash-2 draft; tokenizer from <code>meta-models/Muse-Glimmer-1.5-30B-INT4</code>. Scored 52/60 (86.7%) on the 60-task SWE-bench Verified subset at 256K context (RTX 5080, v2.0.1); optional Repo-SAM via <code>--sam-repo</code>.</p>
-          </details>
-        </div>
-      </article>
     </div>
   </div>
 </section>
@@ -1005,23 +1006,23 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
     <p class="sec-sub">In <code>v3.1.2</code>, Glimmer 1.5 evicts loaded mmap page cache (<code>−83.5%</code> peak RSS on RTX 5080) and Ampere defaults to <code>nvfp4</code> KV cache. Building on <code>v3.1.1</code> (DFlash-2 restored) and <code>v3.1.0</code> (direct-SSD Qwen4 streaming), every row below shows the exact release tested.</p>
 
     <div class="highlight-box">
-      <div class="bar-compare" aria-label="Qwen4 peak system RAM comparison on RTX 5080">
+      <div class="bar-compare" aria-label="Glimmer 1.5 peak system RAM comparison on RTX 5080">
         <div class="bc-row">
-          <div class="bc-head"><span><code>v3.0.0</code> · RTX 5080 (RAM mmap)</span><strong>54.7 GiB peak</strong></div>
+          <div class="bc-head"><span><code>v3.1.1</code> · RTX 5080 (un-evicted mmap)</span><strong>16.5 GiB peak</strong></div>
           <div class="bc-track"><div class="bc-fill old" style="width:100%"></div></div>
         </div>
         <div class="bc-row">
-          <div class="bc-head"><span><code>v3.1.0</code> · RTX 5080 (<code>--ple-stream auto</code>)</span><strong>18.1 GiB peak (17.4 steady)</strong></div>
-          <div class="bc-track"><div class="bc-fill new" style="width:33.1%"></div></div>
+          <div class="bc-head"><span><code>v3.1.2</code> · RTX 5080 (<code>MADV_DONTNEED</code>)</span><strong>2.7 GiB peak (244 MiB file)</strong></div>
+          <div class="bc-track"><div class="bc-fill new" style="width:16.5%"></div></div>
         </div>
       </div>
       <div>
-        <div class="big-delta">−67% peak RAM</div>
+        <div class="big-delta">−83.5% peak RAM</div>
         <p style="margin:0 0 10px; font-size:0.95rem;">
-          Qwen4’s 22 GB FP8 n-gram table streams directly from NVMe (<code>O_DIRECT</code> / <code>FILE_FLAG_NO_BUFFERING</code>, 512 MB hot cache). Forced A/B on an RTX 5070 Ti (125 GiB host, 89 GiB avail.) matched <strong>775/775 exact characters</strong> between <code>--ple-stream off</code> and <code>on</code>.
+          In <code>v3.1.2</code>, Muse Glimmer 1.5 evicts loaded <code>.ptd</code> mmap pages after GPU copy (<code>0.0 MiB</code> VRAM delta, DFlash-2 active), fitting comfortably on 16 GB RAM desktops. On <code>v2.0.1</code>, it scored <strong>52/60 (86.7%)</strong> on a 60-task SWE-bench Verified subset (RTX 5080, 256K) and completed the 6-turn 32K coding-agent replay in <code>8.62s</code> (<code>247.9 ms</code> cached TTFT p50, <code>1,986 tok/s</code> code-edit, RTX 5090).
         </p>
         <p class="note" style="margin:0;">
-          <strong>Coding-agent reality check (<code>v2.0.1</code>):</strong> Single-turn short-prompt decode is useful for comparing cards, but agent feel depends on prefix-cached follow-up latency and code-edit throughput. On RTX 5090 (<code>v2.0.1</code>, <code>K8V4</code>), Glimmer 1.5 completed the 6-turn 32K coding-agent replay in <code>8.62s</code> (<code>247.9 ms</code> cached TTFT p50, <code>950 tok/s</code> overall, <code>1,986 tok/s</code> code-edit turns). On RTX 5080 (<code>v2.0.1</code>), it scored <strong>52/60 (86.7%)</strong> on a 60-task SWE-bench Verified subset at 256K context.
+          <strong>Qwen4 low-RAM option (<code>v3.1.0</code>):</strong> Direct-SSD PLE streaming (<code>--ple-stream auto</code>) cut Qwen4 peak RAM from <code>54.7 → 18.1 GiB</code> on RTX 5080 (<code>−67%</code>, 17.4 GiB steady) and matched <strong>775/775 exact characters</strong> vs RAM mmap on an RTX 5070 Ti A/B.
         </p>
       </div>
     </div>
@@ -1222,11 +1223,11 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
     },
     glimmer15: {
       id: "glimmer15", name: "Glimmer 1.5", shortName: "Glimmer 1.5", slug: "glimmer15",
-      modelId: "glimmer_1_5", role: "Coding & long context",
+      modelId: "glimmer_1_5", role: "Flagship · Coding & long context",
       disk: "~17.4 GB", quant: "NVFP4 (sm120 blob, repacked)", drafter: "DFlash-2 draft (built in)"
     }
   };
-  const MODEL_ORDER = ["qwen4", "gemma4", "qwen3", "glimmer15"];
+  const MODEL_ORDER = ["glimmer15", "qwen4", "gemma4", "qwen3"];
 
   const STATUS_LABEL = {
     "measured-3.1.2": "Measured (v3.1.2)",
@@ -1536,7 +1537,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   let curRam = 32;
   let curOs = "linux";
   let curCmp = "matrix";
-  let curQsModel = "qwen4";
+  let curQsModel = "glimmer15";
   let qsUserPinned = false;
   let lastLiveMsg = "";
   const expanded = {};
@@ -1626,14 +1627,14 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
 
   function syncOsAndQuickstart() {
     const g = GPUS.find(x => x.id === curGpu);
-    const m = MODELS[curQsModel] || MODELS.qwen4;
+    const m = MODELS[curQsModel] || MODELS.glimmer15;
     const picked = g ? pickConfig(g, m.id, curRam) : null;
     const isDual = g ? g.dual : false;
     const mode = picked ? picked.row.mode : "";
     const cfg = picked ? picked.cfg : null;
 
     document.getElementById("hero-prompt").textContent = curOs === "win" ? "PS>" : "$";
-    document.getElementById("hero-cmd").textContent = cmdFor("qwen4", curOs, false, "", null);
+    document.getElementById("hero-cmd").textContent = cmdFor("glimmer15", curOs, false, "", null);
     document.getElementById("qs-os-label").textContent = curOs === "win" ? "Windows PowerShell" : "Linux";
     document.getElementById("qs-cmd").textContent = cmdFor(m.slug, curOs, isDual, mode, cfg);
     document.getElementById("qs-model-select").value = m.id;
@@ -1683,7 +1684,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
     const isResidentGpu = MODEL_ORDER.every(mid => gpu.rows[mid].mode !== "Offload");
 
     if (!qsUserPinned) {
-      curQsModel = best ? best.mid : "qwen4";
+      curQsModel = best ? best.mid : "glimmer15";
       document.getElementById("qs-sync-note").textContent = best
         ? "Synced with your GPU explorer recommendation."
         : "Pick a model below (note: selected RAM is tight for this GPU).";
@@ -1873,7 +1874,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
         }).join("");
         return `<tr><td><strong>${esc(g.full)}</strong></td>${cells}</tr>`;
       }).join("");
-      el.innerHTML = `<div class="table-wrap"><table><thead><tr><th>GPU Setup</th><th class="num">Qwen4 (mmap / SSD separate)</th><th class="num">Gemma-4</th><th class="num">Qwen3</th><th class="num">Glimmer 1.5 (short-prompt)</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      el.innerHTML = `<div class="table-wrap"><table><thead><tr><th>GPU Setup</th><th class="num">Glimmer 1.5 (short-prompt)</th><th class="num">Qwen4 (mmap / SSD separate)</th><th class="num">Gemma-4</th><th class="num">Qwen3</th></tr></thead><tbody>${rows}</tbody></table></div>`;
       return;
     }
 

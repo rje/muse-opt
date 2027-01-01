@@ -1,6 +1,6 @@
 # smiddy
 
-**Simple, fast, zero-Python CUDA inference for Qwen4, Gemma-4, Qwen3 & Muse Glimmer 1.5 on everyday RTX GPUs.**
+**Simple, fast, zero-Python CUDA inference for Muse Glimmer 1.5, Qwen4, Gemma-4 & Qwen3 on everyday RTX GPUs.**
 
 > Project page: **[https://rje.github.io/smiddy/](https://rje.github.io/smiddy/)** · Version: **`v3.1.2`** · License: **Apache-2.0**
 
@@ -12,10 +12,10 @@
 
 | Preset | Model | Target Weights | Quant | Disk | VRAM (Min / Res.) | Host RAM | Command |
 |---|---|---|---|---|---|---|---|
+| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `8G+` / `15.9–18.2 GiB` | **`2.3–2.7 GiB` res./4-off. (`v3.1.2`) · `12.0 GiB` @ 8G** *(Rec: `16 GB`)* | `smiddy run glimmer15` |
 | **`qwen4`** | Qwen4-35B-A3B | [`rjevans/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~43 GB` | `8G+` / `20.0 GiB` | **`~18 GB` (`--ple-stream on`) / `24+ GB` mmap** *(Rec: `32 GB` SSD · `64 GB` mmap)* | `smiddy run qwen4` |
 | **`gemma4`** | Gemma-4-31B-IT | [`rjevans/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~21 GB` | `8G+` / `18.6–22.6 GiB` | **`~2–3 GB` res. / `21–29 GB` off.** *(Rec: `16 GB` / `32 GB`)* | `smiddy run gemma4` |
 | **`qwen3`** | Qwen3-30B-A3B | [`nvidia/Qwen3-30B-A3B-FP4`](https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4) | **Stock FP4** | `~18 GB` | `8G+` / `17.6–18.1 GiB` | **`~2–3 GB` res. / `31 GB` off.** *(Rec: `16 GB` / `48–64 GB`)* | `smiddy run qwen3` |
-| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `8G+` / `15.9–18.2 GiB` | **`2.3–2.7 GiB` res./4-off. (`v3.1.2`) · `12.0 GiB` @ 8G** *(Rec: `16 GB`)* | `smiddy run glimmer15` |
 
 *\*Qwen4's 22 GB FP8 PLE n-gram table stays off VRAM (0 VRAM). In `v3.1.0`, `--ple-stream auto` (default) streams it from NVMe SSD (`~18 GiB` RAM on 8–16 GB offload cards w/ ~16.5 GiB pinned buffers; `~3–4 GB` on 24 GB+ resident cards) or uses full host RAM mmap on 64 GB+ hosts (`~24–38 GiB` total RSS after the `v3.1.0` load-spike fix). Companion drafters auto-pull: `RadixArk/Qwen4-35B-A3B-Dflash2`, `google/gemma-4-31b-it-assistant` (4L MTP), and `RedHatAI/Qwen3-30B-A3B-speculator.dflash` (5L DFlash).*
 
@@ -102,21 +102,21 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 
 ```bash
 ./smiddy models                                  # list presets & hardware requirements
+./smiddy run glimmer15                           # flagship · model id: glimmer_1_5 (--vision, --sam-repo)
 ./smiddy run qwen4                               # auto PLE streaming (SSD on 32 GB, mmap on 64 GB+)
 ./smiddy run qwen4 --ple-stream on               # force Direct-SSD PLE streaming (512 MB hot cache)
 ./smiddy run qwen4 --ple-stream off              # force full host RAM mmap
 ./smiddy run gemma4                              # model id: gemma-4-31b-it
 ./smiddy run qwen3                               # model id: qwen3-30b-a3b
-./smiddy run glimmer15                           # model id: glimmer_1_5 (--vision, --sam-repo)
 
-./smiddy run qwen4 --gpu-split all               # dual-GPU PP (default, best on 2×5090)
+./smiddy run glimmer15 --gpu-split all           # dual-GPU PP (default, best on 2×5090)
 SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all   # opt-in dual-GPU TP=2 (best on 2×3090 & 2×4090)
 ```
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"qwen4-35b-a3b","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'
+  -d '{"model":"glimmer_1_5","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'
 ```
 
 **Useful knobs:** `--context <N>` · `--ple-stream auto|on|off` (Qwen4 SSD PLE streaming, default `auto`) · `--ple-cache-mb <N>` (default `512`) · `--no-assistant` · `--home <DIR>` / `SMIDDY_HOME` · `HF_TOKEN` · `SMIDDY_TP=1` (`SMIDDY_TP_AR_CTAS=16`) · `SMIDDY_KV_Q4=0` (INT8 KV) · `SMIDDY_W4A4=0|1` (auto-off on Gemma-4 `sm_120a`).
