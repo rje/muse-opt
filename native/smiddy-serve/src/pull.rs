@@ -217,7 +217,7 @@ struct HfTreeEntry {
     lfs: Option<HfLfsInfo>,
 }
 
-fn build_http_client() -> Result<reqwest::Client, PullError> {
+pub(crate) fn build_http_client() -> Result<reqwest::Client, PullError> {
     let mut headers = reqwest::header::HeaderMap::new();
     let tok = std::env::var("HF_TOKEN")
         .ok()
@@ -325,7 +325,7 @@ pub struct PullResult {
     pub worker_dir: PathBuf,
 }
 
-fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 8 * 1024 * 1024];
@@ -339,7 +339,7 @@ fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn parse_sha256sums(text: &str) -> HashMap<String, String> {
+pub(crate) fn parse_sha256sums(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -355,7 +355,7 @@ fn parse_sha256sums(text: &str) -> HashMap<String, String> {
     out
 }
 
-async fn download_to_file(
+pub(crate) async fn download_to_file(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,

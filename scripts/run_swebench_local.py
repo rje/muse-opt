@@ -136,6 +136,123 @@ def delete_muse_session(base_url: str, session_id: str) -> None:
         pass
 
 
+def _docker_exec(
+    env: Any,
+    cmd_args: list[str],
+    *,
+    input_text: str | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    cfg = env.config
+    docker_cmd = [cfg.executable, "exec"]
+    if input_text is not None:
+        docker_cmd.append("-i")
+    docker_cmd.extend(["-w", cfg.cwd, env.container_id, *cmd_args])
+    return subprocess.run(
+        docker_cmd,
+        input=input_text,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+
+
+def extract_container_git_diff(
+    env: Any,
+    base_commit: str | None = None,
+    timeout: int = 30,
+) -> str:
+    """Extract `git diff <base_commit|HEAD>` directly from the task container."""
+    refs: list[str] = []
+    if base_commit and base_commit.strip():
+        refs.append(base_commit.strip())
+    if "HEAD" not in refs:
+        refs.append("HEAD")
+
+    container_id = getattr(env, "container_id", None)
+    if container_id and hasattr(env, "config"):
+        for ref in refs:
+            res = _docker_exec(env, ["git", "diff", ref], timeout=timeout)
+            if res.returncode == 0:
+                return res.stdout or ""
+        return ""
+
+    if hasattr(env, "execute"):
+        for ref in refs:
+            out = env.execute({"command": f"git diff {ref}"})
+            if isinstance(out, dict) and out.get("returncode") == 0:
+                return str(out.get("output") or "")
+    return ""
+
+
+def check_patch_applies_in_container(
+    env: Any,
+    patch: str,
+    timeout: int = 30,
+) -> bool:
+    """Return True only if `patch` starts as a unified git diff and applies cleanly (reverse or forward)."""
+    if not patch or not patch.lstrip().startswith("diff --git ") or "@@ " not in patch:
+        return False
+
+    container_id = getattr(env, "container_id", None)
+    if container_id and hasattr(env, "config"):
+        rev = _docker_exec(
+            env,
+            ["git", "apply", "--reverse", "--check", "-"],
+            input_text=patch,
+            timeout=timeout,
+        )
+        if rev.returncode == 0:
+            return True
+        fwd = _docker_exec(
+            env,
+            ["git", "apply", "--check", "-"],
+            input_text=patch,
+            timeout=timeout,
+        )
+        return fwd.returncode == 0
+
+    return False
+
+
+def resolve_submission_patch(
+    raw_patch: str,
+    env: Any,
+    base_commit: str | None,
+    use_container_diff: bool,
+) -> tuple[str, str]:
+    """Validate agent submission against container state and repair/fallback with real `git diff`."""
+    if not use_container_diff:
+        return raw_patch, ("agent_submission" if raw_patch.strip() else "empty")
+
+    container_diff = ""
+    if env is not None:
+        try:
+            container_diff = extract_container_git_diff(env, base_commit)
+        except Exception as exc:
+            print(f"[swe] WARN container git diff failed: {exc!r}", flush=True)
+
+    if raw_patch.strip():
+        applies = False
+        if env is not None:
+            try:
+                applies = check_patch_applies_in_container(env, raw_patch)
+            except Exception as exc:
+                print(f"[swe] WARN patch check failed: {exc!r}", flush=True)
+        if applies:
+            return raw_patch, "agent_submission"
+        if container_diff.strip():
+            return container_diff, "container_git_diff_repaired"
+        return raw_patch, "agent_submission_unverified"
+
+    if container_diff.strip():
+        return container_diff, "container_git_diff_fallback"
+    return "", "empty"
+
+
 def parse_swebench_report(report_path: pathlib.Path, instance_ids: list[str]) -> dict[str, Any]:
     data = json.loads(report_path.read_text(encoding="utf-8"))
     resolved_ids = set(data.get("resolved_ids") or [])
@@ -228,6 +345,11 @@ def main() -> int:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--skip-eval", action="store_true")
     ap.add_argument(
+        "--no-container-diff",
+        action="store_true",
+        help="Disable direct container `git diff` verification/fallback before container teardown",
+    )
+    ap.add_argument(
         "--allow-mismatch",
         action="store_true",
         help="Allow running with step_limit/dataset/max_tokens diverging from sibling sweep runs",
@@ -311,6 +433,8 @@ def main() -> int:
         t0 = time.time()
         exit_status = "unknown"
         patch = ""
+        raw_patch = ""
+        patch_source = "empty"
         n_steps = 0
         err_str = ""
         agent = None
@@ -322,17 +446,36 @@ def main() -> int:
             info = agent.run(inst["problem_statement"])
             exit_status = str(info.get("exit_status") or "ok")
             patch = str(info.get("submission") or "")
+            raw_patch = patch
             n_steps = int(getattr(model, "n_calls", 0) or 0)
         except Exception as exc:
             exit_status = type(exc).__name__
             err_str = repr(exc)[:400]
             print(f"[swe] {idx}/{len(instances)} ERROR {iid}: {err_str}", flush=True)
         finally:
+            if env is not None:
+                patch, patch_source = resolve_submission_patch(
+                    raw_patch,
+                    env,
+                    inst.get("base_commit"),
+                    not args.no_container_diff,
+                )
+            else:
+                patch_source = "agent_submission" if raw_patch.strip() else "empty"
             if agent is not None:
                 try:
                     agent.save(
                         traj_dir / f"{iid}.traj.json",
-                        {"info": {"exit_status": exit_status, "submission": patch, "error": err_str}, "instance_id": iid},
+                        {
+                            "info": {
+                                "exit_status": exit_status,
+                                "submission": patch,
+                                "raw_patch_chars": len(raw_patch),
+                                "patch_source": patch_source,
+                                "error": err_str,
+                            },
+                            "instance_id": iid,
+                        },
                     )
                     if n_steps == 0:
                         n_steps = int(getattr(agent.model, "n_calls", 0) or 0)
@@ -363,6 +506,8 @@ def main() -> int:
             "exit_status": exit_status,
             "n_steps": n_steps,
             "patch_chars": len(patch),
+            "raw_patch_chars": len(raw_patch),
+            "patch_source": patch_source,
             "elapsed_s": elapsed,
             "error": err_str,
         }
@@ -370,9 +515,10 @@ def main() -> int:
         with open(meta_path, "w", encoding="utf-8") as mf:
             for k in sorted(meta_by_id):
                 mf.write(json.dumps(meta_by_id[k]) + "\n")
+        src_note = f" patch_source={patch_source}" if patch_source != "agent_submission" else ""
         print(
             f"[swe] {idx}/{len(instances)} DONE {iid} status={exit_status} steps={n_steps} "
-            f"patch_chars={len(patch)} t={elapsed:.1f}s",
+            f"patch_chars={len(patch)}{src_note} t={elapsed:.1f}s",
             flush=True,
         )
 
@@ -410,9 +556,12 @@ def main() -> int:
     avg_wall = round(sum(m["elapsed_s"] for m in metas) / len(metas), 2) if metas else 0.0
     med_wall = round(statistics.median(m["elapsed_s"] for m in metas), 2) if metas else 0.0
     exit_status_counts: dict[str, int] = {}
+    patch_source_counts: dict[str, int] = {}
     for m in metas:
         st = str(m.get("exit_status") or "unknown")
         exit_status_counts[st] = exit_status_counts.get(st, 0) + 1
+        ps = str(m.get("patch_source") or "unknown")
+        patch_source_counts[ps] = patch_source_counts.get(ps, 0) + 1
     n_total = max(1, len(instances))
     limits_exceeded_count = exit_status_counts.get("LimitsExceeded", 0)
     format_error_count = exit_status_counts.get("RepeatedFormatError", 0)
@@ -450,6 +599,8 @@ def main() -> int:
         "median_elapsed_s_per_instance": med_wall,
         "total_elapsed_s": round(time.time() - t_all, 2),
         "non_empty_patches": sum(1 for i in instance_ids if (preds_by_id.get(i) or {}).get("model_patch", "").strip()),
+        "container_diff_enabled": not args.no_container_diff,
+        "patch_source_counts": patch_source_counts,
         "exit_status_counts": exit_status_counts,
         "limits_exceeded_count": limits_exceeded_count,
         "format_error_count": format_error_count,

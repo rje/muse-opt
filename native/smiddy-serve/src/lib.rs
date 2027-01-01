@@ -5,4 +5,5 @@ pub mod pull;
 pub mod responses;
 pub mod server;
 pub mod template;
+pub mod update;
 pub mod worker;

@@ -3,8 +3,10 @@ use smiddy::hw::{
     build_launch_plan, default_home, resolve_worker_dir, Arch, GpuInfo, PlanOptions, Tier,
 };
 use smiddy::pull::{
-    preset_paths, pull_preset, pull_subdir_for_backend, ModelPreset, DEFAULT_HF_REPO,
+    preset_paths, pull_preset, pull_subdir_for_backend, ModelPreset, DEFAULT_GH_REPO,
+    DEFAULT_HF_REPO,
 };
+use smiddy::update::{run_update, UpdateOptions, UpdateOutcome};
 use smiddy::server::{build_router, AppState, SessionTable};
 use smiddy::template::ChatRenderer;
 use smiddy::worker::WorkerClient;
@@ -37,6 +39,27 @@ enum Commands {
     Models(ModelsArgs),
     /// Print detected GPU, architecture, VRAM tier, and launch plan without starting the worker
     Info(InfoArgs),
+    /// Check for and install updated smiddy + native engine releases from GitHub
+    Update(UpdateArgs),
+}
+
+#[derive(Parser, Clone)]
+struct UpdateArgs {
+    /// Only check whether a newer release is available without downloading
+    #[arg(long)]
+    check: bool,
+    /// Install a specific release tag (e.g. `v3.2.0` or `3.2.0`)
+    #[arg(long)]
+    version: Option<String>,
+    /// Reinstall even if the target version matches or is older than the current binary
+    #[arg(long)]
+    force: bool,
+    /// Override installation directory (defaults to the directory containing this binary)
+    #[arg(long)]
+    install_dir: Option<PathBuf>,
+    /// GitHub repository to check for releases
+    #[arg(long, default_value = DEFAULT_GH_REPO)]
+    repo: String,
 }
 
 #[derive(Parser, Clone)]
@@ -691,6 +714,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cmd = cli.command.unwrap_or_else(|| Commands::Serve(ServeArgs::parse_from(["serve"])));
 
     match cmd {
+        Commands::Update(args) => {
+            let outcome = run_update(UpdateOptions {
+                check_only: args.check,
+                version: args.version,
+                force: args.force,
+                install_dir: args.install_dir,
+                repo: args.repo,
+            })
+            .await?;
+            match outcome {
+                UpdateOutcome::UpToDate {
+                    current,
+                    target,
+                    release_url,
+                } => {
+                    println!("smiddy {current} is up to date (latest: {target}).");
+                    if !release_url.is_empty() {
+                        println!("Release: {release_url}");
+                    }
+                }
+                UpdateOutcome::UpdateAvailable {
+                    current,
+                    target,
+                    release_url,
+                } => {
+                    println!("Update available: {current} -> {target}");
+                    if !release_url.is_empty() {
+                        println!("Release: {release_url}");
+                    }
+                    println!("Run `smiddy update` to install.");
+                }
+                UpdateOutcome::Updated {
+                    previous,
+                    installed,
+                    install_dir,
+                    bin_path,
+                    lib_path,
+                    release_url,
+                } => {
+                    println!("Updated smiddy: {previous} -> {installed}");
+                    println!("Install dir: {}", install_dir.display());
+                    println!("  binary: {}", bin_path.display());
+                    println!("  engine: {}", lib_path.display());
+                    if !release_url.is_empty() {
+                        println!("Release: {release_url}");
+                    }
+                }
+            }
+            Ok(())
+        }
         Commands::Models(args) => {
             let home = args.home.unwrap_or_else(default_home);
             println!(
@@ -1414,6 +1487,40 @@ mod tests {
         }
         let c4 = Cli::try_parse_from(["smiddy", "models"]).unwrap();
         assert!(matches!(c4.command, Some(Commands::Models(_))));
+        let cu1 = Cli::try_parse_from(["smiddy", "update"]).unwrap();
+        match cu1.command {
+            Some(Commands::Update(a)) => {
+                assert!(!a.check);
+                assert!(!a.force);
+                assert!(a.version.is_none());
+                assert!(a.install_dir.is_none());
+                assert_eq!(a.repo, DEFAULT_GH_REPO);
+            }
+            _ => panic!("expected update"),
+        }
+        let cu2 = Cli::try_parse_from(["smiddy", "update", "--check"]).unwrap();
+        match cu2.command {
+            Some(Commands::Update(a)) => assert!(a.check),
+            _ => panic!("expected update --check"),
+        }
+        let cu3 = Cli::try_parse_from([
+            "smiddy",
+            "update",
+            "--version",
+            "3.2.0",
+            "--force",
+            "--install-dir",
+            "/tmp/bin",
+        ])
+        .unwrap();
+        match cu3.command {
+            Some(Commands::Update(a)) => {
+                assert_eq!(a.version.as_deref(), Some("3.2.0"));
+                assert!(a.force);
+                assert_eq!(a.install_dir, Some(PathBuf::from("/tmp/bin")));
+            }
+            _ => panic!("expected update with flags"),
+        }
         let c5 = Cli::try_parse_from([
             "smiddy",
             "serve",
