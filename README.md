@@ -1,8 +1,8 @@
 # smiddy
 
-**Simple, fast, zero-Python CUDA inference for Muse Glimmer 1.5, Qwen4, Gemma-4 & Qwen3 on everyday RTX GPUs.**
+**Simple, fast, zero-Python CUDA inference for Muse Glimmer 1.5, Qwen4, Gemma-4 & Qwen3-Coder on everyday RTX GPUs.**
 
-> Project page: **[https://rje.github.io/smiddy/](https://rje.github.io/smiddy/)** · Version: **`v3.1.2`** · License: **Apache-2.0**
+> Project page: **[https://rje.github.io/smiddy/](https://rje.github.io/smiddy/)** · Version: **`v3.2.0`** · License: **Apache-2.0**
 
 `smiddy` is a standalone C++/CUDA engine (`native/smiddy-engine/`, **zero `libcublas`**, `sm_86 / sm_89 / sm_120a`) and Rust OpenAI-compatible server (`native/smiddy-serve/`). Pick a model, run one command — weights, tokenizer, and speculative drafter download automatically with zero Python, PyTorch, or CUDA toolkit required.
 
@@ -12,12 +12,36 @@
 
 | Preset | Model | Target Weights | Quant | Disk | VRAM (Min / Res.) | Host RAM | Command |
 |---|---|---|---|---|---|---|---|
-| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `8G+` / `15.9–18.2 GiB` | **`2.3–2.7 GiB` res./4-off. (`v3.1.2`) · `12.0 GiB` @ 8G** *(Rec: `16 GB`)* | `smiddy run glimmer15` |
+| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `8G+` / `15.9–18.2 GiB` | **`2.3–2.7 GiB` res./4-off. (`v3.1.2+`) · `12.0 GiB` @ 8G** *(Rec: `16 GB`)* | `smiddy run glimmer15` |
 | **`qwen4`** | Qwen4-35B-A3B | [`rjevans/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~43 GB` | `8G+` / `20.0 GiB` | **`~18 GB` (`--ple-stream on`) / `24+ GB` mmap** *(Rec: `32 GB` SSD · `64 GB` mmap)* | `smiddy run qwen4` |
 | **`gemma4`** | Gemma-4-31B-IT | [`rjevans/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~21 GB` | `8G+` / `18.6–22.6 GiB` | **`~2–3 GB` res. / `21–29 GB` off.** *(Rec: `16 GB` / `32 GB`)* | `smiddy run gemma4` |
-| **`qwen3`** | Qwen3-30B-A3B | [`nvidia/Qwen3-30B-A3B-FP4`](https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4) | **Stock FP4** | `~18 GB` | `8G+` / `17.6–18.1 GiB` | **`~2–3 GB` res. / `31 GB` off.** *(Rec: `16 GB` / `48–64 GB`)* | `smiddy run qwen3` |
+| **`qwen3-coder`** | Qwen3-Coder-30B-A3B-Instruct | [`Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4`](https://huggingface.co/Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4) | **`W4A16_NVFP4`** *(BF16 `lm_head`)* | `~19 GB` | `8G+` / `17.6–18.1 GiB` | **`~2–3 GB` res. / `18–20 GiB` off.** *(Rec: `16 GB` / `32 GB`)* | `smiddy run qwen3-coder` |
 
-*\*Qwen4's 22 GB FP8 PLE n-gram table stays off VRAM (0 VRAM). In `v3.1.0`, `--ple-stream auto` (default) streams it from NVMe SSD (`~18 GiB` RAM on 8–16 GB offload cards w/ ~16.5 GiB pinned buffers; `~3–4 GB` on 24 GB+ resident cards) or uses full host RAM mmap on 64 GB+ hosts (`~24–38 GiB` total RSS after the `v3.1.0` load-spike fix). Companion drafters auto-pull: `RadixArk/Qwen4-35B-A3B-Dflash2`, `google/gemma-4-31b-it-assistant` (4L MTP), and `RedHatAI/Qwen3-30B-A3B-speculator.dflash` (5L DFlash).*
+*\*Qwen4's 22 GB FP8 PLE n-gram table stays off VRAM (0 VRAM). In `v3.1.0+`, `--ple-stream auto` (default) streams it from NVMe SSD (`~18 GiB` RAM on 8–16 GB offload cards w/ ~16.5 GiB pinned buffers; `~3–4 GB` on 24 GB+ resident cards) or uses full host RAM mmap on 64 GB+ hosts (`~24–38 GiB` total RSS after the load-spike fix). Companion drafters auto-pull: `RadixArk/Qwen4-35B-A3B-Dflash2`, `google/gemma-4-31b-it-assistant` (4L MTP), and `z-lab/Qwen3-Coder-30B-A3B-DFlash` (`K=7`). `qwen3-coder` replaces the retired April-2025 `qwen3` preset in `v3.2.0`.*
+
+---
+
+## v3.2.0 Verified Benchmarks (RTX 5080, 16 GB)
+
+All 4 presets pass **`scripts/release_gate.py --check-parity` (32/32, 100%)** including 16K multi-turn SWA ring wrap and exact greedy parity vs `SMIDDY_PREFIX_CACHE=0`. Pure LLM replay speed (excluding tool time) and SWE-bench E2E wall time (including Docker/`pytest`) are reported separately:
+
+### Pure LLM 16K 6-Turn Coding-Agent Replay (`scripts/bench_coding_agent.py`)
+
+| Preset | Wall | Cache Hit | Cold / Cached TTFT p50 | Overall Decode | Edit Decode | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| **`glimmer15`** | `21.93s` | `80.2%` | `2,681 / 369 ms` | **`227.4 tok/s`** | `213.3 tok/s` | `15,902 MiB` |
+| **`qwen4`** | **`18.26s`** | `80.5%` | `2,713 / 170 ms` | **`256.8 tok/s`** | **`242.3 tok/s`** | `15,634 MiB` |
+| **`qwen3-coder`** | `33.63s` | **`83.0%`** *(T5 `99.8%`)* | `2,464 / 318 ms` | `130.4 tok/s` | `208.5 tok/s` | `15,398 MiB` |
+| **`gemma4`** | `91.08s` | `80.4%` | `11,314 / 1,850 ms` | `53.5 tok/s` | `78.1 tok/s` | `15,746 MiB` |
+
+### SWE-bench Verified 30-Task E2E (`mini-swe-agent` 3.1.0, incl. Docker/`pytest`)
+
+| Preset | Config | Resolved | Non-Empty Patches | Avg Steps | Median / Mean E2E Wall |
+|---|---|---:|---:|---:|---:|
+| **`glimmer15`** | `131K`, `re=xhigh`, `T=0.0` | **`27/30 (90.0%)`** | `30/30` | `33.2` | `61.5s / 73.5s` |
+| **`qwen4`** | `256K`, `re=high`, `T=0.0` | **`27/30 (90.0%)`** | `30/30` | `26.3` | **`44.7s / 142.8s`** |
+| **`gemma4`** | `64K`, `re=high`, `T=0.0` | `23/30 (76.7%)` | `29/30` | `31.5` | `172.6s / 209.3s` |
+| **`qwen3-coder`** | `64K`, `re=none`, `T=0.7`, `step=50` | `8/30 (26.7%)` | `15/30` | `40.7` | `57.4s / 95.7s` |
 
 ---
 
@@ -107,7 +131,7 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 ./smiddy run qwen4 --ple-stream on               # force Direct-SSD PLE streaming (512 MB hot cache)
 ./smiddy run qwen4 --ple-stream off              # force full host RAM mmap
 ./smiddy run gemma4                              # model id: gemma-4-31b-it
-./smiddy run qwen3                               # model id: qwen3-30b-a3b
+./smiddy run qwen3-coder                         # model id: qwen3-coder-30b-a3b (replaces qwen3)
 
 ./smiddy run glimmer15 --gpu-split all           # dual-GPU PP (default, best on 2×5090)
 SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all   # opt-in dual-GPU TP=2 (best on 2×3090 & 2×4090)

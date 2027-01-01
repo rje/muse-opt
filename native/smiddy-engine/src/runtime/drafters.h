@@ -39,7 +39,26 @@ class IDrafter {
   virtual uint64_t vram_bytes() const = 0;
   virtual const char* dtype_label() const = 0;
   virtual void on_generate_begin(int n_prompt, cudaStream_t stream) {
-    (void)n_prompt; (void)stream;
+    on_generate_begin(n_prompt, 0, stream);
+  }
+  virtual void on_generate_begin(int n_prompt, int reused_len, cudaStream_t stream) {
+    (void)n_prompt; (void)reused_len; (void)stream;
+  }
+  virtual bool can_reuse_prefix(int reused_len) const {
+    (void)reused_len;
+    return true;
+  }
+  virtual int max_reusable_prefix(int max_lcp) const {
+    return can_reuse_prefix(max_lcp) ? max_lcp : 0;
+  }
+  virtual bool has_ring_layers() const { return false; }
+  virtual bool save_prefix_snapshot(int pos, cudaStream_t stream) {
+    (void)pos; (void)stream;
+    return true;
+  }
+  virtual bool restore_prefix_snapshot(int pos, cudaStream_t stream) {
+    (void)pos; (void)stream;
+    return true;
   }
   virtual bool needs_layer_taps() const { return false; }
   virtual bool wants_tap(int tap_id) const { (void)tap_id; return false; }

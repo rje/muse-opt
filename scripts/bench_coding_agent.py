@@ -191,7 +191,10 @@ def summarize_session(turn_records: list[dict], peak_vram_mib: float | None = No
     total_decode_steps = sum(max((r.get("completion_tokens") or 0) - 1, 0) for r in turn_records)
 
     turn1_ttft = turn_records[0].get("ttft_ms") if turn_records else None
+    turn1_ttfat = turn_records[0].get("ttfat_ms") if turn_records else None
     cached_ttfts = [r["ttft_ms"] for r in turn_records[1:] if r.get("ttft_ms") is not None]
+    cached_ttfats = [r["ttfat_ms"] for r in turn_records[1:] if r.get("ttfat_ms") is not None]
+    reasoning_ms_vals = [r["reasoning_ms"] for r in turn_records if r.get("reasoning_ms") is not None]
     edit_tok_s_vals = [r["decode_tok_s"] for r in turn_records if r.get("kind") == "code_edit" and r.get("decode_tok_s")]
     edit_comp = sum(r.get("completion_tokens") or 0 for r in turn_records if r.get("kind") == "code_edit")
     edit_dec_ms = sum(r.get("decode_wall_ms", 0.0) for r in turn_records if r.get("kind") == "code_edit")
@@ -206,7 +209,10 @@ def summarize_session(turn_records: list[dict], peak_vram_mib: float | None = No
         "overall_cache_hit_ratio": round(total_cached / total_prompt, 4) if total_prompt else 0.0,
         "total_completion_tokens": total_comp,
         "turn1_cold_ttft_ms": round(turn1_ttft, 2) if turn1_ttft is not None else None,
+        "turn1_cold_ttfat_ms": round(turn1_ttfat, 2) if turn1_ttfat is not None else None,
         "cached_turns_ttft_p50_ms": round(_percentile(cached_ttfts, 50), 2) if cached_ttfts else None,
+        "cached_turns_ttfat_p50_ms": round(_percentile(cached_ttfats, 50), 2) if cached_ttfats else None,
+        "reasoning_ms_p50": round(_percentile(reasoning_ms_vals, 50), 2) if reasoning_ms_vals else None,
         "overall_decode_tok_s": round(total_comp / (total_decode_ms / 1000.0), 2) if total_decode_ms > 0 else 0.0,
         "edit_turns_decode_tok_s": (
             round(edit_comp / (edit_dec_ms / 1000.0), 2)
@@ -241,6 +247,7 @@ def format_compare_markdown(base: dict, cand: dict) -> str:
         f"| Total session wall time | {bs['total_wall_s']:.2f} s | {cs['total_wall_s']:.2f} s | {_fmt_delta(bs['total_wall_s'], cs['total_wall_s'], True)} |",
         f"| Turn-1 cold TTFT | {bs['turn1_cold_ttft_ms']} ms | {cs['turn1_cold_ttft_ms']} ms | {_fmt_delta(bs['turn1_cold_ttft_ms'], cs['turn1_cold_ttft_ms'], True)} |",
         f"| Cached Turn-2+ TTFT (p50) | {bs['cached_turns_ttft_p50_ms']} ms | {cs['cached_turns_ttft_p50_ms']} ms | {_fmt_delta(bs['cached_turns_ttft_p50_ms'], cs['cached_turns_ttft_p50_ms'], True)} |",
+        f"| Cached Turn-2+ TTFAT (p50) | {bs.get('cached_turns_ttfat_p50_ms')} ms | {cs.get('cached_turns_ttfat_p50_ms')} ms | {_fmt_delta(bs.get('cached_turns_ttfat_p50_ms'), cs.get('cached_turns_ttfat_p50_ms'), True)} |",
         f"| Overall cache hit ratio | {100*bs['overall_cache_hit_ratio']:.1f}% | {100*cs['overall_cache_hit_ratio']:.1f}% | — |",
         f"| Overall decode speed | {bs['overall_decode_tok_s']:.2f} tok/s | {cs['overall_decode_tok_s']:.2f} tok/s | {_fmt_delta(bs['overall_decode_tok_s'], cs['overall_decode_tok_s'], False)} |",
         f"| Edit-turn decode speed | {bs['edit_turns_decode_tok_s']} tok/s | {cs['edit_turns_decode_tok_s']} tok/s | {_fmt_delta(bs['edit_turns_decode_tok_s'], cs['edit_turns_decode_tok_s'], False)} |",
@@ -287,6 +294,10 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     "new_prompt_tokens": cum_prompt - cached,
                     "completion_tokens": comp,
                     "ttft_ms": ttft_ms,
+                    "ttfat_ms": ttft_ms + 50.0,
+                    "reasoning_ms": 50.0,
+                    "n_reasoning_chunks": 5,
+                    "n_content_chunks": comp,
                     "decode_wall_ms": dec_ms,
                     "ttit_ms": round(dec_ms / max(comp - 1, 1), 2),
                     "itl_p50_ms": 1.0,
@@ -331,6 +342,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     keep_full_text=True,
                 )
                 txt = res.pop("output_text", "")
+                res.pop("reasoning_text", None)
                 history.append({"role": "assistant", "content": txt or "Done."})
                 comp = res.get("completion_tokens") or 0
                 prompt = res.get("prompt_tokens") or 0
@@ -348,6 +360,10 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                     "new_prompt_tokens": max(0, prompt - cached),
                     "completion_tokens": comp,
                     "ttft_ms": round(ttft_ms, 2),
+                    "ttfat_ms": res.get("ttfat_ms"),
+                    "reasoning_ms": res.get("reasoning_ms"),
+                    "n_reasoning_chunks": res.get("n_reasoning_chunks", 0),
+                    "n_content_chunks": res.get("n_content_chunks", 0),
                     "decode_wall_ms": round(dec_ms, 2),
                     "ttit_ms": ttit_ms,
                     "itl_p50_ms": res.get("itl_p50_ms"),
@@ -362,7 +378,7 @@ def run_benchmark(args: argparse.Namespace) -> dict:
                 print(
                     f"[agent] turn={rec['turn']} kind={rec['kind']:13s} "
                     f"prompt={prompt} cached={cached} ({100*rec['cache_hit_ratio']:.1f}%) "
-                    f"ttft={rec['ttft_ms']}ms comp={comp} tok/s={rec['decode_tok_s']} "
+                    f"ttft={rec['ttft_ms']}ms ttfat={rec['ttfat_ms']}ms comp={comp} tok/s={rec['decode_tok_s']} "
                     f"ttit={rec['ttit_ms']}ms vstep={rec['verify_step_ms_p50']}ms",
                     flush=True,
                 )

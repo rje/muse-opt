@@ -7,6 +7,7 @@
 #include "smiddy/generic_ops.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -231,6 +232,163 @@ struct GenericEngine::Impl {
   RuntimeContext& last() { return tp_mode ? *stages.front() : *stages.back(); }
   const RuntimeContext& last() const { return tp_mode ? *stages.front() : *stages.back(); }
   bool is_multi_gpu() const { return stages.size() > 1; }
+
+  struct StageCheckpoint {
+    std::vector<std::vector<uint8_t>> gdn_bufs;
+    std::vector<std::vector<uint8_t>> ple_bufs;
+    std::vector<std::vector<int32_t>> ple_prevs;
+    std::vector<std::vector<uint8_t>> qsa_bufs;
+    std::vector<std::vector<uint8_t>> swa_bufs;
+  };
+  std::vector<int32_t> cached_tokens;
+  int cached_dirty_len = 0;
+  std::vector<int32_t> snap_tokens;
+  int cached_prompt_len = 0;
+  std::vector<StageCheckpoint> snap_stages;
+
+  void clear_prefix_cache() {
+    cached_tokens.clear();
+    cached_dirty_len = 0;
+    snap_tokens.clear();
+    cached_prompt_len = 0;
+    snap_stages.clear();
+  }
+
+  bool has_any_stateful_layers() const {
+    for (const auto& S : stages) {
+      if (S->has_stateful_layers) return true;
+    }
+    return false;
+  }
+
+  bool has_any_swa_ring_layers() const {
+    for (const auto& S : stages) {
+      for (int li = S->li_begin; li < S->li_end; ++li) {
+        const auto& L = S->layers[li];
+        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::Attention &&
+            L.seq_mixer.attn.kv.ring_mode && L.seq_mixer.attn.kv.ring_bytes() > 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool swa_ring_ok_for(int target_pos, int dirty_len) const {
+    for (const auto& S : stages) {
+      for (int li = S->li_begin; li < S->li_end; ++li) {
+        const auto& L = S->layers[li];
+        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::Attention &&
+            L.seq_mixer.attn.kv.ring_mode) {
+          const auto& kv = L.seq_mixer.attn.kv;
+          if (dirty_len > kv.cache_cap &&
+              (dirty_len - target_pos) > (kv.cache_cap - kv.window_size)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  bool swa_ring_ok(int target_pos) const {
+    return swa_ring_ok_for(target_pos, cached_dirty_len);
+  }
+
+  bool save_stage_checkpoints() {
+    snap_stages.resize(stages.size());
+    for (size_t si = 0; si < stages.size(); ++si) {
+      auto& S = *stages[si];
+      auto& ck = snap_stages[si];
+      const int n_l = S.li_end - S.li_begin;
+      ck.gdn_bufs.resize(n_l);
+      ck.ple_bufs.resize(n_l);
+      ck.ple_prevs.resize(n_l);
+      ck.qsa_bufs.resize(n_l);
+      ck.swa_bufs.resize(n_l);
+      cudaSetDevice(S.device_id);
+      for (int li = S.li_begin; li < S.li_end; ++li) {
+        const int idx = li - S.li_begin;
+        const auto& L = S.layers[li];
+        if (L.ple.enabled) {
+          size_t nb = L.ple.state_bytes();
+          ck.ple_bufs[idx].resize(nb);
+          if (L.ple.save_state_to_host(nb ? ck.ple_bufs[idx].data() : nullptr, ck.ple_prevs[idx], S.stream) != cudaSuccess) {
+            return false;
+          }
+        }
+        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet) {
+          size_t nb = L.seq_mixer.gdn.state_bytes();
+          ck.gdn_bufs[idx].resize(nb);
+          if (nb && L.seq_mixer.gdn.save_state_to_host(ck.gdn_bufs[idx].data(), S.stream) != cudaSuccess) {
+            return false;
+          }
+        } else {
+          if (L.seq_mixer.attn.qsa.enabled) {
+            size_t qb = L.seq_mixer.attn.qsa.state_bytes();
+            ck.qsa_bufs[idx].resize(qb);
+            if (qb && L.seq_mixer.attn.qsa.save_state_to_host(ck.qsa_bufs[idx].data(), S.stream) != cudaSuccess) {
+              return false;
+            }
+          }
+          if (L.seq_mixer.attn.kv.ring_mode) {
+            size_t rb = L.seq_mixer.attn.kv.ring_bytes();
+            ck.swa_bufs[idx].resize(rb);
+            if (rb && L.seq_mixer.attn.kv.save_ring_to_host(ck.swa_bufs[idx].data(), S.stream) != cudaSuccess) {
+              return false;
+            }
+          }
+        }
+      }
+      if (cudaStreamSynchronize(S.stream) != cudaSuccess) return false;
+    }
+    return true;
+  }
+
+  bool restore_stage_checkpoints() {
+    if (snap_stages.size() != stages.size()) return false;
+    for (size_t si = 0; si < stages.size(); ++si) {
+      auto& S = *stages[si];
+      const auto& ck = snap_stages[si];
+      const int n_l = S.li_end - S.li_begin;
+      if (static_cast<int>(ck.gdn_bufs.size()) != n_l) return false;
+      cudaSetDevice(S.device_id);
+      for (int li = S.li_begin; li < S.li_end; ++li) {
+        const int idx = li - S.li_begin;
+        auto& L = S.layers[li];
+        if (L.ple.enabled) {
+          size_t nb = L.ple.state_bytes();
+          if (ck.ple_bufs[idx].size() != nb) return false;
+          if (L.ple.load_state_from_host(nb ? ck.ple_bufs[idx].data() : nullptr, ck.ple_prevs[idx], S.stream) != cudaSuccess) {
+            return false;
+          }
+        }
+        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet) {
+          size_t nb = L.seq_mixer.gdn.state_bytes();
+          if (nb && (ck.gdn_bufs[idx].size() != nb ||
+                     L.seq_mixer.gdn.load_state_from_host(ck.gdn_bufs[idx].data(), S.stream) != cudaSuccess)) {
+            return false;
+          }
+        } else {
+          if (L.seq_mixer.attn.qsa.enabled) {
+            size_t qb = L.seq_mixer.attn.qsa.state_bytes();
+            if (qb && (ck.qsa_bufs[idx].size() != qb ||
+                       L.seq_mixer.attn.qsa.load_state_from_host(ck.qsa_bufs[idx].data(), S.stream) != cudaSuccess)) {
+              return false;
+            }
+          }
+          if (L.seq_mixer.attn.kv.ring_mode) {
+            size_t rb = L.seq_mixer.attn.kv.ring_bytes();
+            if (rb && (ck.swa_bufs[idx].size() != rb ||
+                       L.seq_mixer.attn.kv.load_ring_from_host(ck.swa_bufs[idx].data(), S.stream) != cudaSuccess)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
 
   ~Impl() {
     tp_worker.reset();
@@ -944,7 +1102,23 @@ struct GenericEngine::Impl {
       t1 = std::chrono::steady_clock::now();
       sp.step_embed_ple_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
-    if (ce == cudaSuccess) ce = run_all_stages(M, start_pos, /*spec_verify=*/true);
+    if (ce == cudaSuccess) {
+      const bool use_d_pos =
+          (stages.size() == 1 && F.use_verify_graph &&
+           F.d_verify_pos != nullptr && F.h_verify_pos_pin != nullptr &&
+           M >= 2 && M <= RuntimeContext::kMaxVerifyM &&
+           !(F.qsa_budget > 0 && start_pos < F.qsa_budget && start_pos + M > F.qsa_budget));
+      if (use_d_pos) {
+        *F.h_verify_pos_pin = start_pos;
+        ce = cudaMemcpyAsync(F.d_verify_pos, F.h_verify_pos_pin, sizeof(int32_t),
+                             cudaMemcpyHostToDevice, F.stream);
+        if (ce == cudaSuccess) {
+          ce = run_stage_layers(0, F, 0, F.mc.num_layers, M, start_pos, F.d_verify_pos);
+        }
+      } else {
+        ce = run_all_stages(M, start_pos, /*spec_verify=*/true);
+      }
+    }
     if (do_step) {
       t2 = std::chrono::steady_clock::now();
       sp.step_layers_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -1669,21 +1843,85 @@ struct GenericEngine::Impl {
     return ce;
   }
 
-  cudaError_t pick_next_token(const SmiddySampleParams* sample, std::mt19937_64& rng, int32_t* out_tok) {
+  cudaError_t pick_next_token(
+      const SmiddySampleParams* sample,
+      std::mt19937_64& rng,
+      int32_t* out_tok,
+      const std::vector<uint8_t>* seen_tokens = nullptr) {
     auto& C = last();
     cudaSetDevice(C.device_id);
-    if (sample && sample->temperature > 0.0f) {
+    const bool has_pen = sample &&
+        ((sample->repetition_penalty > 0.0f && std::abs(sample->repetition_penalty - 1.0f) > 1e-6f) ||
+         std::abs(sample->presence_penalty) > 1e-6f);
+    if (sample && (sample->temperature > 0.0f || has_pen)) {
       C.h_logits.resize(C.mc.vocab_size);
       cudaError_t ce = cudaMemcpyAsync(C.h_logits.data(), C.logits_f32, size_t(C.mc.vocab_size) * 4,
                                        cudaMemcpyDeviceToHost, C.stream);
       if (ce == cudaSuccess) ce = cudaStreamSynchronize(C.stream);
       if (ce != cudaSuccess) return ce;
-      *out_tok = sample_logits_host(C.h_logits, *sample, rng);
+      *out_tok = sample_logits_host(C.h_logits, *sample, rng, seen_tokens);
       return cudaSuccess;
     }
     cudaError_t ce = cudaMemcpyAsync(out_tok, C.d_argmax, 4, cudaMemcpyDeviceToHost, C.stream);
     if (ce == cudaSuccess) ce = cudaStreamSynchronize(C.stream);
     return ce;
+  }
+
+  cudaError_t sample_verify_batch_host(
+      int M,
+      int k_step,
+      const int32_t* draft_toks,
+      const SmiddySampleParams& sp,
+      std::mt19937_64& rng,
+      std::vector<uint8_t>* seen_tokens,
+      std::vector<uint16_t>& h_bf16_buf,
+      int32_t* v_preds_out,
+      int* n_acc_out) {
+    auto& C = last();
+    cudaSetDevice(C.device_id);
+    const int V = C.mc.vocab_size;
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(V);
+    h_bf16_buf.resize(total);
+    cudaError_t ce = cudaMemcpyAsync(
+        h_bf16_buf.data(), C.logits_bf16_batch, total * sizeof(uint16_t),
+        cudaMemcpyDeviceToHost, C.stream);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(C.stream);
+    if (ce != cudaSuccess) return ce;
+
+    C.h_logits.resize(V);
+    const float softcap = C.mc.logit_softcap;
+    std::vector<int32_t> temp_flipped;
+    temp_flipped.reserve(k_step);
+    int n_acc = 0;
+    for (int i = 0; i <= k_step; ++i) {
+      const uint16_t* row = h_bf16_buf.data() + static_cast<size_t>(i) * static_cast<size_t>(V);
+      for (int v = 0; v < V; ++v) {
+        uint32_t bits = static_cast<uint32_t>(row[v]) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &bits, 4);
+        if (softcap > 0.0f) f = softcap * std::tanh(f / softcap);
+        C.h_logits[v] = f;
+      }
+      int32_t y = sample_logits_host(C.h_logits, sp, rng, seen_tokens);
+      v_preds_out[i] = y;
+      if (i < k_step) {
+        if (y != draft_toks[i]) {
+          n_acc = i;
+          break;
+        }
+        if (seen_tokens && y >= 0 && y < V && (*seen_tokens)[y] == 0) {
+          (*seen_tokens)[y] = 1;
+          temp_flipped.push_back(y);
+        }
+      } else {
+        n_acc = k_step;
+      }
+    }
+    if (seen_tokens) {
+      for (int32_t tid : temp_flipped) (*seen_tokens)[tid] = 0;
+    }
+    *n_acc_out = n_acc;
+    return cudaSuccess;
   }
 
   TargetDraftContext make_draft_context() {
@@ -2068,39 +2306,124 @@ int32_t GenericEngine::generate(
   auto& F = I->first();
   auto& C = I->last();
   auto t0 = std::chrono::steady_clock::now();
-  std::mt19937_64 rng((sample && sample->seed != 0) ? sample->seed : 0x9e3779b97f4a7c15ULL);
+  static std::atomic<uint64_t> s_rng_seq{0};
+  const uint64_t rng_seed = (sample && sample->seed != 0)
+      ? sample->seed
+      : (static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+         ((s_rng_seq.fetch_add(1, std::memory_order_relaxed) + 1ULL) * 0x9e3779b97f4a7c15ULL));
+  std::mt19937_64 rng(rng_seed);
 
+  static const bool prefix_cache_enabled =
+      !(std::getenv("SMIDDY_PREFIX_CACHE") && std::string(std::getenv("SMIDDY_PREFIX_CACHE")) == "0");
   const bool is_sampling = (sample && sample->temperature > 0.0f);
+  const bool has_penalties = sample &&
+      ((sample->repetition_penalty > 0.0f && std::abs(sample->repetition_penalty - 1.0f) > 1e-6f) ||
+       std::abs(sample->presence_penalty) > 1e-6f);
+  const bool need_host_sample = is_sampling || has_penalties;
+  const bool want_spec = (C.drafter && C.drafter->enabled() && max_new_tokens > 1);
+  const bool has_stateful = I->has_any_stateful_layers();
+  const bool has_swa_ring = I->has_any_swa_ring_layers();
+  std::vector<uint8_t> seen_tokens;
+  std::vector<uint16_t> h_bf16_buf;
+  if (has_penalties) {
+    seen_tokens.assign(static_cast<size_t>(C.mc.vocab_size), 0);
+    const int p_start = std::max(0, n_prompt - 256);
+    for (int i = p_start; i < n_prompt; ++i) {
+      int32_t t = prompt_ids[i];
+      if (t >= 0 && t < C.mc.vocab_size) seen_tokens[static_cast<size_t>(t)] = 1;
+    }
+  }
+
   for (auto& S : I->stages) {
     if (!S->has_stateful_layers) continue;
     cudaSetDevice(S->device_id);
     I->wait_pending_commit(*S, /*host_sync=*/true);
-    for (int li = S->li_begin; li < S->li_end; ++li) {
-      S->layers[li].ple.reset_state(S->stream);
-      S->layers[li].seq_mixer.reset_state(S->stream);
+  }
+
+  int reused = 0;
+  if (prefix_cache_enabled && n_prompt > 1) {
+    int max_lcp = std::min(static_cast<int>(I->cached_tokens.size()), n_prompt - 1);
+    int lcp = 0;
+    while (lcp < max_lcp && I->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+    int fast_lcp = (want_spec && !has_stateful) ? C.drafter->max_reusable_prefix(lcp) : lcp;
+    bool fast_ok = (fast_lcp > 0) &&
+        (!has_stateful || fast_lcp == static_cast<int>(I->cached_tokens.size())) &&
+        I->swa_ring_ok(fast_lcp) &&
+        (!want_spec || C.drafter->can_reuse_prefix(fast_lcp));
+    if (fast_ok) {
+      reused = fast_lcp;
+    } else if (I->cached_prompt_len > 0 &&
+               static_cast<int>(I->snap_tokens.size()) == I->cached_prompt_len) {
+      int snap_max = std::min(I->cached_prompt_len, n_prompt - 1);
+      int snap_lcp = 0;
+      while (snap_lcp < snap_max && I->snap_tokens[snap_lcp] == prompt_ids[snap_lcp]) ++snap_lcp;
+      bool snap_ok = has_stateful
+          ? (snap_lcp == I->cached_prompt_len)
+          : (snap_lcp > 0 &&
+             I->swa_ring_ok_for(snap_lcp, I->cached_prompt_len) &&
+             (!want_spec || !C.drafter->has_ring_layers() || snap_lcp == I->cached_prompt_len));
+      if (snap_ok) {
+        cudaSetDevice(C.device_id);
+        bool draft_ok = !want_spec || C.drafter->restore_prefix_snapshot(I->cached_prompt_len, C.stream);
+        bool stage_ok = (!has_stateful && !has_swa_ring) ? true : I->restore_stage_checkpoints();
+        if (draft_ok && stage_ok) {
+          reused = snap_lcp;
+          I->cached_dirty_len = std::max(reused, I->cached_prompt_len);
+        }
+      }
     }
   }
-    const bool want_spec = (C.drafter && C.drafter->enabled() && !is_sampling && max_new_tokens > 1);
+  if (reused == 0) {
+    I->clear_prefix_cache();
+    for (auto& S : I->stages) {
+      if (!S->has_stateful_layers) continue;
+      cudaSetDevice(S->device_id);
+      for (int li = S->li_begin; li < S->li_end; ++li) {
+        S->layers[li].ple.reset_state(S->stream);
+        S->layers[li].seq_mixer.reset_state(S->stream);
+      }
+    }
+  }
   if (runtime::subop_prof().enabled_step()) runtime::subop_prof().reset_step_accum();
   if (want_spec) {
     cudaSetDevice(C.device_id);
-    C.drafter->on_generate_begin(n_prompt, C.stream);
+    C.drafter->on_generate_begin(n_prompt, reused, C.stream);
   }
-  int pos = 0;
+  int pos = reused;
   while (pos < n_prompt) {
     int ch = std::min(F.chunk_m, n_prompt - pos);
     bool is_last_chunk = (pos + ch == n_prompt);
-    cudaError_t ce = I->forward_chunk(prompt_ids + pos, ch, pos, is_last_chunk, /*greedy_fast=*/!is_sampling);
+    cudaError_t ce = I->forward_chunk(prompt_ids + pos, ch, pos, is_last_chunk, /*greedy_fast=*/!need_host_sample);
     if (ce == cudaSuccess && want_spec) {
       cudaSetDevice(C.device_id);
       ce = C.drafter->on_prefill_chunk_done(ch, pos, C.stream);
     }
     if (ce != cudaSuccess) {
+      I->clear_prefix_cache();
       set_err(err_buf, err_cap, std::string("GenericEngine prefill error: ") + cudaGetErrorString(ce));
       cudaSetDevice(F.device_id);
       return -1;
     }
     pos += ch;
+  }
+  if (prefix_cache_enabled) {
+    I->cached_tokens.assign(prompt_ids, prompt_ids + n_prompt);
+    I->cached_dirty_len = std::max(I->cached_dirty_len, n_prompt);
+    const bool want_draft_ring_snap = want_spec && C.drafter->has_ring_layers();
+    if (n_prompt >= 64 && (has_stateful || has_swa_ring || want_draft_ring_snap)) {
+      bool stage_saved = (!has_stateful && !has_swa_ring) ? true : I->save_stage_checkpoints();
+      if (stage_saved) {
+        bool draft_saved = true;
+        if (want_spec) {
+          cudaSetDevice(C.device_id);
+          draft_saved = C.drafter->save_prefix_snapshot(n_prompt, C.stream);
+        }
+        if (draft_saved) {
+          I->snap_tokens.assign(prompt_ids, prompt_ids + n_prompt);
+          I->cached_prompt_len = n_prompt;
+        }
+      }
+    }
   }
   cudaSetDevice(C.device_id);
   cudaStreamSynchronize(C.stream);
@@ -2114,15 +2437,18 @@ int32_t GenericEngine::generate(
   double target_ms_sum = 0.0;
   int32_t next_tok = 0;
   if (max_new_tokens > 0) {
-    cudaError_t ce = I->pick_next_token(sample, rng, &next_tok);
+    cudaError_t ce = I->pick_next_token(sample, rng, &next_tok, has_penalties ? &seen_tokens : nullptr);
     if (ce != cudaSuccess) {
       set_err(err_buf, err_cap, std::string("GenericEngine sampling error: ") + cudaGetErrorString(ce));
       cudaSetDevice(F.device_id);
       return -1;
     }
+    if (has_penalties && next_tok >= 0 && next_tok < C.mc.vocab_size) {
+      seen_tokens[static_cast<size_t>(next_tok)] = 1;
+    }
   }
 
-  const bool use_spec = (C.drafter && C.drafter->enabled() && !is_sampling && pos >= 1 && max_new_tokens > 1);
+  const bool use_spec = (C.drafter && C.drafter->enabled() && pos >= 1 && max_new_tokens > 1);
   if (use_spec) {
     cudaSetDevice(C.device_id);
     cudaError_t ce = C.drafter->seed_hidden(C.h, C.mc.hidden_size, C.stream);
@@ -2133,6 +2459,7 @@ int32_t GenericEngine::generate(
     }
     if (on_token && on_token(next_tok, user_data) != 0) {
       generated = 1;
+      hit_eos = 1;
     } else {
       generated = 1;
       if (stop_eos && C.mc.is_eos(next_tok)) hit_eos = 1;
@@ -2173,8 +2500,15 @@ int32_t GenericEngine::generate(
       int k_step = std::min(base_k, max_sam_k);
       if (k_step <= 0) {
         ce = I->forward_decode_fast(next_tok, pos);
-        if (ce == cudaSuccess) ce = I->pick_next_token(sample, rng, &next_tok);
+        if (ce == cudaSuccess) {
+          if (prefix_cache_enabled) {
+            I->cached_tokens.push_back(next_tok);
+            I->cached_dirty_len = std::max(I->cached_dirty_len, pos + 1);
+          }
+          ce = I->pick_next_token(sample, rng, &next_tok);
+        }
         if (ce != cudaSuccess) {
+          I->clear_prefix_cache();
           set_err(err_buf, err_cap, std::string("GenericEngine decode error: ") + cudaGetErrorString(ce));
           cudaSetDevice(F.device_id);
           return -1;
@@ -2210,7 +2544,11 @@ int32_t GenericEngine::generate(
       auto tt0 = std::chrono::steady_clock::now();
       ce = I->forward_verify_batch(v_toks, M, pos, v_preds);
       auto tt1 = std::chrono::steady_clock::now();
+      if (prefix_cache_enabled) {
+        I->cached_dirty_len = std::max(I->cached_dirty_len, pos + M);
+      }
       if (ce != cudaSuccess) {
+        I->clear_prefix_cache();
         set_err(err_buf, err_cap, std::string("GenericEngine verify error: ") + cudaGetErrorString(ce));
         cudaSetDevice(F.device_id);
         return -1;
@@ -2220,8 +2558,28 @@ int32_t GenericEngine::generate(
       ++draft_steps;
 
       int n_acc = 0;
-      while (n_acc < k_step && v_preds[n_acc] == draft_toks[n_acc]) ++n_acc;
+      if (need_host_sample) {
+        ce = I->sample_verify_batch_host(
+            M, k_step, draft_toks, *sample, rng,
+            has_penalties ? &seen_tokens : nullptr, h_bf16_buf, v_preds, &n_acc);
+        if (ce != cudaSuccess) {
+          I->clear_prefix_cache();
+          set_err(err_buf, err_cap, std::string("GenericEngine verify sample error: ") + cudaGetErrorString(ce));
+          cudaSetDevice(F.device_id);
+          return -1;
+        }
+      } else {
+        while (n_acc < k_step && v_preds[n_acc] == draft_toks[n_acc]) ++n_acc;
+      }
       total_accepted += (n_acc + 1);
+      if (has_penalties) {
+        for (int i = 0; i < n_acc; ++i) {
+          int32_t t = draft_toks[i];
+          if (t >= 0 && t < C.mc.vocab_size) seen_tokens[static_cast<size_t>(t)] = 1;
+        }
+        int32_t bt = v_preds[n_acc];
+        if (bt >= 0 && bt < C.mc.vocab_size) seen_tokens[static_cast<size_t>(bt)] = 1;
+      }
       if (!used_sam) {
         acc_ema = 0.80f * acc_ema + 0.20f * static_cast<float>(n_acc + 1);
       }
@@ -2237,9 +2595,13 @@ int32_t GenericEngine::generate(
         sp_s.step_commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
       }
       if (ce != cudaSuccess) {
+        I->clear_prefix_cache();
         set_err(err_buf, err_cap, std::string("GenericEngine state commit error: ") + cudaGetErrorString(ce));
         cudaSetDevice(F.device_id);
         return -1;
+      }
+      if (prefix_cache_enabled) {
+        for (int i = 0; i <= n_acc; ++i) I->cached_tokens.push_back(v_toks[i]);
       }
 
       bool stopped = false;
@@ -2260,19 +2622,33 @@ int32_t GenericEngine::generate(
         next_tok = bonus;
       }
       pos += (n_acc + 1);
+      if (prefix_cache_enabled) {
+        cudaSetDevice(C.device_id);
+        ce = C.drafter->on_verify_commit(
+            n_acc + 1, commit_start,
+            C.h + static_cast<size_t>(n_acc) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
+        if (ce != cudaSuccess) {
+          I->clear_prefix_cache();
+          set_err(err_buf, err_cap, std::string("GenericEngine hidden copy error: ") + cudaGetErrorString(ce));
+          cudaSetDevice(F.device_id);
+          return -1;
+        }
+      }
       if (stopped) break;
       if (sam_enabled) {
         for (int i = 0; i < n_acc; ++i) sam.extend(draft_toks[i]);
         sam.extend(next_tok, &last_sam_mlen, &last_sam_ep);
       }
-      cudaSetDevice(C.device_id);
-      ce = C.drafter->on_verify_commit(
-          n_acc + 1, commit_start,
-          C.h + static_cast<size_t>(n_acc) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
-      if (ce != cudaSuccess) {
-        set_err(err_buf, err_cap, std::string("GenericEngine hidden copy error: ") + cudaGetErrorString(ce));
-        cudaSetDevice(F.device_id);
-        return -1;
+      if (!prefix_cache_enabled) {
+        cudaSetDevice(C.device_id);
+        ce = C.drafter->on_verify_commit(
+            n_acc + 1, commit_start,
+            C.h + static_cast<size_t>(n_acc) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
+        if (ce != cudaSuccess) {
+          set_err(err_buf, err_cap, std::string("GenericEngine hidden copy error: ") + cudaGetErrorString(ce));
+          cudaSetDevice(F.device_id);
+          return -1;
+        }
       }
     }
   } else {
@@ -2284,11 +2660,21 @@ int32_t GenericEngine::generate(
         break;
       }
       if (generated >= max_new_tokens) break;
-      cudaError_t ce = is_sampling
+      cudaError_t ce = need_host_sample
           ? I->forward_chunk(&next_tok, 1, pos, true, /*greedy_fast=*/false)
           : I->forward_decode_fast(next_tok, pos);
-      if (ce == cudaSuccess) ce = I->pick_next_token(sample, rng, &next_tok);
+      if (ce == cudaSuccess) {
+        if (prefix_cache_enabled) {
+          I->cached_tokens.push_back(next_tok);
+          I->cached_dirty_len = std::max(I->cached_dirty_len, pos + 1);
+        }
+        ce = I->pick_next_token(sample, rng, &next_tok, has_penalties ? &seen_tokens : nullptr);
+        if (ce == cudaSuccess && has_penalties && next_tok >= 0 && next_tok < C.mc.vocab_size) {
+          seen_tokens[static_cast<size_t>(next_tok)] = 1;
+        }
+      }
       if (ce != cudaSuccess) {
+        I->clear_prefix_cache();
         set_err(err_buf, err_cap, std::string("GenericEngine decode error: ") + cudaGetErrorString(ce));
         cudaSetDevice(F.device_id);
         return -1;
@@ -2304,6 +2690,7 @@ int32_t GenericEngine::generate(
   if (out_stats) {
     std::memset(out_stats, 0, sizeof(*out_stats));
     out_stats->prompt_tokens = n_prompt;
+    out_stats->reused_prompt_tokens = reused;
     out_stats->generated_tokens = generated;
     out_stats->draft_steps = draft_steps;
     out_stats->hit_eos = hit_eos;

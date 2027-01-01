@@ -1,6 +1,6 @@
 use crate::hw::WorkerLaunchPlan;
 use crate::parser::StreamParser;
-use crate::template::{ChatMessage, ChatRenderer, ToolCall};
+use crate::template::{prompt_starts_in_reasoning, ChatMessage, ChatRenderer, ToolCall};
 use crate::worker::{GenerateParams, WorkerClient, WorkerEvent, WorkerStats};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,6 +20,64 @@ use tower_http::cors::CorsLayer;
 use tracing::warn;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DefaultSampling {
+    pub temperature: f64,
+    pub top_p: Option<f64>,
+    pub top_k: Option<i32>,
+    pub repetition_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+}
+
+impl DefaultSampling {
+    pub fn from_model_dir(data_path: &std::path::Path) -> Self {
+        let cfg_path = if data_path.is_dir() {
+            data_path.join("generation_config.json")
+        } else {
+            let Some(p) = data_path.parent() else {
+                return Self::default();
+            };
+            p.join("generation_config.json")
+        };
+        let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+            return Self::default();
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return Self::default();
+        };
+        let do_sample = val.get("do_sample").and_then(Value::as_bool).unwrap_or(false);
+        let temp = val.get("temperature").and_then(Value::as_f64).unwrap_or(0.0);
+        if !do_sample || temp <= 0.0 {
+            return Self::default();
+        }
+        Self {
+            temperature: temp,
+            top_p: val.get("top_p").and_then(Value::as_f64),
+            top_k: val.get("top_k").and_then(Value::as_i64).map(|x| x as i32),
+            // Match vLLM/SGLang/OpenAI: only apply repetition_penalty when explicitly requested.
+            repetition_penalty: None,
+            presence_penalty: val.get("presence_penalty").and_then(Value::as_f64),
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        req_temp: Option<f64>,
+        req_top_p: Option<f64>,
+        req_top_k: Option<i32>,
+        req_rep: Option<f64>,
+        req_pres: Option<f64>,
+    ) -> (f64, Option<f64>, Option<i32>, Option<f64>, Option<f64>) {
+        let temperature = req_temp.unwrap_or(self.temperature).max(0.0);
+        let use_defaults = temperature > 0.0;
+        let top_p = req_top_p.or(if use_defaults { self.top_p } else { None });
+        let top_k = req_top_k.or(if use_defaults { self.top_k } else { None });
+        let rep = req_rep.or(if use_defaults { self.repetition_penalty } else { None });
+        let pres = req_pres.or(if use_defaults { self.presence_penalty } else { None });
+        (temperature, top_p, top_k, rep, pres)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub worker: WorkerClient,
@@ -29,6 +87,7 @@ pub struct AppState {
     pub slots: Arc<Semaphore>,
     pub sessions: Arc<Mutex<SessionTable>>,
     pub responses: Arc<Mutex<crate::responses::ResponseStore>>,
+    pub default_sampling: DefaultSampling,
 }
 
 #[derive(Debug)]
@@ -140,6 +199,10 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub top_k: Option<i32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<i32>,
     #[serde(default)]
@@ -419,15 +482,27 @@ async fn chat_completions(
         sid: session_id.clone(),
     };
 
+    let starts_in_reasoning = prompt_starts_in_reasoning(rendered.prompt.as_deref());
     let max_new_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(-1);
+    let (temperature, top_p, top_k, repetition_penalty, presence_penalty) = state
+        .default_sampling
+        .resolve(
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            req.repetition_penalty,
+            req.presence_penalty,
+        );
     let params = GenerateParams {
         prompt: rendered.prompt,
         prompt_segments: rendered.prompt_segments,
         session_id,
         max_new_tokens,
-        temperature: req.temperature.unwrap_or(0.0),
-        top_p: req.top_p,
-        top_k: req.top_k,
+        temperature,
+        top_p,
+        top_k,
+        repetition_penalty,
+        presence_penalty,
         seed: req.seed,
         stop: parse_stops(req.stop.as_ref()),
         ignore_eos: req.ignore_eos,
@@ -454,6 +529,7 @@ async fn chat_completions(
             created,
             include_usage,
             tools,
+            starts_in_reasoning,
             worker_for_cancel,
             req_id,
             rx,
@@ -464,7 +540,7 @@ async fn chat_completions(
     }
 
     // Non-streaming response.
-    let mut parser = StreamParser::new(tools);
+    let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -557,6 +633,7 @@ fn async_stream_sse(
     created: u64,
     include_usage: bool,
     tools: Option<Vec<Value>>,
+    starts_in_reasoning: bool,
     worker: WorkerClient,
     req_id: u64,
     mut rx: tokio::sync::mpsc::Receiver<WorkerEvent>,
@@ -572,7 +649,7 @@ fn async_stream_sse(
             request_id: req_id,
             armed: true,
         };
-        let mut parser = StreamParser::new(tools);
+        let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
         let emit = |val: Value| {
             let data = serde_json::to_string(&val).unwrap_or_default();
             Event::default().data(data)

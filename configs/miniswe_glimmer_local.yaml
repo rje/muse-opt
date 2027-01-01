@@ -14,7 +14,6 @@ model:
     api_key: "local"
     custom_llm_provider: "openai"
     temperature: 0.0
-    max_tokens: 16384
     reasoning_effort: "xhigh"
     timeout: 600
     drop_params: true

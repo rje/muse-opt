@@ -729,7 +729,7 @@ class DFlashDrafter final : public IDrafter {
   bool enabled() const override { return enabled_; }
   const char* name() const override { return is_dflash2_ ? "dflash2" : "dflash"; }
   int draft_k() const override { return draft_k_; }
-  int max_verify_m() const override { return block_size_; }
+  int max_verify_m() const override { return std::min(block_size_, draft_k_ + 1); }
   uint64_t vram_bytes() const override { return vram_bytes_; }
   const char* dtype_label() const override { return draft_quant_label(quant_mode_); }
   bool needs_layer_taps() const override { return enabled_; }
@@ -744,11 +744,102 @@ class DFlashDrafter final : public IDrafter {
     return cudaSuccess;
   }
 
-  void on_generate_begin(int n_prompt, cudaStream_t stream) override {
+  void on_generate_begin(int n_prompt, int reused_len, cudaStream_t stream) override {
     (void)stream;
     in_prefill_ = true;
-    ctx_len_ = 0;
-    prefill_capture_start_ = all_sliding_ ? std::max(0, n_prompt - sliding_window_) : 0;
+    ctx_len_ = reused_len;
+    if (reused_len <= 0) {
+      cached_len_ = 0;
+      cached_dirty_len_ = 0;
+    }
+    prefill_capture_start_ = std::max(
+        reused_len, all_sliding_ ? std::max(0, n_prompt - sliding_window_) : 0);
+  }
+
+  bool has_ring_layers() const override {
+    for (const auto& L : layers_) {
+      if (L.ring_mode && L.k_cache && L.v_cache) return true;
+    }
+    return false;
+  }
+
+  bool can_reuse_prefix(int reused_len) const override {
+    if (reused_len <= 0) return true;
+    if (reused_len > cached_len_) return false;
+    for (const auto& L : layers_) {
+      if (!L.ring_mode) continue;
+      if (cached_dirty_len_ > L.cache_cap &&
+          (cached_dirty_len_ - reused_len) > (L.cache_cap - L.window_size)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  int max_reusable_prefix(int max_lcp) const override {
+    int cand = std::min(max_lcp, cached_len_);
+    if (cand <= 0) return 0;
+    return can_reuse_prefix(cand) ? cand : 0;
+  }
+
+  bool save_prefix_snapshot(int pos, cudaStream_t stream) override {
+    if (pos <= 0 || cached_len_ < pos) return false;
+    bool any_ring = false;
+    for (const auto& L : layers_) {
+      if (L.ring_mode && L.k_cache && L.v_cache) any_ring = true;
+    }
+    if (!any_ring) {
+      snap_pos_ = pos;
+      return true;
+    }
+    if (snap_k_.size() != layers_.size()) {
+      snap_k_.resize(layers_.size());
+      snap_v_.resize(layers_.size());
+    }
+    for (size_t li = 0; li < layers_.size(); ++li) {
+      const auto& L = layers_[li];
+      if (!L.ring_mode || !L.k_cache || !L.v_cache) continue;
+      const size_t nb = static_cast<size_t>(L.cache_cap) * num_kv_heads_ * head_dim_ * sizeof(__nv_bfloat16);
+      if (snap_k_[li].size() != nb) snap_k_[li].resize(nb);
+      if (snap_v_[li].size() != nb) snap_v_[li].resize(nb);
+      if (cudaMemcpyAsync(snap_k_[li].data(), L.k_cache, nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+          cudaMemcpyAsync(snap_v_[li].data(), L.v_cache, nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        snap_pos_ = 0;
+        return false;
+      }
+    }
+    snap_pos_ = pos;
+    return true;
+  }
+
+  bool restore_prefix_snapshot(int pos, cudaStream_t stream) override {
+    if (pos <= 0) return false;
+    bool any_ring = false;
+    for (const auto& L : layers_) {
+      if (L.ring_mode && L.k_cache && L.v_cache) any_ring = true;
+    }
+    if (!any_ring) {
+      if (cached_len_ >= pos) {
+        ctx_len_ = pos;
+        return true;
+      }
+      return false;
+    }
+    if (snap_pos_ != pos || snap_k_.size() != layers_.size()) return false;
+    for (size_t li = 0; li < layers_.size(); ++li) {
+      const auto& L = layers_[li];
+      if (!L.ring_mode || !L.k_cache || !L.v_cache) continue;
+      const size_t nb = static_cast<size_t>(L.cache_cap) * num_kv_heads_ * head_dim_ * sizeof(__nv_bfloat16);
+      if (snap_k_[li].size() != nb || snap_v_[li].size() != nb) return false;
+      if (cudaMemcpyAsync(L.k_cache, snap_k_[li].data(), nb, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+          cudaMemcpyAsync(L.v_cache, snap_v_[li].data(), nb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        return false;
+      }
+    }
+    cached_len_ = pos;
+    cached_dirty_len_ = pos;
+    ctx_len_ = pos;
+    return true;
   }
 
   cudaError_t on_layer_output(
@@ -824,6 +915,8 @@ class DFlashDrafter final : public IDrafter {
         ce = cudaGraphLaunch(slot, stream);
       }
       ctx_len_ = start_pos + n_committed;
+      cached_len_ = ctx_len_;
+      if (ctx_len_ > cached_dirty_len_) cached_dirty_len_ = ctx_len_;
       return ce;
     }
     return ingest_context_taps(0, n_committed, start_pos, stream);
@@ -1158,9 +1251,9 @@ class DFlashDrafter final : public IDrafter {
     D->archive_ = std::move(ar);
     D->block_size_ = static_cast<int>(
         j_get_num(dcfg, "block_size", j_get_num(acfg, "block_size", 8)));
-    if (D->block_size_ <= 0 || D->block_size_ > max_verify_m || D->block_size_ > 16) {
-      std::fprintf(stderr, "[smiddy] warn: DFlash %s block_size=%d exceeds max_verify_m=%d\n",
-                   asst_dir.c_str(), D->block_size_, max_verify_m);
+    if (D->block_size_ <= 0 || D->block_size_ > 16) {
+      std::fprintf(stderr, "[smiddy] warn: DFlash %s unsupported block_size=%d (expected 1..16)\n",
+                   asst_dir.c_str(), D->block_size_);
       return nullptr;
     }
     D->target_vocab_size_ = static_cast<int>(j_get_num(tc, "vocab_size", mc.vocab_size));
@@ -1228,6 +1321,7 @@ class DFlashDrafter final : public IDrafter {
     D->n_taps_ = static_cast<int>(aux_ids.size());
     D->chunk_m_ = chunk_m;
     D->draft_k_ = D->sample_from_anchor_ ? D->block_size_ : (D->block_size_ - 1);
+    if (D->draft_k_ > max_verify_m - 1) D->draft_k_ = max_verify_m - 1;
     if (mc.num_experts >= 32) {
       const int moe_k_cap = 7;
       if (D->draft_k_ > moe_k_cap) D->draft_k_ = moe_k_cap;
@@ -1797,6 +1891,8 @@ class DFlashDrafter final : public IDrafter {
       ce = ingest_context_taps_body(row_offset + r, b, start_pos + r, nullptr, stream);
     }
     ctx_len_ = start_pos + n_rows;
+    cached_len_ = ctx_len_;
+    if (ctx_len_ > cached_dirty_len_) cached_dirty_len_ = ctx_len_;
     return ce;
   }
 
@@ -1839,6 +1935,11 @@ class DFlashDrafter final : public IDrafter {
     if (h_sel_h_proj_pin_) { cudaFreeHost(h_sel_h_proj_pin_); h_sel_h_proj_pin_ = nullptr; }
     pred_cb_mmap_ = nullptr;
     succ_cb_mmap_ = nullptr;
+    snap_k_.clear();
+    snap_v_.clear();
+    snap_pos_ = 0;
+    cached_len_ = 0;
+    cached_dirty_len_ = 0;
     archive_.close();
     enabled_ = false;
   }
@@ -1896,6 +1997,11 @@ class DFlashDrafter final : public IDrafter {
   float norm_eps_ = 1e-6f;
   float rope_theta_ = 1000000.0f;
   int ctx_len_ = 0;
+  int cached_len_ = 0;
+  int cached_dirty_len_ = 0;
+  int snap_pos_ = 0;
+  std::vector<std::vector<uint8_t>> snap_k_;
+  std::vector<std::vector<uint8_t>> snap_v_;
   int prefill_capture_start_ = 0;
   uint64_t vram_bytes_ = 0;
 

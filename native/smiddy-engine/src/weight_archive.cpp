@@ -1310,7 +1310,9 @@ bool ModelConfig::from_archive(const WeightArchive& ar, ModelConfig* out, std::s
 
   if (c.num_layers <= 0 || c.num_layers > 256 ||
       c.hidden_size <= 0 || (c.hidden_size % 64) != 0 ||
-      c.ffn_dim <= 0 || (c.ffn_dim % 64) != 0 ||
+      (c.num_experts > 0 && c.moe_intermediate_size > 0
+           ? (c.ffn_dim < 0 || (c.moe_intermediate_size % 64) != 0)
+           : (c.ffn_dim <= 0 || (c.ffn_dim % 64) != 0)) ||
       c.num_heads <= 0 || c.num_kv_heads <= 0 || (c.num_heads % c.num_kv_heads) != 0 ||
       (c.head_dim != 64 && c.head_dim != 128 && c.head_dim != 256 && c.head_dim != 512) ||
       c.vocab_size <= 0 || c.vocab_padded < c.vocab_size || (c.vocab_padded % 128) != 0) {

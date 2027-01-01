@@ -34,6 +34,9 @@ struct KvLayerCache {
 
   bool allocate(int li, uint64_t* remaining_kv_bytes, char* err_buf, size_t err_cap);
   void free_all();
+  size_t ring_bytes() const;
+  cudaError_t save_ring_to_host(void* dst, cudaStream_t st) const;
+  cudaError_t load_ring_from_host(const void* src, cudaStream_t st);
 
   KvLayerView view() const;
 

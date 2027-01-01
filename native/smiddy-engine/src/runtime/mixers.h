@@ -28,6 +28,9 @@ struct QsaIndexer {
 
   void free_all();
   void reset_state(cudaStream_t st);
+  size_t state_bytes() const;
+  cudaError_t save_state_to_host(void* dst, cudaStream_t st) const;
+  cudaError_t load_state_from_host(const void* src, cudaStream_t st);
   cudaError_t commit_verify(
       RuntimeContext& ctx,
       int n_commit,
@@ -105,6 +108,9 @@ struct GatedDeltaNetMixer {
 
   void free_all();
   void reset_state(cudaStream_t st);
+  size_t state_bytes() const;
+  cudaError_t save_state_to_host(void* dst, cudaStream_t st) const;
+  cudaError_t load_state_from_host(const void* src, cudaStream_t st);
   bool has_offloaded_weights() const;
   bool has_offloaded_dense_weights() const;
 

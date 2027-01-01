@@ -57,8 +57,10 @@ struct SmiddySampleParams {
     temperature: f32,
     top_p: f32,
     top_k: i32,
-    _pad: i32,
+    repetition_penalty: f32,
     seed: u64,
+    presence_penalty: f32,
+    _pad2: f32,
 }
 
 type TokenCb = extern "C" fn(token_id: i32, user_data: *mut std::ffi::c_void) -> i32;
@@ -191,7 +193,29 @@ impl SpecialAwareDecoder {
     fn build_special_map(tokenizer: &Tokenizer) -> HashMap<u32, String> {
         let mut map = HashMap::new();
         for (tok, &id) in tokenizer.get_added_vocabulary().get_vocab() {
-            if id >= 200_000 {
+            let is_proto = matches!(
+                tok.as_str(),
+                "<think>"
+                    | "</think>"
+                    | "<tool_call>"
+                    | "</tool_call>"
+                    | "<|im_start|>"
+                    | "<|im_end|>"
+                    | "<|endoftext|>"
+                    | "<|channel>"
+                    | "<channel|>"
+                    | "<|tool_call>"
+                    | "<tool_call|>"
+                    | "<|tool_response>"
+                    | "<tool_response|>"
+                    | "<|\"|>"
+                    | "<|turn>"
+                    | "<turn|>"
+                    | "<|think|>"
+                    | "<eos>"
+                    | "<bos>"
+            );
+            if id >= 200_000 || is_proto {
                 map.insert(id, tok.clone());
             }
         }
@@ -721,20 +745,17 @@ impl NativeEngine {
         let tokenizer = self.tokenizer.clone();
         let special_map = self.special_map.clone();
         let eos_token_ids = self.eos_token_ids.clone();
-        let max_new = if params.max_new_tokens > 0 {
-            params.max_new_tokens
-        } else {
-            let remaining = (self.max_ctx - prompt_ids.len() as i32).max(1);
-            8192.min(remaining)
-        };
+        let max_new = resolve_max_new_tokens(params.max_new_tokens, self.max_ctx, prompt_ids.len());
         let stop_eos = if params.ignore_eos { 0 } else { 1 };
         let stop = params.stop;
         let sample_params = SmiddySampleParams {
             temperature: params.temperature.max(0.0) as f32,
             top_p: params.top_p.unwrap_or(1.0) as f32,
             top_k: params.top_k.unwrap_or(0),
-            _pad: 0,
+            repetition_penalty: params.repetition_penalty.unwrap_or(1.0) as f32,
             seed: params.seed.unwrap_or(0),
+            presence_penalty: params.presence_penalty.unwrap_or(0.0) as f32,
+            _pad2: 0.0,
         };
 
         tokio::task::spawn_blocking(move || {
@@ -975,6 +996,15 @@ impl NativeEngine {
     }
 }
 
+fn resolve_max_new_tokens(requested: i32, max_ctx: i32, prompt_len: usize) -> i32 {
+    let remaining = (max_ctx - prompt_len as i32).max(1);
+    if requested > 0 {
+        requested.min(remaining)
+    } else {
+        remaining
+    }
+}
+
 pub fn default_engine_lib_name() -> &'static str {
     if cfg!(windows) {
         "smiddy_engine.dll"
@@ -1005,6 +1035,16 @@ mod tests {
     use crate::parser::StreamParser;
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+    #[test]
+    fn resolves_max_new_tokens_to_remaining_context() {
+        assert_eq!(resolve_max_new_tokens(-1, 262_144, 10_000), 252_144);
+        assert_eq!(resolve_max_new_tokens(0, 65_536, 5_536), 60_000);
+        assert_eq!(resolve_max_new_tokens(4_096, 65_536, 5_536), 4_096);
+        assert_eq!(resolve_max_new_tokens(80_000, 65_536, 5_536), 60_000);
+        assert_eq!(resolve_max_new_tokens(-1, 40_960, 40_960), 1);
+        assert_eq!(resolve_max_new_tokens(1_024, 40_960, 42_000), 1);
+    }
 
     #[test]
     fn special_aware_decoder_feeds_stream_parser() {

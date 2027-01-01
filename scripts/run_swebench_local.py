@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import pathlib
+import statistics
 import subprocess
 import sys
 import time
@@ -69,6 +70,11 @@ def build_instance_config(
     max_tokens: int,
     step_limit: int,
     request_timeout: int,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    repetition_penalty: float | None = None,
+    presence_penalty: float | None = None,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(base_cfg)
     cfg.setdefault("agent", {})["step_limit"] = step_limit
@@ -80,15 +86,28 @@ def build_instance_config(
     mk["api_base"] = base_url.rstrip("/")
     mk["api_key"] = mk.get("api_key") or "local"
     mk["custom_llm_provider"] = "openai"
-    mk["max_tokens"] = max_tokens
+    if max_tokens > 0:
+        mk["max_tokens"] = max_tokens
+    else:
+        mk.pop("max_tokens", None)
     mk["timeout"] = request_timeout
     mk["drop_params"] = True
+    if temperature is not None:
+        mk["temperature"] = temperature
+    if top_p is not None:
+        mk["top_p"] = top_p
+    extra_body = dict(mk.get("extra_body") or {})
+    if top_k is not None:
+        extra_body["top_k"] = top_k
+    if repetition_penalty is not None:
+        extra_body["repetition_penalty"] = repetition_penalty
+    if presence_penalty is not None:
+        extra_body["presence_penalty"] = presence_penalty
     if reasoning_effort and reasoning_effort.lower() != "none":
         mk["reasoning_effort"] = reasoning_effort
     else:
         mk.pop("reasoning_effort", None)
     # Persist one session_id per instance so muse-opt C10 inplace_rewind hits turns 2..N.
-    extra_body = dict(mk.get("extra_body") or {})
     extra_body["session_id"] = f"swe-{instance_id}"
     mk["extra_body"] = extra_body
     return cfg
@@ -147,9 +166,19 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--limit", type=int, default=30)
     ap.add_argument("--reasoning-effort", default="xhigh", choices=["none", "low", "medium", "high", "xhigh"])
-    ap.add_argument("--max-tokens", type=int, default=16384)
+    ap.add_argument(
+        "--max-tokens",
+        type=int,
+        default=0,
+        help="Per-turn max_tokens cap; 0 omits max_tokens so server allows up to remaining context",
+    )
     ap.add_argument("--step-limit", type=int, default=50)
     ap.add_argument("--request-timeout", type=int, default=600)
+    ap.add_argument("--temperature", type=float, default=None, help="Override sampling temperature (None uses config)")
+    ap.add_argument("--top-p", type=float, default=None, help="Override top_p")
+    ap.add_argument("--top-k", type=int, default=None, help="Override top_k")
+    ap.add_argument("--repetition-penalty", type=float, default=None, help="Override repetition_penalty via extra_body")
+    ap.add_argument("--presence-penalty", type=float, default=None, help="Override presence_penalty via extra_body")
     ap.add_argument("--eval-workers", type=int, default=2)
     ap.add_argument("--run-id", default="muse_opt_c11")
     ap.add_argument("--resume", action="store_true")
@@ -202,6 +231,11 @@ def main() -> int:
             max_tokens=args.max_tokens,
             step_limit=args.step_limit,
             request_timeout=args.request_timeout,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            repetition_penalty=args.repetition_penalty,
+            presence_penalty=args.presence_penalty,
         )
         print(f"[swe] {idx}/{len(instances)} START {iid} (repo={inst.get('repo')}, re={args.reasoning_effort})", flush=True)
         t0 = time.time()
@@ -232,6 +266,12 @@ def main() -> int:
                     )
                     if n_steps == 0:
                         n_steps = int(getattr(agent.model, "n_calls", 0) or 0)
+                    if n_steps == 0:
+                        n_steps = sum(
+                            1
+                            for m in (getattr(agent, "messages", None) or [])
+                            if isinstance(m, dict) and m.get("role") == "assistant"
+                        )
                 except Exception as save_exc:
                     print(f"[swe] WARN failed to save traj for {iid}: {save_exc!r}", flush=True)
             if env is not None and hasattr(env, "cleanup"):
@@ -298,6 +338,7 @@ def main() -> int:
     metas = [meta_by_id[i] for i in instance_ids if i in meta_by_id]
     avg_steps = round(sum(m["n_steps"] for m in metas) / len(metas), 2) if metas else 0.0
     avg_wall = round(sum(m["elapsed_s"] for m in metas) / len(metas), 2) if metas else 0.0
+    med_wall = round(statistics.median(m["elapsed_s"] for m in metas), 2) if metas else 0.0
     summary = {
         "model": args.model,
         "dataset": str(args.dataset),
@@ -308,6 +349,7 @@ def main() -> int:
         "count": len(instances),
         "avg_steps": avg_steps,
         "avg_elapsed_s_per_instance": avg_wall,
+        "median_elapsed_s_per_instance": med_wall,
         "total_elapsed_s": round(time.time() - t_all, 2),
         "non_empty_patches": sum(1 for i in instance_ids if (preds_by_id.get(i) or {}).get("model_patch", "").strip()),
         "eval": eval_summary,

@@ -32,6 +32,23 @@ void QsaIndexer::reset_state(cudaStream_t st) {
   }
 }
 
+size_t QsaIndexer::state_bytes() const {
+  if (!enabled || !idx_k_tail || compress_ratio <= 0 || head_dim <= 0) return 0;
+  return size_t(compress_ratio) * head_dim * sizeof(__nv_bfloat16);
+}
+
+cudaError_t QsaIndexer::save_state_to_host(void* dst, cudaStream_t st) const {
+  size_t nb = state_bytes();
+  if (nb == 0 || !dst) return cudaSuccess;
+  return cudaMemcpyAsync(dst, idx_k_tail, nb, cudaMemcpyDeviceToHost, st);
+}
+
+cudaError_t QsaIndexer::load_state_from_host(const void* src, cudaStream_t st) {
+  size_t nb = state_bytes();
+  if (nb == 0 || !src) return cudaSuccess;
+  return cudaMemcpyAsync(idx_k_tail, src, nb, cudaMemcpyHostToDevice, st);
+}
+
 cudaError_t QsaIndexer::commit_verify(RuntimeContext& ctx, int n_commit, int start_pos, const int32_t* d_pos_opt) const {
   if (!enabled || n_commit <= 0) return cudaSuccess;
   if (!idx_k_tail_saved || !verify_k_buf) return cudaErrorInvalidDevicePointer;
@@ -454,6 +471,49 @@ void GatedDeltaNetMixer::reset_state(cudaStream_t st) {
   if (S_state && n_v_heads > 0 && dk > 0 && dv > 0) {
     cudaMemsetAsync(S_state, 0, size_t(n_v_heads) * dk * dv * sizeof(float), st);
   }
+}
+
+size_t GatedDeltaNetMixer::state_bytes() const {
+  int qkv_dim = 2 * n_k_heads * dk + n_v_heads * dv;
+  size_t cb = (conv_state && conv_k > 1 && qkv_dim > 0)
+      ? size_t(conv_k - 1) * qkv_dim * sizeof(__nv_bfloat16) : 0;
+  size_t sb = (S_state && n_v_heads > 0 && dk > 0 && dv > 0)
+      ? size_t(n_v_heads) * dk * dv * sizeof(float) : 0;
+  return cb + sb;
+}
+
+cudaError_t GatedDeltaNetMixer::save_state_to_host(void* dst, cudaStream_t st) const {
+  if (!dst) return cudaSuccess;
+  uint8_t* p = static_cast<uint8_t*>(dst);
+  int qkv_dim = 2 * n_k_heads * dk + n_v_heads * dv;
+  if (conv_state && conv_k > 1 && qkv_dim > 0) {
+    size_t cb = size_t(conv_k - 1) * qkv_dim * sizeof(__nv_bfloat16);
+    cudaError_t ce = cudaMemcpyAsync(p, conv_state, cb, cudaMemcpyDeviceToHost, st);
+    if (ce != cudaSuccess) return ce;
+    p += cb;
+  }
+  if (S_state && n_v_heads > 0 && dk > 0 && dv > 0) {
+    size_t sb = size_t(n_v_heads) * dk * dv * sizeof(float);
+    return cudaMemcpyAsync(p, S_state, sb, cudaMemcpyDeviceToHost, st);
+  }
+  return cudaSuccess;
+}
+
+cudaError_t GatedDeltaNetMixer::load_state_from_host(const void* src, cudaStream_t st) {
+  if (!src) return cudaSuccess;
+  const uint8_t* p = static_cast<const uint8_t*>(src);
+  int qkv_dim = 2 * n_k_heads * dk + n_v_heads * dv;
+  if (conv_state && conv_k > 1 && qkv_dim > 0) {
+    size_t cb = size_t(conv_k - 1) * qkv_dim * sizeof(__nv_bfloat16);
+    cudaError_t ce = cudaMemcpyAsync(conv_state, p, cb, cudaMemcpyHostToDevice, st);
+    if (ce != cudaSuccess) return ce;
+    p += cb;
+  }
+  if (S_state && n_v_heads > 0 && dk > 0 && dv > 0) {
+    size_t sb = size_t(n_v_heads) * dk * dv * sizeof(float);
+    return cudaMemcpyAsync(S_state, p, sb, cudaMemcpyHostToDevice, st);
+  }
+  return cudaSuccess;
 }
 
 bool GatedDeltaNetMixer::has_offloaded_weights() const {

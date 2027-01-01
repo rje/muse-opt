@@ -869,6 +869,62 @@ cudaError_t generic_moe_range_gather_add_bf16(
     int batch_n,
     cudaStream_t stream);
 
+cudaError_t generic_moe_segmented_add_f32(
+    const __nv_bfloat16* src_exp_out,
+    const int32_t* d_red_meta,
+    const int32_t* d_red_src,
+    const float* d_red_w,
+    float* dst_mlp_out_f32,
+    int n_groups,
+    int H,
+    cudaStream_t stream);
+
+cudaError_t generic_moe_range_gather_add_f32(
+    const __nv_bfloat16* exp_out,
+    const int32_t* d_tok_slots,
+    const float* d_topk_weights,
+    float* mlp_out_f32,
+    int M,
+    int tk,
+    int H,
+    int b_begin,
+    int batch_n,
+    cudaStream_t stream);
+
+cudaError_t generic_f32_to_bf16(
+    const float* src,
+    __nv_bfloat16* dst,
+    size_t n_elems,
+    cudaStream_t stream);
+
+cudaError_t generic_moe_segmented_add_f64(
+    const __nv_bfloat16* src_exp_out,
+    const int32_t* d_red_meta,
+    const int32_t* d_red_src,
+    const float* d_red_w,
+    double* dst_mlp_out_f64,
+    int n_groups,
+    int H,
+    cudaStream_t stream);
+
+cudaError_t generic_moe_range_gather_add_f64(
+    const __nv_bfloat16* exp_out,
+    const int32_t* d_tok_slots,
+    const float* d_topk_weights,
+    double* mlp_out_f64,
+    int M,
+    int tk,
+    int H,
+    int b_begin,
+    int batch_n,
+    cudaStream_t stream);
+
+cudaError_t generic_f64_to_bf16(
+    const double* src,
+    __nv_bfloat16* dst,
+    size_t n_elems,
+    cudaStream_t stream);
+
 // Fused grouped resident NVFP4 MoE projection (M_MAX=16 or 32 tiles, 1 launch for all experts).
 // Each tile z in [0, n_tiles) reads {e, pos_start, row_count} from d_tile_meta[z*3..+2].
 // If d_in_rows != nullptr, input rows are gathered via d_in_rows[pos_start + r].

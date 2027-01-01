@@ -1719,12 +1719,165 @@ struct SmiddyEngine {
   std::vector<int32_t> sam_last_prompt;
   bool sam_synced = false;
 
+  // Lightweight single-slot prefill-end SWA+draft ring snapshot (0 VRAM, ~129 MB host RAM on 16 GB cards).
+  // Global attention KV layers never wrap and stay live on GPU.
+  struct PromptRingSnap {
+    std::vector<int32_t> tokens;
+    int prompt_len = 0;
+    int tgt_dirty = 0;
+    int draft_len = 0;
+    int draft_dirty = 0;
+    std::vector<uint8_t> blob;
+    void clear() {
+      tokens.clear();
+      prompt_len = 0;
+      tgt_dirty = 0;
+      draft_len = 0;
+      draft_dirty = 0;
+    }
+  };
+  PromptRingSnap prompt_ring_snap;
+
+  size_t ring_snap_bytes(int tok_len, int tgt_dirty, int draft_len, int draft_dirty) const {
+    size_t total = 0;
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
+    bool k8_kv = (cfg.kv_dtype == 2);
+    for (int i = 0; i < mc.num_layers; ++i) {
+      if (layers[i].is_global) continue;
+      size_t r = static_cast<size_t>(mc.num_kv_heads) * static_cast<size_t>(kv_tgt_rows(i, tok_len, tgt_dirty));
+      if (nvfp4_kv) {
+        total += r * (k8_kv ? 128 : 72);
+        total += r * 72;
+      } else {
+        total += r * (2 * mc.head_dim * 2);
+      }
+    }
+    for (int i = 0; i < static_cast<int>(dlayers.size()); ++i) {
+      size_t r = static_cast<size_t>(kDraftKvHeads) * static_cast<size_t>(kv_draft_rows(i, draft_len, draft_dirty));
+      total += r * (2 * kDraftHeadDim * 2);
+    }
+    return total;
+  }
+
+  bool transfer_ring_snap(uint8_t* ptr, int tok_len, int tgt_dirty, int draft_len, int draft_dirty, bool to_host) {
+    bool nvfp4_kv = (cfg.kv_dtype == 1 || cfg.kv_dtype == 2);
+    bool k8_kv = (cfg.kv_dtype == 2);
+    auto kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+    for (int i = 0; i < mc.num_layers; ++i) {
+      if (layers[i].is_global) continue;
+      auto& L = layers[i];
+      int si = (stages.size() > 1 && i < static_cast<int>(layer_to_stage.size())) ? layer_to_stage[i] : 0;
+      cudaStream_t st = (stages.size() > 1) ? stages[si].stream : stream;
+      if (stages.size() > 1) cudaSetDevice(stages[si].dev_id);
+      int rows = kv_tgt_rows(i, tok_len, tgt_dirty);
+      if (nvfp4_kv) {
+        size_t kb = k8_kv ? 128 : 64;
+        size_t w = static_cast<size_t>(rows) * kb;
+        if (rows > 0) {
+          if (to_host) cudaMemcpy2DAsync(ptr, w, L.k_q_cache, static_cast<size_t>(L.cache_cap) * kb, w, mc.num_kv_heads, kind, st);
+          else         cudaMemcpy2DAsync(L.k_q_cache, static_cast<size_t>(L.cache_cap) * kb, ptr, w, w, mc.num_kv_heads, kind, st);
+        }
+        ptr += static_cast<size_t>(mc.num_kv_heads) * rows * kb;
+        if (!k8_kv) {
+          size_t ws = static_cast<size_t>(rows) * 8;
+          if (rows > 0) {
+            if (to_host) cudaMemcpy2DAsync(ptr, ws, L.k_s_cache, static_cast<size_t>(L.cache_cap) * 8, ws, mc.num_kv_heads, kind, st);
+            else         cudaMemcpy2DAsync(L.k_s_cache, static_cast<size_t>(L.cache_cap) * 8, ptr, ws, ws, mc.num_kv_heads, kind, st);
+          }
+          ptr += static_cast<size_t>(mc.num_kv_heads) * rows * 8;
+        }
+        size_t wv = static_cast<size_t>(rows) * 64;
+        if (rows > 0) {
+          if (to_host) cudaMemcpy2DAsync(ptr, wv, L.v_q_cache, static_cast<size_t>(L.cache_cap) * 64, wv, mc.num_kv_heads, kind, st);
+          else         cudaMemcpy2DAsync(L.v_q_cache, static_cast<size_t>(L.cache_cap) * 64, ptr, wv, wv, mc.num_kv_heads, kind, st);
+        }
+        ptr += static_cast<size_t>(mc.num_kv_heads) * rows * 64;
+        size_t wvs = static_cast<size_t>(rows) * 8;
+        if (rows > 0) {
+          if (to_host) cudaMemcpy2DAsync(ptr, wvs, L.v_s_cache, static_cast<size_t>(L.cache_cap) * 8, wvs, mc.num_kv_heads, kind, st);
+          else         cudaMemcpy2DAsync(L.v_s_cache, static_cast<size_t>(L.cache_cap) * 8, ptr, wvs, wvs, mc.num_kv_heads, kind, st);
+        }
+        ptr += static_cast<size_t>(mc.num_kv_heads) * rows * 8;
+      } else {
+        size_t eb = static_cast<size_t>(mc.head_dim) * 2;
+        size_t w = static_cast<size_t>(rows) * eb;
+        if (rows > 0) {
+          if (to_host) {
+            cudaMemcpy2DAsync(ptr, w, reinterpret_cast<uint8_t*>(L.k_cache), static_cast<size_t>(L.cache_cap) * eb, w, mc.num_kv_heads, kind, st);
+            cudaMemcpy2DAsync(ptr + static_cast<size_t>(mc.num_kv_heads) * rows * eb, w, reinterpret_cast<uint8_t*>(L.v_cache), static_cast<size_t>(L.cache_cap) * eb, w, mc.num_kv_heads, kind, st);
+          } else {
+            cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(L.k_cache), static_cast<size_t>(L.cache_cap) * eb, ptr, w, w, mc.num_kv_heads, kind, st);
+            cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(L.v_cache), static_cast<size_t>(L.cache_cap) * eb, ptr + static_cast<size_t>(mc.num_kv_heads) * rows * eb, w, w, mc.num_kv_heads, kind, st);
+          }
+        }
+        ptr += static_cast<size_t>(mc.num_kv_heads) * rows * eb * 2;
+      }
+    }
+    if (stages.size() > 1) cudaSetDevice(stages[0].dev_id);
+    for (int i = 0; i < static_cast<int>(dlayers.size()); ++i) {
+      auto& D = dlayers[i];
+      int rows = kv_draft_rows(i, draft_len, draft_dirty);
+      size_t eb = static_cast<size_t>(kDraftHeadDim) * 2;
+      copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.k_cache), kDraftKvHeads, D.cache_cap, rows, eb, to_host);
+      ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
+      copy_kv_plane(ptr, reinterpret_cast<uint8_t*>(D.v_cache), kDraftKvHeads, D.cache_cap, rows, eb, to_host);
+      ptr += static_cast<size_t>(kDraftKvHeads) * rows * eb;
+    }
+    if (stages.size() > 1) {
+      bool ok = true;
+      for (auto& stg : stages) {
+        cudaSetDevice(stg.dev_id);
+        if (cudaStreamSynchronize(stg.stream) != cudaSuccess) ok = false;
+      }
+      cudaSetDevice(stages[0].dev_id);
+      return ok;
+    }
+    return cudaStreamSynchronize(stream) == cudaSuccess;
+  }
+
+  void save_prompt_ring_snap(int n_prompt) {
+    if (kv_ram_budget_bytes == 0 || n_prompt < 256) return;
+    size_t need = ring_snap_bytes(n_prompt, cached_tgt_dirty, cached_draft_len, cached_draft_dirty);
+    if (need == 0 || need > kv_ram_budget_bytes) return;
+    try {
+      prompt_ring_snap.blob.resize(need);
+    } catch (...) {
+      prompt_ring_snap.clear();
+      return;
+    }
+    if (!transfer_ring_snap(prompt_ring_snap.blob.data(), n_prompt, cached_tgt_dirty, cached_draft_len, cached_draft_dirty, true)) {
+      prompt_ring_snap.clear();
+      return;
+    }
+    prompt_ring_snap.tokens = cached_tokens;
+    prompt_ring_snap.prompt_len = n_prompt;
+    prompt_ring_snap.tgt_dirty = cached_tgt_dirty;
+    prompt_ring_snap.draft_len = cached_draft_len;
+    prompt_ring_snap.draft_dirty = cached_draft_dirty;
+  }
+
+  bool restore_prompt_ring_snap() {
+    auto& s = prompt_ring_snap;
+    if (s.prompt_len <= 0) return false;
+    size_t need = ring_snap_bytes(s.prompt_len, s.tgt_dirty, s.draft_len, s.draft_dirty);
+    if (need != s.blob.size()) return false;
+    if (!transfer_ring_snap(s.blob.data(), s.prompt_len, s.tgt_dirty, s.draft_len, s.draft_dirty, false)) {
+      return false;
+    }
+    cached_tgt_dirty = s.tgt_dirty;
+    cached_draft_len = s.draft_len;
+    cached_draft_dirty = s.draft_dirty;
+    sam_synced = false;
+    return true;
+  }
+
   void reset_kv_prefix() {
     cached_tokens.clear();
     cached_prompt_len = 0;
     cached_tgt_dirty = 0;
     cached_draft_len = 0;
     cached_draft_dirty = 0;
+    prompt_ring_snap.clear();
     sam_synced = false;
   }
 
@@ -4588,22 +4741,42 @@ static int32_t generate_core(
     if (min_ov_start < 0) min_ov_start = 0;
   }
   // Exact multi-turn KV prefix reuse. For multimodal prompts, reuse text strictly before the first image overlay.
-  int max_lcp = std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1);
+  static const bool prefix_cache_enabled =
+      !(std::getenv("SMIDDY_PREFIX_CACHE") && std::string(std::getenv("SMIDDY_PREFIX_CACHE")) == "0");
+  int max_lcp = prefix_cache_enabled ? std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1) : 0;
   if (has_overlays) {
     max_lcp = std::min(max_lcp, min_ov_start);
   }
   int lcp = 0;
   while (lcp < max_lcp && E->cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+  if (E->has_draft) lcp = std::min(lcp, E->cached_draft_len);
   bool tgt_ring_ok = (E->cached_tgt_dirty <= E->tgt_ring_cap) ||
                      (E->cached_tgt_dirty - lcp <= E->tgt_ring_cap - E->mc.sliding_window);
   bool draft_ring_ok = !E->has_draft || (E->cached_draft_dirty <= E->draft_ring_cap) ||
                        (E->cached_draft_dirty - lcp <= E->draft_ring_cap - E->mc.draft_window);
   int gpu_reused = (lcp > 0 && (!E->has_draft || E->cached_draft_len >= lcp) && tgt_ring_ok && draft_ring_ok) ? lcp : 0;
 
+  // Lightweight prefill-end ring snapshot restore when decode wrapped SWA/draft rings (global KV stays on GPU).
+  if (prefix_cache_enabled && gpu_reused == 0 && !has_overlays && E->prompt_ring_snap.prompt_len > 0) {
+    const auto& s = E->prompt_ring_snap;
+    int smax = std::min({static_cast<int>(s.tokens.size()), static_cast<int>(E->cached_tokens.size()), n_prompt - 1});
+    int slcp = 0;
+    while (slcp < smax && s.tokens[slcp] == prompt_ids[slcp] && E->cached_tokens[slcp] == prompt_ids[slcp]) ++slcp;
+    if (E->has_draft) slcp = std::min(slcp, s.draft_len);
+    bool st_ok = (s.tgt_dirty <= E->tgt_ring_cap) ||
+                 (s.tgt_dirty - slcp <= E->tgt_ring_cap - E->mc.sliding_window);
+    bool sd_ok = !E->has_draft || (s.draft_len >= slcp &&
+                 ((s.draft_dirty <= E->draft_ring_cap) ||
+                  (s.draft_dirty - slcp <= E->draft_ring_cap - E->mc.draft_window)));
+    if (slcp > 0 && st_ok && sd_ok && E->restore_prompt_ring_snap()) {
+      gpu_reused = slcp;
+    }
+  }
+
   // Check host-RAM multi-slot LRU KV prefix cache for a significantly longer match.
   int best_slot_idx = -1;
   int best_slot_reused = 0;
-  if (E->kv_ram_budget_bytes > 0 && !E->kv_ram_slots.empty()) {
+  if (prefix_cache_enabled && E->kv_ram_budget_bytes > 0 && !E->kv_ram_slots.empty()) {
     for (size_t si = 0; si < E->kv_ram_slots.size(); ++si) {
       const auto& sl = E->kv_ram_slots[si];
       int smax = std::min(static_cast<int>(sl.tokens.size()), n_prompt - 1);
@@ -4714,6 +4887,9 @@ static int32_t generate_core(
   E->cached_tokens.assign(prompt_ids, prompt_ids + n_prompt);
   E->cached_prompt_len = n_prompt;
   E->cached_draft_len = ctx_start;
+  if (prefix_cache_enabled && !has_overlays && n_prompt >= 256) {
+    E->save_prompt_ring_snap(n_prompt);
+  }
   double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p0).count();
 
   int32_t anchor = 0;

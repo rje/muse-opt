@@ -1,6 +1,6 @@
 use crate::parser::StreamParser;
 use crate::server::{api_error, unix_now, AppState, CancelOnDrop, SessionGuard};
-use crate::template::{ChatMessage, ToolCall, ToolFunctionCall};
+use crate::template::{prompt_starts_in_reasoning, ChatMessage, ToolCall, ToolFunctionCall};
 use crate::worker::{GenerateParams, WorkerClient, WorkerEvent, WorkerStats};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -98,6 +98,10 @@ pub struct CreateResponseRequest {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub top_k: Option<i32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
     #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
@@ -587,14 +591,26 @@ pub async fn create_response(
         sid: session_id.clone(),
     };
 
+    let starts_in_reasoning = prompt_starts_in_reasoning(rendered.prompt.as_deref());
+    let (temperature, top_p, top_k, repetition_penalty, presence_penalty) = state
+        .default_sampling
+        .resolve(
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            req.repetition_penalty,
+            req.presence_penalty,
+        );
     let params = GenerateParams {
         prompt: rendered.prompt,
         prompt_segments: rendered.prompt_segments,
         session_id,
         max_new_tokens: req.max_output_tokens.unwrap_or(-1),
-        temperature: req.temperature.unwrap_or(0.0),
-        top_p: req.top_p,
-        top_k: req.top_k,
+        temperature,
+        top_p,
+        top_k,
+        repetition_penalty,
+        presence_penalty,
         seed: req.seed,
         stop: Vec::new(),
         ignore_eos: false,
@@ -623,6 +639,7 @@ pub async fn create_response(
             model,
             created,
             tools,
+            starts_in_reasoning,
             req.previous_response_id,
             req.instructions,
             messages,
@@ -637,7 +654,7 @@ pub async fn create_response(
         return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
     }
 
-    let mut parser = StreamParser::new(tools);
+    let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -728,6 +745,7 @@ fn stream_responses_sse(
     model: String,
     created: u64,
     tools: Option<Vec<Value>>,
+    starts_in_reasoning: bool,
     previous_response_id: Option<String>,
     instructions: Option<String>,
     mut messages: Vec<ChatMessage>,
@@ -791,7 +809,7 @@ fn stream_responses_sse(
             return;
         }
 
-        let mut parser = StreamParser::new(tools);
+        let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();

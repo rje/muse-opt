@@ -1045,7 +1045,17 @@ bool load_moe_block(
       if (can_fuse) {
         const uint8_t* sg2 = ar.require_tensor(ep + ".gate_proj.weight_scale_2", 4, &serr);
         const uint8_t* su2 = ar.require_tensor(ep + ".up_proj.weight_scale_2", 4, &serr);
-        if (!sg2 || !su2 || std::memcmp(sg2, su2, 4) != 0) can_fuse = false;
+        if (!sg2 || !su2) {
+          can_fuse = false;
+        } else {
+          float g_s2 = 0.0f, u_s2 = 0.0f;
+          std::memcpy(&g_s2, sg2, 4);
+          std::memcpy(&u_s2, su2, 4);
+          float ratio = (g_s2 > 0.0f) ? (u_s2 / g_s2) : 0.0f;
+          if (!(g_s2 > 0.0f && u_s2 > 0.0f && ratio >= 0.05f && ratio <= 20.0f)) {
+            can_fuse = false;
+          }
+        }
       }
       const uint8_t* gs = ar.require_tensor(ep + ".gate_proj.weight_scale", single_gu_s_raw, &serr);
       const uint8_t* us = ar.require_tensor(ep + ".up_proj.weight_scale", single_gu_s_raw, &serr);
@@ -1191,16 +1201,21 @@ bool load_moe_block(
         const uint8_t* gs2 = ar.require_tensor(ep + ".gate_proj.weight_scale_2", 4, &err);
         const uint8_t* uq = ar.require_tensor(ep + ".up_proj.weight", single_gu_b, &err);
         const uint8_t* us = ar.require_tensor(ep + ".up_proj.weight_scale", single_gu_s_raw, &err);
+        const uint8_t* us2 = ar.require_tensor(ep + ".up_proj.weight_scale_2", 4, &err);
         const uint8_t* dq = ar.require_tensor(ep + ".down_proj.weight", out.dn_b_bytes, &err);
         const uint8_t* ds_h = ar.require_tensor(ep + ".down_proj.weight_scale", dn_s_raw, &err);
         const uint8_t* ds2 = ar.require_tensor(ep + ".down_proj.weight_scale_2", 4, &err);
-        if (!gq || !gs || !gs2 || !uq || !us || !dq || !ds_h || !ds2) {
+        if (!gq || !gs || !gs2 || !uq || !us || !us2 || !dq || !ds_h || !ds2) {
           set_err(err_buf, err_cap, "missing fused MoE NVFP4 tensor for " + ep + ": " + err);
           ok = false;
           break;
         }
-        std::memcpy(&s2_gu[e], gs2, 4);
-        std::memcpy(&s2_d[e], ds2, 4);
+        float g_s2 = 0.0f, u_s2 = 0.0f, d_s2 = 0.0f;
+        std::memcpy(&g_s2, gs2, 4);
+        std::memcpy(&u_s2, us2, 4);
+        std::memcpy(&d_s2, ds2, 4);
+        s2_gu[e] = g_s2;
+        s2_d[e] = d_s2 * (u_s2 / g_s2);
         if (out.offloaded) {
           out.h_raw_gate_b[e] = gq;
           out.h_raw_gate_s[e] = gs;
@@ -1208,9 +1223,9 @@ bool load_moe_block(
           out.h_raw_up_s[e] = us;
           out.h_raw_down_b[e] = dq;
           out.h_raw_down_s[e] = ds_h;
-          out.h_raw_gate_pts[e] = s2_gu[e];
-          out.h_raw_up_pts[e] = s2_gu[e];
-          out.h_raw_down_pts[e] = s2_d[e];
+          out.h_raw_gate_pts[e] = g_s2;
+          out.h_raw_up_pts[e] = u_s2;
+          out.h_raw_down_pts[e] = d_s2;
         }
         std::memcpy(gu_q_cat.data(), gq, single_gu_b);
         std::memcpy(gu_q_cat.data() + single_gu_b, uq, single_gu_b);
@@ -1877,8 +1892,35 @@ cudaError_t run_prefetched_nvfp4(
 int32_t sample_logits_host(
     std::vector<float>& logits,
     const SmiddySampleParams& sp,
-    std::mt19937_64& rng) {
+    std::mt19937_64& rng,
+    const std::vector<uint8_t>* seen_tokens) {
   int V = static_cast<int>(logits.size());
+  if (seen_tokens != nullptr && static_cast<int>(seen_tokens->size()) >= V) {
+    const float rep = (sp.repetition_penalty > 0.0f) ? sp.repetition_penalty : 1.0f;
+    const float pres = sp.presence_penalty;
+    if (std::abs(rep - 1.0f) > 1e-6f || std::abs(pres) > 1e-6f) {
+      for (int i = 0; i < V; ++i) {
+        if (!(*seen_tokens)[i]) continue;
+        if (std::abs(rep - 1.0f) > 1e-6f) {
+          logits[i] = (logits[i] > 0.0f) ? (logits[i] / rep) : (logits[i] * rep);
+        }
+        if (std::abs(pres) > 1e-6f) {
+          logits[i] -= pres;
+        }
+      }
+    }
+  }
+  if (sp.temperature <= 0.0f) {
+    int best = 0;
+    float best_v = logits[0];
+    for (int i = 1; i < V; ++i) {
+      if (logits[i] > best_v) {
+        best_v = logits[i];
+        best = i;
+      }
+    }
+    return best;
+  }
   float inv_t = 1.0f / sp.temperature;
   for (int i = 0; i < V; ++i) logits[i] *= inv_t;
 

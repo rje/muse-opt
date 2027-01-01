@@ -343,6 +343,9 @@ def parse_sse_event(line: bytes) -> tuple[str | None, str | None, bool, dict | N
     reasoning = delta.get("reasoning_content")
     if reasoning:
         return reasoning, "reasoning", False, usage
+    tool_calls = delta.get("tool_calls")
+    if tool_calls:
+        return json.dumps(tool_calls), "tool_call", False, usage
     return None, None, False, usage
 
 
@@ -541,7 +544,10 @@ def stream_chat_completion(
 
     t_start = time.perf_counter()
     token_times: list[float] = []
+    t_first_answer: float | None = None
     text_parts: list[str] = []
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     n_reasoning_chunks = 0
     n_content_chunks = 0
     last_usage: dict | None = None
@@ -561,17 +567,27 @@ def stream_chat_completion(
             if done:
                 break
             if delta is not None:
-                token_times.append(time.perf_counter())
+                now = time.perf_counter()
+                token_times.append(now)
                 text_parts.append(delta)
                 if delta_kind == "reasoning":
                     n_reasoning_chunks += 1
+                    reasoning_parts.append(delta)
                 elif delta_kind == "content":
                     n_content_chunks += 1
+                    content_parts.append(delta)
+                    if t_first_answer is None:
+                        t_first_answer = now
+                elif delta_kind == "tool_call":
+                    if t_first_answer is None:
+                        t_first_answer = now
     finally:
         conn.close()
 
     t_end = time.perf_counter()
     ttft_ms = (token_times[0] - t_start) * 1000.0 if token_times else (t_end - t_start) * 1000.0
+    ttfat_ms = (t_first_answer - t_start) * 1000.0 if t_first_answer is not None else None
+    reasoning_ms = (t_first_answer - token_times[0]) * 1000.0 if (t_first_answer is not None and token_times) else None
     itls_ms = [(b - a) * 1000.0 for a, b in zip(token_times, token_times[1:])]
     decode_s = (token_times[-1] - token_times[0]) if len(token_times) >= 2 else 0.0
     chunk_tok_s = ((len(token_times) - 1) / decode_s) if decode_s > 0 else 0.0
@@ -587,12 +603,16 @@ def stream_chat_completion(
 
     diag = compute_decode_diagnostics(token_times, comp_toks)
     full_text = "".join(text_parts)
+    content_text = "".join(content_parts)
+    reasoning_text = "".join(reasoning_parts)
     out = {
         "n_chunks": len(token_times),
         "n_reasoning_chunks": n_reasoning_chunks,
         "n_content_chunks": n_content_chunks,
         **um,
         "ttft_ms": round(ttft_ms, 2),
+        "ttfat_ms": round(ttfat_ms, 2) if ttfat_ms is not None else None,
+        "reasoning_ms": round(reasoning_ms, 2) if reasoning_ms is not None else None,
         "itl_p50_ms": round(_percentile(itls_ms, 50), 2),
         "itl_p95_ms": round(_percentile(itls_ms, 95), 2),
         "itl_mean_ms": round(true_itl_mean_ms, 2),
@@ -600,10 +620,12 @@ def stream_chat_completion(
         "decode_tok_s": round(true_tok_s, 2),
         **diag,
         "e2e_ms": round((t_end - t_start) * 1000.0, 2),
-        "output_preview": full_text[:160],
+        "output_preview": (content_text or full_text)[:160],
     }
     if keep_full_text:
-        out["output_text"] = full_text
+        out["content_text"] = content_text
+        out["output_text"] = content_text if content_text else full_text
+        out["reasoning_text"] = reasoning_text
     return out
 
 

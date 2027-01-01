@@ -67,6 +67,8 @@ pub struct GenerateParams {
     pub temperature: f64,
     pub top_p: Option<f64>,
     pub top_k: Option<i32>,
+    pub repetition_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
     pub ignore_eos: bool,

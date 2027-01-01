@@ -2,7 +2,7 @@
 
 Checklist for publishing an attested Linux & Windows release of **`smiddy`** (`https://github.com/rje/smiddy`).
 
-## 1. Release Artifacts (`v3.1.1`)
+## 1. Release Artifacts (`<release_tag>`)
 
 Built strictly via manual `workflow_dispatch` in [release-native.yml](../.github/workflows/release-native.yml) (`sm_86;89;120a`, static `cudart`, `GLIBC <= 2.35`, zero Python):
 
@@ -27,16 +27,28 @@ Built strictly via manual `workflow_dispatch` in [release-native.yml](../.github
    ```bash
    CUDA_VISIBLE_DEVICES="" PYTHONPATH=src pytest -q
    ```
-3. Native C++/CUDA engine build (`sm_86;89;120a`, `SMIDDY_ENABLE_PDL=ON`) + local smoke test (`smiddy_default_config`, `smiddy_engine_create_ex`, `S=1` vs `PP2` exactness).
-4. Validate `docs/index.html` parses cleanly with zero unclosed tags.
-5. Verify no Vast.ai instances remain active (`python3 scripts/check_vast_budget.py --require-idle`) and `git status -s` is clean.
+3. Native C++/CUDA engine build (`sm_86;89;120a`, `SMIDDY_ENABLE_PDL=ON`) — 0 warnings, ZERO `libcublas`, `weight_archive_test` 100% PASS, local smoke test (`smiddy_default_config`, `smiddy_engine_create_ex`, `S=1` vs `PP2` exactness).
+4. **Model spec audit (required for any added/changed preset — see [MODEL_ONBOARDING.md](MODEL_ONBOARDING.md)):**
+   ```bash
+   python3 scripts/audit_model_spec.py /path/to/model_dir [...]
+   ```
+   Every `[WARN]` must be resolved or explicitly documented.
+5. **Automated release gate — MUST pass 100% across ALL supported presets (zero failures allowed before tagging):**
+   ```bash
+   python3 scripts/release_gate.py --models glimmer15,qwen4,gemma4,qwen3 --check-parity \
+     --out /mnt/data/smiddy/runs/local-5080/release_gate.json
+   ```
+   Includes drafter verification, thinking/TTFAT separation, live OpenAI `tools` round-trip, 4K prefix cache, **16K multi-turn (`>512`-tok Turn 3 ring wrap) prefix cache**, VRAM/RSS/decode floors, and exact greedy parity vs `SMIDDY_PREFIX_CACHE=0`.
+6. **Zero-flag user smoke test:** Boot `smiddy serve <preset>` with no override flags on the target VRAM tier and confirm healthy startup/context/headroom.
+7. Validate `docs/index.html` parses cleanly with zero unclosed tags.
+8. Verify no Vast.ai instances remain active (`python3 scripts/check_vast_budget.py --require-idle`) and `git status -s` is clean.
 
 ## 3. Publishing Steps
 
 Trigger the manual workflow on `main`:
 ```bash
 gh workflow run release-native.yml --ref main \
-  -f release_tag=v3.1.1 \
+  -f release_tag=v3.2.0 \
   -f publish_release=true \
   -f cuda_archs="86;89;120a"
 ```

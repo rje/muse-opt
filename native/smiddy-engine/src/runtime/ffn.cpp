@@ -1139,9 +1139,10 @@ cudaError_t RoutedMoeMlp::run(
             if (ce == cudaSuccess) ce = cudaEventRecord(ctx.exp_dma_ev[k], ctx.dma_stream);
           }
         }
-        auto run_cached_exp = [&](int k, bool overwrite) -> cudaError_t {
+        auto run_cached_exp = [&](int k) -> cudaError_t {
           size_t es = static_cast<size_t>(ctx.h_topk_ids_pin[k]);
           const uint8_t* rec = ctx.d_exp_cache + static_cast<size_t>(ctx.lru_use_slot[k]) * ctx.exp_cache_stride;
+          __nv_bfloat16* out_slot = ctx.exp_out_buf + static_cast<size_t>(k) * moe.H;
           cudaError_t re = cudaSuccess;
           if (moe.is_w4a4) {
             re = cuda::generic_marlin_w4a4b_w4a16_linear_bf16(
@@ -1159,7 +1160,7 @@ cudaError_t RoutedMoeMlp::run(
                   ctx.mid_buf,
                   reinterpret_cast<const uint4*>(rec + moe.off_dn_b),
                   reinterpret_cast<const uint4*>(rec + moe.off_dn_s),
-                  moe.down_s2 + es, ctx.exp_out_buf, 1, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base);
+                  moe.down_s2 + es, out_slot, 1, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base);
             }
           } else {
             re = cuda::marlin_w4a16_linear(
@@ -1177,26 +1178,23 @@ cudaError_t RoutedMoeMlp::run(
                   ctx.mid_buf,
                   reinterpret_cast<const uint4*>(rec + moe.off_dn_b),
                   reinterpret_cast<const uint4*>(rec + moe.off_dn_s),
-                  moe.down_s2 + es, false, ctx.exp_out_buf, 1, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base);
+                  moe.down_s2 + es, false, out_slot, 1, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base);
             }
-          }
-          if (re == cudaSuccess) {
-            re = cuda::generic_weighted_add_bf16(
-                ctx.exp_out_buf, ctx.h_topk_weights_pin[k], ctx.mlp_out, ctx.mc.hidden_size, overwrite, ctx.stream);
           }
           return re;
         };
-        bool first_accum = true;
         for (int k = 0; k < tk && ce == cudaSuccess; ++k) {
           if (ctx.lru_need_dma[k]) continue;
-          ce = run_cached_exp(k, first_accum);
-          first_accum = false;
+          ce = run_cached_exp(k);
         }
         for (int k = 0; k < tk && ce == cudaSuccess; ++k) {
           if (!ctx.lru_need_dma[k]) continue;
           ce = cudaStreamWaitEvent(ctx.stream, ctx.exp_dma_ev[k], 0);
-          if (ce == cudaSuccess) ce = run_cached_exp(k, first_accum);
-          first_accum = false;
+          if (ce == cudaSuccess) ce = run_cached_exp(k);
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_moe_reduce_weighted_bf16(
+              ctx.exp_out_buf, ctx.d_topk_weights, ctx.mlp_out, tk, ctx.mc.hidden_size, ctx.stream, 1);
         }
         for (int k = 0; k < tk; ++k) {
           ctx.lru_slot_pin[ctx.lru_use_slot[k]] = 0;
@@ -2243,11 +2241,17 @@ cudaError_t RoutedMoeMlp::run(
         static_cast<size_t>(max_sub_rows) * moe.moe_ffn <= ctx.w4a4_mid_cap_elems;
     std::chrono::steady_clock::time_point _twp0;
     const bool overlapped_router_wp = (!do_sp && ctx.router_done_ev != nullptr);
+    const bool use_f64_wp_acc = (ctx.mlp_out_f64 != nullptr);
+    const bool use_f32_wp_acc = (!use_f64_wp_acc && ctx.mlp_out_f32 != nullptr);
     if (overlapped_router_wp) {
       ce = cudaEventRecord(ctx.router_done_ev, ctx.stream);
       if (ce == cudaSuccess) ce = run_shared_now();
       if (ce == cudaSuccess) {
-        ce = cudaMemsetAsync(ctx.mlp_out, 0, size_t(M) * ctx.mc.hidden_size * sizeof(__nv_bfloat16), ctx.stream);
+        ce = use_f64_wp_acc
+            ? cudaMemsetAsync(ctx.mlp_out_f64, 0, size_t(M) * ctx.mc.hidden_size * sizeof(double), ctx.stream)
+            : (use_f32_wp_acc
+                ? cudaMemsetAsync(ctx.mlp_out_f32, 0, size_t(M) * ctx.mc.hidden_size * sizeof(float), ctx.stream)
+                : cudaMemsetAsync(ctx.mlp_out, 0, size_t(M) * ctx.mc.hidden_size * sizeof(__nv_bfloat16), ctx.stream));
       }
       if (use_w4a4_wp && ce == cudaSuccess) {
         ce = cuda::quant_bf16_to_nvfp4(
@@ -2255,7 +2259,11 @@ cudaError_t RoutedMoeMlp::run(
       }
       if (ce == cudaSuccess) ce = cudaEventSynchronize(ctx.router_done_ev);
     } else {
-      ce = cudaMemsetAsync(ctx.mlp_out, 0, size_t(M) * ctx.mc.hidden_size * sizeof(__nv_bfloat16), ctx.stream);
+      ce = use_f64_wp_acc
+          ? cudaMemsetAsync(ctx.mlp_out_f64, 0, size_t(M) * ctx.mc.hidden_size * sizeof(double), ctx.stream)
+          : (use_f32_wp_acc
+              ? cudaMemsetAsync(ctx.mlp_out_f32, 0, size_t(M) * ctx.mc.hidden_size * sizeof(float), ctx.stream)
+              : cudaMemsetAsync(ctx.mlp_out, 0, size_t(M) * ctx.mc.hidden_size * sizeof(__nv_bfloat16), ctx.stream));
       if (ce == cudaSuccess) ce = cudaStreamSynchronize(ctx.stream);
     }
     if (do_sp) _twp0 = std::chrono::steady_clock::now();
@@ -2810,24 +2818,62 @@ cudaError_t RoutedMoeMlp::run(
         }
         if (re == cudaSuccess) {
           if (use_gpu_wp) {
-            re = cuda::generic_moe_range_gather_add_bf16(
-                ctx.exp_out_buf,
-                ctx.d_exp_slot_ids,
-                ctx.d_topk_weights,
-                ctx.mlp_out,
-                M, tk, moe.H,
-                sb.b_begin, sb.batch_n,
-                ctx.stream);
+            re = use_f64_wp_acc
+                ? cuda::generic_moe_range_gather_add_f64(
+                      ctx.exp_out_buf,
+                      ctx.d_exp_slot_ids,
+                      ctx.d_topk_weights,
+                      ctx.mlp_out_f64,
+                      M, tk, moe.H,
+                      sb.b_begin, sb.batch_n,
+                      ctx.stream)
+                : (use_f32_wp_acc
+                    ? cuda::generic_moe_range_gather_add_f32(
+                          ctx.exp_out_buf,
+                          ctx.d_exp_slot_ids,
+                          ctx.d_topk_weights,
+                          ctx.mlp_out_f32,
+                          M, tk, moe.H,
+                          sb.b_begin, sb.batch_n,
+                          ctx.stream)
+                    : cuda::generic_moe_range_gather_add_bf16(
+                          ctx.exp_out_buf,
+                          ctx.d_exp_slot_ids,
+                          ctx.d_topk_weights,
+                          ctx.mlp_out,
+                          M, tk, moe.H,
+                          sb.b_begin, sb.batch_n,
+                          ctx.stream));
           } else {
-            re = cuda::generic_moe_segmented_add_bf16(
-                ctx.exp_out_buf,
-                ctx.d_red_meta + sb.red_meta_off * 3,
-                ctx.d_exp_slot_ids + sb.b_begin,
-                ctx.d_exp_weights + sb.b_begin,
-                ctx.mlp_out,
-                sb.n_red_groups,
-                moe.H,
-                ctx.stream);
+            re = use_f64_wp_acc
+                ? cuda::generic_moe_segmented_add_f64(
+                      ctx.exp_out_buf,
+                      ctx.d_red_meta + sb.red_meta_off * 3,
+                      ctx.d_exp_slot_ids + sb.b_begin,
+                      ctx.d_exp_weights + sb.b_begin,
+                      ctx.mlp_out_f64,
+                      sb.n_red_groups,
+                      moe.H,
+                      ctx.stream)
+                : (use_f32_wp_acc
+                    ? cuda::generic_moe_segmented_add_f32(
+                          ctx.exp_out_buf,
+                          ctx.d_red_meta + sb.red_meta_off * 3,
+                          ctx.d_exp_slot_ids + sb.b_begin,
+                          ctx.d_exp_weights + sb.b_begin,
+                          ctx.mlp_out_f32,
+                          sb.n_red_groups,
+                          moe.H,
+                          ctx.stream)
+                    : cuda::generic_moe_segmented_add_bf16(
+                          ctx.exp_out_buf,
+                          ctx.d_red_meta + sb.red_meta_off * 3,
+                          ctx.d_exp_slot_ids + sb.b_begin,
+                          ctx.d_exp_weights + sb.b_begin,
+                          ctx.mlp_out,
+                          sb.n_red_groups,
+                          moe.H,
+                          ctx.stream));
           }
         }
         return re;
@@ -2910,6 +2956,13 @@ cudaError_t RoutedMoeMlp::run(
         }
       } else if (!use_pf && ce == cudaSuccess && next_prefill_li >= 0 && M >= 512) {
         ce = start_prefill_cold_prefetch(ctx, next_prefill_li, 0);
+      }
+      if (ce == cudaSuccess && use_f64_wp_acc) {
+        ce = cuda::generic_f64_to_bf16(
+            ctx.mlp_out_f64, ctx.mlp_out, static_cast<size_t>(M) * static_cast<size_t>(moe.H), ctx.stream);
+      } else if (ce == cudaSuccess && use_f32_wp_acc) {
+        ce = cuda::generic_f32_to_bf16(
+            ctx.mlp_out_f32, ctx.mlp_out, static_cast<size_t>(M) * static_cast<size_t>(moe.H), ctx.stream);
       }
       return ce;
     }

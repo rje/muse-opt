@@ -147,7 +147,21 @@ std::unique_ptr<RuntimeContext> build_runtime(
     // Gemma-4's extreme pre_ffn_ln/down_proj activation outliers (|w| up to 512, input_scale up to 0.41)
     // corrupt sm_120a W4A4 prefill; default Gemma-4 to W4A16 (same speed-class at small M, 100% clean).
     const bool is_gemma4 = (mc.model_type.find("gemma4") != std::string::npos);
-    I->use_w4a4 = I->is_sm120 && !is_gemma4;
+    // Honor checkpoints calibrated specifically for W4A16_NVFP4 (no input_scale).
+    bool is_w4a16_nvfp4 = false;
+    if (cfg && cfg->ptd_path && cfg->ptd_path[0]) {
+      std::string p(cfg->ptd_path);
+      auto slash = p.find_last_of("/\\");
+      std::ifstream f_dir(p + "/hf_quant_config.json");
+      if (!f_dir.good() && slash != std::string::npos) {
+        f_dir.open(p.substr(0, slash) + "/hf_quant_config.json");
+      }
+      if (f_dir.good()) {
+        std::string qc((std::istreambuf_iterator<char>(f_dir)), std::istreambuf_iterator<char>());
+        if (qc.find("\"W4A16_NVFP4\"") != std::string::npos) is_w4a16_nvfp4 = true;
+      }
+    }
+    I->use_w4a4 = I->is_sm120 && !is_gemma4 && !is_w4a16_nvfp4;
     if (const char* we = std::getenv("SMIDDY_W4A4")) {
       if (std::string(we) == "0") I->use_w4a4 = false;
       else if (std::string(we) == "1" && I->is_sm120) I->use_w4a4 = true;
@@ -544,8 +558,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (lm_mode == "nvfp4") {
         want_quant_untied = true;
       } else if (lm_mode != "bf16" && uint64_t(elems) * 2ULL >= (256ULL << 20)) {
-        // Always quantize large (>=256 MiB) untied BF16/F32 lm_head to NVFP4 unless BF16 is requested.
-        want_quant_untied = true;
+        size_t cur_free = 0, cur_total = 0;
+        const uint64_t bf16_bytes = uint64_t(elems) * 2ULL;
+        const bool vram_tight =
+            (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) ||
+            (cur_free < bf16_bytes + base_reserve_bytes + remaining_kv_bytes + (2ULL << 30));
+        if (vram_tight) want_quant_untied = true;
       }
     }
     if (want_quant_untied) {
@@ -1370,6 +1388,17 @@ std::unique_ptr<RuntimeContext> build_runtime(
       (need_up_buf && !alloc_b(I->up_buf, std::max<size_t>(std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn), static_cast<size_t>(moe_mid_elems)))) ||
       !alloc_b(I->mid_buf, std::max<size_t>(std::max<size_t>(cm * I->max_ffn, tk_sz * I->max_ffn), static_cast<size_t>(moe_mid_elems))) ||
       !alloc_b(I->mlp_out, cm * mc.hidden_size) ||
+      (I->expert_pool_mode && [&]() {
+        if (cudaMalloc(&I->mlp_out_f64, cm * mc.hidden_size * sizeof(double)) != cudaSuccess) {
+          cudaGetLastError();
+          I->mlp_out_f64 = nullptr;
+          if (cudaMalloc(&I->mlp_out_f32, cm * mc.hidden_size * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            I->mlp_out_f32 = nullptr;
+          }
+        }
+        return false;
+      }()) ||
       !alloc_b(I->logits_bf16, mc.vocab_size) ||
       (has_drafter && !alloc_b(I->logits_bf16_batch, static_cast<size_t>(RuntimeContext::kMaxVerifyM) * mc.vocab_size)) ||
       cudaMalloc(&I->logits_f32, size_t(mc.vocab_size) * 4) != cudaSuccess ||

@@ -23,7 +23,7 @@ pub enum ModelPreset {
     Glimmer15,
     Qwen4,
     Gemma4,
-    Qwen3,
+    Qwen3Coder,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +65,7 @@ const ALL_PRESETS: &[ModelPreset] = &[
     ModelPreset::Glimmer15,
     ModelPreset::Qwen4,
     ModelPreset::Gemma4,
-    ModelPreset::Qwen3,
+    ModelPreset::Qwen3Coder,
 ];
 
 impl ModelPreset {
@@ -82,9 +82,10 @@ impl ModelPreset {
             "qwen4" | "qwen4-35b" | "qwen4-35b-a3b" | "qwen4-35b-a3b-nvfp4" => Ok(Self::Qwen4),
             "gemma4" | "gemma-4" | "gemma4-31b" | "gemma-4-31b" | "gemma-4-31b-it"
             | "gemma-4-31b-it-nvfp4" => Ok(Self::Gemma4),
-            "qwen3" | "qwen3-30b" | "qwen3-30b-a3b" | "qwen3-30b-a3b-fp4" => Ok(Self::Qwen3),
+            "qwen3-coder" | "qwen3_coder" | "qwen3-coder-30b" | "qwen3-coder-30b-a3b"
+            | "qwen3-coder-30b-a3b-instruct" => Ok(Self::Qwen3Coder),
             other => Err(format!(
-                "unknown model preset `{other}` (expected: glimmer15, qwen4, gemma4, qwen3)"
+                "unknown model preset `{other}` (expected: glimmer15, qwen4, gemma4, qwen3-coder)"
             )),
         }
     }
@@ -130,16 +131,16 @@ impl ModelPreset {
                 vram: "8 GB+ (offload) / 24 GB+ resident",
                 ram: "16 GB+ res. / 32 GB off.",
             },
-            Self::Qwen3 => PresetSpec {
-                preset: Self::Qwen3,
-                slug: "qwen3",
-                model_id: "qwen3-30b-a3b",
-                local_dir: "Qwen3-30B-A3B-FP4",
-                hf_repo: "nvidia/Qwen3-30B-A3B-FP4",
-                assistant_repo: Some("RedHatAI/Qwen3-30B-A3B-speculator.dflash"),
+            Self::Qwen3Coder => PresetSpec {
+                preset: Self::Qwen3Coder,
+                slug: "qwen3-coder",
+                model_id: "qwen3-coder-30b-a3b",
+                local_dir: "Qwen3-Coder-30B-A3B-Instruct-NVFP4",
+                hf_repo: "Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4",
+                assistant_repo: Some("z-lab/Qwen3-Coder-30B-A3B-DFlash"),
                 extra_files: &[],
                 custom_quant: false,
-                disk: "~18 GB",
+                disk: "~19 GB",
                 vram: "8 GB+ (offload) / 24 GB+ resident",
                 ram: "16 GB+ res. / 48–64 GB off.",
             },
@@ -672,9 +673,20 @@ mod tests {
         assert_eq!(ModelPreset::parse("Qwen4-35B-A3B-NVFP4").unwrap(), ModelPreset::Qwen4);
         assert_eq!(ModelPreset::parse("gemma4").unwrap(), ModelPreset::Gemma4);
         assert_eq!(ModelPreset::parse("gemma-4-31b-it").unwrap(), ModelPreset::Gemma4);
-        assert_eq!(ModelPreset::parse("qwen3").unwrap(), ModelPreset::Qwen3);
-        assert_eq!(ModelPreset::parse("qwen3-30b-a3b-fp4").unwrap(), ModelPreset::Qwen3);
+        assert_eq!(ModelPreset::parse("qwen3-coder").unwrap(), ModelPreset::Qwen3Coder);
+        assert_eq!(ModelPreset::parse("qwen3_coder").unwrap(), ModelPreset::Qwen3Coder);
+        assert_eq!(
+            ModelPreset::parse("qwen3-coder-30b-a3b-instruct").unwrap(),
+            ModelPreset::Qwen3Coder
+        );
+        assert!(ModelPreset::parse("qwen3").is_err());
         assert!(ModelPreset::parse("llama99").is_err());
+
+        let q3c = ModelPreset::Qwen3Coder.spec();
+        assert_eq!(q3c.hf_repo, "Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4");
+        assert_eq!(q3c.local_dir, "Qwen3-Coder-30B-A3B-Instruct-NVFP4");
+        assert_eq!(q3c.assistant_repo, Some("z-lab/Qwen3-Coder-30B-A3B-DFlash"));
+        assert!(!q3c.custom_quant);
 
         let q4 = ModelPreset::Qwen4.spec();
         assert_eq!(q4.extra_files.len(), 2);
@@ -683,7 +695,6 @@ mod tests {
         assert_eq!(q4.extra_files[1].local_name, "chat_template.jinja");
         assert_eq!(q4.assistant_repo, Some("RadixArk/Qwen4-35B-A3B-Dflash2"));
         assert!(q4.custom_quant);
-        assert!(!ModelPreset::Qwen3.spec().custom_quant);
     }
 
     #[test]

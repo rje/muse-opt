@@ -99,6 +99,9 @@ struct PleNgramModule {
   PleNgramModule& operator=(const PleNgramModule&) = delete;
   void free_all();
   void reset_state(cudaStream_t st);
+  size_t state_bytes() const;
+  cudaError_t save_state_to_host(void* dst, std::vector<int32_t>& out_prev, cudaStream_t st) const;
+  cudaError_t load_state_from_host(const void* src, const std::vector<int32_t>& in_prev, cudaStream_t st);
 
   // Hoisted host-side n-gram hash + gather + async H2D into ctx.ple_emb_buf.
   // Safe to call before CUDA graph capture/launch.

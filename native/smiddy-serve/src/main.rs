@@ -47,7 +47,7 @@ struct ModelsArgs {
 
 #[derive(Parser, Clone)]
 struct PullArgs {
-    /// Model preset (`glimmer15`, `qwen4`, `gemma4`, `qwen3`; defaults to `glimmer15`)
+    /// Model preset (`glimmer15`, `qwen4`, `gemma4`, `qwen3-coder`; defaults to `glimmer15`)
     preset: Option<String>,
     #[arg(long, default_value = "auto")]
     arch: String,
@@ -121,7 +121,7 @@ struct InfoArgs {
 
 #[derive(Parser, Clone)]
 struct ServeArgs {
-    /// Model preset (`glimmer15`, `qwen4`, `gemma4`, `qwen3`; defaults to `glimmer15` when --data-path is omitted)
+    /// Model preset (`glimmer15`, `qwen4`, `gemma4`, `qwen3-coder`; defaults to `glimmer15` when --data-path is omitted)
     preset: Option<String>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -393,6 +393,81 @@ fn resolve_native_auto_offload(
         off = (off + 4).min(104);
     }
     off
+}
+
+fn read_config_native_max_ctx(data_path: &Path) -> Option<u32> {
+    let cfg_path = if data_path.is_dir() {
+        data_path.join("config.json")
+    } else {
+        data_path.parent()?.join("config.json")
+    };
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let tc = val.get("text_config").unwrap_or(&val);
+    if tc.get("rope_scaling").is_some_and(|rs| !rs.is_null()) {
+        return None;
+    }
+    let max_pos = tc.get("max_position_embeddings")?.as_u64()?;
+    let clamped = max_pos.min(u32::MAX as u64) as u32;
+    (clamped >= 2048).then_some(clamped)
+}
+
+fn resolve_default_context(
+    preset: ModelPreset,
+    eff_vram_mib: u64,
+    tiered_256k: bool,
+    native_max_pos: Option<u32>,
+) -> u32 {
+    let base = match preset {
+        ModelPreset::Glimmer15 | ModelPreset::Qwen4 => {
+            if eff_vram_mib >= 14_000 || tiered_256k {
+                262_144
+            } else {
+                131_072
+            }
+        }
+        ModelPreset::Gemma4 | ModelPreset::Qwen3Coder => {
+            if eff_vram_mib >= 28_000 {
+                262_144
+            } else if eff_vram_mib >= 22_000 {
+                131_072
+            } else if eff_vram_mib >= 14_000 {
+                65_536
+            } else {
+                32_768
+            }
+        }
+    };
+    if let Some(max_pos) = native_max_pos {
+        base.min(max_pos)
+    } else {
+        base
+    }
+}
+
+fn extra_offload_for_used_vram(vram_total_mib: u64, vram_used_mib: u64) -> i32 {
+    if vram_total_mib >= 22_000 || vram_used_mib <= 100 {
+        0
+    } else {
+        ((vram_used_mib.saturating_sub(64) + 95) / 96) as i32
+    }
+}
+
+fn query_primary_gpu_used_mib(device_idx: usize) -> Option<u64> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "-i",
+            &device_idx.to_string(),
+            "--query-gpu=memory.used",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines().next()?.trim().parse::<u64>().ok()
 }
 
 fn is_generic_hf_model(data_path: &std::path::Path) -> bool {
@@ -722,7 +797,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.engine_lib.as_deref(),
                 &worker_dir,
             );
-            let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
+            let use_native = if preset != ModelPreset::Glimmer15 && args.backend.eq_ignore_ascii_case("auto") {
+                true
+            } else {
+                resolve_use_native(&args.backend, resolved_engine_lib.is_file())?
+            };
             if preset != ModelPreset::Glimmer15 && !use_native {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -799,7 +878,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.engine_lib.as_deref(),
                 &worker_dir,
             );
-            let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
+            let use_native = if active_preset.is_some_and(|p| p != ModelPreset::Glimmer15)
+                && args.backend.eq_ignore_ascii_case("auto")
+            {
+                true
+            } else {
+                resolve_use_native(&args.backend, resolved_engine_lib.is_file())?
+            };
             if let Some(preset) = active_preset {
                 if preset != ModelPreset::Glimmer15 && !use_native {
                     return Err(std::io::Error::new(
@@ -919,11 +1004,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let worker_bin = worker_dir.join("muse_glimmer_batching_worker");
+            let eff_vram_for_ctx = if split.devices.len() > 1 {
+                split.effective_vram_mib
+            } else {
+                gpu.vram_total_mib
+            };
+            let effective_context_override = args.context.or_else(|| {
+                let native_max_pos = read_config_native_max_ctx(&data_path);
+                Some(resolve_default_context(
+                    default_preset,
+                    eff_vram_for_ctx,
+                    args.tiered_256k,
+                    native_max_pos,
+                ))
+            });
             let plan = build_launch_plan(PlanOptions {
                 gpu: &gpu,
                 arch,
                 tier,
-                context_override: args.context,
+                context_override: effective_context_override,
                 max_sessions: args.concurrency.max(1),
                 tiered_256k: args.tiered_256k,
                 sam_63: args.sam_63,
@@ -965,7 +1064,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     let base = resolve_native_auto_offload(arch, eff_vram, max_ctx, want_vis, kv_dtype);
                     let has_comp_asst = has_companion_glimmer_assistant(&data_path);
-                    apply_companion_assistant_offload_bump(base, eff_vram, has_comp_asst)
+                    let bumped = apply_companion_assistant_offload_bump(base, eff_vram, has_comp_asst);
+                    let used_mib = if !multi_gpu && eff_vram < 22_000 {
+                        let dev = split.devices.first().copied().unwrap_or(0) as usize;
+                        query_primary_gpu_used_mib(dev).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let extra = extra_offload_for_used_vram(eff_vram, used_mib);
+                    if extra > 0 {
+                        info!("Primary GPU has {} MiB VRAM in use; bumping auto offload_mlps {} -> {}", used_mib, bumped, (bumped + extra).min(104));
+                    }
+                    (bumped + extra).min(104)
                 };
                 let offload = args.offload_mlps.unwrap_or(auto_offload);
                 let default_tree = resolve_native_default_tree(arch, eff_vram);
@@ -1057,6 +1167,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.chat_template.as_deref(),
                 Some(&tokenizer_path),
             )?;
+            let default_sampling = smiddy::server::DefaultSampling::from_model_dir(&data_path);
+            info!(
+                "Default sampling (when omitted by client): temp={}, top_p={:?}, top_k={:?}, rep_pen={:?}, pres_pen={:?}",
+                default_sampling.temperature,
+                default_sampling.top_p,
+                default_sampling.top_k,
+                default_sampling.repetition_penalty,
+                default_sampling.presence_penalty
+            );
             let state = AppState {
                 worker: worker.clone(),
                 renderer: Arc::new(renderer),
@@ -1065,6 +1184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 slots: Arc::new(Semaphore::new(args.concurrency.max(1) as usize)),
                 sessions: Arc::new(Mutex::new(SessionTable::new(args.concurrency.max(1) as usize))),
                 responses: Arc::new(Mutex::new(smiddy::responses::ResponseStore::new(256))),
+                default_sampling,
             };
 
             let app = build_router(state);
@@ -1124,6 +1244,13 @@ mod tests {
 
         // 12 GB Ampere (RTX 3060, v40b calibrated)
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, false, 1), 60);
+
+        // Desktop VRAM-in-use bump (< 22 GB only)
+        assert_eq!(extra_offload_for_used_vram(32_607, 600), 0);
+        assert_eq!(extra_offload_for_used_vram(16_303, 0), 0);
+        assert_eq!(extra_offload_for_used_vram(16_303, 100), 0);
+        assert_eq!(extra_offload_for_used_vram(16_303, 270), 3);
+        assert_eq!(extra_offload_for_used_vram(16_303, 500), 5);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 131_072, false, 1), 62);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 262_144, false, 1), 66);
         assert_eq!(resolve_native_auto_offload(Arch::Sm86, 12_288, 65_536, true, 1), 64);
@@ -1323,5 +1450,64 @@ mod tests {
         let sp = resolve_gpu_split_for("20,20", &gpus, None).unwrap();
         assert_eq!(sp.layer_counts, vec![20, 20]);
         assert!(resolve_gpu_split_for("20,20", &gpus, Some(52)).is_err());
+    }
+
+    #[test]
+    fn model_aware_default_context_cases() {
+        // Glimmer 1.5 & Qwen4: 256K on >=14 GB, 128K on 12 GB (or 256K with tiered_256k).
+        for preset in [ModelPreset::Glimmer15, ModelPreset::Qwen4] {
+            assert_eq!(resolve_default_context(preset, 12_288, false, None), 131_072);
+            assert_eq!(resolve_default_context(preset, 12_288, true, None), 262_144);
+            assert_eq!(resolve_default_context(preset, 16_303, false, Some(1_048_576)), 262_144);
+            assert_eq!(resolve_default_context(preset, 24_576, false, None), 262_144);
+            assert_eq!(resolve_default_context(preset, 32_607, false, None), 262_144);
+        }
+
+        // Gemma-4 & Qwen3-Coder: VRAM-scaled to keep KV cache balanced on 16-32 GB cards.
+        for preset in [ModelPreset::Gemma4, ModelPreset::Qwen3Coder] {
+            assert_eq!(resolve_default_context(preset, 12_288, false, Some(262_144)), 32_768);
+            assert_eq!(resolve_default_context(preset, 16_303, false, Some(262_144)), 65_536);
+            assert_eq!(resolve_default_context(preset, 24_576, false, Some(262_144)), 131_072);
+            assert_eq!(resolve_default_context(preset, 32_607, false, Some(262_144)), 262_144);
+        }
+
+        // DefaultSampling reads generation_config.json and honors explicit temperature=0.0 override.
+        let sbase = std::env::temp_dir().join(format!("smiddy_samp_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sbase);
+        std::fs::create_dir_all(&sbase).unwrap();
+        std::fs::write(
+            sbase.join("generation_config.json"),
+            r#"{"do_sample": true, "temperature": 0.7, "top_p": 0.8, "top_k": 20, "repetition_penalty": 1.05}"#,
+        )
+        .unwrap();
+        let ds = smiddy::server::DefaultSampling::from_model_dir(&sbase);
+        assert_eq!(ds.temperature, 0.7);
+        assert_eq!(ds.top_p, Some(0.8));
+        assert_eq!(ds.top_k, Some(20));
+        assert_eq!(ds.repetition_penalty, None);
+        assert_eq!(ds.resolve(None, None, None, None, None), (0.7, Some(0.8), Some(20), None, None));
+        assert_eq!(ds.resolve(None, None, None, Some(1.05), None), (0.7, Some(0.8), Some(20), Some(1.05), None));
+        assert_eq!(ds.resolve(Some(0.0), None, None, None, None), (0.0, None, None, None, None));
+        let _ = std::fs::remove_dir_all(&sbase);
+
+        // Explicit native_max_pos clamps lower; rope_scaling skips clamp in config reader.
+        assert_eq!(resolve_default_context(ModelPreset::Glimmer15, 32_607, false, Some(131_072)), 131_072);
+
+        let base = std::env::temp_dir().join(format!("smiddy_ctx_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"text_config": {"max_position_embeddings": 40960, "rope_scaling": null}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_config_native_max_ctx(&base), Some(40_960));
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"max_position_embeddings": 40960, "rope_scaling": {"type": "yarn", "factor": 4.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_config_native_max_ctx(&base), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

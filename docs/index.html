@@ -644,7 +644,7 @@
 <div id="copy-status" class="sr-only" aria-live="polite"></div>
 <nav aria-label="Primary">
   <div class="wrap nav-inner">
-    <a class="brand" href="#">smiddy <span class="brand-ver">v3.1.2</span></a>
+    <a class="brand" href="#">smiddy <span class="brand-ver">v3.2.0</span></a>
     <div class="nav-links">
       <a class="hide-sm" href="#expect">GPU Explorer</a>
       <a class="hide-sm" href="#models">Models</a>
@@ -659,10 +659,10 @@
   <div class="wrap">
     <div class="hero-grid">
       <div>
-        <span class="eyebrow">Local AI for NVIDIA RTX · v3.1.2</span>
+        <span class="eyebrow">Local AI for NVIDIA RTX · v3.2.0</span>
         <h1>Run Muse Glimmer 1.5 on the GPU you already own.</h1>
         <p class="lead">
-          Run Meta’s 30B Glimmer 1.5 — plus Qwen4, Gemma-4, and Qwen3 — locally on RTX 30, 40, and 50 cards. One command downloads your model and starts an OpenAI-compatible API — no Python or CUDA toolkit required.
+          Run Meta’s 30B Glimmer 1.5 — plus Qwen4, Gemma-4, and Qwen3-Coder — locally on RTX 30, 40, and 50 cards. One command downloads your model and starts an OpenAI-compatible API — no Python or CUDA toolkit required.
         </p>
         <div class="cta-row">
           <a class="btn btn-primary" href="#expect">Check my GPU →</a>
@@ -690,7 +690,7 @@
           <div class="term-logs">
             <div class="term-line">GPU: RTX 5080 (16 GB) · KV: nvfp4 · DFlash-2: 5L active</div>
             <div class="term-line">Peak RAM: 2.7 GiB (mmap evicted to 244 MiB)</div>
-            <div class="term-line">Worker ready (supports_image=false)</div>
+            <div class="term-line">Worker ready (text · pass --vision for images: +1.7 GB disk, ~1.6 GB VRAM)</div>
             <div class="term-line ok">smiddy listening on http://127.0.0.1:8000/v1</div>
           </div>
         </div>
@@ -774,11 +774,11 @@
         <button type="button" class="sub-tab" data-cmp="glimmer15" aria-pressed="false">Glimmer 1.5</button>
         <button type="button" class="sub-tab" data-cmp="qwen4" aria-pressed="false">Qwen4</button>
         <button type="button" class="sub-tab" data-cmp="gemma4" aria-pressed="false">Gemma-4</button>
-        <button type="button" class="sub-tab" data-cmp="qwen3" aria-pressed="false">Qwen3</button>
+        <button type="button" class="sub-tab" data-cmp="qwen3" aria-pressed="false">Qwen3-Coder</button>
       </div>
       <div id="compare-content"></div>
       <p class="note">
-        Greedy decoding (<code>temp=0</code>). Qwen4, Gemma-4, and Qwen3 use Q4 KV cache; Glimmer 1.5 uses auto KV (<code>NVFP4</code> below 22,000 MiB / 21.48 GiB effective VRAM, aggregate on split GPUs; <code>K8V4</code> at 22,000 MiB+). Values marked <code>*</code> are estimated or not directly polled via <code>VmRSS</code>. <code>RTX 3080 (10 GB)</code> and <code>RTX 4070 Super (12 GB)</code> fall between adjacent tested cards.
+        Greedy decoding (<code>temp=0</code>). Qwen4, Gemma-4, and Qwen3-Coder use Q4 KV cache; Glimmer 1.5 uses auto KV (<code>NVFP4</code> below 22,000 MiB / 21.48 GiB effective VRAM, aggregate on split GPUs; <code>K8V4</code> at 22,000 MiB+). Values marked <code>*</code> are estimated or not directly polled via <code>VmRSS</code>. Historical <code>v3.0.0</code> matrix rows under Qwen3-Coder reflect the retired <code>qwen3</code> checkpoint. <code>RTX 3080 (10 GB)</code> and <code>RTX 4070 Super (12 GB)</code> fall between adjacent tested cards.
       </p>
     </div>
   </div>
@@ -795,7 +795,7 @@
         <option value="glimmer15">Muse Glimmer 1.5</option>
         <option value="qwen4">Qwen4 35B</option>
         <option value="gemma4">Gemma-4 31B</option>
-        <option value="qwen3">Qwen3 30B</option>
+        <option value="qwen3">Qwen3-Coder 30B</option>
       </select>
       <span id="qs-sync-note">Synced with your GPU explorer recommendation.</span>
     </div>
@@ -804,12 +804,12 @@
       <div class="step">
         <span class="step-num">1</span>
         <h3>Download smiddy</h3>
-        <p>Grab the <code>v3.1.2</code> bundle and extract it. Requires RTX 30/40/50 (driver ≥ 580) and an AVX2 CPU.</p>
+        <p>Grab the <code>v3.2.0</code> bundle and extract it. Requires RTX 30/40/50 (driver ≥ 580) and an AVX2 CPU.</p>
         <div class="dl-stack">
-          <a class="btn btn-primary btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.2/smiddy-linux-x86_64-glibc235.tar.gz">Linux (.tar.gz)</a>
-          <a class="btn btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.1.2/smiddy-windows-x86_64.zip">Windows (.zip)</a>
+          <a class="btn btn-primary btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.2.0/smiddy-linux-x86_64-glibc235.tar.gz">Linux (.tar.gz)</a>
+          <a class="btn btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.2.0/smiddy-windows-x86_64.zip">Windows (.zip)</a>
         </div>
-        <p style="font-size:0.8rem;"><a href="https://github.com/rje/smiddy/releases/tag/v3.1.2">Release notes &amp; SHA-256 checksums</a> · Linux glibc ≥ 2.35 · Windows VC++ Redist 2015–2022</p>
+        <p style="font-size:0.8rem;"><a href="https://github.com/rje/smiddy/releases/tag/v3.2.0">Release notes &amp; SHA-256 checksums</a> · Linux glibc ≥ 2.35 · Windows VC++ Redist 2015–2022</p>
       </div>
 
       <div class="step">
@@ -973,26 +973,26 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
 
       <article class="model-card" data-card="qwen3">
         <div class="mc-head">
-          <h3>Qwen3 30B</h3>
-          <span class="mc-role">Smaller download</span>
+          <h3>Qwen3-Coder 30B</h3>
+          <span class="mc-role">Coding specialist · 256K ctx</span>
         </div>
-        <p class="mc-desc">Compact MoE using unmodified NVIDIA FP4 weights with high decode throughput. Best on 24 GB VRAM or 48–64 GB RAM when offloading.</p>
+        <p class="mc-desc">Upgraded in <code>v3.2.0</code> to <code>Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4</code> (<code>W4A16_NVFP4</code>, BF16 <code>lm_head</code>) with lossless <code>T&gt;0</code> DFlash speculative decoding (replaces retired <code>qwen3</code>).</p>
         <div class="mc-stats">
-          <div class="mc-stat"><span>Disk</span><strong>~18 GB</strong></div>
+          <div class="mc-stat"><span>Disk</span><strong>~19 GB</strong></div>
           <div class="mc-stat"><span>Min VRAM</span><strong>8 GB with offload</strong></div>
-          <div class="mc-stat"><span>Tested context</span><strong>32K</strong></div>
+          <div class="mc-stat"><span>16 GB default ctx</span><strong>64K (256K native)</strong></div>
         </div>
         <div class="mc-bottom">
           <div class="cmd-box">
             <div class="cmd-box-head">
               <span class="mc-os-lbl">Launch</span>
-              <button type="button" class="copy-btn mc-copy" data-model="qwen3" aria-label="Copy launch command for Qwen3 30B">Copy</button>
+              <button type="button" class="copy-btn mc-copy" data-model="qwen3" aria-label="Copy launch command for Qwen3-Coder 30B">Copy</button>
             </div>
-            <div class="cmd-box-body"><code class="mc-cmd" data-model="qwen3">./smiddy run qwen3</code></div>
+            <div class="cmd-box-body"><code class="mc-cmd" data-model="qwen3">./smiddy run qwen3-coder</code></div>
           </div>
           <details class="mc-spec">
             <summary>Technical specifications</summary>
-            <p>Unmodified stock <a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a> MoE (128 experts, top-8) with <code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code> 5-layer drafter. Offload keeps ~15 GiB pinned CUDA host buffers plus page-cached mmap weights.</p>
+            <p><a href="https://huggingface.co/Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4"><code>Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4</code></a> MoE (128 experts, top-8, <code>W4A16_NVFP4</code> auto-detected, BF16 <code>lm_head</code>) with <code>z-lab/Qwen3-Coder-30B-A3B-DFlash</code> (<code>K=7</code>). Parses XML <code>&lt;tool_call&gt;</code> and bare <code>&lt;function=...&gt;</code> tool blocks. Default sampling: <code>T=0.7, top_p=0.8, top_k=20</code>.</p>
           </details>
         </div>
       </article>
@@ -1003,7 +1003,37 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
 <section id="benchmarks">
   <div class="wrap">
     <h2>Highlights &amp; detailed benchmarks</h2>
-    <p class="sec-sub">In <code>v3.1.2</code>, Glimmer 1.5 evicts loaded mmap page cache (<code>−83.5%</code> peak RSS on RTX 5080) and Ampere defaults to <code>nvfp4</code> KV cache. Building on <code>v3.1.1</code> (DFlash-2 restored) and <code>v3.1.0</code> (direct-SSD Qwen4 streaming), every row below shows the exact release tested.</p>
+    <p class="sec-sub">In <code>v3.2.0</code>, all 4 presets pass a <strong>32/32 parity release gate</strong> (including 16K multi-turn SWA ring wrap and exact match vs uncached mode), deterministic <code>SMIDDY_EXPERT_POOL=1</code> MoE pooling, lossless <code>T&gt;0</code> speculative decoding, and an upgraded <code>qwen3-coder</code> preset. Pure LLM replay speed and end-to-end SWE-bench wall time are always reported separately below.</p>
+
+    <div class="table-wrap" style="margin-bottom:20px;">
+      <table>
+        <thead>
+          <tr><th colspan="7">Pure LLM 16K 6-Turn Coding-Agent Replay (RTX 5080, excludes external tool time)</th></tr>
+          <tr><th>Preset</th><th>Wall</th><th>Cache Hit</th><th>Cold / Cached TTFT p50</th><th>Overall Decode</th><th>Edit Decode</th><th>Peak VRAM</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong><code>glimmer15</code></strong></td><td class="num">21.93s</td><td class="num">80.2%</td><td class="num">2,681 / 369 ms</td><td class="num hl">227.4 tok/s</td><td class="num">213.3 tok/s</td><td class="num">15,902 MiB</td></tr>
+          <tr><td><strong><code>qwen4</code></strong></td><td class="num hl">18.26s</td><td class="num">80.5%</td><td class="num">2,713 / 170 ms</td><td class="num hl">256.8 tok/s</td><td class="num hl">242.3 tok/s</td><td class="num">15,634 MiB</td></tr>
+          <tr><td><strong><code>qwen3-coder</code></strong></td><td class="num">33.63s</td><td class="num hl">83.0% (T5 99.8%)</td><td class="num">2,464 / 318 ms</td><td class="num">130.4 tok/s</td><td class="num">208.5 tok/s</td><td class="num">15,398 MiB</td></tr>
+          <tr><td><strong><code>gemma4</code></strong></td><td class="num">91.08s</td><td class="num">80.4%</td><td class="num">11,314 / 1,850 ms</td><td class="num">53.5 tok/s</td><td class="num">78.1 tok/s</td><td class="num">15,746 MiB</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="table-wrap" style="margin-bottom:24px;">
+      <table>
+        <thead>
+          <tr><th colspan="6">SWE-bench Verified 30-Task E2E (RTX 5080, <code>mini-swe-agent</code> 3.1.0, incl. Docker/<code>pytest</code>)</th></tr>
+          <tr><th>Preset</th><th>Config</th><th>Resolved</th><th>Patches</th><th>Avg Steps</th><th>Median / Mean E2E Wall</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong><code>glimmer15</code></strong></td><td>131K, <code>re=xhigh</code>, <code>T=0.0</code></td><td class="num hl">27/30 (90.0%)</td><td class="num">30/30</td><td class="num">33.2</td><td class="num">61.5s / 73.5s</td></tr>
+          <tr><td><strong><code>qwen4</code></strong></td><td>256K, <code>re=high</code>, <code>T=0.0</code></td><td class="num hl">27/30 (90.0%)</td><td class="num">30/30</td><td class="num">26.3</td><td class="num hl">44.7s / 142.8s</td></tr>
+          <tr><td><strong><code>gemma4</code></strong></td><td>64K, <code>re=high</code>, <code>T=0.0</code></td><td class="num">23/30 (76.7%)</td><td class="num">29/30</td><td class="num">31.5</td><td class="num">172.6s / 209.3s</td></tr>
+          <tr><td><strong><code>qwen3-coder</code></strong></td><td>64K, <code>re=none</code>, <code>T=0.7</code>, <code>step=50</code></td><td class="num">8/30 (26.7%)</td><td class="num">15/30</td><td class="num">40.7</td><td class="num">57.4s / 95.7s</td></tr>
+        </tbody>
+      </table>
+    </div>
 
     <div class="highlight-box">
       <div class="bar-compare" aria-label="Glimmer 1.5 peak system RAM comparison on RTX 5080">
@@ -1063,11 +1093,11 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
                 <td>Upstream BF16/FP8 only; defaults to W4A16 on <code>sm_120a</code> for outliers.</td>
               </tr>
               <tr>
-                <td><code>qwen3</code></td>
-                <td><a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4"><code>nvidia/Qwen3-30B-A3B-FP4</code></a></td>
-                <td><span class="pill pill-ok" style="margin:0;">Stock FP4</span></td>
-                <td><code>RedHatAI/Qwen3-30B-A3B-speculator.dflash</code></td>
-                <td>Unmodified upstream NVIDIA NVFP4 checkpoint.</td>
+                <td><code>qwen3-coder</code></td>
+                <td><a href="https://huggingface.co/Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4"><code>Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4</code></a></td>
+                <td><span class="pill pill-ok" style="margin:0;">W4A16_NVFP4</span></td>
+                <td><code>z-lab/Qwen3-Coder-30B-A3B-DFlash</code></td>
+                <td>Auto-honors <code>W4A16_NVFP4</code> + BF16 <code>lm_head</code>; replaces retired <code>qwen3</code>.</td>
               </tr>
               <tr>
                 <td><code>glimmer15</code></td>
@@ -1171,9 +1201,10 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
       </details>
 
       <details class="acc" id="changelog">
-        <summary>Release changelog (v3.1.2, v3.1.1, v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
+        <summary>Release changelog (v3.2.0, v3.1.2, v3.1.1, v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
         <div class="acc-body">
           <ul>
+            <li><strong><code>v3.2.0</code>:</strong> Replaced retired <code>qwen3</code> with <code>qwen3-coder</code> backed by <code>Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4</code> (<code>W4A16_NVFP4</code> auto-detected, BF16 <code>lm_head</code> preserved when VRAM permits, <code>z-lab/Qwen3-Coder-30B-A3B-DFlash</code> K=7; SWE-bench Verified doubled <code>4/30 → 8/30</code>). Fixed <code>SMIDDY_EXPERT_POOL=1</code> non-determinism via FP64 Warm Pool Prefill accumulation, opt-in <code>SMIDDY_MOE_MISS_SPLITK</code>, canonical <code>M==1</code> LRU FP32 reduction, and consistent <code>d_verify_pos</code> in verify warmup. Added lossless <code>T&gt;0</code> speculative decoding, OpenAI <code>presence_penalty</code> / recent-window <code>repetition_penalty</code>, model-aware default context limits, uncapped default <code>max_tokens</code>, bare <code>&lt;function=...&gt;</code> XML tool-call parsing, and DFlash prefix-cache reuse clamping (Turn 5 hit <code>0% → 99.8%</code>). Passed <strong>32/32</strong> 4-model parity release gate; Glimmer 1.5 and Qwen4 both hit <strong>27/30 (90.0%)</strong> on SWE-bench Verified, Gemma-4 hit <strong>23/30 (76.7%)</strong>.</li>
             <li><strong><code>v3.1.2</code>:</strong> Evicts Glimmer 1.5 source mmap page cache (<code>MADV_DONTNEED</code> preserving <code>embed_q</code>, <code>embed_s</code>, and selector codebooks), cutting RTX 5080 peak RSS <code>16.5 → 2.7 GiB</code> (<code>−83.5%</code>; steady file cache <code>244 MiB</code>, <code>0.0 MiB</code> VRAM Δ). Changed <code>sm_86</code> (Ampere) auto KV default from <code>k8v4</code> to <code>nvfp4</code>. Swept remaining Glimmer 1.5 rigs on Vast.ai: <code>1×3070</code> (<code>5.0 GiB</code> VRAM, <code>12.0 GiB</code> RSS), <code>2×3060</code> (<code>52–61 tok/s</code>, <code>24K: 69</code>), <code>2×3090</code> (<code>128–137 tok/s</code> @ 128K, <code>96K: 128</code>), and <code>2×4090</code> (<code>212–297 tok/s</code> @ 128K, <code>96K: 253</code>).</li>
             <li><strong><code>v3.1.1</code>:</strong> Fixed a regression introduced after <code>v2.0.1</code> where <code>archive_has_draft</code> missed PyTorch-parametrized <code>draft.fc.parametrizations.weight.original0</code> inside Glimmer 1.5 <code>.ptd</code> archives, disabling embedded DFlash-2 on <code>v3.0.0</code>/<code>v3.1.0</code>. Added explicit startup draft logging, a loud warning if <code>draft.hidden_norm.weight</code> is present without a recognized <code>draft.fc.*</code> tensor, unit tests in <code>weight_archive_test</code> (66/66), and synced <code>smiddy models</code> hardware guidance. Verified on Vast.ai: RTX 5080 short decode jumped <code>57 → 231–308 tok/s</code> (24K NIAH <code>541 tok/s</code> PASS), RTX 4090 <code>63 → 252–298 tok/s</code> (<code>565 tok/s</code> PASS), and RTX 5090 <code>106 → 337–619 tok/s</code> (<code>890 tok/s</code> PASS).</li>
             <li><strong><code>v3.1.0</code>:</strong> Added direct-SSD PLE streaming for Qwen4 (<code>--ple-stream auto|on|off</code>, <code>--ple-cache-mb &lt;N&gt;</code>) with Linux <code>O_DIRECT</code> / Windows <code>FILE_FLAG_NO_BUFFERING</code>, 16-thread read pool, 512 MB hot cache, and prefill batch dedup, plus incremental per-layer interior <code>MADV_DONTNEED</code> load-spike fix. Verified on Vast.ai: RTX 5080 (30 GB RAM, <code>auto</code>) cut peak RAM <code>54.7 → 18.1 GiB</code> (<code>17.4 GiB</code> steady, <code>16.3K</code> prefill, <code>153–235 tok/s</code>); forced A/B on RTX 5070 Ti (125 GiB host, 89 GiB avail.) matched <code>775/775</code> chars (<code>10.2K</code> prefill, <code>204–371 tok/s</code>).</li>
@@ -1192,10 +1223,10 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/smiddy">GitHub</a>
-      <a href="https://github.com/rje/smiddy/releases/tag/v3.1.2">Releases</a>
+      <a href="https://github.com/rje/smiddy/releases/tag/v3.2.0">Releases</a>
       <a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4">Qwen4-NVFP4</a>
       <a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4">Gemma-4-NVFP4</a>
-      <a href="https://huggingface.co/nvidia/Qwen3-30B-A3B-FP4">Qwen3-FP4</a>
+      <a href="https://huggingface.co/Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4">Qwen3-Coder-NVFP4</a>
       <a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA">Glimmer 1.5 Mirror</a>
       <a href="https://github.com/rje/smiddy/blob/main/docs/ENGINE_COMPARISON_RESULTS.md">Engine Shootout</a>
     </div>
@@ -1217,9 +1248,9 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
       disk: "~21 GB", quant: "Custom NVFP4 (W4A16 on sm_120a)", drafter: "google/gemma-4-31b-it-assistant (4L MTP)"
     },
     qwen3: {
-      id: "qwen3", name: "Qwen3 30B", shortName: "Qwen3", slug: "qwen3",
-      modelId: "qwen3-30b-a3b", role: "Smaller download",
-      disk: "~18 GB", quant: "Stock NVIDIA FP4", drafter: "RedHatAI/Qwen3-30B-A3B-speculator.dflash"
+      id: "qwen3", name: "Qwen3-Coder 30B", shortName: "Qwen3-Coder", slug: "qwen3-coder",
+      modelId: "qwen3-coder-30b-a3b", role: "Coding specialist · 256K ctx",
+      disk: "~19 GB", quant: "W4A16_NVFP4 (BF16 lm_head)", drafter: "z-lab/Qwen3-Coder-30B-A3B-DFlash"
     },
     glimmer15: {
       id: "glimmer15", name: "Glimmer 1.5", shortName: "Glimmer 1.5", slug: "glimmer15",

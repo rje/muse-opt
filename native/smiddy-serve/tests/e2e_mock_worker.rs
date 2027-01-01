@@ -105,6 +105,7 @@ for line in sys.stdin:
         slots: Arc::new(Semaphore::new(max_sessions as usize)),
         sessions: Arc::new(Mutex::new(SessionTable::new(max_sessions as usize))),
         responses: Arc::new(Mutex::new(smiddy::responses::ResponseStore::new(64))),
+        default_sampling: smiddy::server::DefaultSampling::default(),
     };
     (build_router(state), worker)
 }

@@ -12192,6 +12192,443 @@ cudaError_t generic_moe_range_gather_add_bf16(
   return cudaGetLastError();
 }
 
+__global__ void generic_moe_segmented_add_f32_vec8_kernel(
+    const uint4* __restrict__ src_exp_out,
+    const int32_t* __restrict__ d_red_meta,
+    const int32_t* __restrict__ d_red_src,
+    const float* __restrict__ d_red_w,
+    float* __restrict__ dst_mlp_out_f32,
+    int H8) {
+  int g = blockIdx.x;
+  int dst_m = d_red_meta[g * 3 + 0];
+  int src_off = d_red_meta[g * 3 + 1];
+  int cnt = d_red_meta[g * 3 + 2];
+  float* d_row = dst_mlp_out_f32 + static_cast<size_t>(dst_m) * (H8 << 3);
+  for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+    float* dp = d_row + (i << 3);
+    float4 d0 = *reinterpret_cast<const float4*>(dp);
+    float4 d1 = *reinterpret_cast<const float4*>(dp + 4);
+    for (int j = 0; j < cnt; ++j) {
+      int sr = d_red_src[src_off + j];
+      float w = d_red_w[src_off + j];
+      uint4 su = src_exp_out[static_cast<size_t>(sr) * H8 + i];
+      const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&su);
+      float2 s0 = __bfloat1622float2(s2[0]);
+      float2 s1 = __bfloat1622float2(s2[1]);
+      float2 s2f = __bfloat1622float2(s2[2]);
+      float2 s3 = __bfloat1622float2(s2[3]);
+      d0.x = fmaf(w, s0.x, d0.x); d0.y = fmaf(w, s0.y, d0.y);
+      d0.z = fmaf(w, s1.x, d0.z); d0.w = fmaf(w, s1.y, d0.w);
+      d1.x = fmaf(w, s2f.x, d1.x); d1.y = fmaf(w, s2f.y, d1.y);
+      d1.z = fmaf(w, s3.x, d1.z); d1.w = fmaf(w, s3.y, d1.w);
+    }
+    *reinterpret_cast<float4*>(dp) = d0;
+    *reinterpret_cast<float4*>(dp + 4) = d1;
+  }
+}
+
+__global__ void generic_moe_segmented_add_f32_scalar_kernel(
+    const __nv_bfloat16* __restrict__ src_exp_out,
+    const int32_t* __restrict__ d_red_meta,
+    const int32_t* __restrict__ d_red_src,
+    const float* __restrict__ d_red_w,
+    float* __restrict__ dst_mlp_out_f32,
+    int H) {
+  int g = blockIdx.x;
+  int dst_m = d_red_meta[g * 3 + 0];
+  int src_off = d_red_meta[g * 3 + 1];
+  int cnt = d_red_meta[g * 3 + 2];
+  float* d_row = dst_mlp_out_f32 + static_cast<size_t>(dst_m) * H;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    float acc = d_row[i];
+    for (int j = 0; j < cnt; ++j) {
+      int sr = d_red_src[src_off + j];
+      float w = d_red_w[src_off + j];
+      acc = fmaf(w, __bfloat162float(src_exp_out[static_cast<size_t>(sr) * H + i]), acc);
+    }
+    d_row[i] = acc;
+  }
+}
+
+cudaError_t generic_moe_segmented_add_f32(
+    const __nv_bfloat16* src_exp_out,
+    const int32_t* d_red_meta,
+    const int32_t* d_red_src,
+    const float* d_red_w,
+    float* dst_mlp_out_f32,
+    int n_groups,
+    int H,
+    cudaStream_t stream) {
+  if (n_groups == 0) return cudaSuccess;
+  if (!src_exp_out || !d_red_meta || !d_red_src || !d_red_w || !dst_mlp_out_f32 || n_groups < 0 || H <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  constexpr int threads = 256;
+  bool aligned16 = ((reinterpret_cast<uintptr_t>(src_exp_out) | reinterpret_cast<uintptr_t>(dst_mlp_out_f32)) & 15u) == 0;
+  if ((H & 7) == 0 && aligned16) {
+    generic_moe_segmented_add_f32_vec8_kernel<<<n_groups, threads, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src_exp_out),
+        d_red_meta, d_red_src, d_red_w,
+        dst_mlp_out_f32, H >> 3);
+  } else {
+    generic_moe_segmented_add_f32_scalar_kernel<<<n_groups, threads, 0, stream>>>(
+        src_exp_out, d_red_meta, d_red_src, d_red_w, dst_mlp_out_f32, H);
+  }
+  return cudaGetLastError();
+}
+
+__global__ void __launch_bounds__(256)
+generic_moe_range_gather_add_f32_kernel(
+    const uint4* __restrict__ exp_out,
+    const int32_t* __restrict__ d_tok_slots,
+    const float* __restrict__ d_topk_weights,
+    float* __restrict__ mlp_out_f32,
+    int tk,
+    int H8,
+    int b_begin,
+    int b_end) {
+  __shared__ int32_t s_rel[16];
+  __shared__ float s_w[16];
+  __shared__ int s_cnt;
+
+  const int m = blockIdx.x;
+  if (threadIdx.x == 0) {
+    const int32_t* ts = d_tok_slots + static_cast<size_t>(m) * tk;
+    const float* tw = d_topk_weights + static_cast<size_t>(m) * tk;
+    int c = 0;
+    for (int k = 0; k < tk; ++k) {
+      int pos = ts[k];
+      if (pos >= b_begin && pos < b_end) {
+        s_rel[c] = pos - b_begin;
+        s_w[c] = tw[k];
+        ++c;
+      }
+    }
+    s_cnt = c;
+  }
+  __syncthreads();
+
+  const int cnt = s_cnt;
+  if (cnt == 0) return;
+
+  float* d_row = mlp_out_f32 + static_cast<size_t>(m) * (H8 << 3);
+  for (int h8 = threadIdx.x; h8 < H8; h8 += 256) {
+    float* dp = d_row + (h8 << 3);
+    float4 d0 = *reinterpret_cast<const float4*>(dp);
+    float4 d1 = *reinterpret_cast<const float4*>(dp + 4);
+    for (int j = 0; j < cnt; ++j) {
+      uint4 su = exp_out[static_cast<size_t>(s_rel[j]) * H8 + h8];
+      float w = s_w[j];
+      const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&su);
+      float2 s0 = __bfloat1622float2(s2[0]);
+      float2 s1 = __bfloat1622float2(s2[1]);
+      float2 s2f = __bfloat1622float2(s2[2]);
+      float2 s3 = __bfloat1622float2(s2[3]);
+      d0.x = fmaf(w, s0.x, d0.x); d0.y = fmaf(w, s0.y, d0.y);
+      d0.z = fmaf(w, s1.x, d0.z); d0.w = fmaf(w, s1.y, d0.w);
+      d1.x = fmaf(w, s2f.x, d1.x); d1.y = fmaf(w, s2f.y, d1.y);
+      d1.z = fmaf(w, s3.x, d1.z); d1.w = fmaf(w, s3.y, d1.w);
+    }
+    *reinterpret_cast<float4*>(dp) = d0;
+    *reinterpret_cast<float4*>(dp + 4) = d1;
+  }
+}
+
+cudaError_t generic_moe_range_gather_add_f32(
+    const __nv_bfloat16* exp_out,
+    const int32_t* d_tok_slots,
+    const float* d_topk_weights,
+    float* mlp_out_f32,
+    int M,
+    int tk,
+    int H,
+    int b_begin,
+    int batch_n,
+    cudaStream_t stream) {
+  if (M == 0 || batch_n == 0) return cudaSuccess;
+  if (!exp_out || !d_tok_slots || !d_topk_weights || !mlp_out_f32 ||
+      M < 0 || tk <= 0 || tk > 16 || H <= 0 || (H & 7) != 0 || batch_n < 0) {
+    return cudaErrorInvalidValue;
+  }
+  generic_moe_range_gather_add_f32_kernel<<<M, 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(exp_out),
+      d_tok_slots, d_topk_weights,
+      mlp_out_f32,
+      tk, H >> 3, b_begin, b_begin + batch_n);
+  return cudaGetLastError();
+}
+
+__global__ void generic_f32_to_bf16_vec8_kernel(
+    const float* __restrict__ src,
+    uint4* __restrict__ dst,
+    size_t n_vec8) {
+  size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_vec8) return;
+  const float4 f0 = *reinterpret_cast<const float4*>(src + (i << 3));
+  const float4 f1 = *reinterpret_cast<const float4*>(src + (i << 3) + 4);
+  __nv_bfloat162 o2[4];
+  o2[0] = __floats2bfloat162_rn(f0.x, f0.y);
+  o2[1] = __floats2bfloat162_rn(f0.z, f0.w);
+  o2[2] = __floats2bfloat162_rn(f1.x, f1.y);
+  o2[3] = __floats2bfloat162_rn(f1.z, f1.w);
+  dst[i] = *reinterpret_cast<const uint4*>(o2);
+}
+
+__global__ void generic_f32_to_bf16_scalar_kernel(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    size_t n) {
+  size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
+cudaError_t generic_f32_to_bf16(
+    const float* src,
+    __nv_bfloat16* dst,
+    size_t n_elems,
+    cudaStream_t stream) {
+  if (n_elems == 0) return cudaSuccess;
+  if (!src || !dst) return cudaErrorInvalidValue;
+  bool aligned16 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0;
+  if ((n_elems & 7ULL) == 0ULL && aligned16) {
+    size_t nv = n_elems >> 3;
+    int blocks = static_cast<int>((nv + 255ULL) >> 8);
+    generic_f32_to_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(src, reinterpret_cast<uint4*>(dst), nv);
+  } else {
+    int blocks = static_cast<int>((n_elems + 255ULL) >> 8);
+    generic_f32_to_bf16_scalar_kernel<<<blocks, 256, 0, stream>>>(src, dst, n_elems);
+  }
+  return cudaGetLastError();
+}
+
+__global__ void generic_moe_segmented_add_f64_vec8_kernel(
+    const uint4* __restrict__ src_exp_out,
+    const int32_t* __restrict__ d_red_meta,
+    const int32_t* __restrict__ d_red_src,
+    const float* __restrict__ d_red_w,
+    double* __restrict__ dst_mlp_out_f64,
+    int H8) {
+  int g = blockIdx.x;
+  int dst_m = d_red_meta[g * 3 + 0];
+  int src_off = d_red_meta[g * 3 + 1];
+  int cnt = d_red_meta[g * 3 + 2];
+  double* d_row = dst_mlp_out_f64 + static_cast<size_t>(dst_m) * (H8 << 3);
+  for (int i = threadIdx.x; i < H8; i += blockDim.x) {
+    double2* dp = reinterpret_cast<double2*>(d_row + (i << 3));
+    double2 d0 = dp[0];
+    double2 d1 = dp[1];
+    double2 d2 = dp[2];
+    double2 d3 = dp[3];
+    for (int j = 0; j < cnt; ++j) {
+      int sr = d_red_src[src_off + j];
+      double w = static_cast<double>(d_red_w[src_off + j]);
+      uint4 su = src_exp_out[static_cast<size_t>(sr) * H8 + i];
+      const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&su);
+      float2 s0 = __bfloat1622float2(s2[0]);
+      float2 s1 = __bfloat1622float2(s2[1]);
+      float2 s2f = __bfloat1622float2(s2[2]);
+      float2 s3 = __bfloat1622float2(s2[3]);
+      d0.x = fma(w, static_cast<double>(s0.x), d0.x);
+      d0.y = fma(w, static_cast<double>(s0.y), d0.y);
+      d1.x = fma(w, static_cast<double>(s1.x), d1.x);
+      d1.y = fma(w, static_cast<double>(s1.y), d1.y);
+      d2.x = fma(w, static_cast<double>(s2f.x), d2.x);
+      d2.y = fma(w, static_cast<double>(s2f.y), d2.y);
+      d3.x = fma(w, static_cast<double>(s3.x), d3.x);
+      d3.y = fma(w, static_cast<double>(s3.y), d3.y);
+    }
+    dp[0] = d0;
+    dp[1] = d1;
+    dp[2] = d2;
+    dp[3] = d3;
+  }
+}
+
+__global__ void generic_moe_segmented_add_f64_scalar_kernel(
+    const __nv_bfloat16* __restrict__ src_exp_out,
+    const int32_t* __restrict__ d_red_meta,
+    const int32_t* __restrict__ d_red_src,
+    const float* __restrict__ d_red_w,
+    double* __restrict__ dst_mlp_out_f64,
+    int H) {
+  int g = blockIdx.x;
+  int dst_m = d_red_meta[g * 3 + 0];
+  int src_off = d_red_meta[g * 3 + 1];
+  int cnt = d_red_meta[g * 3 + 2];
+  double* d_row = dst_mlp_out_f64 + static_cast<size_t>(dst_m) * H;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    double acc = d_row[i];
+    for (int j = 0; j < cnt; ++j) {
+      int sr = d_red_src[src_off + j];
+      double w = static_cast<double>(d_red_w[src_off + j]);
+      acc = fma(w, static_cast<double>(__bfloat162float(src_exp_out[static_cast<size_t>(sr) * H + i])), acc);
+    }
+    d_row[i] = acc;
+  }
+}
+
+cudaError_t generic_moe_segmented_add_f64(
+    const __nv_bfloat16* src_exp_out,
+    const int32_t* d_red_meta,
+    const int32_t* d_red_src,
+    const float* d_red_w,
+    double* dst_mlp_out_f64,
+    int n_groups,
+    int H,
+    cudaStream_t stream) {
+  if (n_groups == 0) return cudaSuccess;
+  if (!src_exp_out || !d_red_meta || !d_red_src || !d_red_w || !dst_mlp_out_f64 || n_groups < 0 || H <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  constexpr int threads = 256;
+  bool aligned16 = ((reinterpret_cast<uintptr_t>(src_exp_out) | reinterpret_cast<uintptr_t>(dst_mlp_out_f64)) & 15u) == 0;
+  if ((H & 7) == 0 && aligned16) {
+    generic_moe_segmented_add_f64_vec8_kernel<<<n_groups, threads, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src_exp_out),
+        d_red_meta, d_red_src, d_red_w,
+        dst_mlp_out_f64, H >> 3);
+  } else {
+    generic_moe_segmented_add_f64_scalar_kernel<<<n_groups, threads, 0, stream>>>(
+        src_exp_out, d_red_meta, d_red_src, d_red_w, dst_mlp_out_f64, H);
+  }
+  return cudaGetLastError();
+}
+
+__global__ void __launch_bounds__(256)
+generic_moe_range_gather_add_f64_kernel(
+    const uint4* __restrict__ exp_out,
+    const int32_t* __restrict__ d_tok_slots,
+    const float* __restrict__ d_topk_weights,
+    double* __restrict__ mlp_out_f64,
+    int tk,
+    int H8,
+    int b_begin,
+    int b_end) {
+  __shared__ int32_t s_rel[16];
+  __shared__ float s_w[16];
+  __shared__ int s_cnt;
+
+  const int m = blockIdx.x;
+  if (threadIdx.x == 0) {
+    const int32_t* ts = d_tok_slots + static_cast<size_t>(m) * tk;
+    const float* tw = d_topk_weights + static_cast<size_t>(m) * tk;
+    int c = 0;
+    for (int k = 0; k < tk; ++k) {
+      int pos = ts[k];
+      if (pos >= b_begin && pos < b_end) {
+        s_rel[c] = pos - b_begin;
+        s_w[c] = tw[k];
+        ++c;
+      }
+    }
+    s_cnt = c;
+  }
+  __syncthreads();
+
+  const int cnt = s_cnt;
+  if (cnt == 0) return;
+
+  double* d_row = mlp_out_f64 + static_cast<size_t>(m) * (H8 << 3);
+  for (int h8 = threadIdx.x; h8 < H8; h8 += 256) {
+    double2* dp = reinterpret_cast<double2*>(d_row + (h8 << 3));
+    double2 d0 = dp[0];
+    double2 d1 = dp[1];
+    double2 d2 = dp[2];
+    double2 d3 = dp[3];
+    for (int j = 0; j < cnt; ++j) {
+      uint4 su = exp_out[static_cast<size_t>(s_rel[j]) * H8 + h8];
+      double w = static_cast<double>(s_w[j]);
+      const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&su);
+      float2 s0 = __bfloat1622float2(s2[0]);
+      float2 s1 = __bfloat1622float2(s2[1]);
+      float2 s2f = __bfloat1622float2(s2[2]);
+      float2 s3 = __bfloat1622float2(s2[3]);
+      d0.x = fma(w, static_cast<double>(s0.x), d0.x);
+      d0.y = fma(w, static_cast<double>(s0.y), d0.y);
+      d1.x = fma(w, static_cast<double>(s1.x), d1.x);
+      d1.y = fma(w, static_cast<double>(s1.y), d1.y);
+      d2.x = fma(w, static_cast<double>(s2f.x), d2.x);
+      d2.y = fma(w, static_cast<double>(s2f.y), d2.y);
+      d3.x = fma(w, static_cast<double>(s3.x), d3.x);
+      d3.y = fma(w, static_cast<double>(s3.y), d3.y);
+    }
+    dp[0] = d0;
+    dp[1] = d1;
+    dp[2] = d2;
+    dp[3] = d3;
+  }
+}
+
+cudaError_t generic_moe_range_gather_add_f64(
+    const __nv_bfloat16* exp_out,
+    const int32_t* d_tok_slots,
+    const float* d_topk_weights,
+    double* mlp_out_f64,
+    int M,
+    int tk,
+    int H,
+    int b_begin,
+    int batch_n,
+    cudaStream_t stream) {
+  if (M == 0 || batch_n == 0) return cudaSuccess;
+  if (!exp_out || !d_tok_slots || !d_topk_weights || !mlp_out_f64 ||
+      M < 0 || tk <= 0 || tk > 16 || H <= 0 || (H & 7) != 0 || batch_n < 0) {
+    return cudaErrorInvalidValue;
+  }
+  generic_moe_range_gather_add_f64_kernel<<<M, 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(exp_out),
+      d_tok_slots, d_topk_weights,
+      mlp_out_f64,
+      tk, H >> 3, b_begin, b_begin + batch_n);
+  return cudaGetLastError();
+}
+
+__global__ void generic_f64_to_bf16_vec8_kernel(
+    const double* __restrict__ src,
+    uint4* __restrict__ dst,
+    size_t n_vec8) {
+  size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_vec8) return;
+  const double2* sp = reinterpret_cast<const double2*>(src + (i << 3));
+  const double2 d0 = sp[0];
+  const double2 d1 = sp[1];
+  const double2 d2 = sp[2];
+  const double2 d3 = sp[3];
+  __nv_bfloat162 o2[4];
+  o2[0] = __floats2bfloat162_rn(static_cast<float>(d0.x), static_cast<float>(d0.y));
+  o2[1] = __floats2bfloat162_rn(static_cast<float>(d1.x), static_cast<float>(d1.y));
+  o2[2] = __floats2bfloat162_rn(static_cast<float>(d2.x), static_cast<float>(d2.y));
+  o2[3] = __floats2bfloat162_rn(static_cast<float>(d3.x), static_cast<float>(d3.y));
+  dst[i] = *reinterpret_cast<const uint4*>(o2);
+}
+
+__global__ void generic_f64_to_bf16_scalar_kernel(
+    const double* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    size_t n) {
+  size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = __float2bfloat16_rn(static_cast<float>(src[i]));
+}
+
+cudaError_t generic_f64_to_bf16(
+    const double* src,
+    __nv_bfloat16* dst,
+    size_t n_elems,
+    cudaStream_t stream) {
+  if (n_elems == 0) return cudaSuccess;
+  if (!src || !dst) return cudaErrorInvalidValue;
+  bool aligned16 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0;
+  if ((n_elems & 7ULL) == 0ULL && aligned16) {
+    size_t nv = n_elems >> 3;
+    int blocks = static_cast<int>((nv + 255ULL) >> 8);
+    generic_f64_to_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(src, reinterpret_cast<uint4*>(dst), nv);
+  } else {
+    int blocks = static_cast<int>((n_elems + 255ULL) >> 8);
+    generic_f64_to_bf16_scalar_kernel<<<blocks, 256, 0, stream>>>(src, dst, n_elems);
+  }
+  return cudaGetLastError();
+}
+
 template <bool S_6B, bool F16ACC, int M_TILES, bool W4A4_LAYOUT = false>
 __global__ void generic_marlin_w4a16_moe_grouped_bf16_kernel(
     const __nv_bfloat16* __restrict__ A_bf16,
@@ -12707,8 +13144,8 @@ cudaError_t generic_marlin_w4a16_moe_grouped_bf16(
   const bool use_f16acc = !force_fp32acc && cuda::get_marlin_prefill_f16acc_enabled();
   const uint32_t s_base4 = use_s6b ? (static_cast<uint32_t>(s_base & 0xFF) * 0x01010101u) : 0u;
   static const bool use_moe_miss_splitk =
-      !(std::getenv("SMIDDY_MOE_MISS_SPLITK") &&
-        std::string(std::getenv("SMIDDY_MOE_MISS_SPLITK")) == "0");
+      (std::getenv("SMIDDY_MOE_MISS_SPLITK") &&
+       std::string(std::getenv("SMIDDY_MOE_MISS_SPLITK")) == "1");
   if (use_moe_miss_splitk && tile_m == 16 && n_tiles >= 1 && n_tiles <= kMoeSkMaxTiles &&
       N <= kMoeSkMaxN && (K >> 6) >= 8 && d_n_tiles_opt == nullptr && b_host_all == nullptr) {
     int dev = 0;
@@ -13639,8 +14076,8 @@ cudaError_t generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
   const bool use_f16acc = !force_fp32acc && cuda::get_marlin_prefill_f16acc_enabled();
   const uint32_t s_base4 = use_s6b ? (static_cast<uint32_t>(s_base & 0xFF) * 0x01010101u) : 0u;
   static const bool use_moe_miss_splitk =
-      !(std::getenv("SMIDDY_MOE_MISS_SPLITK") &&
-        std::string(std::getenv("SMIDDY_MOE_MISS_SPLITK")) == "0");
+      (std::getenv("SMIDDY_MOE_MISS_SPLITK") &&
+       std::string(std::getenv("SMIDDY_MOE_MISS_SPLITK")) == "1");
   if (use_moe_miss_splitk && tile_m == 16 && n_tiles >= 1 && n_tiles <= kMoeSkMaxTiles &&
       N <= kMoeSkMaxN && (K >> 6) >= 8 && d_n_tiles_opt == nullptr && b_host_all == nullptr) {
     int dev = 0;

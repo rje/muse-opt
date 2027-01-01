@@ -201,6 +201,7 @@ cudaError_t run_prefetched_nvfp4(
 int32_t sample_logits_host(
     std::vector<float>& logits,
     const SmiddySampleParams& sp,
-    std::mt19937_64& rng);
+    std::mt19937_64& rng,
+    const std::vector<uint8_t>* seen_tokens = nullptr);
 
 }  // namespace smiddy::runtime

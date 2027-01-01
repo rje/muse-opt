@@ -112,11 +112,13 @@ SMIDDY_API int32_t smiddy_engine_generate(
     size_t err_cap);
 
 typedef struct SmiddySampleParams {
-  float temperature;   /* <= 0.0f => exact greedy argmax fast path. */
-  float top_p;         /* (0.0, 1.0], e.g. 0.95f (ignored if <= 0 or >= 1). */
-  int32_t top_k;       /* <= 0 => disabled (capped to 64). */
-  int32_t _pad;
-  uint64_t seed;       /* 0 => deterministic internal sequence seed. */
+  float temperature;        /* <= 0.0f => exact greedy argmax fast path. */
+  float top_p;              /* (0.0, 1.0], e.g. 0.95f (ignored if <= 0 or >= 1). */
+  int32_t top_k;            /* <= 0 => disabled (capped to 64). */
+  float repetition_penalty; /* <= 0.0f or 1.0f => disabled (HF convention, e.g. 1.05f). */
+  uint64_t seed;            /* 0 => deterministic internal sequence seed. */
+  float presence_penalty;   /* 0.0f => disabled (OpenAI convention, e.g. 1.5f). */
+  float _pad2;
 } SmiddySampleParams;
 
 /* Same as smiddy_engine_generate with lossless SpecInfer sampling when temperature > 0. */

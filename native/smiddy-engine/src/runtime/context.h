@@ -265,6 +265,8 @@ struct RuntimeContext {
   __nv_bfloat16* up_buf = nullptr;
   __nv_bfloat16* mid_buf = nullptr;
   __nv_bfloat16* mlp_out = nullptr;
+  float* mlp_out_f32 = nullptr;
+  double* mlp_out_f64 = nullptr;
   __nv_bfloat16* logits_bf16 = nullptr;
   __nv_bfloat16* logits_bf16_batch = nullptr;
   float* logits_f32 = nullptr;
@@ -462,7 +464,7 @@ struct RuntimeContext {
     f(d_moe_tile_exp_ids);
     f(d_moe_batch_meta);
     f(x); f(h); f(qkv_buf); f(q_buf); f(q_rope); f(k_buf); f(v_buf);
-    f(attn_out); f(o_out); f(gate_buf); f(up_buf); f(mid_buf); f(mlp_out);
+    f(attn_out); f(o_out); f(gate_buf); f(up_buf); f(mid_buf); f(mlp_out); f(mlp_out_f32); f(mlp_out_f64);
     f(logits_bf16); f(logits_bf16_batch); f(logits_f32); f(d_toks); f(d_argmax); f(d_argmax_batch);
     f(router_logits_bf16); f(d_topk_ids); f(d_topk_weights);
     f(d_exp_row_ids); f(d_exp_slot_ids); f(d_exp_weights); f(exp_in_buf); f(exp_out_buf);

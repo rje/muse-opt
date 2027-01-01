@@ -742,6 +742,30 @@ void PleNgramModule::reset_state(cudaStream_t st) {
   }
 }
 
+size_t PleNgramModule::state_bytes() const {
+  if (!enabled || !conv_state) return 0;
+  return static_cast<size_t>(conv_state_len) * hc_count * H * sizeof(__nv_bfloat16);
+}
+
+cudaError_t PleNgramModule::save_state_to_host(
+    void* dst, std::vector<int32_t>& out_prev, cudaStream_t st) const {
+  if (!enabled) return cudaSuccess;
+  out_prev = prev_tokens;
+  size_t nb = state_bytes();
+  if (nb == 0 || !dst) return cudaSuccess;
+  return cudaMemcpyAsync(dst, conv_state, nb, cudaMemcpyDeviceToHost, st);
+}
+
+cudaError_t PleNgramModule::load_state_from_host(
+    const void* src, const std::vector<int32_t>& in_prev, cudaStream_t st) {
+  if (!enabled) return cudaSuccess;
+  prev_tokens = in_prev;
+  verify_toks.clear();
+  size_t nb = state_bytes();
+  if (nb == 0 || !src) return cudaSuccess;
+  return cudaMemcpyAsync(conv_state, src, nb, cudaMemcpyHostToDevice, st);
+}
+
 cudaError_t PleNgramModule::prepare_host_cpu(
     RuntimeContext& ctx,
     const int32_t* host_toks,

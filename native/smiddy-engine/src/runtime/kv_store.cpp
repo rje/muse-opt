@@ -102,6 +102,98 @@ void KvLayerCache::free_all() {
   f(v_scale_q4);
 }
 
+size_t KvLayerCache::ring_bytes() const {
+  if (!ring_mode || cache_cap <= 0) return 0;
+  int kv_dim = kv_heads * head_dim;
+  if (kv_mode == 2) {
+    if (!k_cache_q4 || !v_cache_q4 || !k_scale_q4 || !v_scale_q4) return 0;
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim / 2);
+    size_t sb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_heads) *
+                static_cast<size_t>(head_dim / 32) * sizeof(uint16_t);
+    return 2ULL * (kb + sb);
+  }
+  if (kv_mode == 1) {
+    if (!k_cache_i8 || !v_cache_i8 || !k_scale || !v_scale) return 0;
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim) * sizeof(int8_t);
+    size_t sb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_heads) * sizeof(float);
+    return 2ULL * (kb + sb);
+  }
+  if (!k_cache || !v_cache) return 0;
+  return 2ULL * static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim) * sizeof(__nv_bfloat16);
+}
+
+cudaError_t KvLayerCache::save_ring_to_host(void* dst, cudaStream_t st) const {
+  if (ring_bytes() == 0 || !dst) return cudaSuccess;
+  uint8_t* p = static_cast<uint8_t*>(dst);
+  int kv_dim = kv_heads * head_dim;
+  auto cp = [&](const void* src, size_t nb) -> cudaError_t {
+    cudaError_t ce = cudaMemcpyAsync(p, src, nb, cudaMemcpyDeviceToHost, st);
+    p += nb;
+    return ce;
+  };
+  cudaError_t ce = cudaSuccess;
+  if (kv_mode == 2) {
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim / 2);
+    size_t sb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_heads) *
+                static_cast<size_t>(head_dim / 32) * sizeof(uint16_t);
+    if ((ce = cp(k_cache_q4, kb)) == cudaSuccess &&
+        (ce = cp(v_cache_q4, kb)) == cudaSuccess &&
+        (ce = cp(k_scale_q4, sb)) == cudaSuccess) {
+      ce = cp(v_scale_q4, sb);
+    }
+  } else if (kv_mode == 1) {
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim) * sizeof(int8_t);
+    size_t sb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_heads) * sizeof(float);
+    if ((ce = cp(k_cache_i8, kb)) == cudaSuccess &&
+        (ce = cp(v_cache_i8, kb)) == cudaSuccess &&
+        (ce = cp(k_scale, sb)) == cudaSuccess) {
+      ce = cp(v_scale, sb);
+    }
+  } else {
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim) * sizeof(__nv_bfloat16);
+    if ((ce = cp(k_cache, kb)) == cudaSuccess) {
+      ce = cp(v_cache, kb);
+    }
+  }
+  return ce;
+}
+
+cudaError_t KvLayerCache::load_ring_from_host(const void* src, cudaStream_t st) {
+  if (ring_bytes() == 0 || !src) return cudaSuccess;
+  const uint8_t* p = static_cast<const uint8_t*>(src);
+  int kv_dim = kv_heads * head_dim;
+  auto cp = [&](void* dst, size_t nb) -> cudaError_t {
+    cudaError_t ce = cudaMemcpyAsync(dst, p, nb, cudaMemcpyHostToDevice, st);
+    p += nb;
+    return ce;
+  };
+  cudaError_t ce = cudaSuccess;
+  if (kv_mode == 2) {
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim / 2);
+    size_t sb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_heads) *
+                static_cast<size_t>(head_dim / 32) * sizeof(uint16_t);
+    if ((ce = cp(k_cache_q4, kb)) == cudaSuccess &&
+        (ce = cp(v_cache_q4, kb)) == cudaSuccess &&
+        (ce = cp(k_scale_q4, sb)) == cudaSuccess) {
+      ce = cp(v_scale_q4, sb);
+    }
+  } else if (kv_mode == 1) {
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim) * sizeof(int8_t);
+    size_t sb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_heads) * sizeof(float);
+    if ((ce = cp(k_cache_i8, kb)) == cudaSuccess &&
+        (ce = cp(v_cache_i8, kb)) == cudaSuccess &&
+        (ce = cp(k_scale, sb)) == cudaSuccess) {
+      ce = cp(v_scale, sb);
+    }
+  } else {
+    size_t kb = static_cast<size_t>(cache_cap) * static_cast<size_t>(kv_dim) * sizeof(__nv_bfloat16);
+    if ((ce = cp(k_cache, kb)) == cudaSuccess) {
+      ce = cp(v_cache, kb);
+    }
+  }
+  return ce;
+}
+
 KvLayerView KvLayerCache::view() const {
   KvLayerView v;
   v.is_global = is_global;

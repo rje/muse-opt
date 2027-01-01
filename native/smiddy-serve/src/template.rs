@@ -125,8 +125,53 @@ pub fn validate_media_capabilities(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFamily {
+    Glimmer,
+    Qwen4,
+    Qwen3,
+    Qwen3Coder,
+    Gemma4,
+}
+
+impl ModelFamily {
+    pub fn from_model_id(model_id: &str) -> Self {
+        let m = model_id.to_ascii_lowercase();
+        if m.contains("qwen4") || m.contains("qwen-4") || m.contains("qwen_4") {
+            Self::Qwen4
+        } else if m.contains("qwen3-coder") || m.contains("qwen3_coder") {
+            Self::Qwen3Coder
+        } else if m.contains("qwen") {
+            Self::Qwen3
+        } else if m.contains("gemma") {
+            Self::Gemma4
+        } else {
+            Self::Glimmer
+        }
+    }
+
+    pub fn default_bos_token(self) -> &'static str {
+        match self {
+            Self::Gemma4 => "<bos>",
+            Self::Qwen4 | Self::Qwen3 | Self::Qwen3Coder => "",
+            Self::Glimmer => "<|begin_of_text|>",
+        }
+    }
+}
+
+pub fn prompt_starts_in_reasoning(prompt: Option<&str>) -> bool {
+    let Some(p) = prompt else {
+        return false;
+    };
+    p.ends_with("<think>")
+        || p.ends_with("<|channel>thought\n")
+        || p.ends_with("<|channel>thought")
+}
+
 pub struct ChatRenderer {
     env: Environment<'static>,
+    bos_token: String,
+    model_family: ModelFamily,
 }
 
 impl Default for ChatRenderer {
@@ -225,29 +270,34 @@ impl ChatRenderer {
         tokenizer_path: Option<&std::path::Path>,
     ) -> Result<Self, TemplateError> {
         let pinned = default_pinned_date();
-        if let Some(p) = explicit_path {
+        let family = ModelFamily::from_model_id(model_id);
+        let bos_token = load_bos_token(tokenizer_path, family);
+        let mut renderer = if let Some(p) = explicit_path {
             let src = std::fs::read_to_string(p)?;
-            return Self::from_template_str(&src, pinned);
-        }
-        if let Some(sidecar) = tokenizer_path
+            Self::from_template_str(&src, pinned)?
+        } else if let Some(sidecar) = tokenizer_path
             .and_then(|tp| tp.parent())
             .map(|d| d.join("chat_template.jinja"))
             .filter(|p| p.is_file())
         {
             let src = std::fs::read_to_string(sidecar)?;
-            return Self::from_template_str(&src, pinned);
-        }
-        let ml = model_id.to_ascii_lowercase();
-        let tpl = if ml.contains("gemma") {
-            CHAT_TEMPLATE_GEMMA
-        } else if ml.contains("qwen") {
-            CHAT_TEMPLATE_QWEN
-        } else if ml.contains("1.0") || ml.contains("1_0") || ml == "muse-glimmer-30b" {
-            CHAT_TEMPLATE_GLIMMER_1_0
+            Self::from_template_str(&src, pinned)?
         } else {
-            CHAT_TEMPLATE
+            let ml = model_id.to_ascii_lowercase();
+            let tpl = if ml.contains("gemma") {
+                CHAT_TEMPLATE_GEMMA
+            } else if ml.contains("qwen") {
+                CHAT_TEMPLATE_QWEN
+            } else if ml.contains("1.0") || ml.contains("1_0") || ml == "muse-glimmer-30b" {
+                CHAT_TEMPLATE_GLIMMER_1_0
+            } else {
+                CHAT_TEMPLATE
+            };
+            Self::from_template_str(tpl, pinned)?
         };
-        Self::from_template_str(tpl, pinned)
+        renderer.model_family = family;
+        renderer.bos_token = bos_token;
+        Ok(renderer)
     }
 
     pub fn from_template_str(template_src: &str, pinned_date: String) -> Result<Self, TemplateError> {
@@ -369,6 +419,34 @@ impl ChatRenderer {
                             let (prefix,): (String,) = minijinja::value::from_args(args)?;
                             return Ok(MjValue::from(s.starts_with(&prefix)));
                         }
+                        "endswith" => {
+                            let (suffix,): (String,) = minijinja::value::from_args(args)?;
+                            return Ok(MjValue::from(s.ends_with(&suffix)));
+                        }
+                        "strip" => {
+                            let (chars,): (Option<String>,) = minijinja::value::from_args(args)?;
+                            let out = match chars.as_deref() {
+                                Some(cs) => s.trim_matches(|c| cs.contains(c)),
+                                None => s.trim(),
+                            };
+                            return Ok(MjValue::from(out));
+                        }
+                        "lstrip" => {
+                            let (chars,): (Option<String>,) = minijinja::value::from_args(args)?;
+                            let out = match chars.as_deref() {
+                                Some(cs) => s.trim_start_matches(|c| cs.contains(c)),
+                                None => s.trim_start(),
+                            };
+                            return Ok(MjValue::from(out));
+                        }
+                        "rstrip" => {
+                            let (chars,): (Option<String>,) = minijinja::value::from_args(args)?;
+                            let out = match chars.as_deref() {
+                                Some(cs) => s.trim_end_matches(|c| cs.contains(c)),
+                                None => s.trim_end(),
+                            };
+                            return Ok(MjValue::from(out));
+                        }
                         "split" => {
                             let (sep, maxsplit): (Option<String>, Option<usize>) =
                                 minijinja::value::from_args(args)?;
@@ -396,7 +474,11 @@ impl ChatRenderer {
             ))
         });
         env.add_template_owned("chat".to_string(), strip_hf_generation_tags(template_src))?;
-        Ok(Self { env })
+        Ok(Self {
+            env,
+            bos_token: ModelFamily::Glimmer.default_bos_token().to_string(),
+            model_family: ModelFamily::Glimmer,
+        })
     }
 
     pub fn render(
@@ -517,7 +599,7 @@ impl ChatRenderer {
         }
 
         let mut ctx = Map::new();
-        ctx.insert("bos_token".into(), Value::String("<|begin_of_text|>".into()));
+        ctx.insert("bos_token".into(), Value::String(self.bos_token.clone()));
         ctx.insert("messages".into(), Value::Array(norm_messages));
         ctx.insert("add_generation_prompt".into(), Value::Bool(true));
         if let Some(ts) = tools {
@@ -525,10 +607,47 @@ impl ChatRenderer {
                 ctx.insert("tools".into(), Value::Array(ts.to_vec()));
             }
         }
+        let has_explicit_thinking = chat_template_kwargs
+            .map(|m| m.contains_key("enable_thinking"))
+            .unwrap_or(false);
+        let has_explicit_effort = chat_template_kwargs
+            .map(|m| m.contains_key("reasoning_effort"))
+            .unwrap_or(false);
         if let Some(eff) = reasoning_effort {
-            if !eff.is_empty() {
-                ctx.insert("reasoning_strength".into(), Value::String(eff.to_string()));
-                ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+            if !eff.is_empty() && !has_explicit_effort {
+                let eff_l = eff.to_ascii_lowercase();
+                match self.model_family {
+                    ModelFamily::Qwen4 => {
+                        let mapped = match eff_l.as_str() {
+                            "none" | "off" => "off",
+                            "low" => "low",
+                            "xhigh" => "xhigh",
+                            _ => "high",
+                        };
+                        ctx.insert("reasoning_effort".into(), Value::String(mapped.into()));
+                    }
+                    ModelFamily::Qwen3 => {
+                        ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+                        if !has_explicit_thinking {
+                            let enable = !matches!(eff_l.as_str(), "none" | "off");
+                            ctx.insert("enable_thinking".into(), Value::Bool(enable));
+                        }
+                    }
+                    ModelFamily::Qwen3Coder => {
+                        // Qwen3-Coder-Instruct is non-thinking; never inject <think> flags.
+                    }
+                    ModelFamily::Gemma4 => {
+                        ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+                        if !has_explicit_thinking {
+                            let enable = !matches!(eff_l.as_str(), "none" | "off");
+                            ctx.insert("enable_thinking".into(), Value::Bool(enable));
+                        }
+                    }
+                    ModelFamily::Glimmer => {
+                        ctx.insert("reasoning_strength".into(), Value::String(eff.to_string()));
+                        ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+                    }
+                }
             }
         }
         if let Some(extra) = chat_template_kwargs {
@@ -567,6 +686,32 @@ impl ChatRenderer {
             prompt_segments: Some(segments),
             has_images: true,
         })
+    }
+}
+
+fn load_bos_token(tokenizer_path: Option<&std::path::Path>, family: ModelFamily) -> String {
+    let Some(cfg_path) = tokenizer_path
+        .and_then(|tp| tp.parent())
+        .map(|d| d.join("tokenizer_config.json"))
+        .filter(|p| p.is_file())
+    else {
+        return family.default_bos_token().to_string();
+    };
+    let Ok(txt) = std::fs::read_to_string(&cfg_path) else {
+        return family.default_bos_token().to_string();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return family.default_bos_token().to_string();
+    };
+    match val.get("bos_token") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(m)) => m
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::Null) => String::new(),
+        _ => family.default_bos_token().to_string(),
     }
 }
 
@@ -938,6 +1083,84 @@ mod tests {
             let pq4 = rq4.render(&qmsgs, None, None, None).unwrap().prompt.unwrap();
             assert!(pq4.contains("What is 2+2?"), "{pq4:?}");
             assert!(pq4.contains("<|im_start|>assistant\n"), "{pq4:?}");
+        }
+    }
+
+    #[test]
+    fn renders_multimodel_tools_and_reasoning_effort() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"]
+                }
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(Value::String("Run echo ok".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                name: None,
+                reasoning_content: Some("Calling bash".into()),
+                tool_calls: Some(vec![ToolCall {
+                    index: Some(0),
+                    id: Some("call_1".into()),
+                    call_type: "function".into(),
+                    function: ToolFunctionCall {
+                        name: Some("bash".into()),
+                        arguments: Some(r#"{"command":"echo ok"}"#.into()),
+                    },
+                }]),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(Value::String("ok\n".into())),
+                name: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+            },
+        ];
+
+        for (model_id, tok_path, effort, expect_reasoning_start) in [
+            ("qwen4-35b-a3b", "/mnt/data/smiddy/models/Qwen4-35B-A3B-NVFP4/tokenizer.json", "medium", true),
+            ("qwen4-35b-a3b", "/mnt/data/smiddy/models/Qwen4-35B-A3B-NVFP4/tokenizer.json", "none", false),
+            ("qwen3-30b-a3b", "/mnt/data/smiddy/models/Qwen3-30B-A3B-FP4/tokenizer.json", "high", false),
+            ("qwen3-coder-30b-a3b", "/mnt/data/smiddy/models/Qwen3-Coder-30B-A3B-Instruct-NVFP4/tokenizer.json", "high", false),
+            ("gemma-4-31b-it", "/mnt/data/smiddy/models/Gemma-4-31B-IT-NVFP4-rjevans/tokenizer.json", "high", true),
+            ("gemma-4-31b-it", "/mnt/data/smiddy/models/Gemma-4-31B-IT-NVFP4-rjevans/tokenizer.json", "none", false),
+        ] {
+            let tp = std::path::Path::new(tok_path);
+            if !tp.parent().map(|d| d.join("chat_template.jinja").is_file()).unwrap_or(false) {
+                continue;
+            }
+            let r = ChatRenderer::from_model_or_path(model_id, None, Some(tp)).unwrap();
+            let out = r.render(&msgs, Some(&tools), Some(effort), None).unwrap().prompt.unwrap();
+            assert!(out.contains("echo ok"), "{model_id} ({effort}): {out}");
+            assert_eq!(
+                prompt_starts_in_reasoning(Some(&out)),
+                expect_reasoning_start,
+                "{model_id} ({effort}) tail mismatch: {:?}",
+                &out[out.len().saturating_sub(80)..]
+            );
+            if model_id.starts_with("gemma") {
+                assert!(out.starts_with("<bos>"), "gemma missing <bos>: {:?}", &out[..out.len().min(40)]);
+            } else {
+                assert!(!out.starts_with("<|begin_of_text|>"), "{model_id} got glimmer BOS!");
+            }
         }
     }
 }
