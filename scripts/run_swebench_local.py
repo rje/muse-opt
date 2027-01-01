@@ -157,6 +157,50 @@ def parse_swebench_report(report_path: pathlib.Path, instance_ids: list[str]) ->
     }
 
 
+def validate_sweep_settings(
+    args: argparse.Namespace,
+    out_dir: pathlib.Path,
+    instances: list[dict[str, Any]],
+    dataset_sha: str,
+) -> list[str]:
+    """Refuse to run mismatched benchmark configs next to sibling sweep runs unless overridden."""
+    errors: list[str] = []
+    if len(instances) >= 20 and args.step_limit < 100:
+        errors.append(
+            f"step_limit={args.step_limit} is below 100 for a {len(instances)}-task sweep "
+            "(pass --allow-mismatch to override intentionally)"
+        )
+    parent = out_dir.parent
+    if parent.is_dir():
+        for sp in sorted(parent.glob("*/swebench_summary.json")):
+            if sp.parent.resolve() == out_dir.resolve():
+                continue
+            try:
+                sib = json.loads(sp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if sib.get("count") != len(instances):
+                continue
+            sib_name = sp.parent.name
+            sib_sha = sib.get("dataset_sha256") or ""
+            if dataset_sha and sib_sha and sib_sha != dataset_sha:
+                errors.append(
+                    f"dataset_sha256 mismatch vs sibling '{sib_name}' "
+                    f"({dataset_sha[:12]} != {sib_sha[:12]})"
+                )
+            sib_step = int(sib.get("step_limit") or 0)
+            if sib_step > args.step_limit:
+                errors.append(
+                    f"step_limit={args.step_limit} is lower than sibling '{sib_name}' (step_limit={sib_step})"
+                )
+            sib_max_tok = sib.get("max_tokens_per_turn")
+            if args.max_tokens > 0 and sib_max_tok == 0:
+                errors.append(
+                    f"max_tokens={args.max_tokens} caps output while sibling '{sib_name}' ran uncapped (0)"
+                )
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", default="/mnt/data/muse-opt/datasets/swebench_verified_30.jsonl")
@@ -172,7 +216,7 @@ def main() -> int:
         default=0,
         help="Per-turn max_tokens cap; 0 omits max_tokens so server allows up to remaining context",
     )
-    ap.add_argument("--step-limit", type=int, default=50)
+    ap.add_argument("--step-limit", type=int, default=100)
     ap.add_argument("--request-timeout", type=int, default=600)
     ap.add_argument("--temperature", type=float, default=None, help="Override sampling temperature (None uses config)")
     ap.add_argument("--top-p", type=float, default=None, help="Override top_p")
@@ -183,7 +227,36 @@ def main() -> int:
     ap.add_argument("--run-id", default="muse_opt_c11")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--skip-eval", action="store_true")
+    ap.add_argument(
+        "--allow-mismatch",
+        action="store_true",
+        help="Allow running with step_limit/dataset/max_tokens diverging from sibling sweep runs",
+    )
     args = ap.parse_args()
+
+    out_dir = pathlib.Path(args.out_dir)
+    instances = load_jsonl(args.dataset)[: args.limit]
+    dataset_sha = sha256_file(args.dataset) if os.path.isfile(args.dataset) else ""
+
+    guard_errors = validate_sweep_settings(args, out_dir, instances, dataset_sha)
+    if guard_errors and not args.allow_mismatch:
+        print("[swe] REFUSING TO LAUNCH — config validation failed:", file=sys.stderr, flush=True)
+        for msg in guard_errors:
+            print(f"  - {msg}", file=sys.stderr, flush=True)
+        print("Pass --allow-mismatch only for intentional diagnostic runs.", file=sys.stderr, flush=True)
+        return 2
+    if guard_errors and args.allow_mismatch:
+        print("[swe] WARN: --allow-mismatch overriding config checks:", flush=True)
+        for msg in guard_errors:
+            print(f"  - {msg}", flush=True)
+
+    print(
+        f"[swe] CONFIG VALIDATED: model={args.model} count={len(instances)} step_limit={args.step_limit} "
+        f"max_tokens={args.max_tokens} re={args.reasoning_effort} T={args.temperature} top_p={args.top_p} "
+        f"top_k={args.top_k} rep={args.repetition_penalty} pres={args.presence_penalty} "
+        f"dataset_sha={dataset_sha[:12]}",
+        flush=True,
+    )
 
     import yaml
     from minisweagent.agents.default import DefaultAgent
@@ -191,7 +264,6 @@ def main() -> int:
     from minisweagent.models import get_model
     from minisweagent.run.benchmarks.swebench import get_sb_environment
 
-    out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     traj_dir = out_dir / "trajs"
     traj_dir.mkdir(parents=True, exist_ok=True)
@@ -200,8 +272,6 @@ def main() -> int:
     base_cfg = yaml.safe_load(official_yaml.read_text(encoding="utf-8"))
     override_cfg = yaml.safe_load(pathlib.Path(args.config).read_text(encoding="utf-8"))
     merged_cfg = deep_merge(base_cfg, override_cfg or {})
-
-    instances = load_jsonl(args.dataset)[: args.limit]
     preds_path = out_dir / "predictions.jsonl"
     meta_path = out_dir / "instances_meta.jsonl"
     preds_by_id: dict[str, dict[str, Any]] = {}
@@ -339,23 +409,58 @@ def main() -> int:
     avg_steps = round(sum(m["n_steps"] for m in metas) / len(metas), 2) if metas else 0.0
     avg_wall = round(sum(m["elapsed_s"] for m in metas) / len(metas), 2) if metas else 0.0
     med_wall = round(statistics.median(m["elapsed_s"] for m in metas), 2) if metas else 0.0
+    exit_status_counts: dict[str, int] = {}
+    for m in metas:
+        st = str(m.get("exit_status") or "unknown")
+        exit_status_counts[st] = exit_status_counts.get(st, 0) + 1
+    n_total = max(1, len(instances))
+    limits_exceeded_count = exit_status_counts.get("LimitsExceeded", 0)
+    format_error_count = exit_status_counts.get("RepeatedFormatError", 0)
+    patch_error_count = len(eval_summary.get("error_ids") or [])
+    health_warnings: list[str] = []
+    if limits_exceeded_count / n_total > 0.20:
+        health_warnings.append(
+            f"LimitsExceeded={limits_exceeded_count}/{len(instances)} ({limits_exceeded_count / n_total:.0%} > 20%)"
+        )
+    if format_error_count / n_total > 0.10:
+        health_warnings.append(
+            f"RepeatedFormatError={format_error_count}/{len(instances)} ({format_error_count / n_total:.0%} > 10%)"
+        )
+    if patch_error_count / n_total > 0.10:
+        health_warnings.append(
+            f"PatchError={patch_error_count}/{len(instances)} ({patch_error_count / n_total:.0%} > 10%)"
+        )
     summary = {
         "model": args.model,
         "dataset": str(args.dataset),
-        "dataset_sha256": sha256_file(args.dataset) if os.path.isfile(args.dataset) else "",
+        "dataset_sha256": dataset_sha,
         "reasoning_effort": args.reasoning_effort,
         "max_tokens_per_turn": args.max_tokens,
         "step_limit": args.step_limit,
+        "sampling": {
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "top_k": args.top_k,
+            "repetition_penalty": args.repetition_penalty,
+            "presence_penalty": args.presence_penalty,
+        },
         "count": len(instances),
         "avg_steps": avg_steps,
         "avg_elapsed_s_per_instance": avg_wall,
         "median_elapsed_s_per_instance": med_wall,
         "total_elapsed_s": round(time.time() - t_all, 2),
         "non_empty_patches": sum(1 for i in instance_ids if (preds_by_id.get(i) or {}).get("model_patch", "").strip()),
+        "exit_status_counts": exit_status_counts,
+        "limits_exceeded_count": limits_exceeded_count,
+        "format_error_count": format_error_count,
+        "patch_error_count": patch_error_count,
+        "health_warnings": health_warnings,
         "eval": eval_summary,
     }
     summary_path = out_dir / "swebench_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    for w in health_warnings:
+        print(f"[swe] HEALTH WARN: {w}", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
     return 0
 

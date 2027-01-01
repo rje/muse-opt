@@ -85,6 +85,7 @@ Every gate must pass (`100%`, zero warnings):
 ## Stage 5 — Real-World Agentic Benchmarking & Reporting
 
 - **Never copy-paste another model's YAML.** Set `temperature`, `top_p`, `top_k`, `reasoning_effort`, `--context`, and `--max-tokens 0` (uncapped) explicitly for the model under test.
+- **Mechanical sweep guardrails (`scripts/run_swebench_local.py`):** Default `step_limit` is `100` (matching `configs/miniswe_glimmer_local.yaml`). Before task 1 launches, `validate_sweep_settings` compares `dataset_sha256`, `step_limit`, and `max_tokens` against sibling `*/swebench_summary.json` runs in `out_dir.parent` and **refuses to launch** (`rc=2`) on mismatches unless `--allow-mismatch` is passed intentionally. Summaries record full `sampling`, `exit_status_counts`, and flag `health_warnings` (`LimitsExceeded > 20%`, `RepeatedFormatError > 10%`, `PatchError > 10%`).
 - **2-task pre-sweep smoke:** Run **1 short/easy task + 1 hard/long task** (e.g. `django__django-10914` + `sympy__sympy-12481` or `sphinx-doc__sphinx-9258`) and inspect the actual trajectories for:
   - Repetition loops (repeated identical tool calls)
   - Malformed tool calls or parser drops

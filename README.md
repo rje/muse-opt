@@ -41,7 +41,9 @@ All 4 presets pass **`scripts/release_gate.py --check-parity` (32/32, 100%)** in
 | **`glimmer15`** | `131K`, `re=xhigh`, `T=0.0` | **`27/30 (90.0%)`** | `30/30` | `33.2` | `61.5s / 73.5s` |
 | **`qwen4`** | `256K`, `re=high`, `T=0.0` | **`27/30 (90.0%)`** | `30/30` | `26.3` | **`44.7s / 142.8s`** |
 | **`gemma4`** | `64K`, `re=high`, `T=0.0` | `23/30 (76.7%)` | `29/30` | `31.5` | `172.6s / 209.3s` |
-| **`qwen3-coder`** | `64K`, `re=none`, `T=0.7`, `step=50` | `8/30 (26.7%)` | `15/30` | `40.7` | `57.4s / 95.7s` |
+| **`qwen3-coder`** | `64K`, `re=none`, `T=0.7`, `rep=1.05`, `step=100` | `7/30 (23.3%)` | `23/30*` | `56.8` | `83.9s / 98.0s` |
+
+*\*All 4 models ran at `step_limit=100`, uncapped `max_tokens=0`. `qwen3-coder` had `0` format errors and only `2` step-limit hits (vs `13` at `step=50`, which scored `8/30`), but `10/30` patches failed apply because the model echoed prose summaries or hand-typed diffs instead of `git diff` after `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` in `mini-swe-agent` 3.1.0.*
 
 ---
 

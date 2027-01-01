@@ -2,7 +2,7 @@
 # Merged on top of mini-swe-agent's official `benchmarks/swebench.yaml` so system/instance
 # prompts and tool schemas match Meta's published mini_swe_agent harness.
 agent:
-  step_limit: 50
+  step_limit: 100
   cost_limit: 0.0
 
 model:
