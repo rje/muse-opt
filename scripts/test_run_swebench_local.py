@@ -144,6 +144,30 @@ class TestRunSwebenchLocal(unittest.TestCase):
             self.assertTrue(any("dataset_sha256 mismatch" in e for e in errs))
             self.assertTrue(any("max_tokens=4096" in e for e in errs))
 
+    def test_select_instances_canary_returns_ordered_subset(self) -> None:
+        all_rows = [{"instance_id": f"other-{i}"} for i in range(5)] + [
+            {"instance_id": iid} for iid in reversed(rsl.CANARY_8_INSTANCE_IDS)
+        ]
+        chosen = rsl.select_instances(all_rows, limit=30, canary=True)
+        self.assertEqual([r["instance_id"] for r in chosen], list(rsl.CANARY_8_INSTANCE_IDS))
+        chosen_3 = rsl.select_instances(all_rows, limit=3, canary=True)
+        self.assertEqual([r["instance_id"] for r in chosen_3], list(rsl.CANARY_8_INSTANCE_IDS[:3]))
+
+    def test_loop_guard_aborts_on_repeated_command_and_timeout(self) -> None:
+        class FakeEnv:
+            def execute(self, cmd):
+                return {"returncode": 1, "output": "err"}
+
+        g = rsl.LoopGuardEnv(FakeEnv(), max_consecutive_repeats=4, instance_timeout_s=0)
+        for _ in range(3):
+            self.assertEqual(g.execute({"command": "sed -i bad"})["returncode"], 1)
+        with self.assertRaises(rsl.LoopDetectedError):
+            g.execute({"command": "sed -i bad"})
+
+        g2 = rsl.LoopGuardEnv(FakeEnv(), max_consecutive_repeats=0, instance_timeout_s=1.0, start_time=0.0)
+        with self.assertRaises(rsl.InstanceTimeoutError):
+            g2.execute({"command": "ls"})
+
 
 if __name__ == "__main__":
     unittest.main()

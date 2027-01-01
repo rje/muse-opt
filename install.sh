@@ -66,6 +66,22 @@ if [[ "$ARCH" != "x86_64" ]]; then
   exit 1
 fi
 
+# Pre-flight glibc >= 2.35 check so we never overwrite an existing binary on an incompatible host.
+if [[ -z "${SMIDDY_SKIP_GLIBC_CHECK:-}" ]]; then
+  GLIBC_VER="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || ldd --version 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+$' || true)"
+  if [[ -n "$GLIBC_VER" ]]; then
+    GLIBC_MAJ="${GLIBC_VER%%.*}"
+    GLIBC_MIN="${GLIBC_VER#*.}"
+    GLIBC_MIN="${GLIBC_MIN%%.*}"
+    if [[ "$GLIBC_MAJ" =~ ^[0-9]+$ && "$GLIBC_MIN" =~ ^[0-9]+$ ]]; then
+      if (( GLIBC_MAJ < 2 || (GLIBC_MAJ == 2 && GLIBC_MIN < 35) )); then
+        echo "error: smiddy Linux releases require glibc >= 2.35 (detected: ${GLIBC_VER})." >&2
+        exit 1
+      fi
+    fi
+  fi
+fi
+
 for cmd in curl tar; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required command '$cmd' not found in PATH" >&2
@@ -89,7 +105,9 @@ elif [[ -n "${GH_TOKEN:-}" ]]; then
   AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
 fi
 
-if [[ "$VERSION" == "latest" || -z "$VERSION" ]]; then
+if [[ -n "${SMIDDY_API_URL:-}" ]]; then
+  API_URL="${SMIDDY_API_URL}"
+elif [[ "$VERSION" == "latest" || -z "$VERSION" ]]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 else
   if [[ "$VERSION" != v* && "$VERSION" != V* ]]; then
@@ -119,7 +137,7 @@ if [[ -z "$TAG" ]]; then
   exit 1
 fi
 
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+BASE_URL="${SMIDDY_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
 echo "Installing smiddy ${TAG} into ${INSTALL_DIR}..."
 
 curl -fsSL -H "User-Agent: smiddy-installer" "${AUTH_ARGS[@]}" \

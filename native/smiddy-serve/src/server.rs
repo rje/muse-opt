@@ -50,12 +50,15 @@ impl DefaultSampling {
         if !do_sample || temp <= 0.0 {
             return Self::default();
         }
+        let rep = val
+            .get("repetition_penalty")
+            .and_then(Value::as_f64)
+            .filter(|&r| r > 1.0);
         Self {
             temperature: temp,
             top_p: val.get("top_p").and_then(Value::as_f64),
             top_k: val.get("top_k").and_then(Value::as_i64).map(|x| x as i32),
-            // Match vLLM/SGLang/OpenAI: only apply repetition_penalty when explicitly requested.
-            repetition_penalty: None,
+            repetition_penalty: rep,
             presence_penalty: val.get("presence_penalty").and_then(Value::as_f64),
         }
     }
@@ -83,6 +86,7 @@ pub struct AppState {
     pub worker: WorkerClient,
     pub renderer: Arc<ChatRenderer>,
     pub model_id: String,
+    pub parser_format: crate::parser::ParserFormat,
     pub plan: WorkerLaunchPlan,
     pub slots: Arc<Semaphore>,
     pub sessions: Arc<Mutex<SessionTable>>,
@@ -214,6 +218,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub ignore_eos: bool,
     #[serde(default)]
+    pub prefix_cache: Option<bool>,
+    #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
@@ -268,7 +274,7 @@ fn usage_json(stats: &WorkerStats) -> Value {
     })
 }
 
-fn parse_stops(v: Option<&Value>) -> Vec<String> {
+pub(crate) fn parse_stops(v: Option<&Value>) -> Vec<String> {
     match v {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(arr)) => arr
@@ -278,6 +284,22 @@ fn parse_stops(v: Option<&Value>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+pub(crate) fn resolve_prefix_cache(req_val: Option<bool>, headers: &HeaderMap) -> bool {
+    if let Some(v) = req_val {
+        return v;
+    }
+    if let Some(h) = headers
+        .get("x-smiddy-prefix-cache")
+        .and_then(|v| v.to_str().ok())
+    {
+        let s = h.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -506,6 +528,7 @@ async fn chat_completions(
         seed: req.seed,
         stop: parse_stops(req.stop.as_ref()),
         ignore_eos: req.ignore_eos,
+        prefix_cache: resolve_prefix_cache(req.prefix_cache, &headers),
     };
 
     let (req_id, mut rx) = match state.worker.generate(params).await {
@@ -517,6 +540,7 @@ async fn chat_completions(
 
     let cmpl_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let model = req.model.unwrap_or_else(|| state.model_id.clone());
+    let parser_format = state.parser_format;
     let created = unix_now();
     let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
     let tools = req.tools.clone();
@@ -526,6 +550,7 @@ async fn chat_completions(
         let stream = async_stream_sse(
             cmpl_id,
             model,
+            parser_format,
             created,
             include_usage,
             tools,
@@ -540,7 +565,7 @@ async fn chat_completions(
     }
 
     // Non-streaming response.
-    let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
+    let mut parser = StreamParser::with_format(parser_format, tools, starts_in_reasoning);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -630,6 +655,7 @@ async fn chat_completions(
 fn async_stream_sse(
     cmpl_id: String,
     model: String,
+    parser_format: crate::parser::ParserFormat,
     created: u64,
     include_usage: bool,
     tools: Option<Vec<Value>>,
@@ -649,7 +675,7 @@ fn async_stream_sse(
             request_id: req_id,
             armed: true,
         };
-        let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
+        let mut parser = StreamParser::with_format(parser_format, tools, starts_in_reasoning);
         let emit = |val: Value| {
             let data = serde_json::to_string(&val).unwrap_or_default();
             Event::default().data(data)
@@ -768,4 +794,74 @@ fn async_stream_sse(
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
     tokio_stream::wrappers::ReceiverStream::new(out_rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_sampling_reads_generation_config_including_rep_penalty() {
+        let dir = std::env::temp_dir().join(format!("smiddy_samp_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"do_sample":true,"temperature":0.7,"top_p":0.8,"top_k":20,"repetition_penalty":1.05}"#,
+        )
+        .unwrap();
+        let ds = DefaultSampling::from_model_dir(&dir);
+        assert_eq!(ds.temperature, 0.7);
+        assert_eq!(ds.top_p, Some(0.8));
+        assert_eq!(ds.top_k, Some(20));
+        assert_eq!(ds.repetition_penalty, Some(1.05));
+        assert_eq!(ds.presence_penalty, None);
+
+        // Omitted client params inherit model defaults.
+        assert_eq!(
+            ds.resolve(None, None, None, None, None),
+            (0.7, Some(0.8), Some(20), Some(1.05), None)
+        );
+        // Explicit greedy T=0 disables sampling defaults unless explicitly requested.
+        assert_eq!(
+            ds.resolve(Some(0.0), None, None, None, None),
+            (0.0, None, None, None, None)
+        );
+        // Explicit penalty at T=0 is preserved.
+        assert_eq!(
+            ds.resolve(Some(0.0), None, None, Some(1.1), Some(0.5)),
+            (0.0, None, None, Some(1.1), Some(0.5))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_table_acquires_rejects_busy_and_evicts_lru() {
+        let mut st = SessionTable::new(2);
+        assert_eq!(st.acquire("s1"), Ok(None));
+        assert!(st.acquire("s1").is_err());
+        assert_eq!(st.acquire("s2"), Ok(None));
+        assert!(st.acquire("s3").is_err()); // both busy
+        st.release("s1");
+        assert_eq!(st.acquire("s3"), Ok(Some("s1".into())));
+        assert_eq!(st.active_count(), 2);
+        st.release("s2");
+        assert_eq!(st.evict_idle_for_anonymous(), Some("s2".into()));
+    }
+
+    #[test]
+    fn resolve_prefix_cache_respects_body_and_header() {
+        let mut h = HeaderMap::new();
+        assert!(resolve_prefix_cache(None, &h));
+        assert!(!resolve_prefix_cache(Some(false), &h));
+        h.insert("x-smiddy-prefix-cache", "0".parse().unwrap());
+        assert!(!resolve_prefix_cache(None, &h));
+        assert!(resolve_prefix_cache(Some(true), &h));
+    }
+
+    #[test]
+    fn parse_stops_handles_string_and_array() {
+        assert_eq!(parse_stops(Some(&json!("END"))), vec!["END"]);
+        assert_eq!(parse_stops(Some(&json!(["A", "B"]))), vec!["A", "B"]);
+        assert!(parse_stops(None).is_empty());
+    }
 }

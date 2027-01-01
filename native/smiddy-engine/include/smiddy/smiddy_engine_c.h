@@ -111,6 +111,8 @@ SMIDDY_API int32_t smiddy_engine_generate(
     char* err_buf,
     size_t err_cap);
 
+#define SMIDDY_SAMPLE_NO_PREFIX_CACHE 1u
+
 typedef struct SmiddySampleParams {
   float temperature;        /* <= 0.0f => exact greedy argmax fast path. */
   float top_p;              /* (0.0, 1.0], e.g. 0.95f (ignored if <= 0 or >= 1). */
@@ -118,7 +120,7 @@ typedef struct SmiddySampleParams {
   float repetition_penalty; /* <= 0.0f or 1.0f => disabled (HF convention, e.g. 1.05f). */
   uint64_t seed;            /* 0 => deterministic internal sequence seed. */
   float presence_penalty;   /* 0.0f => disabled (OpenAI convention, e.g. 1.5f). */
-  float _pad2;
+  uint32_t flags;           /* Bitmask: SMIDDY_SAMPLE_NO_PREFIX_CACHE (1u) bypasses prefix cache. */
 } SmiddySampleParams;
 
 /* Same as smiddy_engine_generate with lossless SpecInfer sampling when temperature > 0. */

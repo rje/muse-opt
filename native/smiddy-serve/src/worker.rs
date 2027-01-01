@@ -72,6 +72,7 @@ pub struct GenerateParams {
     pub seed: Option<u64>,
     pub stop: Vec<String>,
     pub ignore_eos: bool,
+    pub prefix_cache: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -330,11 +331,20 @@ impl WorkerClient {
         if let Some(tk) = params.top_k {
             obj.insert("top_k".into(), json!(tk));
         }
+        if let Some(rp) = params.repetition_penalty {
+            obj.insert("repetition_penalty".into(), json!(rp));
+        }
+        if let Some(pp) = params.presence_penalty {
+            obj.insert("presence_penalty".into(), json!(pp));
+        }
         if let Some(seed) = params.seed {
             obj.insert("seed".into(), json!(seed));
         }
         if !params.stop.is_empty() {
             obj.insert("stop".into(), json!(params.stop));
+        }
+        if !params.prefix_cache {
+            obj.insert("prefix_cache".into(), json!(false));
         }
 
         inner.pending.lock().await.insert(id, Pending::Stream(tx));

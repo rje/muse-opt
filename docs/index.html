@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>smiddy — Run a 35B model on the GPU you already own</title>
-  <meta name="description" content="Run Qwen4-35B-A3B, Gemma-4-31B-IT, Qwen3-30B-A3B, and Muse Glimmer 1.5 locally on NVIDIA RTX 30/40/50 GPUs with one command. No Python or CUDA toolkit required." />
+  <meta name="description" content="Run Muse Glimmer 1.5, Qwen4-35B-A3B, Gemma-4-31B-IT, and Qwen3-Coder-30B-A3B locally on NVIDIA RTX 30/40/50 GPUs with one command. No Python or CUDA toolkit required." />
   <style>
     :root {
       --bg: #090d16;
@@ -1262,10 +1262,11 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   const MODEL_ORDER = ["glimmer15", "qwen4", "gemma4", "qwen3"];
 
   const STATUS_LABEL = {
+    "measured-3.2": "Measured (v3.2.0)",
     "measured-3.1.2": "Measured (v3.1.2)",
     "measured-3.1.1": "Measured (v3.1.1)",
     "measured-3.1": "Measured (v3.1.0)",
-    "measured-3.0": "Measured (v3.0.0)",
+    "measured-3.0": "Measured (v3.0.0; Qwen3 rows = legacy base proxy)",
     "measured-2.0.1": "Measured (v2.0.1)",
     "estimated": "Estimated",
     "unmeasured": "Not swept"
@@ -1302,8 +1303,8 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
         gemma4: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.3, configs: [
           { mem: "offload", label: "CPU offload", ramText: "21.5 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=3.3 GiB, file=18.0 GiB", decodeMin: 20, decodeMax: 26, decodeText: "20–26 tok/s", depth: "24K: 31 tok/s", prefill: "1,662 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
-        qwen3: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
-          { mem: "offload", label: "CPU offload", ramText: "31.3 GiB", ramRecGB: 48, ramDetail: "Independently sampled maxima: shmem=14.8 GiB, file=16.4 GiB (48–64 GB rec.)", decodeMin: 359, decodeMax: 480, decodeText: "359–480 tok/s", depth: "24K: 205 tok/s", prefill: "7,950 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
+        qwen3: { mode: "Offload", context: "64K", ctxArg: 65536, vramGiB: 15.3, configs: [
+          { mem: "offload", label: "CPU offload (Qwen3-Coder)", ramText: "18.3 GiB peak", ramRecGB: 32, ramDetail: "v3.2.0 Xylolabs W4A16_NVFP4 + z-lab DFlash K=7 on RTX 5080 (release gate 465.7 tok/s short; 16K 6-turn replay 130.4 overall / 208.5 edit tok/s, 83.0% cache hit)", decodeMin: 209, decodeMax: 466, decodeText: "209–466 tok/s", depth: "16K agent: 130–209 tok/s", prefill: "2.46s cold / 318ms cached", status: "measured-3.2", ctxLabel: "64K default (v3.2.0)", ctxArg: 65536 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
           { mem: "offload", label: "CPU offload", ramText: "16.1 GiB peak", ramRecGB: 16, ramDetail: "v3.1.1 DFlash-2 (5L); peak shmem=0.4 GiB, evictable mmap file=15.6 GiB. Separate v3.1.2 local 5080 A/B cut peak RSS to 2.7 GiB (end_file=244 MiB). 52/60 SWE-bench 256K subset (v2.0.1).", decodeMin: 231, decodeMax: 308, decodeText: "231–308 tok/s", depth: "24K: 541 tok/s (32K ctx)", prefill: "6,462 tok/s (@ 24K)", status: "measured-3.1.1", ctxLabel: "32K ctx / 24K depth (v3.1.1)", ctxArg: 32768 }

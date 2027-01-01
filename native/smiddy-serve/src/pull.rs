@@ -14,7 +14,8 @@ use tar::Archive;
 use thiserror::Error;
 use tracing::info;
 
-pub const DEFAULT_HF_REPO: &str = "rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA";
+pub const DEFAULT_HF_REPO: &str = "rjevans/Muse-Glimmer-1.5-30B-NVFP4";
+pub const DEFAULT_LEGACY_EXECUTORCH_REPO: &str = "rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA";
 pub const DEFAULT_TOKENIZER_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B-INT4";
 pub const DEFAULT_RELEASE_TAG: &str = "v1.4-frontier";
 
@@ -47,6 +48,12 @@ pub struct PresetSpec {
     pub vram: &'static str,
     pub ram: &'static str,
 }
+
+const GLIMMER15_EXTRA_FILES: &[ExtraHfFile] = &[ExtraHfFile {
+    repo_id: DEFAULT_TOKENIZER_REPO,
+    remote_path: "tokenizer.json",
+    local_name: "tokenizer.json",
+}];
 
 const QWEN4_EXTRA_FILES: &[ExtraHfFile] = &[
     ExtraHfFile {
@@ -96,10 +103,10 @@ impl ModelPreset {
                 preset: Self::Glimmer15,
                 slug: "glimmer15",
                 model_id: "glimmer_1_5",
-                local_dir: "sm120",
+                local_dir: "Muse-Glimmer-1.5-30B-NVFP4",
                 hf_repo: DEFAULT_HF_REPO,
                 assistant_repo: None,
-                extra_files: &[],
+                extra_files: GLIMMER15_EXTRA_FILES,
                 custom_quant: true,
                 disk: "~17 GB",
                 vram: "8 GB+ (offload) / 24 GB+ resident",
@@ -156,29 +163,32 @@ pub fn preset_paths(
     vision: bool,
     native_only: bool,
 ) -> (PathBuf, PathBuf, Option<PathBuf>) {
-    match preset {
-        ModelPreset::Glimmer15 => {
-            let subdir = pull_subdir_for_backend(arch, vision, native_only);
-            let data_path = home.join("models").join(subdir).join("aoti_cuda_blob.ptd");
-            let tok_path = home.join("tokenizer").join("tokenizer.json");
-            (data_path, tok_path, None)
-        }
-        other => {
-            let spec = other.spec();
-            let model_dir = home.join("models").join(spec.local_dir);
-            let tok_path = model_dir.join("tokenizer.json");
-            let assistant_dir = spec
-                .assistant_repo
-                .map(|_| home.join("models").join(format!("{}-assistant", spec.local_dir)));
-            (model_dir, tok_path, assistant_dir)
-        }
+    if preset == ModelPreset::Glimmer15 && !native_only {
+        let subdir = pull_subdir_for_backend(arch, vision, false);
+        let data_path = home.join("models").join(subdir).join("aoti_cuda_blob.ptd");
+        let tok_path = home.join("tokenizer").join("tokenizer.json");
+        return (data_path, tok_path, None);
     }
+    let spec = preset.spec();
+    let model_dir = home.join("models").join(spec.local_dir);
+    let tok_path = model_dir.join("tokenizer.json");
+    let assistant_dir = spec
+        .assistant_repo
+        .map(|_| home.join("models").join(format!("{}-assistant", spec.local_dir)));
+    (model_dir, tok_path, assistant_dir)
 }
 
 /// Filter top-level HuggingFace repo files to keep downloads minimal (skips `plots/*`, READMEs, etc.).
 pub fn should_pull_hf_file(path: &str) -> bool {
+    should_pull_hf_file_for_vision(path, false)
+}
+
+pub fn should_pull_hf_file_for_vision(path: &str, include_vision: bool) -> bool {
     if path.is_empty() || path.contains('/') {
         return false;
+    }
+    if path == "vision.safetensors" {
+        return include_vision;
     }
     if path.ends_with(".safetensors") {
         return true;
@@ -243,6 +253,7 @@ async fn pull_hf_safetensors_repo(
     client: &reqwest::Client,
     repo_id: &str,
     dest_dir: &Path,
+    include_vision: bool,
 ) -> Result<(), PullError> {
     fs::create_dir_all(dest_dir)?;
     let tree_url = format!("https://huggingface.co/api/models/{repo_id}/tree/main");
@@ -255,7 +266,8 @@ async fn pull_hf_safetensors_repo(
         .await?;
 
     for entry in entries {
-        if entry.entry_type != "file" || !should_pull_hf_file(&entry.path) {
+        if entry.entry_type != "file" || !should_pull_hf_file_for_vision(&entry.path, include_vision)
+        {
             continue;
         }
         let dest = dest_dir.join(&entry.path);
@@ -567,8 +579,12 @@ pub async fn pull_preset(
     native_only: bool,
 ) -> Result<PullResult, PullError> {
     let spec = preset.spec();
-    let hf_repo = hf_repo_override.unwrap_or(spec.hf_repo);
-    if preset == ModelPreset::Glimmer15 {
+    let hf_repo = hf_repo_override.unwrap_or(if preset == ModelPreset::Glimmer15 && !native_only {
+        DEFAULT_LEGACY_EXECUTORCH_REPO
+    } else {
+        spec.hf_repo
+    });
+    if preset == ModelPreset::Glimmer15 && !native_only {
         return pull_all(
             home,
             arch,
@@ -577,7 +593,7 @@ pub async fn pull_preset(
             worker_dir_override,
             skip_worker,
             skip_model,
-            native_only,
+            false,
         )
         .await;
     }
@@ -587,7 +603,7 @@ pub async fn pull_preset(
         preset_paths(home, preset, arch, vision, native_only);
 
     if !skip_model {
-        pull_hf_safetensors_repo(&client, hf_repo, &model_dir).await?;
+        pull_hf_safetensors_repo(&client, hf_repo, &model_dir, vision).await?;
     } else {
         fs::create_dir_all(&model_dir)?;
     }
@@ -608,7 +624,7 @@ pub async fn pull_preset(
 
     if !skip_assistant {
         if let (Some(asst_repo), Some(asst_dir)) = (spec.assistant_repo, assistant_dir.as_deref()) {
-            pull_hf_safetensors_repo(&client, asst_repo, asst_dir).await?;
+            pull_hf_safetensors_repo(&client, asst_repo, asst_dir, false).await?;
         }
     }
 
@@ -701,6 +717,8 @@ mod tests {
     fn hf_file_filter_keeps_runtime_files_only() {
         assert!(should_pull_hf_file("model-00001-of-00010.safetensors"));
         assert!(should_pull_hf_file("model.safetensors"));
+        assert!(!should_pull_hf_file("vision.safetensors"));
+        assert!(should_pull_hf_file_for_vision("vision.safetensors", true));
         assert!(should_pull_hf_file("config.json"));
         assert!(should_pull_hf_file("model.safetensors.index.json"));
         assert!(should_pull_hf_file("tokenizer.json"));
@@ -718,8 +736,8 @@ mod tests {
         let home = Path::new("/tmp/smiddy-test-home");
         for arch in [Arch::Sm86, Arch::Sm89, Arch::Sm120] {
             let (dp, tp, asst) = preset_paths(home, ModelPreset::Glimmer15, arch, false, true);
-            assert_eq!(dp, home.join("models/sm120/aoti_cuda_blob.ptd"));
-            assert_eq!(tp, home.join("tokenizer/tokenizer.json"));
+            assert_eq!(dp, home.join("models/Muse-Glimmer-1.5-30B-NVFP4"));
+            assert_eq!(tp, home.join("models/Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json"));
             assert!(asst.is_none());
         }
         let (dp, tp, asst) = preset_paths(home, ModelPreset::Qwen4, Arch::Sm86, false, true);

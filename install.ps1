@@ -11,6 +11,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Ensure TLS 1.2 is enabled on Windows PowerShell 5.1 hosts (GitHub rejects TLS 1.0/1.1).
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
 if (-not [Environment]::Is64BitOperatingSystem) {
     throw "smiddy Windows releases require 64-bit x86_64 Windows."
 }
@@ -28,7 +33,9 @@ if ($env:GITHUB_TOKEN) {
     $Headers["Authorization"] = "Bearer $($env:GH_TOKEN)"
 }
 
-if ([string]::IsNullOrWhiteSpace($Version) -or $Version -eq "latest") {
+if ($env:SMIDDY_API_URL) {
+    $ApiUrl = $env:SMIDDY_API_URL
+} elseif ([string]::IsNullOrWhiteSpace($Version) -or $Version -eq "latest") {
     $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
 } else {
     if (-not $Version.StartsWith("v") -and -not $Version.StartsWith("V")) {
@@ -44,7 +51,7 @@ if (-not $Tag) {
     throw "Failed to parse tag_name from GitHub release response."
 }
 
-$BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
+$BaseUrl = if ($env:SMIDDY_RELEASE_BASE_URL) { $env:SMIDDY_RELEASE_BASE_URL } else { "https://github.com/$Repo/releases/download/$Tag" }
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("smiddy-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 

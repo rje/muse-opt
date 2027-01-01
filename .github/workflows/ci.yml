@@ -1,0 +1,64 @@
+name: Smiddy Tier 0 CPU CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-cpu:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/smiddy-serve
+      - name: Rust unit & 4-family mock E2E tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: cargo test --manifest-path native/smiddy-serve/Cargo.toml
+      - name: C++ CPU-only weight_archive_test
+        run: |
+          set -euxo pipefail
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -Inative/smiddy-engine/include \
+            native/smiddy-engine/src/weight_archive.cpp \
+            native/smiddy-engine/tools/weight_archive_test.cpp \
+            -o /tmp/weight_archive_test
+          /tmp/weight_archive_test
+      - name: Python CPU tests, installer mock tests & docs validation
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          PYTHONPATH: src
+        run: |
+          set -euxo pipefail
+          bash -n install.sh
+          python3 -m pip install -q pytest
+          python3 -m unittest scripts/test_run_swebench_local.py
+          pytest -q \
+            tests/test_installers_mock.py \
+            tests/test_audit_and_release_gate.py \
+            tests/test_out_of_box_launchers.py
+
+  windows-cpu:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/smiddy-serve
+      - name: Rust unit tests (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --manifest-path native/smiddy-serve/Cargo.toml --lib --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Mock-HTTP install.ps1 end-to-end test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install -q pytest
+          pytest -q tests/test_installers_mock.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

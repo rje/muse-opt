@@ -32,7 +32,7 @@ from bench_coding_agent import build_agent_turns, summarize_session  # noqa: E40
 DEFAULT_MODELS: dict[str, dict[str, Any]] = {
     "glimmer15": {
         "model_id": "glimmer_1_5",
-        "data_path": "/mnt/data/smiddy/models/glimmer15-f7-frontier-sm120-v1/aoti_cuda_blob.ptd",
+        "data_path": "/mnt/data/smiddy/models/glimmer15-f7-safetensors",
         "tokenizer": "/mnt/data/smiddy/models/Muse-Glimmer-30B-NVFP4/tokenizer.json",
         "chat_template": str(REPO_ROOT / "native/smiddy-serve/assets/chat_template.jinja"),
         "min_decode_tok_s": 180.0,
@@ -180,14 +180,108 @@ def wait_ready(base_url: str, proc: subprocess.Popen[str], timeout_s: float = 24
     raise TimeoutError(f"smiddy not ready after {timeout_s}s")
 
 
-def post_json(base_url: str, payload: dict[str, Any], timeout: float = 180.0) -> dict[str, Any]:
+def post_json(
+    base_url: str,
+    payload: dict[str, Any],
+    timeout: float = 180.0,
+    path: str = "/v1/chat/completions",
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    headers = {"Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(
-        f"{base_url}/v1/chat/completions",
+        f"{base_url}{path}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def stream_tool_call_check(base_url: str, payload: dict[str, Any], timeout: float = 180.0) -> dict[str, Any]:
+    """Verify streaming SSE `delta.tool_calls` emits valid tool calls without leaking raw tags."""
+    spayload = dict(payload, stream=True)
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=json.dumps(spayload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    )
+    tool_deltas: list[dict[str, Any]] = []
+    content_parts: list[str] = []
+    finish_reason = None
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw in resp:
+            ln = raw.decode("utf-8", errors="replace").strip()
+            if not ln.startswith("data:"):
+                continue
+            data = ln[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                ev = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = ev.get("choices") or []
+            if not choices:
+                continue
+            ch = choices[0]
+            if ch.get("finish_reason"):
+                finish_reason = ch["finish_reason"]
+            delta = ch.get("delta") or {}
+            if delta.get("content"):
+                content_parts.append(delta["content"])
+            if delta.get("tool_calls"):
+                tool_deltas.extend(delta["tool_calls"])
+    return {
+        "finish_reason": finish_reason,
+        "tool_deltas": tool_deltas,
+        "content": "".join(content_parts),
+    }
+
+
+def run_responses_api_gate(base_url: str, model_id: str) -> dict[str, Any]:
+    """Exercise live `/v1/responses` (non-streaming + streaming) against the running engine."""
+    payload = {
+        "model": model_id,
+        "input": "Reply with the exact token SMIDDY_RESP_OK and nothing else.",
+        "temperature": 0.0,
+        "max_output_tokens": 256,
+    }
+    resp = post_json(base_url, payload, path="/v1/responses")
+    out_txt = resp.get("output_text") or ""
+    leaks = find_leaks(out_txt)
+    status = resp.get("status")
+
+    # Streaming /v1/responses check
+    spayload = dict(payload, stream=True)
+    req = urllib.request.Request(
+        f"{base_url}/v1/responses",
+        data=json.dumps(spayload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    )
+    events: list[str] = []
+    with urllib.request.urlopen(req, timeout=180.0) as sresp:
+        for raw in sresp:
+            ln = raw.decode("utf-8", errors="replace").strip()
+            if ln.startswith("event:"):
+                events.append(ln[6:].strip())
+    has_terminal = ("response.completed" in events) or ("response.incomplete" in events)
+    passed = (
+        status in ("completed", "incomplete")
+        and "SMIDDY_RESP_OK" in out_txt
+        and not leaks
+        and "response.created" in events
+        and has_terminal
+    )
+    return {
+        "pass": passed,
+        "status": status,
+        "output_preview": out_txt[:120],
+        "leaks": leaks,
+        "stream_events_count": len(events),
+        "has_terminal_event": has_terminal,
+    }
 
 
 def find_leaks(text: str) -> list[str]:
@@ -262,8 +356,15 @@ def stop_server(proc: subprocess.Popen[str], log_file: Any) -> None:
     time.sleep(1.5)
 
 
-def run_prefix_turn_pair(base_url: str, model_id: str) -> dict[str, Any]:
+def run_prefix_turn_pair(
+    base_url: str,
+    model_id: str,
+    *,
+    prefix_cache: bool = True,
+) -> dict[str, Any]:
     code_blob = _make_filler_code(3800, seed_offset=42)
+    extra_hdrs = None if prefix_cache else {"X-Smiddy-Prefix-Cache": "0"}
+    extra_body = None if prefix_cache else {"prefix_cache": False}
     m1 = [
         {
             "role": "user",
@@ -281,6 +382,8 @@ def run_prefix_turn_pair(base_url: str, model_id: str) -> dict[str, Any]:
         max_tokens=256,
         temperature=0.0,
         keep_full_text=True,
+        extra_body=extra_body,
+        extra_headers=extra_hdrs,
     )
     a1 = r1.get("content_text") or "Noted."
     m2 = m1 + [
@@ -294,6 +397,8 @@ def run_prefix_turn_pair(base_url: str, model_id: str) -> dict[str, Any]:
         max_tokens=1024,
         temperature=0.0,
         keep_full_text=True,
+        extra_body=extra_body,
+        extra_headers=extra_hdrs,
     )
     return {"t1": r1, "t2": r2}
 
@@ -382,6 +487,7 @@ def gate_model(
     check_parity: bool,
     skip_16k_multiturn: bool,
     log_dir: pathlib.Path,
+    parity_reboot: bool = False,
 ) -> dict[str, Any]:
     base_url = f"http://127.0.0.1:{port}"
     model_id = spec["model_id"]
@@ -412,12 +518,15 @@ def gate_model(
             }
 
             # Gate 2: Thinking & content separation + TTFAT.
+            # Explicitly pass reasoning_effort="low" on gemma4 so its `<|channel>thought` path is actually exercised!
+            think_effort = "low" if preset == "gemma4" else None
             r_think = stream_chat_completion(
                 base_url=base_url,
                 model=model_id,
                 messages=[{"role": "user", "content": "What is 17 * 23? Answer with just the number."}],
                 max_tokens=2048,
                 temperature=0.0,
+                reasoning_effort=think_effort,
                 keep_full_text=True,
             )
             content_t = r_think.get("content_text") or ""
@@ -426,10 +535,13 @@ def gate_model(
             leaks_r = find_leaks(reason_t)
             ttft = r_think.get("ttft_ms") or 0.0
             ttfat = r_think.get("ttfat_ms")
+            expect_thinking = preset in ("glimmer15", "qwen4", "gemma4")
+            thinking_ok = (len(reason_t) > 0) if expect_thinking else True
             g2_ok = (
                 "391" in content_t
                 and not leaks_c
                 and not leaks_r
+                and thinking_ok
                 and ttfat is not None
                 and ttfat >= ttft - 0.01
             )
@@ -438,6 +550,7 @@ def gate_model(
                 "ttft_ms": ttft,
                 "ttfat_ms": ttfat,
                 "reasoning_ms": r_think.get("reasoning_ms"),
+                "reasoning_chars": len(reason_t),
                 "decode_tok_s": r_think.get("decode_tok_s"),
                 "leaks_content": leaks_c,
                 "leaks_reasoning": leaks_r,
@@ -502,6 +615,13 @@ def gate_model(
                 tc_t2_content = msg2.get("content") or ""
                 tc_t2_cached = int(((tc_resp2.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
                 tc_t2_ok = ("SMIDDY_GATE_OK" in tc_t2_content) and not find_leaks(tc_t2_content) and tc_t2_cached > 0
+            # Also verify streaming SSE delta.tool_calls does not leak raw tags.
+            stream_tc = stream_tool_call_check(base_url, t1_payload)
+            stream_tc_ok = (
+                stream_tc["finish_reason"] == "tool_calls"
+                and len(stream_tc["tool_deltas"]) > 0
+                and not find_leaks(stream_tc["content"])
+            )
             gates["tool_calling"] = {
                 "pass": (
                     finish1 == "tool_calls"
@@ -510,6 +630,7 @@ def gate_model(
                     and "SMIDDY_GATE_OK" in tc_cmd
                     and not tc_leaks
                     and tc_t2_ok
+                    and stream_tc_ok
                 ),
                 "finish_reason_t1": finish1,
                 "tool_name": tc_name,
@@ -517,7 +638,11 @@ def gate_model(
                 "leaks_t1": tc_leaks,
                 "t2_cached_tokens": tc_t2_cached,
                 "t2_content_preview": tc_t2_content[:120],
+                "stream_tool_calls_ok": stream_tc_ok,
             }
+
+            # Gate 3b: Live /v1/responses API (non-streaming + streaming).
+            gates["responses_api"] = run_responses_api_gate(base_url, model_id)
 
             # Gate 4: Prefix caching (~4K code prompt Turn 1 -> Turn 2).
             pair = run_prefix_turn_pair(base_url, model_id)
@@ -573,22 +698,45 @@ def gate_model(
                 "end_file_mib": round(mon.end_file_mib, 1),
             }
 
-            # Gate 5b: Sampled speculative decoding + penalties smoke check (T=0.7).
-            samp_payload = {
-                "model": model_id,
-                "messages": [{"role": "user", "content": "Reply with one concise sentence explaining what a mutex does."}],
-                "temperature": 0.7,
-                "top_p": 0.9,
-                "top_k": 20,
-                "repetition_penalty": 1.05,
-                "max_tokens": 1024,
-            }
-            samp_resp = post_json(base_url, samp_payload)
-            samp_txt = (samp_resp["choices"][0]["message"].get("content") or "").strip()
+            # Gate 5b: Sampled speculative decoding + repetition & presence penalties (T=0.7, streaming).
+            samp_res = stream_chat_completion(
+                base_url=base_url,
+                model=model_id,
+                messages=[{"role": "user", "content": "Explain in 3 concise sentences how a mutex prevents a data race in C++."}],
+                max_tokens=512,
+                temperature=0.7,
+                top_p=0.9,
+                keep_full_text=True,
+                extra_body={
+                    "top_k": 20,
+                    "repetition_penalty": 1.05,
+                    "presence_penalty": 0.5,
+                    "seed": 42,
+                },
+            )
+            samp_txt = (samp_res.get("content_text") or "").strip()
+            samp_tok_s = float(samp_res.get("decode_tok_s") or 0.0)
             gates["sampling_spec_decode"] = {
-                "pass": len(samp_txt) > 0 and not find_leaks(samp_txt),
+                "pass": len(samp_txt) > 0 and not find_leaks(samp_txt) and samp_tok_s > 0.0,
+                "decode_tok_s": samp_tok_s,
+                "est_accepted_per_step": samp_res.get("est_accepted_per_step"),
                 "preview": samp_txt[:120],
             }
+
+            # Gate 4b (same-process): Greedy parity vs per-request prefix_cache=false (saves 4 cold boots!).
+            if check_parity and not parity_reboot:
+                nc = run_prefix_turn_pair(base_url, model_id, prefix_cache=False)
+                cached_txt = gates["prefix_cache"].get("t2_answer_preview", "")
+                nc_txt = (nc["t2"].get("content_text") or "")[:120]
+                nc_cached = int(nc["t2"].get("cached_tokens") or 0)
+                parity_ok = (cached_txt == nc_txt) and (nc_cached == 0)
+                gates["prefix_cache_parity"] = {
+                    "pass": parity_ok,
+                    "mode": "same_process",
+                    "cached_preview": cached_txt,
+                    "nocache_preview": nc_txt,
+                    "nocache_reported_cached_tokens": nc_cached,
+                }
 
             # Gate 6: 16K multi-turn coding-agent prefix cache (>512-tok Turn 3 exercises ring wrap).
             if not skip_16k_multiturn:
@@ -604,8 +752,8 @@ def gate_model(
     finally:
         stop_server(proc, lf)
 
-    # Optional Gate 4b: Greedy parity vs SMIDDY_PREFIX_CACHE=0.
-    if check_parity:
+    # Optional Gate 4b (legacy 2-server reboot mode when --parity-reboot is explicitly passed).
+    if check_parity and parity_reboot:
         p_log = log_dir / f"gate_{preset}_nocache.log"
         p_proc, p_lf = start_server(
             smiddy_bin, engine_so, preset, spec, port + 1,
@@ -621,6 +769,7 @@ def gate_model(
             parity_ok = (cached_txt == nc_txt) and (nc_cached == 0)
             gates["prefix_cache_parity"] = {
                 "pass": parity_ok,
+                "mode": "reboot",
                 "cached_preview": cached_txt,
                 "nocache_preview": nc_txt,
                 "nocache_reported_cached_tokens": nc_cached,
@@ -639,9 +788,17 @@ def main() -> int:
     ap.add_argument("--models", default="glimmer15,qwen4,gemma4,qwen3-coder")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--check-parity", action="store_true")
+    ap.add_argument(
+        "--parity-reboot",
+        action="store_true",
+        help="Use legacy second server boot with SMIDDY_PREFIX_CACHE=0 instead of same-process bypass",
+    )
+    ap.add_argument("--fast", action="store_true", help="Fast dev smoke mode (skips 16K multiturn & parity reboot)")
     ap.add_argument("--skip-16k-multiturn", action="store_true")
-    ap.add_argument("--out", default="/mnt/data/smiddy/runs/local-5080/v320_release_gate.json")
+    ap.add_argument("--out", default="/mnt/data/smiddy/runs/local-5080/v330_release_gate.json")
     args = ap.parse_args()
+    if args.fast:
+        args.skip_16k_multiturn = True
 
     out_path = pathlib.Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -663,6 +820,7 @@ def main() -> int:
                 args.check_parity,
                 args.skip_16k_multiturn,
                 log_dir,
+                parity_reboot=args.parity_reboot,
             )
         except Exception as exc:
             res = {"preset": name, "model_id": spec["model_id"], "all_pass": False, "error": repr(exc), "gates": {}}

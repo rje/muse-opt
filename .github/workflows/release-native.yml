@@ -57,7 +57,13 @@ jobs:
             -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc \
             -DCUDAToolkit_ROOT=/usr/local/cuda-13.2 \
             -DSMIDDY_ENABLE_PDL=ON
-          cmake --build build-engine --target smiddy_engine smiddy_c_api_test -j "$(nproc)"
+          cmake --build build-engine --target smiddy_engine weight_archive_test -j "$(nproc)"
+          ./build-engine/weight_archive_test
+          if ldd build-engine/libsmiddy_engine.so | grep -qi cublas; then
+            echo "ERROR: libsmiddy_engine.so links libcublas!" >&2
+            ldd build-engine/libsmiddy_engine.so
+            exit 1
+          fi
           for f in build-engine/libsmiddy_engine.so; do
             MAX_GLIBC="$(readelf -V "$f" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
             echo "$f max GLIBC: ${MAX_GLIBC:-none}"
@@ -68,9 +74,10 @@ jobs:
               assert tuple(int(x) for x in v.split("_")[1].split(".")) <= (2, 35), f"GLIBC {v} > 2.35"
           ' "$MAX_GLIBC"
           done
-      - name: Build smiddy (ubuntu-22.04 / glibc 2.35)
+      - name: Test & build smiddy (ubuntu-22.04 / glibc 2.35)
         run: |
           set -euxo pipefail
+          CUDA_VISIBLE_DEVICES="" cargo test --manifest-path native/smiddy-serve/Cargo.toml
           cargo build --release --manifest-path native/smiddy-serve/Cargo.toml
           BIN="native/smiddy-serve/target/release/smiddy"
           MAX_GLIBC="$(readelf -V "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"

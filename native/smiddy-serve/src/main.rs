@@ -4,7 +4,6 @@ use smiddy::hw::{
 };
 use smiddy::pull::{
     preset_paths, pull_preset, pull_subdir_for_backend, ModelPreset, DEFAULT_GH_REPO,
-    DEFAULT_HF_REPO,
 };
 use smiddy::update::{run_update, UpdateOptions, UpdateOutcome};
 use smiddy::server::{build_router, AppState, SessionTable};
@@ -103,6 +102,8 @@ struct PullArgs {
 
 #[derive(Parser, Clone)]
 struct InfoArgs {
+    /// Optional model preset (`glimmer15`, `qwen4`, `gemma4`, `qwen3-coder`; defaults to `glimmer15`)
+    preset: Option<String>,
     #[arg(long, default_value = "auto")]
     arch: String,
     #[arg(long, default_value = "auto")]
@@ -301,10 +302,13 @@ fn validate_native_gpu_and_driver(gpus: &[GpuInfo], devices: &[i32]) -> Result<(
 }
 
 fn is_hf_model_dir(path: &Path) -> bool {
-    path.is_dir()
-        && path.join("config.json").is_file()
-        && (path.join("model.safetensors.index.json").is_file()
-            || path.join("model.safetensors").is_file())
+    if !path.is_dir() {
+        return false;
+    }
+    if path.join("model.safetensors").is_file() {
+        return true;
+    }
+    path.join("config.json").is_file() && path.join("model.safetensors.index.json").is_file()
 }
 
 fn resolve_tokenizer_path(explicit: Option<PathBuf>, data_path: &Path, fallback: PathBuf) -> PathBuf {
@@ -336,14 +340,30 @@ fn resolve_use_native(spec: &str, engine_lib_exists: bool) -> Result<bool, Strin
     }
 }
 
+#[cfg(test)]
 fn resolve_native_kv_dtype(
     spec: &str,
     arch: Arch,
     vram_total_mib: u64,
 ) -> Result<(i32, &'static str), String> {
+    resolve_native_kv_dtype_for_preset(spec, arch, vram_total_mib, ModelPreset::Glimmer15)
+}
+
+fn resolve_native_kv_dtype_for_preset(
+    spec: &str,
+    arch: Arch,
+    vram_total_mib: u64,
+    preset: ModelPreset,
+) -> Result<(i32, &'static str), String> {
     match spec.to_ascii_lowercase().as_str() {
         "auto" => {
-            if vram_total_mib >= 22_000 && arch != Arch::Sm86 {
+            // High-KV-cost models (Gemma-4 global head_dim=512, Qwen3-Coder 48 full-attn layers)
+            // overflow 24 GB VRAM at 128K default context under k8v4; keep them on nvfp4 until 28 GB+.
+            let k8v4_min_mib = match preset {
+                ModelPreset::Gemma4 | ModelPreset::Qwen3Coder => 28_000,
+                ModelPreset::Glimmer15 | ModelPreset::Qwen4 => 22_000,
+            };
+            if vram_total_mib >= k8v4_min_mib && arch != Arch::Sm86 {
                 Ok((2, "k8v4"))
             } else {
                 Ok((1, "nvfp4"))
@@ -355,6 +375,51 @@ fn resolve_native_kv_dtype(
         other => Err(format!(
             "invalid --kv-dtype `{other}` (expected auto, nvfp4, k8v4, or bf16)"
         )),
+    }
+}
+
+fn infer_preset_from_config(data_path: &Path) -> Option<ModelPreset> {
+    let cfg_path = if data_path.is_dir() {
+        data_path.join("config.json")
+    } else {
+        data_path.parent()?.join("config.json")
+    };
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(s) => s,
+        Err(_) => {
+            // Glimmer 1.5 safetensors embeds architecture metadata inside model.safetensors
+            // without a separate HF config.json.
+            let has_glimmer_st = (data_path.is_dir() && data_path.join("model.safetensors").is_file())
+                || (data_path.is_file()
+                    && data_path.extension().and_then(|e| e.to_str()) == Some("safetensors"));
+            return has_glimmer_st.then_some(ModelPreset::Glimmer15);
+        }
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let mtype = val
+        .get("model_type")
+        .or_else(|| val.get("text_config").and_then(|tc| tc.get("model_type")))
+        .and_then(|v| v.as_str())?
+        .to_ascii_lowercase();
+    if mtype.starts_with("gemma4") || mtype.starts_with("gemma_4") {
+        Some(ModelPreset::Gemma4)
+    } else if mtype.starts_with("qwen4") || mtype.starts_with("qwen_4") {
+        Some(ModelPreset::Qwen4)
+    } else if mtype.starts_with("qwen3_moe") || mtype.starts_with("qwen3") {
+        Some(ModelPreset::Qwen3Coder)
+    } else if mtype.starts_with("muse_glimmer") {
+        Some(ModelPreset::Glimmer15)
+    } else {
+        None
+    }
+}
+
+fn parser_format_for_preset(preset: ModelPreset) -> smiddy::parser::ParserFormat {
+    match preset {
+        ModelPreset::Glimmer15 => smiddy::parser::ParserFormat::Glimmer,
+        ModelPreset::Qwen4 => smiddy::parser::ParserFormat::Qwen4,
+        ModelPreset::Gemma4 => smiddy::parser::ParserFormat::Gemma4,
+        ModelPreset::Qwen3Coder => smiddy::parser::ParserFormat::Qwen3Coder,
     }
 }
 
@@ -577,6 +642,7 @@ struct GpuSplitPlan {
     effective_vram_mib: u64,
 }
 
+#[cfg(test)]
 fn resolve_gpu_split(spec: &str, gpus: &[GpuInfo]) -> Result<GpuSplitPlan, String> {
     resolve_gpu_split_for(spec, gpus, Some(52))
 }
@@ -767,7 +833,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Models(args) => {
             let home = args.home.unwrap_or_else(default_home);
             println!(
-                "{:<10} {:<16} {:<6} {:<9} {:<38} {}",
+                "{:<12} {:<20} {:<6} {:<9} {:<44} {}",
                 "PRESET", "MODEL_ID", "QUANT", "DISK", "HF_REPO", "STATUS"
             );
             for &preset in ModelPreset::all() {
@@ -775,6 +841,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (dp, tp, asst) = preset_paths(&home, preset, Arch::Sm120, false, true);
                 let have_main = if preset == ModelPreset::Glimmer15 {
                     dp.is_file()
+                        || dp.parent().is_some_and(|p| p.join("model.safetensors").is_file())
+                        || is_hf_model_dir(&dp)
                 } else {
                     is_hf_model_dir(&dp)
                 };
@@ -792,59 +860,91 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let qtag = if spec.custom_quant { "custom" } else { "vendor" };
                 println!(
-                    "{:<10} {:<16} {:<6} {:<9} {:<38} {}",
+                    "{:<12} {:<20} {:<6} {:<9} {:<44} {}",
                     spec.slug, spec.model_id, qtag, spec.disk, spec.hf_repo, status
                 );
                 if let Some(ar) = spec.assistant_repo {
-                    println!("           drafter: {ar}");
+                    println!("             drafter: {ar}");
                 }
-                println!("           reqs:    VRAM {} | RAM {}", spec.vram, spec.ram);
+                println!("             reqs:    VRAM {} | RAM {}", spec.vram, spec.ram);
             }
             Ok(())
         }
         Commands::Info(args) => {
+            let preset = match args.preset.as_deref() {
+                Some(p) => ModelPreset::parse(p)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+                None => ModelPreset::Glimmer15,
+            };
             let gpus = GpuInfo::detect_all()?;
             let gpu = gpus[0].clone();
-            let split = resolve_gpu_split(&args.gpu_split, &gpus)
+            let expected_layers = match preset {
+                ModelPreset::Glimmer15 => Some(52),
+                _ => None,
+            };
+            let split = resolve_gpu_split_for(&args.gpu_split, &gpus, expected_layers)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let arch = resolve_arch(&args.arch, &gpu)?;
-            let tier = resolve_tier(&args.tier, &gpu)?;
+            let eff_vram = if split.devices.len() > 1 { split.effective_vram_mib } else { gpu.vram_total_mib };
+            let eff_gpu_for_tier = GpuInfo {
+                vram_total_mib: eff_vram,
+                ..gpu.clone()
+            };
+            let tier = resolve_tier(&args.tier, &eff_gpu_for_tier)?;
             let home = args.home.unwrap_or_else(default_home);
             let worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
             let resolved_engine_lib = smiddy::native_engine::resolve_engine_lib(
                 args.engine_lib.as_deref(),
                 &worker_dir,
             );
-            let use_native = resolve_use_native(&args.backend, resolved_engine_lib.is_file())?;
+            let use_native = if preset != ModelPreset::Glimmer15 && args.backend.eq_ignore_ascii_case("auto") {
+                true
+            } else {
+                resolve_use_native(&args.backend, resolved_engine_lib.is_file())?
+            };
+            let (preset_data_path, preset_tok_path, _) =
+                preset_paths(&home, preset, arch, args.vision, use_native);
             let model_dir = home
                 .join("models")
                 .join(pull_subdir_for_backend(arch, args.vision, use_native));
+            let native_max_pos = read_config_native_max_ctx(&preset_data_path);
+            let effective_ctx = args.context.or_else(|| {
+                Some(resolve_default_context(
+                    preset,
+                    eff_vram,
+                    args.tiered_256k,
+                    native_max_pos,
+                ))
+            });
             let plan = build_launch_plan(PlanOptions {
                 gpu: &gpu,
                 arch,
                 tier,
-                context_override: args.context,
+                context_override: effective_ctx,
                 max_sessions: 1,
                 tiered_256k: args.tiered_256k,
                 sam_63: args.sam_63,
                 tree_verify_override: None,
                 model_path: &model_dir.join("model.pte"),
-                data_path: &model_dir.join("aoti_cuda_blob.ptd"),
-                tokenizer_path: &home.join("tokenizer").join("tokenizer.json"),
+                data_path: &preset_data_path,
+                tokenizer_path: &preset_tok_path,
                 worker_dir: &worker_dir,
                 pos_embed_path: Some(&model_dir.join("pos_embed.bin")),
             });
-            let eff_vram = if split.devices.len() > 1 { split.effective_vram_mib } else { gpu.vram_total_mib };
-            let (kv_dtype, kv_label) = resolve_native_kv_dtype("auto", arch, eff_vram)
+            let (kv_dtype, kv_label) = resolve_native_kv_dtype_for_preset("auto", arch, eff_vram, preset)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            let native_offload = if split.devices.len() > 1 && split.effective_vram_mib >= 19_500 {
+            let native_offload = if preset != ModelPreset::Glimmer15
+                || (split.devices.len() > 1 && split.effective_vram_mib >= 19_500)
+            {
                 0
             } else {
                 let base = resolve_native_auto_offload(arch, eff_vram, plan.context as i32, args.vision, kv_dtype);
-                let has_comp_asst = has_companion_glimmer_assistant(&model_dir.join("aoti_cuda_blob.ptd"));
+                let has_comp_asst = has_companion_glimmer_assistant(&preset_data_path);
                 apply_companion_assistant_offload_bump(base, eff_vram, has_comp_asst)
             };
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "preset": preset.spec().slug,
+                "model_id": preset.spec().model_id,
                 "gpu": gpu,
                 "gpus": gpus,
                 "gpu_split": {
@@ -916,15 +1016,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Commands::Serve(args) => {
+            let inferred_from_path = args
+                .data_path
+                .as_deref()
+                .and_then(infer_preset_from_config);
             let active_preset: Option<ModelPreset> = if let Some(ref p) = args.preset {
                 Some(
                     ModelPreset::parse(p)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
                 )
-            } else if args.data_path.is_some() {
-                None
+            } else if let Some(inferred) = inferred_from_path {
+                Some(inferred)
             } else if let Some(ref mid) = args.model_id {
                 ModelPreset::parse(mid).ok()
+            } else if args.data_path.is_some() {
+                None
             } else {
                 Some(ModelPreset::Glimmer15)
             };
@@ -943,7 +1049,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let split = resolve_gpu_split_for(&args.gpu_split, &gpus, expected_layers)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             let arch = resolve_arch(&args.arch, &gpu)?;
-            let tier = resolve_tier(&args.tier, &gpu)?;
+            let eff_vram_for_ctx = if split.devices.len() > 1 {
+                split.effective_vram_mib
+            } else {
+                gpu.vram_total_mib
+            };
+            let eff_gpu_for_tier = GpuInfo {
+                vram_total_mib: eff_vram_for_ctx,
+                ..gpu.clone()
+            };
+            let tier = resolve_tier(&args.tier, &eff_gpu_for_tier)?;
             let home = args.home.unwrap_or_else(default_home);
             let mut worker_dir = resolve_worker_dir(args.worker_dir.as_deref(), &home);
 
@@ -981,40 +1096,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .join("models")
                 .join(pull_subdir_for_backend(arch, args.vision, use_native));
             let mut model_path = args.model.unwrap_or_else(|| model_dir.join("model.pte"));
+            let custom_data_path = args.data_path.is_some();
             let mut data_path = args.data_path.unwrap_or_else(|| {
-                if default_preset != ModelPreset::Glimmer15 {
+                if use_native || default_preset != ModelPreset::Glimmer15 {
                     return preset_data_path.clone();
                 }
                 let parent = model_path.parent().unwrap_or(model_dir.as_path());
-                if use_native {
-                    let st = parent.join("model.safetensors");
-                    if st.is_file() {
-                        return st;
-                    }
-                }
                 parent.join("aoti_cuda_blob.ptd")
             });
             let mut tokenizer_path = resolve_tokenizer_path(
                 args.tokenizer,
                 &data_path,
-                if default_preset != ModelPreset::Glimmer15 {
-                    preset_tok_path
-                } else {
-                    home.join("tokenizer").join("tokenizer.json")
-                },
+                preset_tok_path,
             );
             let mut pos_embed_path = data_path
                 .parent()
                 .map(|p| p.join("pos_embed.bin"))
                 .filter(|p| p.is_file())
                 .or_else(|| model_path.parent().map(|p| p.join("pos_embed.bin")));
-            let resolved_vision_path = if use_native && (args.vision || args.vision_path.is_some()) {
-                args.vision_path.clone().or_else(|| {
-                    data_path
-                        .parent()
-                        .map(|p| p.join("vision.safetensors"))
-                        .filter(|p| p.is_file())
-                })
+            let find_vision_safetensors = |dp: &Path| -> Option<PathBuf> {
+                if dp.is_dir() {
+                    let v = dp.join("vision.safetensors");
+                    if v.is_file() {
+                        return Some(v);
+                    }
+                }
+                dp.parent()
+                    .map(|p| p.join("vision.safetensors"))
+                    .filter(|p| p.is_file())
+            };
+            let mut resolved_vision_path = if use_native && (args.vision || args.vision_path.is_some()) {
+                args.vision_path
+                    .clone()
+                    .or_else(|| find_vision_safetensors(&data_path))
             } else {
                 None
             };
@@ -1024,12 +1138,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && !pos_embed_path.as_ref().is_some_and(|p| p.is_file());
             let need_model = if use_native {
                 let have_weights = data_path.is_file() || is_hf_model_dir(&data_path);
-                !have_weights || (args.vision && resolved_vision_path.is_none() && need_pos_embed)
+                !have_weights || (args.vision && resolved_vision_path.is_none())
             } else {
                 !model_path.is_file() || !data_path.is_file() || need_pos_embed
             };
             let need_tok = !tokenizer_path.is_file();
             let need_assistant = !args.no_assistant
+                && !custom_data_path
                 && active_preset
                     .filter(|&p| p != ModelPreset::Glimmer15)
                     .and_then(|_| preset_asst_dir.as_ref())
@@ -1045,13 +1160,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Missing artifacts for `{}` (model={need_model}, tok={need_tok}, assistant={need_assistant}, worker={need_worker}); pulling...",
                     pull_target.spec().slug
                 );
-                let hf_override = args.hf_repo.as_deref().or_else(|| {
-                    if pull_target == ModelPreset::Glimmer15 {
-                        Some(DEFAULT_HF_REPO)
-                    } else {
-                        None
-                    }
-                });
+                let hf_override = args.hf_repo.as_deref();
+                // For safetensors presets, tokenizer.json may live inside the main HF repo (or
+                // extra_files), so don't skip the main repo sync when `need_model || need_tok` is
+                // true for non-Glimmer presets. For Glimmer15, tokenizer.json comes via extra_files
+                // so we can skip the 17 GB weight check when only tokenizer is missing.
+                let skip_model_repo = if pull_target != ModelPreset::Glimmer15 {
+                    !(need_model || need_tok)
+                } else {
+                    !need_model
+                };
                 let res = pull_preset(
                     &home,
                     pull_target,
@@ -1060,7 +1178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     args.vision,
                     Some(&worker_dir),
                     !need_worker,
-                    !need_model,
+                    skip_model_repo,
                     !need_assistant,
                     use_native,
                 )
@@ -1069,6 +1187,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     model_path = res.model_path;
                     data_path = res.data_path;
                     pos_embed_path = res.pos_embed_path.or(pos_embed_path);
+                    if use_native && (args.vision || args.vision_path.is_some()) && resolved_vision_path.is_none() {
+                        resolved_vision_path = args
+                            .vision_path
+                            .clone()
+                            .or_else(|| find_vision_safetensors(&data_path));
+                    }
                 }
                 if need_tok {
                     tokenizer_path = res.tokenizer_path;
@@ -1077,11 +1201,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let worker_bin = worker_dir.join("muse_glimmer_batching_worker");
-            let eff_vram_for_ctx = if split.devices.len() > 1 {
-                split.effective_vram_mib
-            } else {
-                gpu.vram_total_mib
-            };
             let effective_context_override = args.context.or_else(|| {
                 let native_max_pos = read_config_native_max_ctx(&data_path);
                 Some(resolve_default_context(
@@ -1129,7 +1248,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let want_vis = args.vision || args.vision_path.is_some();
                 let multi_gpu = split.devices.len() > 1;
                 let eff_vram = if multi_gpu { split.effective_vram_mib } else { gpu.vram_total_mib };
-                let (kv_dtype, kv_label) = resolve_native_kv_dtype(&args.kv_dtype, arch, eff_vram)?;
+                let (kv_dtype, kv_label) = resolve_native_kv_dtype_for_preset(
+                    &args.kv_dtype,
+                    arch,
+                    eff_vram,
+                    default_preset,
+                )?;
                 let auto_offload = if is_generic_hf_model(&data_path)
                     || (multi_gpu && split.effective_vram_mib >= 19_500)
                 {
@@ -1249,10 +1373,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 default_sampling.repetition_penalty,
                 default_sampling.presence_penalty
             );
+            let parser_format = active_preset
+                .map(parser_format_for_preset)
+                .unwrap_or_else(|| smiddy::parser::ParserFormat::from_model_id(&resolved_model_id));
             let state = AppState {
                 worker: worker.clone(),
                 renderer: Arc::new(renderer),
                 model_id: resolved_model_id,
+                parser_format,
                 plan: plan.clone(),
                 slots: Arc::new(Semaphore::new(args.concurrency.max(1) as usize)),
                 sessions: Arc::new(Mutex::new(SessionTable::new(args.concurrency.max(1) as usize))),
@@ -1288,11 +1416,52 @@ mod tests {
         assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm86, 24_576).unwrap(), (1, "nvfp4"));
         assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm120, 16_303).unwrap(), (1, "nvfp4"));
         assert_eq!(resolve_native_kv_dtype("auto", Arch::Sm86, 12_288).unwrap(), (1, "nvfp4"));
+        // High-KV presets (Gemma4 / Qwen3Coder) stay on nvfp4 at 24 GB to avoid overflowing 4090 VRAM at 128K.
+        assert_eq!(
+            resolve_native_kv_dtype_for_preset("auto", Arch::Sm89, 24_576, ModelPreset::Gemma4).unwrap(),
+            (1, "nvfp4")
+        );
+        assert_eq!(
+            resolve_native_kv_dtype_for_preset("auto", Arch::Sm89, 24_576, ModelPreset::Qwen3Coder).unwrap(),
+            (1, "nvfp4")
+        );
+        assert_eq!(
+            resolve_native_kv_dtype_for_preset("auto", Arch::Sm120, 32_607, ModelPreset::Gemma4).unwrap(),
+            (2, "k8v4")
+        );
+        assert_eq!(
+            resolve_native_kv_dtype_for_preset("auto", Arch::Sm89, 24_576, ModelPreset::Qwen4).unwrap(),
+            (2, "k8v4")
+        );
         assert_eq!(resolve_native_kv_dtype("nvfp4", Arch::Sm120, 32_607).unwrap(), (1, "nvfp4"));
         assert_eq!(resolve_native_kv_dtype("k8v4", Arch::Sm86, 24_576).unwrap(), (2, "k8v4"));
         assert_eq!(resolve_native_kv_dtype("k8v4", Arch::Sm120, 16_303).unwrap(), (2, "k8v4"));
         assert_eq!(resolve_native_kv_dtype("bf16", Arch::Sm89, 24_576).unwrap(), (0, "bf16"));
         assert!(resolve_native_kv_dtype("int8", Arch::Sm120, 24_576).is_err());
+    }
+
+    #[test]
+    fn infers_preset_from_config_json() {
+        let dir = std::env::temp_dir().join(format!("smiddy_infer_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"gemma4"}"#).unwrap();
+        assert_eq!(infer_preset_from_config(&dir), Some(ModelPreset::Gemma4));
+        std::fs::write(dir.join("config.json"), r#"{"text_config":{"model_type":"qwen4_moe"}}"#).unwrap();
+        assert_eq!(infer_preset_from_config(&dir), Some(ModelPreset::Qwen4));
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_moe"}"#).unwrap();
+        assert_eq!(infer_preset_from_config(&dir), Some(ModelPreset::Qwen3Coder));
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"muse_glimmer"}"#).unwrap();
+        assert_eq!(infer_preset_from_config(&dir), Some(ModelPreset::Glimmer15));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn info_accepts_optional_preset() {
+        let ci = Cli::try_parse_from(["smiddy", "info", "gemma4"]).unwrap();
+        match ci.command {
+            Some(Commands::Info(a)) => assert_eq!(a.preset.as_deref(), Some("gemma4")),
+            _ => panic!("expected info"),
+        }
     }
 
     #[test]
@@ -1477,10 +1646,10 @@ mod tests {
             _ => panic!("expected serve"),
         }
         assert!(!matches!("invalid", "auto" | "on" | "off"));
-        let c3 = Cli::try_parse_from(["smiddy", "pull", "qwen3", "--no-assistant"]).unwrap();
+        let c3 = Cli::try_parse_from(["smiddy", "pull", "qwen3-coder", "--no-assistant"]).unwrap();
         match c3.command {
             Some(Commands::Pull(a)) => {
-                assert_eq!(a.preset.as_deref(), Some("qwen3"));
+                assert_eq!(a.preset.as_deref(), Some("qwen3-coder"));
                 assert!(a.no_assistant);
             }
             _ => panic!("expected pull"),
@@ -1591,9 +1760,9 @@ mod tests {
         assert_eq!(ds.temperature, 0.7);
         assert_eq!(ds.top_p, Some(0.8));
         assert_eq!(ds.top_k, Some(20));
-        assert_eq!(ds.repetition_penalty, None);
-        assert_eq!(ds.resolve(None, None, None, None, None), (0.7, Some(0.8), Some(20), None, None));
-        assert_eq!(ds.resolve(None, None, None, Some(1.05), None), (0.7, Some(0.8), Some(20), Some(1.05), None));
+        assert_eq!(ds.repetition_penalty, Some(1.05));
+        assert_eq!(ds.resolve(None, None, None, None, None), (0.7, Some(0.8), Some(20), Some(1.05), None));
+        assert_eq!(ds.resolve(None, None, None, Some(1.1), None), (0.7, Some(0.8), Some(20), Some(1.1), None));
         assert_eq!(ds.resolve(Some(0.0), None, None, None, None), (0.0, None, None, None, None));
         let _ = std::fs::remove_dir_all(&sbase);
 

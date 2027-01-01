@@ -107,6 +107,8 @@ std::unique_ptr<IDrafter> try_load_companion_drafter(
     cudaStream_t stream,
     uint64_t* resident_bytes,
     char* err_buf,
-    size_t err_cap);
+    size_t err_cap,
+    int li_begin = 0,
+    int tp_size = 1);
 
 }  // namespace smiddy::runtime

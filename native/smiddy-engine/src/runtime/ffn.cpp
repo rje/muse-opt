@@ -480,7 +480,7 @@ cudaError_t RoutedMoeMlp::run(
     }
   }
   if (M >= 1 && M <= RuntimeContext::kMaxVerifyM && n_slots <= ctx.chunk_m &&
-      moe.is_nvfp4 && !moe.offloaded && ce == cudaSuccess) {
+      moe.is_nvfp4 && !moe.offloaded && (!moe.is_ep() || can_res_moe_grouped) && ce == cudaSuccess) {
     if (can_res_moe_grouped) {
       static const bool res_shared_ov =
           !(std::getenv("SMIDDY_RES_SHARED_OVERLAP") &&
@@ -2075,9 +2075,17 @@ cudaError_t RoutedMoeMlp::run(
           (M > 128) && moe.is_w4a4 && moe.fused_gate_up &&
           ctx.w4a4_a_fp4 != nullptr && ctx.w4a4_mid_fp4 != nullptr &&
           static_cast<size_t>(M) * moe.H <= ctx.w4a4_a_cap_elems;
+      const bool use_w4a8_res =
+          !use_w4a4_res && ctx.use_w4a8 && !moe.is_w4a4 && moe.fused_gate_up &&
+          M >= 32 && (moe.H % 64) == 0 && (moe.moe_ffn % 64) == 0 &&
+          ctx.w4a8_a_fp8 != nullptr && ctx.w4a8_mid_fp8 != nullptr &&
+          static_cast<size_t>(M) * moe.H <= ctx.w4a8_a_cap_elems;
       if (use_w4a4_res && total_tiles > 0 && ce == cudaSuccess) {
         ce = cuda::quant_bf16_to_nvfp4(
             ctx.h, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, moe.H, ctx.stream);
+      } else if (use_w4a8_res && total_tiles > 0 && ce == cudaSuccess) {
+        ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+            ctx.h, ctx.w4a8_a_fp8, ctx.w4a8_a_sc, M, moe.H, ctx.stream);
       }
       for (const auto& sl : slices) {
         if (ce != cudaSuccess) break;
@@ -2094,6 +2102,9 @@ cudaError_t RoutedMoeMlp::run(
         const int32_t* d_tm = ctx.d_moe_tile_meta + sl.tile_off * 3;
         const bool slice_w4a4 = use_w4a4_res &&
             static_cast<size_t>(n_sub) * moe.moe_ffn <= ctx.w4a4_mid_cap_elems;
+        const bool slice_w4a8 = use_w4a8_res &&
+            static_cast<size_t>(n_sub) * moe.moe_ffn <= ctx.w4a8_mid_cap_elems &&
+            static_cast<size_t>(n_sub) <= ctx.w4a8_mid_sc_cap;
         bool mid_already_q = false;
         if (moe.fused_gate_up) {
           constexpr int kTileM = 32;
@@ -2101,6 +2112,17 @@ cudaError_t RoutedMoeMlp::run(
             ce = cuda::generic_marlin_w4a4_moe_grouped_nvfp4(
                 ctx.w4a4_a_fp4 + static_cast<size_t>(sl.m0) * (moe.H >> 1),
                 ctx.w4a4_a_sc + static_cast<size_t>(sl.m0) * (moe.H >> 4),
+                reinterpret_cast<const uint4*>(moe.gate_up_b),
+                reinterpret_cast<const uint4*>(moe.gate_up_s),
+                moe.gate_up_s2,
+                d_tm, sl.n_tiles,
+                moe.gu_b_bytes / 16, moe.gu_s_bytes / 16,
+                d_r, nullptr,
+                ctx.gate_buf, 2 * moe.moe_ffn, moe.H, ctx.stream, moe.gu_s_base, kTileM);
+          } else if (slice_w4a8) {
+            ce = cuda::generic_marlin_w4a16b_w4a8_moe_grouped_bf16(
+                ctx.w4a8_a_fp8 + static_cast<size_t>(sl.m0) * moe.H,
+                ctx.w4a8_a_sc + sl.m0,
                 reinterpret_cast<const uint4*>(moe.gate_up_b),
                 reinterpret_cast<const uint4*>(moe.gate_up_s),
                 moe.gate_up_s2,
@@ -2187,6 +2209,20 @@ cudaError_t RoutedMoeMlp::run(
                   nullptr, d_s,
                   ctx.exp_out_buf, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base, kTileM);
             }
+          } else if (slice_w4a8) {
+            ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+                ctx.mid_buf, ctx.w4a8_mid_fp8, ctx.w4a8_mid_sc, n_sub, moe.moe_ffn, ctx.stream);
+            if (ce == cudaSuccess) {
+              ce = cuda::generic_marlin_w4a16b_w4a8_moe_grouped_bf16(
+                  ctx.w4a8_mid_fp8, ctx.w4a8_mid_sc,
+                  reinterpret_cast<const uint4*>(moe.down_b),
+                  reinterpret_cast<const uint4*>(moe.down_s),
+                  moe.down_s2,
+                  d_tm, sl.n_tiles,
+                  moe.dn_b_bytes / 16, moe.dn_s_bytes / 16,
+                  nullptr, d_s,
+                  ctx.exp_out_buf, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base, kTileM);
+            }
           } else if (moe.is_w4a4) {
             ce = cuda::generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
                 ctx.mid_buf,
@@ -2239,6 +2275,12 @@ cudaError_t RoutedMoeMlp::run(
         (M > 128) && moe.is_w4a4 && ctx.w4a4_a_fp4 != nullptr && ctx.w4a4_mid_fp4 != nullptr &&
         static_cast<size_t>(M) * moe.H <= ctx.w4a4_a_cap_elems &&
         static_cast<size_t>(max_sub_rows) * moe.moe_ffn <= ctx.w4a4_mid_cap_elems;
+    const bool use_w4a8_wp =
+        !use_w4a4_wp && ctx.use_w4a8 && !moe.is_w4a4 && M >= 32 &&
+        ctx.w4a8_a_fp8 != nullptr && ctx.w4a8_mid_fp8 != nullptr &&
+        static_cast<size_t>(M) * moe.H <= ctx.w4a8_a_cap_elems &&
+        static_cast<size_t>(max_sub_rows) * moe.moe_ffn <= ctx.w4a8_mid_cap_elems &&
+        static_cast<size_t>(max_sub_rows) <= ctx.w4a8_mid_sc_cap;
     std::chrono::steady_clock::time_point _twp0;
     const bool overlapped_router_wp = (!do_sp && ctx.router_done_ev != nullptr);
     const bool use_f64_wp_acc = (ctx.mlp_out_f64 != nullptr);
@@ -2256,6 +2298,9 @@ cudaError_t RoutedMoeMlp::run(
       if (use_w4a4_wp && ce == cudaSuccess) {
         ce = cuda::quant_bf16_to_nvfp4(
             ctx.h, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, moe.H, ctx.stream);
+      } else if (use_w4a8_wp && ce == cudaSuccess) {
+        ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+            ctx.h, ctx.w4a8_a_fp8, ctx.w4a8_a_sc, M, moe.H, ctx.stream);
       }
       if (ce == cudaSuccess) ce = cudaEventSynchronize(ctx.router_done_ev);
     } else {
@@ -2740,6 +2785,17 @@ cudaError_t RoutedMoeMlp::run(
               ctx.d_exp_row_ids + sb.b_begin, nullptr,
               ctx.gate_buf, 2 * moe.moe_ffn, moe.H, ctx.stream, moe.gu_s_base, kTileM,
               ctx.d_moe_tile_exp_ids + sb.tile_off);
+        } else if (use_w4a8_wp) {
+          re = cuda::generic_marlin_w4a16b_w4a8_moe_grouped_bf16(
+              ctx.w4a8_a_fp8, ctx.w4a8_a_sc,
+              reinterpret_cast<const uint4*>(w_base + moe.off_gu_b),
+              reinterpret_cast<const uint4*>(w_base + moe.off_gu_s),
+              moe.gate_up_s2,
+              ctx.d_moe_tile_meta + sb.tile_off * 3,
+              sb.n_tiles, cache_stride_u4, cache_stride_u4,
+              ctx.d_exp_row_ids + sb.b_begin, nullptr,
+              ctx.gate_buf, 2 * moe.moe_ffn, moe.H, ctx.stream, moe.gu_s_base, kTileM,
+              ctx.d_moe_tile_exp_ids + sb.tile_off);
         } else if (moe.is_w4a4) {
           re = cuda::generic_marlin_w4a4b_w4a16_moe_grouped_bf16(
               ctx.h,
@@ -2783,6 +2839,21 @@ cudaError_t RoutedMoeMlp::run(
             if (re == cudaSuccess) {
               re = cuda::generic_marlin_w4a4_moe_grouped_nvfp4(
                   ctx.w4a4_mid_fp4, ctx.w4a4_mid_sc,
+                  reinterpret_cast<const uint4*>(w_base + moe.off_dn_b),
+                  reinterpret_cast<const uint4*>(w_base + moe.off_dn_s),
+                  moe.down_s2,
+                  ctx.d_moe_tile_meta + sb.tile_off * 3,
+                  sb.n_tiles, cache_stride_u4, cache_stride_u4,
+                  nullptr, nullptr,
+                  ctx.exp_out_buf, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base, kTileM,
+                  ctx.d_moe_tile_exp_ids + sb.tile_off);
+            }
+          } else if (use_w4a8_wp) {
+            re = cuda::generic_quant_bf16_to_fp8_e4m3(
+                ctx.mid_buf, ctx.w4a8_mid_fp8, ctx.w4a8_mid_sc, sb.batch_n, moe.moe_ffn, ctx.stream);
+            if (re == cudaSuccess) {
+              re = cuda::generic_marlin_w4a16b_w4a8_moe_grouped_bf16(
+                  ctx.w4a8_mid_fp8, ctx.w4a8_mid_sc,
                   reinterpret_cast<const uint4*>(w_base + moe.off_dn_b),
                   reinterpret_cast<const uint4*>(w_base + moe.off_dn_s),
                   moe.down_s2,
@@ -2910,6 +2981,10 @@ cudaError_t RoutedMoeMlp::run(
         SubopScope _s(sp.moe_quant, ctx.stream, do_sp, ctx.device_id);
         ce = cuda::quant_bf16_to_nvfp4(
             ctx.h, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, moe.H, ctx.stream);
+      } else if (use_w4a8_wp && !overlapped_router_wp && ce == cudaSuccess) {
+        SubopScope _s(sp.moe_quant, ctx.stream, do_sp, ctx.device_id);
+        ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+            ctx.h, ctx.w4a8_a_fp8, ctx.w4a8_a_sc, M, moe.H, ctx.stream);
       }
       // Run all persistent LRU-resident batches directly from d_exp_cache [0, lru_cap).
       if (!res_sbs.empty() && ce == cudaSuccess) {
@@ -3145,9 +3220,17 @@ cudaError_t RoutedMoeMlp::run(
         const bool use_w4a4_lp =
             (M > 128) && moe.is_w4a4 && ctx.w4a4_a_fp4 != nullptr && ctx.w4a4_mid_fp4 != nullptr &&
             static_cast<size_t>(M) * moe.H <= ctx.w4a4_a_cap_elems;
+        const bool use_w4a8_lp =
+            !use_w4a4_lp && ctx.use_w4a8 && !moe.is_w4a4 && M >= 32 &&
+            (moe.H % 64) == 0 && (moe.moe_ffn % 64) == 0 &&
+            ctx.w4a8_a_fp8 != nullptr && ctx.w4a8_mid_fp8 != nullptr &&
+            static_cast<size_t>(M) * moe.H <= ctx.w4a8_a_cap_elems;
         if (use_w4a4_lp) {
           ce = cuda::quant_bf16_to_nvfp4(
               ctx.h, nullptr, ctx.w4a4_a_fp4, ctx.w4a4_a_sc, M, moe.H, ctx.stream);
+        } else if (use_w4a8_lp) {
+          ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+              ctx.h, ctx.w4a8_a_fp8, ctx.w4a8_a_sc, M, moe.H, ctx.stream);
         }
         if (ce == cudaSuccess) ce = prefetch_slab(0, 0);
         for (size_t si = 0; si < slabs.size() && ce == cudaSuccess; ++si) {
@@ -3160,9 +3243,23 @@ cudaError_t RoutedMoeMlp::run(
           const uint8_t* slab_ptr = ctx.d_exp_cache + static_cast<size_t>(slot) * slab_bytes_cap;
           for (int sbi = sl.sb_begin; sbi < sl.sb_end && ce == cudaSuccess; ++sbi) {
             const auto& sb = sub_batches[sbi];
+            const bool sb_w4a8 = use_w4a8_lp &&
+                static_cast<size_t>(sb.batch_n) * moe.moe_ffn <= ctx.w4a8_mid_cap_elems &&
+                static_cast<size_t>(sb.batch_n) <= ctx.w4a8_mid_sc_cap;
             if (use_w4a4_lp) {
               ce = cuda::generic_marlin_w4a4_moe_grouped_nvfp4(
                   ctx.w4a4_a_fp4, ctx.w4a4_a_sc,
+                  reinterpret_cast<const uint4*>(slab_ptr + moe.off_gu_b),
+                  reinterpret_cast<const uint4*>(slab_ptr + moe.off_gu_s),
+                  moe.gate_up_s2 + sl.e0,
+                  ctx.d_moe_tile_meta + sb.tile_off * 3,
+                  sb.n_tiles,
+                  stride_u4, stride_u4,
+                  ctx.d_exp_row_ids + sb.b_begin, nullptr,
+                  ctx.gate_buf, 2 * moe.moe_ffn, moe.H, ctx.stream, moe.gu_s_base, kTileM);
+            } else if (sb_w4a8) {
+              ce = cuda::generic_marlin_w4a16b_w4a8_moe_grouped_bf16(
+                  ctx.w4a8_a_fp8, ctx.w4a8_a_sc,
                   reinterpret_cast<const uint4*>(slab_ptr + moe.off_gu_b),
                   reinterpret_cast<const uint4*>(slab_ptr + moe.off_gu_s),
                   moe.gate_up_s2 + sl.e0,
@@ -3214,6 +3311,21 @@ cudaError_t RoutedMoeMlp::run(
                 if (ce == cudaSuccess) {
                   ce = cuda::generic_marlin_w4a4_moe_grouped_nvfp4(
                       ctx.w4a4_mid_fp4, ctx.w4a4_mid_sc,
+                      reinterpret_cast<const uint4*>(slab_ptr + moe.off_dn_b),
+                      reinterpret_cast<const uint4*>(slab_ptr + moe.off_dn_s),
+                      moe.down_s2 + sl.e0,
+                      ctx.d_moe_tile_meta + sb.tile_off * 3,
+                      sb.n_tiles,
+                      stride_u4, stride_u4,
+                      nullptr, nullptr,
+                      ctx.exp_out_buf, moe.H, moe.moe_ffn, ctx.stream, moe.dn_s_base, kTileM);
+                }
+              } else if (sb_w4a8) {
+                ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+                    ctx.mid_buf, ctx.w4a8_mid_fp8, ctx.w4a8_mid_sc, sb.batch_n, moe.moe_ffn, ctx.stream);
+                if (ce == cudaSuccess) {
+                  ce = cuda::generic_marlin_w4a16b_w4a8_moe_grouped_bf16(
+                      ctx.w4a8_mid_fp8, ctx.w4a8_mid_sc,
                       reinterpret_cast<const uint4*>(slab_ptr + moe.off_dn_b),
                       reinterpret_cast<const uint4*>(slab_ptr + moe.off_dn_s),
                       moe.down_s2 + sl.e0,

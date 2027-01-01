@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -406,7 +407,147 @@ class Gemma4MtpDrafter final : public IDrafter {
     const int sdpa_pos = std::max(0, kv_len - 1);
     const float sc = mc.embed_scale;
     const bool apply_sc = (sc != 1.0f);
+    static const bool use_graph_env =
+        !(std::getenv("SMIDDY_GEMMA4_DRAFT_GRAPH") &&
+          std::string(std::getenv("SMIDDY_GEMMA4_DRAFT_GRAPH")) == "0");
+    const bool can_graph = use_graph_env && d_pos_ != nullptr && h_pos_pin_ != nullptr;
+
+    if (can_graph && captured_stream_ != nullptr && captured_stream_ != stream) {
+      if (step_graph_cont_) { cudaGraphExecDestroy(step_graph_cont_); step_graph_cont_ = nullptr; }
+      if (step_graph_last_) { cudaGraphExecDestroy(step_graph_last_); step_graph_last_ = nullptr; }
+      captured_stream_ = nullptr;
+    }
+
+    auto run_step_body = [&](bool run_post, const int32_t* d_pos_ptr) -> cudaError_t {
+      cudaError_t e = cudaMemcpyAsync(in_2h_ + bH, last_hidden_, static_cast<size_t>(bH) * 2,
+                                      cudaMemcpyDeviceToDevice, stream);
+      if (e == cudaSuccess) e = run_asst_proj(pre_proj_, in_2h_, x_, 1, stream);
+      for (size_t li = 0; li < layers_.size() && e == cudaSuccess; ++li) {
+        const auto& AL = layers_[li];
+        const KvLayerView TL = tctx.kv_layer(AL.src_kv_layer);
+        const int D = AL.head_dim;
+        const float attn_scale = (mc.attn_scale > 0.0f) ? mc.attn_scale : (1.0f / std::sqrt(static_cast<float>(D)));
+        e = cuda::generic_rmsnorm_bf16(x_, AL.input_ln, nullptr, h_, 1, aH, norm_eps_, stream);
+        if (e == cudaSuccess) e = run_asst_proj(AL.q_proj, h_, q_, 1, stream);
+        if (e == cudaSuccess) {
+          e = cuda::generic_q_norm_rope_bf16(
+              q_, AL.q_norm, AL.inv_freq, q_rope_, 1, num_heads_, D, rope_pos, norm_eps_, stream, d_pos_ptr);
+        }
+        if (e == cudaSuccess) {
+          if (TL.kv_mode == 2) {
+            e = cuda::generic_sdpa_q4(
+                q_rope_, TL.k_cache_q4, TL.v_cache_q4, TL.k_scale_q4, TL.v_scale_q4, attn_out_,
+                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
+                attn_scale, stream, d_pos_ptr);
+          } else if (TL.kv_mode == 1) {
+            e = cuda::generic_sdpa_i8(
+                q_rope_, TL.k_cache_i8, TL.v_cache_i8, TL.k_scale, TL.v_scale, attn_out_,
+                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
+                attn_scale, stream, d_pos_ptr);
+          } else {
+            e = cuda::generic_sdpa_bf16(
+                q_rope_, TL.k_cache, TL.v_cache, attn_out_,
+                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
+                attn_scale, stream, d_pos_ptr);
+          }
+        }
+        if (e == cudaSuccess) e = run_asst_proj(AL.o_proj, attn_out_, o_out_, 1, stream);
+        if (e == cudaSuccess && AL.post_attn_ln != nullptr) {
+          e = cuda::generic_rmsnorm_bf16(o_out_, AL.post_attn_ln, nullptr, o_out_, 1, aH, norm_eps_, stream);
+        }
+        if (e == cudaSuccess) {
+          e = cuda::generic_residual_add_scale_bf16(x_, o_out_, x_, aH, 1.0f, nullptr, stream);
+        }
+        if (e == cudaSuccess) {
+          e = cuda::generic_rmsnorm_bf16(x_, AL.pre_ffn_ln, nullptr, h_, 1, aH, norm_eps_, stream);
+        }
+        if (e == cudaSuccess) e = run_asst_proj(AL.gate_up_proj, h_, gate_, 1, stream);
+        if (e == cudaSuccess) e = cuda::generic_geglu_concat_bf16(gate_, mid_, 1, ffn_size_, stream);
+        if (e == cudaSuccess) e = run_asst_proj(AL.down_proj, mid_, mlp_out_, 1, stream);
+        if (e == cudaSuccess && AL.post_ffn_ln != nullptr) {
+          e = cuda::generic_rmsnorm_bf16(mlp_out_, AL.post_ffn_ln, nullptr, mlp_out_, 1, aH, norm_eps_, stream);
+        }
+        if (e == cudaSuccess) {
+          e = cuda::generic_residual_add_scale_bf16(x_, mlp_out_, x_, aH, AL.layer_scalar, nullptr, stream);
+        }
+      }
+      if (e == cudaSuccess) e = cuda::generic_rmsnorm_bf16(x_, norm_, nullptr, h_, 1, aH, norm_eps_, stream);
+      if (e == cudaSuccess) e = run_asst_proj(lm_head_, h_, logits_, 1, stream);
+      if (e == cudaSuccess) e = cuda::generic_argmax_bf16(logits_, vocab_size_, d_argmax_, stream);
+      if (e == cudaSuccess && run_post) {
+        e = run_asst_proj(post_proj_, h_, last_hidden_, 1, stream);
+      }
+      return e;
+    };
+
+    auto launch_step = [&](bool run_post) -> cudaError_t {
+      if (!can_graph || graph_failed_) {
+        return run_step_body(run_post, nullptr);
+      }
+      cudaGraphExec_t& slot = run_post ? step_graph_cont_ : step_graph_last_;
+      if (!slot) {
+        cudaGraph_t g = nullptr;
+        cudaError_t cap = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (cap == cudaSuccess) cap = run_step_body(run_post, d_pos_);
+        cudaError_t ec = cudaStreamEndCapture(stream, &g);
+        if (cap == cudaSuccess) cap = ec;
+        if (cap == cudaSuccess && g != nullptr) {
+          cap = cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0);
+          cudaGraphDestroy(g);
+        } else if (g != nullptr) {
+          cudaGraphDestroy(g);
+        }
+        if (cap != cudaSuccess || !slot) {
+          std::fprintf(stderr, "[smiddy] warn: Gemma4MtpDrafter CUDA graph capture failed (%s); falling back to eager\n",
+                       cudaGetErrorString(cap));
+          cudaGetLastError();
+          slot = nullptr;
+          graph_failed_ = true;
+          return run_step_body(run_post, nullptr);
+        }
+        captured_stream_ = stream;
+      }
+      return cudaGraphLaunch(slot, stream);
+    };
+
     cudaError_t ce = cudaSuccess;
+    if (can_graph && !graph_failed_) {
+      *h_pos_pin_ = rope_pos;
+      ce = cudaMemcpyAsync(d_pos_, h_pos_pin_, 4, cudaMemcpyHostToDevice, stream);
+    }
+
+    // Fast path when target embeddings live on GPU: run all k_step steps asynchronously
+    // with zero inter-step host syncs, copying out all draft tokens in one D2H at the end.
+    const bool gpu_embed = (tctx.h_embed_mmap == nullptr && tctx.h_embed_mmap_f32 == nullptr &&
+                            tctx.embed_tokens != nullptr && d_draft_toks_ != nullptr &&
+                            k_step <= kMaxDraftTokens);
+    if (ce == cudaSuccess && gpu_embed) {
+      int tid0 = (last_tok >= 0 && last_tok < mc.vocab_size) ? last_tok : 0;
+      if (h_tid_pin_) {
+        *h_tid_pin_ = tid0;
+        ce = cudaMemcpyAsync(tctx.d_toks, h_tid_pin_, 4, cudaMemcpyHostToDevice, stream);
+      } else {
+        ce = cudaMemcpy(tctx.d_toks, &tid0, 4, cudaMemcpyHostToDevice);
+      }
+      for (int s = 0; s < k_step && ce == cudaSuccess; ++s) {
+        const int32_t* tok_ptr = (s == 0) ? tctx.d_toks : d_argmax_;
+        ce = cuda::generic_embed_bf16(tctx.embed_tokens, tok_ptr, in_2h_, 1, mc.vocab_size, bH, sc, stream);
+        if (ce == cudaSuccess) ce = launch_step(/*run_post=*/(s + 1 < k_step));
+        if (ce == cudaSuccess) {
+          ce = cudaMemcpyAsync(d_draft_toks_ + s, d_argmax_, 4, cudaMemcpyDeviceToDevice, stream);
+        }
+      }
+      if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(h_draft_toks_pin_, d_draft_toks_, static_cast<size_t>(k_step) * 4,
+                             cudaMemcpyDeviceToHost, stream);
+      }
+      if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+      if (ce == cudaSuccess) {
+        std::memcpy(draft_toks_out, h_draft_toks_pin_, static_cast<size_t>(k_step) * 4);
+      }
+      return ce;
+    }
+
     for (int s = 0; s < k_step && ce == cudaSuccess; ++s) {
       int tid = (last_tok >= 0 && last_tok < mc.vocab_size) ? last_tok : 0;
       if (tctx.h_embed_mmap != nullptr) {
@@ -424,77 +565,25 @@ class Gemma4MtpDrafter final : public IDrafter {
         for (int i = 0; i < bH; ++i) h_embed_pin_[i] = __float2bfloat16_rn(src[i] * sc);
         ce = cudaMemcpyAsync(in_2h_, h_embed_pin_, static_cast<size_t>(bH) * 2, cudaMemcpyHostToDevice, stream);
       } else {
-        ce = cudaMemcpyAsync(tctx.d_toks, &tid, 4, cudaMemcpyHostToDevice, stream);
+        if (h_tid_pin_) {
+          *h_tid_pin_ = tid;
+          ce = cudaMemcpyAsync(tctx.d_toks, h_tid_pin_, 4, cudaMemcpyHostToDevice, stream);
+        } else {
+          ce = cudaMemcpy(tctx.d_toks, &tid, 4, cudaMemcpyHostToDevice);
+        }
         if (ce == cudaSuccess) {
           ce = cuda::generic_embed_bf16(tctx.embed_tokens, tctx.d_toks, in_2h_, 1, mc.vocab_size, bH, sc, stream);
         }
       }
+      if (ce == cudaSuccess) ce = launch_step(/*run_post=*/(s + 1 < k_step));
       if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(in_2h_ + bH, last_hidden_, static_cast<size_t>(bH) * 2,
-                             cudaMemcpyDeviceToDevice, stream);
-      }
-      if (ce == cudaSuccess) ce = run_asst_proj(pre_proj_, in_2h_, x_, 1, stream);
-      for (size_t li = 0; li < layers_.size() && ce == cudaSuccess; ++li) {
-        const auto& AL = layers_[li];
-        const KvLayerView TL = tctx.kv_layer(AL.src_kv_layer);
-        const int D = AL.head_dim;
-        const float attn_scale = (mc.attn_scale > 0.0f) ? mc.attn_scale : (1.0f / std::sqrt(static_cast<float>(D)));
-        ce = cuda::generic_rmsnorm_bf16(x_, AL.input_ln, nullptr, h_, 1, aH, norm_eps_, stream);
-        if (ce == cudaSuccess) ce = run_asst_proj(AL.q_proj, h_, q_, 1, stream);
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_q_norm_rope_bf16(
-              q_, AL.q_norm, AL.inv_freq, q_rope_, 1, num_heads_, D, rope_pos, norm_eps_, stream);
-        }
-        if (ce == cudaSuccess) {
-          if (TL.kv_mode == 2) {
-            ce = cuda::generic_sdpa_q4(
-                q_rope_, TL.k_cache_q4, TL.v_cache_q4, TL.k_scale_q4, TL.v_scale_q4, attn_out_,
-                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
-                attn_scale, stream, nullptr);
-          } else if (TL.kv_mode == 1) {
-            ce = cuda::generic_sdpa_i8(
-                q_rope_, TL.k_cache_i8, TL.v_cache_i8, TL.k_scale, TL.v_scale, attn_out_,
-                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
-                attn_scale, stream, nullptr);
-          } else {
-            ce = cuda::generic_sdpa_bf16(
-                q_rope_, TL.k_cache, TL.v_cache, attn_out_,
-                1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
-                attn_scale, stream, nullptr);
-          }
-        }
-        if (ce == cudaSuccess) ce = run_asst_proj(AL.o_proj, attn_out_, o_out_, 1, stream);
-        if (ce == cudaSuccess && AL.post_attn_ln != nullptr) {
-          ce = cuda::generic_rmsnorm_bf16(o_out_, AL.post_attn_ln, nullptr, o_out_, 1, aH, norm_eps_, stream);
-        }
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_residual_add_scale_bf16(x_, o_out_, x_, aH, 1.0f, nullptr, stream);
-        }
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_rmsnorm_bf16(x_, AL.pre_ffn_ln, nullptr, h_, 1, aH, norm_eps_, stream);
-        }
-        if (ce == cudaSuccess) ce = run_asst_proj(AL.gate_up_proj, h_, gate_, 1, stream);
-        if (ce == cudaSuccess) ce = cuda::generic_geglu_concat_bf16(gate_, mid_, 1, ffn_size_, stream);
-        if (ce == cudaSuccess) ce = run_asst_proj(AL.down_proj, mid_, mlp_out_, 1, stream);
-        if (ce == cudaSuccess && AL.post_ffn_ln != nullptr) {
-          ce = cuda::generic_rmsnorm_bf16(mlp_out_, AL.post_ffn_ln, nullptr, mlp_out_, 1, aH, norm_eps_, stream);
-        }
-        if (ce == cudaSuccess) {
-          ce = cuda::generic_residual_add_scale_bf16(x_, mlp_out_, x_, aH, AL.layer_scalar, nullptr, stream);
-        }
-      }
-      if (ce == cudaSuccess) ce = cuda::generic_rmsnorm_bf16(x_, norm_, nullptr, h_, 1, aH, norm_eps_, stream);
-      if (ce == cudaSuccess) ce = run_asst_proj(lm_head_, h_, logits_, 1, stream);
-      if (ce == cudaSuccess) ce = cuda::generic_argmax_bf16(logits_, vocab_size_, d_argmax_, stream);
-      if (ce == cudaSuccess) {
-        ce = cudaMemcpyAsync(&draft_toks_out[s], d_argmax_, 4, cudaMemcpyDeviceToHost, stream);
+        ce = cudaMemcpyAsync(h_draft_toks_pin_ ? h_draft_toks_pin_ : &draft_toks_out[s],
+                             d_argmax_, 4, cudaMemcpyDeviceToHost, stream);
       }
       if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
       if (ce != cudaSuccess) return ce;
-      if (s + 1 < k_step) {
-        ce = run_asst_proj(post_proj_, h_, last_hidden_, 1, stream);
-        last_tok = draft_toks_out[s];
-      }
+      if (h_draft_toks_pin_) draft_toks_out[s] = h_draft_toks_pin_[0];
+      last_tok = draft_toks_out[s];
     }
     return ce;
   }
@@ -509,7 +598,13 @@ class Gemma4MtpDrafter final : public IDrafter {
       cudaStream_t stream,
       uint64_t* resident_bytes,
       char* err_buf,
-      size_t err_cap) {
+      size_t err_cap,
+      int li_begin = 0,
+      int tp_size = 1) {
+    if (tp_size > 1) {
+      std::fprintf(stderr, "[smiddy] warn: Gemma4MtpDrafter disabled under TP=%d (target KV heads are sharded across ranks)\n", tp_size);
+      return nullptr;
+    }
     int bH = static_cast<int>(j_get_num(acfg, "backbone_hidden_size", 0));
     std::string tc = j_find_obj(acfg, "text_config");
     if (tc.empty()) tc = acfg;
@@ -534,18 +629,32 @@ class Gemma4MtpDrafter final : public IDrafter {
     A->partial_rotary_factor_ = static_cast<float>(j_get_num(rp_full, "partial_rotary_factor", 0.25));
     int num_al = static_cast<int>(j_get_num(tc, "num_hidden_layers", 4));
     auto ltypes = j_get_str_list(tc, "layer_types");
-    A->draft_k_ = std::min(8, max_verify_m - 1);
+    // Respect generation_config.json `num_assistant_tokens` (6 for google/gemma-4-31b-it-assistant),
+    // reducing redundant 262K lm_head passes & serial syncs vs hardcoded K=8.
+    int default_k = 6;
+    {
+      std::ifstream gf(asst_dir + "/generation_config.json");
+      if (gf.good()) {
+        std::string gcfg((std::istreambuf_iterator<char>(gf)), std::istreambuf_iterator<char>());
+        int nat = static_cast<int>(j_get_num(gcfg, "num_assistant_tokens", 0));
+        if (nat >= 1 && nat <= 16) default_k = nat;
+      }
+    }
+    A->draft_k_ = std::min(default_k, max_verify_m - 1);
     if (const char* dk = std::getenv("SMIDDY_DRAFT_K")) {
       int kv = std::atoi(dk);
       if (kv >= 1 && kv <= max_verify_m - 1) A->draft_k_ = kv;
     }
     A->quant_mode_ = parse_draft_quant_mode();
     int last_swa = -1, last_full = -1;
-    for (int li = 0; li < mc.num_layers; ++li) {
+    for (int li = li_begin; li < mc.num_layers; ++li) {
       if (target_layers[li].seq_mixer.attn.kv.is_global) last_full = li;
       else last_swa = li;
     }
-    if (last_swa < 0 || last_full < 0) return nullptr;
+    if (last_swa < li_begin || last_full < li_begin) {
+      std::fprintf(stderr, "[smiddy] warn: Gemma4MtpDrafter skipped (last stage li_begin=%d lacks both SWA & full KV layers)\n", li_begin);
+      return nullptr;
+    }
 
     bool ok = true;
     uint64_t avram = 0;
@@ -613,7 +722,14 @@ class Gemma4MtpDrafter final : public IDrafter {
         ab(A->mid_, A->ffn_size_) && ab(A->mlp_out_, A->hidden_size_) && ab(A->logits_, A->vocab_size_) &&
         ab(A->last_hidden_, bH) &&
         cudaMalloc(&A->d_argmax_, 4) == cudaSuccess &&
+        cudaMalloc(&A->d_pos_, 4) == cudaSuccess &&
+        cudaMalloc(&A->d_draft_toks_, static_cast<size_t>(kMaxDraftTokens) * 4) == cudaSuccess &&
+        cudaMallocHost(&A->h_tid_pin_, 4) == cudaSuccess &&
+        cudaMallocHost(&A->h_pos_pin_, 4) == cudaSuccess &&
+        cudaMallocHost(&A->h_draft_toks_pin_, static_cast<size_t>(kMaxDraftTokens) * 4) == cudaSuccess &&
         cudaMallocHost(&A->h_embed_pin_, static_cast<size_t>(bH) * 2) == cudaSuccess) {
+      cuda::init_generic_sdpa_scratch(
+          1, A->num_heads_, std::max(A->head_dim_, A->global_head_dim_), stream);
       A->vram_bytes_ = avram;
       A->enabled_ = true;
       *resident_bytes += avram;
@@ -631,6 +747,10 @@ class Gemma4MtpDrafter final : public IDrafter {
  private:
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    if (step_graph_cont_) { cudaGraphExecDestroy(step_graph_cont_); step_graph_cont_ = nullptr; }
+    if (step_graph_last_) { cudaGraphExecDestroy(step_graph_last_); step_graph_last_ = nullptr; }
+    captured_stream_ = nullptr;
+    graph_failed_ = false;
     pre_proj_.free_all();
     post_proj_.free_all();
     lm_head_.free_all();
@@ -638,11 +758,26 @@ class Gemma4MtpDrafter final : public IDrafter {
     for (auto& L : layers_) L.free_all();
     layers_.clear();
     f(in_2h_); f(x_); f(h_); f(q_); f(q_rope_); f(attn_out_); f(o_out_);
-    f(gate_); f(up_); f(mid_); f(mlp_out_); f(logits_); f(last_hidden_); f(d_argmax_);
+    f(gate_); f(up_); f(mid_); f(mlp_out_); f(logits_); f(last_hidden_);
+    f(d_argmax_); f(d_pos_); f(d_draft_toks_);
     if (h_embed_pin_) { cudaFreeHost(h_embed_pin_); h_embed_pin_ = nullptr; }
+    if (h_tid_pin_) { cudaFreeHost(h_tid_pin_); h_tid_pin_ = nullptr; }
+    if (h_pos_pin_) { cudaFreeHost(h_pos_pin_); h_pos_pin_ = nullptr; }
+    if (h_draft_toks_pin_) { cudaFreeHost(h_draft_toks_pin_); h_draft_toks_pin_ = nullptr; }
     archive_.close();
     enabled_ = false;
   }
+
+  static constexpr int kMaxDraftTokens = 16;
+  int32_t* h_tid_pin_ = nullptr;
+  int32_t* h_pos_pin_ = nullptr;
+  int32_t* h_draft_toks_pin_ = nullptr;
+  int32_t* d_pos_ = nullptr;
+  int32_t* d_draft_toks_ = nullptr;
+  cudaGraphExec_t step_graph_cont_ = nullptr;
+  cudaGraphExec_t step_graph_last_ = nullptr;
+  cudaStream_t captured_stream_ = nullptr;
+  bool graph_failed_ = false;
 
   bool enabled_ = false;
   int quant_mode_ = 2;
@@ -709,6 +844,11 @@ struct DFlashLayer {
   AsstProj mlp_conv_proj;
   __nv_bfloat16* k_cache = nullptr;
   __nv_bfloat16* v_cache = nullptr;
+  int8_t* k_cache_i8 = nullptr;
+  int8_t* v_cache_i8 = nullptr;
+  float* k_scale = nullptr;
+  float* v_scale = nullptr;
+  bool use_i8_kv = false;
 
   void free_all() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -718,6 +858,8 @@ struct DFlashLayer {
     f(attn_conv_base); attn_conv_proj.free_all();
     f(mlp_conv_base); mlp_conv_proj.free_all();
     f(k_cache); f(v_cache);
+    f(k_cache_i8); f(v_cache_i8); f(k_scale); f(v_scale);
+    use_i8_kv = false;
     has_conv = false;
   }
 };
@@ -1540,13 +1682,29 @@ class DFlashDrafter final : public IDrafter {
         if (ok) L.has_conv = true;
       }
 
-      size_t kv_bytes = static_cast<size_t>(L.cache_cap) * kv_dim * sizeof(__nv_bfloat16);
-      if (ok && (cudaMalloc(&L.k_cache, kv_bytes) != cudaSuccess ||
-                 cudaMalloc(&L.v_cache, kv_bytes) != cudaSuccess)) {
-        set_err(err_buf, err_cap, "DFlashDrafter: OOM allocating KV cache");
-        ok = false;
+      static const bool dflash_kv_i8 =
+          !(std::getenv("SMIDDY_DFLASH_KV_I8") && std::string(std::getenv("SMIDDY_DFLASH_KV_I8")) == "0");
+      L.use_i8_kv = dflash_kv_i8 && !L.ring_mode;
+      if (L.use_i8_kv) {
+        size_t kv_i8_bytes = static_cast<size_t>(L.cache_cap) * kv_dim * sizeof(int8_t);
+        size_t sc_bytes = static_cast<size_t>(L.cache_cap) * D->num_kv_heads_ * sizeof(float);
+        if (ok && (cudaMalloc(&L.k_cache_i8, kv_i8_bytes) != cudaSuccess ||
+                   cudaMalloc(&L.v_cache_i8, kv_i8_bytes) != cudaSuccess ||
+                   cudaMalloc(&L.k_scale, sc_bytes) != cudaSuccess ||
+                   cudaMalloc(&L.v_scale, sc_bytes) != cudaSuccess)) {
+          set_err(err_buf, err_cap, "DFlashDrafter: OOM allocating INT8 KV cache");
+          ok = false;
+        }
+        avram += 2ULL * (kv_i8_bytes + sc_bytes);
+      } else {
+        size_t kv_bytes = static_cast<size_t>(L.cache_cap) * kv_dim * sizeof(__nv_bfloat16);
+        if (ok && (cudaMalloc(&L.k_cache, kv_bytes) != cudaSuccess ||
+                   cudaMalloc(&L.v_cache, kv_bytes) != cudaSuccess)) {
+          set_err(err_buf, err_cap, "DFlashDrafter: OOM allocating KV cache");
+          ok = false;
+        }
+        avram += 2ULL * kv_bytes;
       }
-      avram += 2ULL * kv_bytes;
     }
 
     auto ab = [&](__nv_bfloat16*& p, size_t n) -> bool {
@@ -1759,9 +1917,15 @@ class DFlashDrafter final : public IDrafter {
         }
       }
       if (ce == cudaSuccess) {
-        ce = cuda::generic_dflash_sdpa_bf16(
-            q_rope_, L.k_cache, L.v_cache, k_noise_rope_, v_noise_, attn_out_,
-            blk, Hq, Hkv, D, kv_len, L.cache_cap, L.window_size, L.ring_mode, L.block_causal, attn_scale, stream, d_kv_len_opt);
+        if (L.use_i8_kv) {
+          ce = cuda::generic_dflash_sdpa_i8(
+              q_rope_, L.k_cache_i8, L.v_cache_i8, L.k_scale, L.v_scale, k_noise_rope_, v_noise_, attn_out_,
+              blk, Hq, Hkv, D, kv_len, L.cache_cap, L.window_size, L.ring_mode, L.block_causal, attn_scale, stream, d_kv_len_opt);
+        } else {
+          ce = cuda::generic_dflash_sdpa_bf16(
+              q_rope_, L.k_cache, L.v_cache, k_noise_rope_, v_noise_, attn_out_,
+              blk, Hq, Hkv, D, kv_len, L.cache_cap, L.window_size, L.ring_mode, L.block_causal, attn_scale, stream, d_kv_len_opt);
+        }
       }
       if (ce == cudaSuccess) ce = run_dflash_proj(L.o_proj, attn_out_, o_out_, blk, stream);
       if (ce == cudaSuccess && L.has_conv) {
@@ -1874,10 +2038,17 @@ class DFlashDrafter final : public IDrafter {
         if (ce == cudaSuccess) ce = run_dflash_proj(L.v_proj, fc_out_, v_ctx_tmp_, b, stream);
       }
       if (ce == cudaSuccess) {
-        ce = cuda::generic_kv_norm_rope_write_bf16(
-            k_ctx_tmp_, v_ctx_tmp_, L.k_norm, inv_freq_,
-            L.k_cache, L.v_cache, b, Hkv, D, start_pos,
-            L.cache_cap, L.ring_mode, norm_eps_, stream, d_pos_opt);
+        if (L.use_i8_kv) {
+          ce = cuda::generic_kv_norm_rope_write_i8(
+              k_ctx_tmp_, v_ctx_tmp_, L.k_norm, inv_freq_,
+              L.k_cache_i8, L.v_cache_i8, L.k_scale, L.v_scale, b, Hkv, D, start_pos,
+              L.cache_cap, L.ring_mode, norm_eps_, stream, d_pos_opt);
+        } else {
+          ce = cuda::generic_kv_norm_rope_write_bf16(
+              k_ctx_tmp_, v_ctx_tmp_, L.k_norm, inv_freq_,
+              L.k_cache, L.v_cache, b, Hkv, D, start_pos,
+              L.cache_cap, L.ring_mode, norm_eps_, stream, d_pos_opt);
+        }
       }
     }
     return ce;
@@ -2062,7 +2233,9 @@ std::unique_ptr<IDrafter> try_load_companion_drafter(
     cudaStream_t stream,
     uint64_t* resident_bytes,
     char* err_buf,
-    size_t err_cap) {
+    size_t err_cap,
+    int li_begin,
+    int tp_size) {
   std::string asst_dir = find_companion_assistant_dir(model_path);
   if (asst_dir.empty()) return nullptr;
   WeightArchive ar;
@@ -2074,7 +2247,7 @@ std::unique_ptr<IDrafter> try_load_companion_drafter(
   std::string amt = j_get_str(acfg, "model_type", "");
   if (amt == "gemma4_assistant") {
     return Gemma4MtpDrafter::try_load(
-        asst_dir, std::move(ar), acfg, mc, layers, max_verify_m, stream, resident_bytes, err_buf, err_cap);
+        asst_dir, std::move(ar), acfg, mc, layers, max_verify_m, stream, resident_bytes, err_buf, err_cap, li_begin, tp_size);
   }
   std::string smt = j_get_str(acfg, "speculators_model_type", "");
   auto archs = j_get_str_list(acfg, "architectures");

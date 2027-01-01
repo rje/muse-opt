@@ -145,6 +145,10 @@ struct RuntimeContext {
   __nv_fp8_e4m3* w4a8_a_fp8 = nullptr;
   float* w4a8_a_sc = nullptr;
   size_t w4a8_a_cap_elems = 0;
+  __nv_fp8_e4m3* w4a8_mid_fp8 = nullptr;
+  float* w4a8_mid_sc = nullptr;
+  size_t w4a8_mid_cap_elems = 0;
+  size_t w4a8_mid_sc_cap = 0;
   uint8_t* d_stage_b = nullptr;
   uint8_t* d_stage_s = nullptr;
   uint8_t* d_lin_b[2] = {nullptr, nullptr};
@@ -273,6 +277,13 @@ struct RuntimeContext {
   int32_t* d_toks = nullptr;
   int32_t* d_argmax = nullptr;
   int32_t* d_argmax_batch = nullptr;
+  float* d_sample_top64_vals = nullptr;
+  int32_t* d_sample_top64_ids = nullptr;
+  float* h_sample_top64_vals_pin = nullptr;
+  int32_t* h_sample_top64_ids_pin = nullptr;
+  uint32_t* d_rep_bits = nullptr;
+  uint32_t* d_pres_bits = nullptr;
+  size_t seen_bits_words = 0;
   std::vector<float> h_logits;
 
   // MoE scratch buffers (allocated only when mc.num_experts > 0).
@@ -387,6 +398,8 @@ struct RuntimeContext {
     f(w4a4_mid_sc);
     f(w4a8_a_fp8);
     f(w4a8_a_sc);
+    f(w4a8_mid_fp8);
+    f(w4a8_mid_sc);
     if (cache_evict_ev) { cudaEventDestroy(cache_evict_ev); cache_evict_ev = nullptr; }
     if (router_done_ev) { cudaEventDestroy(router_done_ev); router_done_ev = nullptr; }
     if (shared_done_ev) { cudaEventDestroy(shared_done_ev); shared_done_ev = nullptr; }
@@ -466,6 +479,10 @@ struct RuntimeContext {
     f(x); f(h); f(qkv_buf); f(q_buf); f(q_rope); f(k_buf); f(v_buf);
     f(attn_out); f(o_out); f(gate_buf); f(up_buf); f(mid_buf); f(mlp_out); f(mlp_out_f32); f(mlp_out_f64);
     f(logits_bf16); f(logits_bf16_batch); f(logits_f32); f(d_toks); f(d_argmax); f(d_argmax_batch);
+    f(d_sample_top64_vals); f(d_sample_top64_ids);
+    if (h_sample_top64_vals_pin) cudaFreeHost(h_sample_top64_vals_pin);
+    if (h_sample_top64_ids_pin) cudaFreeHost(h_sample_top64_ids_pin);
+    f(d_rep_bits); f(d_pres_bits);
     f(router_logits_bf16); f(d_topk_ids); f(d_topk_weights);
     f(d_exp_row_ids); f(d_exp_slot_ids); f(d_exp_weights); f(exp_in_buf); f(exp_out_buf);
     if (stream) cudaStreamDestroy(stream);

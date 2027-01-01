@@ -268,7 +268,6 @@ size_t WeightArchive::dtype_item_size(std::string_view dtype) noexcept {
 
 const char* WeightArchive::format_name() const noexcept {
   switch (format_) {
-    case ArchiveFormat::Ptd: return "ptd";
     case ArchiveFormat::Safetensors: return "safetensors";
     case ArchiveFormat::SafetensorsDir: return "safetensors_dir";
     default: return "none";
@@ -276,7 +275,6 @@ const char* WeightArchive::format_name() const noexcept {
 }
 
 uint64_t WeightArchive::file_size() const noexcept {
-  if (format_ == ArchiveFormat::Ptd) return ptd_.file_size();
   if (format_ == ArchiveFormat::Safetensors || format_ == ArchiveFormat::SafetensorsDir) {
     uint64_t total = 0;
     for (const auto& s : st_shards_) total += s.size();
@@ -287,7 +285,6 @@ uint64_t WeightArchive::file_size() const noexcept {
 
 void WeightArchive::close() noexcept {
   format_ = ArchiveFormat::None;
-  ptd_.close();
   st_shards_.clear();
   config_json_.clear();
   entries_.clear();
@@ -340,9 +337,7 @@ void WeightArchive::advise_dontneed(
       madvise(reinterpret_cast<void*>(cur), end_al - cur, MADV_DONTNEED);
     }
   };
-  if (format_ == ArchiveFormat::Ptd) {
-    drop(ptd_.raw_data(), static_cast<size_t>(ptd_.file_size()));
-  } else if (format_ == ArchiveFormat::Safetensors || format_ == ArchiveFormat::SafetensorsDir) {
+  if (format_ == ArchiveFormat::Safetensors || format_ == ArchiveFormat::SafetensorsDir) {
     for (const auto& s : st_shards_) {
       drop(s.data(), s.size());
     }
@@ -417,25 +412,11 @@ bool WeightArchive::open(const std::string& path, std::string* err) {
   probe.close();
 
   if (is_ptd) {
-    if (!ptd_.open(path, err)) {
-      return false;
+    if (err) {
+      *err = "legacy ExecuTorch .ptd archives were dropped in smiddy v3.3; "
+             "pull standard safetensors weights with `smiddy pull glimmer15`";
     }
-    entries_.reserve(ptd_.entries().size());
-    by_name_.reserve(ptd_.entries().size() * 2);
-    for (const auto& e : ptd_.entries()) {
-      size_t idx = entries_.size();
-      TensorInfo ti{};
-      ti.name = e.fqn;
-      ti.file_offset = e.file_offset;
-      ti.nbytes = e.size;
-      by_name_.emplace(e.fqn, idx);
-      if (e.key != e.fqn) {
-        by_name_.emplace(e.key, idx);
-      }
-      entries_.push_back(std::move(ti));
-    }
-    format_ = ArchiveFormat::Ptd;
-    return true;
+    return false;
   }
 
   return open_safetensors(path, err);
@@ -772,10 +753,6 @@ const TensorInfo* WeightArchive::find_any(
 }
 
 const uint8_t* WeightArchive::data_ptr(const TensorInfo& info) const noexcept {
-  if (format_ == ArchiveFormat::Ptd) {
-    const PtdEntry* e = ptd_.find(info.name);
-    return e ? ptd_.data_ptr(*e) : nullptr;
-  }
   if (format_ == ArchiveFormat::Safetensors || format_ == ArchiveFormat::SafetensorsDir) {
     if (info.shard_idx >= st_shards_.size()) return nullptr;
     const MappedFile& mf = st_shards_[info.shard_idx];

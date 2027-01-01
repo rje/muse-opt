@@ -51,6 +51,8 @@ struct SmiddyStats {
     _reserved: i32,
 }
 
+const SMIDDY_SAMPLE_NO_PREFIX_CACHE: u32 = 1;
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct SmiddySampleParams {
@@ -60,7 +62,39 @@ struct SmiddySampleParams {
     repetition_penalty: f32,
     seed: u64,
     presence_penalty: f32,
-    _pad2: f32,
+    flags: u32,
+}
+
+fn should_pass_sample_params(sp: &SmiddySampleParams) -> bool {
+    sp.temperature > 0.0
+        || (sp.repetition_penalty - 1.0).abs() > 1e-6
+        || sp.presence_penalty.abs() > 1e-6
+        || sp.flags != 0
+}
+
+fn should_build_shortlist(ptd_path: &Path, tokenizer: &Tokenizer) -> bool {
+    if tokenizer.get_vocab_size(false) > 202_048 {
+        return false;
+    }
+    let cfg_path = if ptd_path.is_dir() {
+        ptd_path.join("config.json")
+    } else if let Some(parent) = ptd_path.parent() {
+        parent.join("config.json")
+    } else {
+        return true;
+    };
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    let mtype = val
+        .get("model_type")
+        .or_else(|| val.get("text_config").and_then(|tc| tc.get("model_type")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    mtype.is_empty() || mtype.starts_with("muse_glimmer")
 }
 
 type TokenCb = extern "C" fn(token_id: i32, user_data: *mut std::ffi::c_void) -> i32;
@@ -204,6 +238,8 @@ impl SpecialAwareDecoder {
                     | "<|endoftext|>"
                     | "<|channel>"
                     | "<channel|>"
+                    | "<|tool>"
+                    | "<tool|>"
                     | "<|tool_call>"
                     | "<tool_call|>"
                     | "<|tool_response>"
@@ -219,16 +255,21 @@ impl SpecialAwareDecoder {
                 map.insert(id, tok.clone());
             }
         }
-        // Guarantee protocol delimiters exist even on minimal test tokenizers.
-        for (id, tok) in [
-            (200_000u32, "<|begin_of_text|>"),
-            (200_001, "<|end_of_text|>"),
-            (200_007, "<|eom|>"),
-            (200_008, "<|eot|>"),
-            (200_022, "<|start|>"),
-            (200_023, "<|message|>"),
-        ] {
-            map.entry(id).or_insert_with(|| tok.to_string());
+        // Guarantee Glimmer protocol delimiters exist even on minimal test tokenizers,
+        // without clobbering real BPE vocabulary IDs on >200K-vocab models (Qwen4/Gemma4).
+        if tokenizer.get_vocab_size(false) <= 200_000 {
+            for (id, tok) in [
+                (200_000u32, "<|begin_of_text|>"),
+                (200_001, "<|end_of_text|>"),
+                (200_007, "<|eom|>"),
+                (200_008, "<|eot|>"),
+                (200_022, "<|start|>"),
+                (200_023, "<|message|>"),
+            ] {
+                if tokenizer.id_to_token(id).is_none() {
+                    map.entry(id).or_insert_with(|| tok.to_string());
+                }
+            }
         }
         map
     }
@@ -298,48 +339,99 @@ impl SpecialAwareDecoder {
 const EOS_TOKEN_TEXT: u32 = 200_001; // <|end_of_text|>
 const EOS_TOKEN_TURN: u32 = 200_008; // <|eot|>
 
-/// Loads `eos_token_id` (single integer or array of integers) from `generation_config.json`
-/// beside the model/tokenizer, falling back to Glimmer's `[200001, 200008]`.
-fn load_eos_token_ids(ptd_path: &Path, tokenizer_path: &Path) -> Vec<u32> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+fn extract_eos_ids_from_value(val: &serde_json::Value) -> Vec<u32> {
+    let mut ids: Vec<u32> = Vec::new();
+    match val {
+        serde_json::Value::Number(n) => {
+            if let Some(id) = n.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                ids.push(id);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(id) = item.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    ids
+}
+
+/// Loads `eos_token_id` (single integer or array of integers) from `generation_config.json`,
+/// `config.json` (`eos_token_id` / `text_config.eos_token_id`), or `tokenizer_config.json`
+/// (`eos_token`) beside the model/tokenizer, falling back to Glimmer's `[200001, 200008]`.
+fn load_eos_token_ids(
+    ptd_path: &Path,
+    tokenizer_path: &Path,
+    tokenizer: Option<&Tokenizer>,
+) -> Vec<u32> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     if ptd_path.is_dir() {
-        candidates.push(ptd_path.join("generation_config.json"));
+        dirs.push(ptd_path.to_path_buf());
     } else if let Some(parent) = ptd_path.parent() {
-        candidates.push(parent.join("generation_config.json"));
+        dirs.push(parent.to_path_buf());
     }
     if let Some(parent) = tokenizer_path.parent() {
-        let p = parent.join("generation_config.json");
-        if !candidates.contains(&p) {
-            candidates.push(p);
+        let p = parent.to_path_buf();
+        if !dirs.contains(&p) {
+            dirs.push(p);
         }
     }
-    for cand in candidates {
-        let Ok(raw) = std::fs::read_to_string(&cand) else {
+    for dir in &dirs {
+        let Ok(raw) = std::fs::read_to_string(dir.join("generation_config.json")) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
-        let mut ids: Vec<u32> = Vec::new();
-        match val.get("eos_token_id") {
-            Some(serde_json::Value::Number(n)) => {
-                if let Some(id) = n.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                    ids.push(id);
-                }
+        if let Some(ev) = val.get("eos_token_id") {
+            let ids = extract_eos_ids_from_value(ev);
+            if !ids.is_empty() {
+                return ids;
             }
-            Some(serde_json::Value::Array(arr)) => {
-                for item in arr {
-                    if let Some(id) = item.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
-        if !ids.is_empty() {
-            return ids;
+    }
+    for dir in &dirs {
+        let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        for ev in [
+            val.get("eos_token_id"),
+            val.get("text_config").and_then(|tc| tc.get("eos_token_id")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let ids = extract_eos_ids_from_value(ev);
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+    if let Some(tok) = tokenizer {
+        for dir in &dirs {
+            let Ok(raw) = std::fs::read_to_string(dir.join("tokenizer_config.json")) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let eos_str = val.get("eos_token").and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("content").and_then(|c| c.as_str()))
+            });
+            if let Some(s) = eos_str {
+                if let Some(id) = tok.token_to_id(s) {
+                    return vec![id];
+                }
+            }
         }
     }
     vec![EOS_TOKEN_TEXT, EOS_TOKEN_TURN]
@@ -353,6 +445,7 @@ struct CallbackState {
     eos_token_ids: Vec<u32>,
     stop: Vec<String>,
     accum_text: String,
+    emitted_len: usize,
     hit_stop: bool,
     hit_eos: bool,
 }
@@ -379,20 +472,46 @@ fn emit_delta(st: &mut CallbackState, delta: String) -> i32 {
         {
             let pos = scan_start + rel_pos;
             st.hit_stop = true;
-            if pos > prev_len && st.accum_text.is_char_boundary(pos) {
-                let prefix = st.accum_text[prev_len..pos].to_string();
+            if pos > st.emitted_len && st.accum_text.is_char_boundary(pos) {
+                let prefix = st.accum_text[st.emitted_len..pos].to_string();
+                st.emitted_len = pos;
                 if !prefix.is_empty() {
                     let _ = st.tx.blocking_send(WorkerEvent::Token(prefix));
                 }
             }
             return 1;
         }
+        // Hold back up to `max_stop - 1` bytes so partial stop-sequence prefixes never leak.
+        let keep = max_stop.saturating_sub(1);
+        let mut safe_end = st.accum_text.len().saturating_sub(keep);
+        while safe_end > st.emitted_len && !st.accum_text.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        if safe_end > st.emitted_len {
+            let chunk = st.accum_text[st.emitted_len..safe_end].to_string();
+            st.emitted_len = safe_end;
+            if st.tx.blocking_send(WorkerEvent::Token(chunk)).is_err() {
+                st.cancelled.store(true, Ordering::Relaxed);
+                return 1;
+            }
+        }
+        return 0;
     }
     if st.tx.blocking_send(WorkerEvent::Token(delta)).is_err() {
         st.cancelled.store(true, Ordering::Relaxed);
         return 1;
     }
     0
+}
+
+fn flush_stop_holdback(st: &mut CallbackState) {
+    if !st.stop.is_empty() && !st.hit_stop && st.emitted_len < st.accum_text.len() {
+        let tail = st.accum_text[st.emitted_len..].to_string();
+        st.emitted_len = st.accum_text.len();
+        if !tail.is_empty() {
+            let _ = st.tx.blocking_send(WorkerEvent::Token(tail));
+        }
+    }
 }
 
 extern "C" fn on_token_cb(token_id: i32, user_data: *mut std::ffi::c_void) -> i32 {
@@ -528,7 +647,12 @@ impl NativeEngine {
             cfg.sam_in_tree = if opts.sam_in_tree { 1 } else { 0 };
             cfg.use_pdl = if opts.use_pdl { 1 } else { 0 };
 
-            let shortlist = build_ascii_special_shortlist(&tokenizer);
+            let needs_shortlist = should_build_shortlist(&opts.ptd_path, &tokenizer);
+            let shortlist = if needs_shortlist {
+                build_ascii_special_shortlist(&tokenizer)
+            } else {
+                Vec::new()
+            };
             let (sl_ptr, sl_len) = if shortlist.len() >= 1_024 && shortlist.len() < 202_048 {
                 (shortlist.as_ptr(), shortlist.len() as i32)
             } else {
@@ -642,7 +766,11 @@ impl NativeEngine {
         }
 
         let special_map = Arc::new(SpecialAwareDecoder::build_special_map(&tokenizer));
-        let eos_token_ids = Arc::new(load_eos_token_ids(&opts.ptd_path, &opts.tokenizer_path));
+        let eos_token_ids = Arc::new(load_eos_token_ids(
+            &opts.ptd_path,
+            &opts.tokenizer_path,
+            Some(&tokenizer),
+        ));
         Ok(Arc::new(Self {
             handle: Mutex::new(Some(Handle { ptr, lib })),
             tokenizer: Arc::new(tokenizer),
@@ -755,8 +883,13 @@ impl NativeEngine {
             repetition_penalty: params.repetition_penalty.unwrap_or(1.0) as f32,
             seed: params.seed.unwrap_or(0),
             presence_penalty: params.presence_penalty.unwrap_or(0.0) as f32,
-            _pad2: 0.0,
+            flags: if params.prefix_cache {
+                0
+            } else {
+                SMIDDY_SAMPLE_NO_PREFIX_CACHE
+            },
         };
+        let pass_sample = should_pass_sample_params(&sample_params);
 
         tokio::task::spawn_blocking(move || {
             struct CancelGuard {
@@ -783,6 +916,7 @@ impl NativeEngine {
                 eos_token_ids: (*eos_token_ids).clone(),
                 stop,
                 accum_text: String::new(),
+                emitted_len: 0,
                 hit_stop: false,
                 hit_eos: false,
             };
@@ -825,7 +959,7 @@ impl NativeEngine {
                             4096,
                             max_new,
                             stop_eos,
-                            if sample_params.temperature > 0.0 {
+                            if pass_sample {
                                 &sample_params
                             } else {
                                 std::ptr::null()
@@ -853,7 +987,7 @@ impl NativeEngine {
                             prompt_ids.len() as i32,
                             max_new,
                             stop_eos,
-                            if sample_params.temperature > 0.0 {
+                            if pass_sample {
                                 &sample_params
                             } else {
                                 std::ptr::null()
@@ -885,6 +1019,9 @@ impl NativeEngine {
                 if let Some(tail) = cb_state.decoder.flush() {
                     let _ = emit_delta(&mut cb_state, tail);
                 }
+            }
+            if !cancelled.load(Ordering::Relaxed) {
+                flush_stop_holdback(&mut cb_state);
             }
             let was_cancelled = cancelled.load(Ordering::Relaxed);
             let finish_reason = if was_cancelled || cb_state.hit_stop || cb_state.hit_eos || stats.hit_eos != 0 {
@@ -1150,5 +1287,104 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(out, expected, "sliding decoder diverged from full decode");
         assert!(elapsed_ms < 250.0, "sliding decoder too slow: {elapsed_ms:.1} ms for {} tokens", ids.len());
+    }
+
+    #[test]
+    fn special_map_does_not_corrupt_large_vocab_and_keeps_low_id_gemma_proto() {
+        // Test against real local Gemma-4 / Qwen4 tokenizers if present, plus synthetic >200K vocab.
+        for (path, regular_id, expected_substr) in [
+            ("/mnt/data/smiddy/models/Gemma-4-31B-IT-NVFP4-rjevans/tokenizer.json", 200_000u32, "Piv"),
+            ("/mnt/data/smiddy/models/Qwen4-35B-A3B-NVFP4/tokenizer.json", 200_001u32, "verificare"),
+        ] {
+            let p = Path::new(path);
+            if !p.is_file() {
+                continue;
+            }
+            let tok = Tokenizer::from_file(p).unwrap();
+            let smap = SpecialAwareDecoder::build_special_map(&tok);
+            assert!(
+                !smap.contains_key(&regular_id),
+                "{path} corrupted regular vocab id {regular_id} into {:?}",
+                smap.get(&regular_id)
+            );
+            let decoded = tok.decode(&[regular_id], true).unwrap();
+            assert!(decoded.contains(expected_substr), "{path}: {decoded:?}");
+            if path.contains("Gemma-4") {
+                for proto in ["<|tool>", "<tool|>", "<|channel>", "<channel|>", "<|turn>", "<turn|>"] {
+                    let id = tok.token_to_id(proto).unwrap();
+                    assert_eq!(smap.get(&id).map(String::as_str), Some(proto));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stop_holdback_never_leaks_partial_stop_prefix() {
+        let model = WordLevel::builder()
+            .vocab([("a".into(), 0u32)].into_iter().collect())
+            .unk_token("a".into())
+            .build()
+            .unwrap();
+        let tok = Arc::new(Tokenizer::new(model));
+        let smap = Arc::new(HashMap::new());
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut st = CallbackState {
+            decoder: SpecialAwareDecoder::new(tok, smap),
+            tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            stop_eos: true,
+            eos_token_ids: vec![],
+            stop: vec!["\nObservation:".into()],
+            accum_text: String::new(),
+            emitted_len: 0,
+            hit_stop: false,
+            hit_eos: false,
+        };
+        assert_eq!(emit_delta(&mut st, "Hello ".into()), 0);
+        assert_eq!(emit_delta(&mut st, "world".into()), 0);
+        assert_eq!(emit_delta(&mut st, "\nObserv".into()), 0);
+        assert_eq!(emit_delta(&mut st, "ation".into()), 0);
+        assert_eq!(emit_delta(&mut st, ": ignore me".into()), 1);
+        assert!(st.hit_stop);
+        flush_stop_holdback(&mut st);
+        drop(st);
+        let mut out = String::new();
+        while let Ok(WorkerEvent::Token(t)) = rx.try_recv() {
+            out.push_str(&t);
+        }
+        assert_eq!(out, "Hello world");
+    }
+
+    #[test]
+    fn load_eos_falls_back_to_config_json_before_glimmer() {
+        let dir = std::env::temp_dir().join(format!("smiddy_eos_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"text_config":{"eos_token_id":[1,106,50]}}"#).unwrap();
+        let ids = load_eos_token_ids(&dir, &dir.join("tokenizer.json"), None);
+        assert_eq!(ids, vec![1, 106, 50]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_params_abi_and_penalty_pass_predicate() {
+        assert_eq!(std::mem::size_of::<SmiddySampleParams>(), 32);
+        let mut sp = SmiddySampleParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            seed: 0,
+            presence_penalty: 0.0,
+            flags: 0,
+        };
+        assert!(!should_pass_sample_params(&sp));
+        sp.repetition_penalty = 1.05;
+        assert!(should_pass_sample_params(&sp));
+        sp.repetition_penalty = 1.0;
+        sp.presence_penalty = 1.5;
+        assert!(should_pass_sample_params(&sp));
+        sp.presence_penalty = 0.0;
+        sp.flags = SMIDDY_SAMPLE_NO_PREFIX_CACHE;
+        assert!(should_pass_sample_params(&sp));
     }
 }

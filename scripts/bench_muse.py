@@ -520,6 +520,8 @@ def stream_chat_completion(
     session_id: str | None = None,
     reasoning_effort: str | None = None,
     keep_full_text: bool = False,
+    extra_body: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict:
     payload: dict = {
         "model": model,
@@ -537,10 +539,14 @@ def stream_chat_completion(
         payload["session_id"] = session_id
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
+    if extra_body:
+        payload.update(extra_body)
 
     conn = _open_conn(base_url, timeout)
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if extra_headers:
+        headers.update(extra_headers)
 
     t_start = time.perf_counter()
     token_times: list[float] = []

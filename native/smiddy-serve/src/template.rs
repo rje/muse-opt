@@ -5,14 +5,16 @@ use thiserror::Error;
 
 const CHAT_TEMPLATE: &str = include_str!("../assets/chat_template.jinja");
 const CHAT_TEMPLATE_GLIMMER_1_0: &str = include_str!("../assets/chat_template_glimmer_1_0.jinja");
-const CHAT_TEMPLATE_GEMMA: &str = r#"{%- for message in messages -%}
-{%- if message['role'] == 'user' or message['role'] == 'system' -%}<start_of_turn>user
-{{ message['content'] }}<end_of_turn>
-{% elif message['role'] == 'assistant' -%}<start_of_turn>model
-{{ message['content'] }}<end_of_turn>
+const CHAT_TEMPLATE_GEMMA: &str = r#"{{ bos_token }}{%- for message in messages -%}
+{%- if message['role'] == 'system' or message['role'] == 'developer' -%}<|turn>system
+{{ message['content'] }}<turn|>
+{% elif message['role'] == 'user' -%}<|turn>user
+{{ message['content'] }}<turn|>
+{% elif message['role'] == 'assistant' -%}<|turn>model
+{{ message['content'] }}<turn|>
 {% endif -%}
 {%- endfor -%}
-{%- if add_generation_prompt -%}<start_of_turn>model
+{%- if add_generation_prompt -%}<|turn>model
 {% endif -%}"#;
 const CHAT_TEMPLATE_QWEN: &str = r#"{%- for message in messages -%}
 <|im_start|>{{ message['role'] }}
@@ -59,7 +61,7 @@ pub struct ChatMessage {
     pub content: Option<Value>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -139,7 +141,7 @@ impl ModelFamily {
         let m = model_id.to_ascii_lowercase();
         if m.contains("qwen4") || m.contains("qwen-4") || m.contains("qwen_4") {
             Self::Qwen4
-        } else if m.contains("qwen3-coder") || m.contains("qwen3_coder") {
+        } else if m.contains("qwen3-coder") || m.contains("qwen3_coder") || m.contains("qwen3coder") {
             Self::Qwen3Coder
         } else if m.contains("qwen") {
             Self::Qwen3
@@ -493,7 +495,12 @@ impl ChatRenderer {
 
         for msg in messages {
             let mut obj = Map::new();
-            obj.insert("role".into(), Value::String(msg.role.clone()));
+            let norm_role = if self.model_family == ModelFamily::Qwen3Coder && msg.role == "developer" {
+                "system".to_string()
+            } else {
+                msg.role.clone()
+            };
+            obj.insert("role".into(), Value::String(norm_role));
             if let Some(n) = &msg.name {
                 obj.insert("name".into(), Value::String(n.clone()));
             }
@@ -512,6 +519,7 @@ impl ChatRenderer {
                     }
                     Value::Array(parts) => {
                         let mut out_parts = Vec::with_capacity(parts.len());
+                        let mut all_text = true;
                         for part in parts {
                             let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
                             match ptype {
@@ -520,6 +528,7 @@ impl ChatRenderer {
                                     out_parts.push(json!({"type": "text", "text": txt}));
                                 }
                                 "image_url" | "input_image" => {
+                                    all_text = false;
                                     let url = part
                                         .get("image_url")
                                         .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
@@ -534,6 +543,7 @@ impl ChatRenderer {
                                     out_parts.push(json!({"type": "image"}));
                                 }
                                 "image" => {
+                                    all_text = false;
                                     if let Some(url) = part
                                         .get("image_url")
                                         .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
@@ -555,15 +565,32 @@ impl ChatRenderer {
                                 }
                             }
                         }
-                        obj.insert("content".into(), Value::Array(out_parts));
+                        if all_text && self.model_family == ModelFamily::Qwen3Coder {
+                            // Qwen3-Coder's Jinja template concatenates `message.content` with `+`;
+                            // flatten text-only content part arrays (Claude Code / Cline / OpenAI SDKs).
+                            let joined: String = out_parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("");
+                            obj.insert("content".into(), Value::String(joined));
+                        } else {
+                            obj.insert("content".into(), Value::Array(out_parts));
+                        }
                     }
                     Value::Null => {
-                        obj.insert("content".into(), Value::Null);
+                        if self.model_family == ModelFamily::Qwen3Coder {
+                            obj.insert("content".into(), Value::String(String::new()));
+                        } else {
+                            obj.insert("content".into(), Value::Null);
+                        }
                     }
                     _ => {
                         return Err(TemplateError::InvalidMessage("content must be string or array".into()));
                     }
                 }
+            } else if self.model_family == ModelFamily::Qwen3Coder {
+                obj.insert("content".into(), Value::String(String::new()));
             } else {
                 obj.insert("content".into(), Value::Null);
             }
@@ -607,28 +634,43 @@ impl ChatRenderer {
                 ctx.insert("tools".into(), Value::Array(ts.to_vec()));
             }
         }
-        let has_explicit_thinking = chat_template_kwargs
-            .map(|m| m.contains_key("enable_thinking"))
-            .unwrap_or(false);
-        let has_explicit_effort = chat_template_kwargs
-            .map(|m| m.contains_key("reasoning_effort"))
-            .unwrap_or(false);
+        let explicit_thinking = chat_template_kwargs
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(Value::as_bool);
+        let explicit_effort = chat_template_kwargs
+            .and_then(|m| m.get("reasoning_effort"))
+            .and_then(Value::as_str);
+        let normalize_qwen4_effort = |raw: &str| -> &'static str {
+            match raw.to_ascii_lowercase().as_str() {
+                "none" | "off" => "off",
+                "minimal" | "low" => "low",
+                "xhigh" => "xhigh",
+                _ => "high",
+            }
+        };
+        let normalize_glimmer_effort = |raw: &str| -> &'static str {
+            match raw.to_ascii_lowercase().as_str() {
+                "none" | "off" | "minimal" | "low" => "low",
+                "medium" => "medium",
+                "xhigh" => "xhigh",
+                _ => "high",
+            }
+        };
         if let Some(eff) = reasoning_effort {
-            if !eff.is_empty() && !has_explicit_effort {
+            if !eff.is_empty() && explicit_effort.is_none() {
                 let eff_l = eff.to_ascii_lowercase();
                 match self.model_family {
                     ModelFamily::Qwen4 => {
-                        let mapped = match eff_l.as_str() {
-                            "none" | "off" => "off",
-                            "low" => "low",
-                            "xhigh" => "xhigh",
-                            _ => "high",
+                        let mapped = match explicit_thinking {
+                            Some(false) => "off",
+                            Some(true) if matches!(eff_l.as_str(), "none" | "off") => "high",
+                            _ => normalize_qwen4_effort(&eff_l),
                         };
                         ctx.insert("reasoning_effort".into(), Value::String(mapped.into()));
                     }
                     ModelFamily::Qwen3 => {
                         ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
-                        if !has_explicit_thinking {
+                        if explicit_thinking.is_none() {
                             let enable = !matches!(eff_l.as_str(), "none" | "off");
                             ctx.insert("enable_thinking".into(), Value::Bool(enable));
                         }
@@ -638,20 +680,39 @@ impl ChatRenderer {
                     }
                     ModelFamily::Gemma4 => {
                         ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
-                        if !has_explicit_thinking {
+                        if explicit_thinking.is_none() {
                             let enable = !matches!(eff_l.as_str(), "none" | "off");
                             ctx.insert("enable_thinking".into(), Value::Bool(enable));
                         }
                     }
                     ModelFamily::Glimmer => {
-                        ctx.insert("reasoning_strength".into(), Value::String(eff.to_string()));
-                        ctx.insert("reasoning_effort".into(), Value::String(eff.to_string()));
+                        let mapped = normalize_glimmer_effort(&eff_l);
+                        ctx.insert("reasoning_strength".into(), Value::String(mapped.into()));
+                        ctx.insert("reasoning_effort".into(), Value::String(mapped.into()));
                     }
                 }
             }
         }
         if let Some(extra) = chat_template_kwargs {
             for (k, v) in extra {
+                if k == "reasoning_effort" {
+                    if let Some(s) = v.as_str() {
+                        match self.model_family {
+                            ModelFamily::Qwen4 => {
+                                let mapped = normalize_qwen4_effort(s);
+                                ctx.insert(k.clone(), Value::String(mapped.into()));
+                                continue;
+                            }
+                            ModelFamily::Glimmer => {
+                                let mapped = normalize_glimmer_effort(s);
+                                ctx.insert("reasoning_strength".into(), Value::String(mapped.into()));
+                                ctx.insert(k.clone(), Value::String(mapped.into()));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 ctx.insert(k.clone(), v.clone());
             }
         }
@@ -1015,9 +1076,10 @@ mod tests {
         ];
         let rg = ChatRenderer::from_model_or_path("Gemma-4-31B-IT-NVFP4", None, None).unwrap();
         let pg = rg.render(&msgs, None, None, None).unwrap().prompt.unwrap();
-        assert!(pg.contains("<start_of_turn>user\nHello!<end_of_turn>\n"), "{pg}");
-        assert!(pg.contains("<start_of_turn>model\nHi there.<end_of_turn>\n"), "{pg}");
-        assert!(pg.ends_with("<start_of_turn>model\n"), "{pg}");
+        assert!(pg.starts_with("<bos>"), "{pg}");
+        assert!(pg.contains("<|turn>user\nHello!<turn|>\n"), "{pg}");
+        assert!(pg.contains("<|turn>model\nHi there.<turn|>\n"), "{pg}");
+        assert!(pg.ends_with("<|turn>model\n"), "{pg}");
 
         let rq = ChatRenderer::from_model_or_path("Qwen3.8-27B-NVFP4", None, None).unwrap();
         let pq = rq.render(&msgs, None, None, None).unwrap().prompt.unwrap();
@@ -1161,6 +1223,83 @@ mod tests {
             } else {
                 assert!(!out.starts_with("<|begin_of_text|>"), "{model_id} got glimmer BOS!");
             }
+        }
+    }
+
+    #[test]
+    fn normalizes_effort_and_flattens_qwen3_coder_multipart_and_null() {
+        // Glimmer: "none", "minimal", "HIGH" must normalize instead of raising template error.
+        let r_glim = ChatRenderer::new();
+        let msg = vec![ChatMessage {
+            role: "user".into(),
+            content: Some(Value::String("Hi".into())),
+            name: None,
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        for eff in ["none", "off", "minimal", "HIGH"] {
+            let rendered = r_glim.render(&msg, None, Some(eff), None).unwrap();
+            assert!(rendered.prompt.unwrap().contains("Hi"));
+        }
+        let mut kw = Map::new();
+        kw.insert("reasoning_effort".into(), json!("minimal"));
+        assert!(r_glim.render(&msg, None, None, Some(&kw)).is_ok());
+
+        // Qwen4: "minimal" + enable_thinking=false conflict must not crash template.
+        let q4_tpl = std::path::Path::new("/mnt/data/smiddy/models/Qwen4-35B-A3B-NVFP4/chat_template.jinja");
+        if q4_tpl.is_file() {
+            let r_q4 = ChatRenderer::from_model_or_path("qwen4-35b-a3b", Some(q4_tpl), None).unwrap();
+            let mut kw_off = Map::new();
+            kw_off.insert("enable_thinking".into(), json!(false));
+            let p_off = r_q4.render(&msg, None, Some("medium"), Some(&kw_off)).unwrap().prompt.unwrap();
+            assert!(!prompt_starts_in_reasoning(Some(&p_off)), "{p_off}");
+            let mut kw_med = Map::new();
+            kw_med.insert("reasoning_effort".into(), json!("medium"));
+            assert!(r_q4.render(&msg, None, None, Some(&kw_med)).is_ok());
+        }
+
+        // Qwen3-Coder: multi-part text arrays, content: null, and developer role must render cleanly.
+        let q3c_tpl = std::path::Path::new("/mnt/data/smiddy/models/Qwen3-Coder-30B-A3B-Instruct-NVFP4/chat_template.jinja");
+        if q3c_tpl.is_file() {
+            let r_q3c = ChatRenderer::from_model_or_path("qwen3-coder-30b-a3b", Some(q3c_tpl), None).unwrap();
+            let mp_msgs = vec![
+                ChatMessage {
+                    role: "developer".into(),
+                    content: Some(json!([{"type": "text", "text": "Be terse."}, {"type": "text", "text": " Use bash."}])),
+                    name: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: Some(json!([{"type": "text", "text": "Fix "}, {"type": "text", "text": "bug"}])),
+                    name: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: None,
+                    name: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: Some(Value::String("Continue".into())),
+                    name: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+            ];
+            let p_q3c = r_q3c.render(&mp_msgs, None, None, None).unwrap().prompt.unwrap();
+            assert!(p_q3c.contains("<|im_start|>system\nBe terse. Use bash.<|im_end|>"), "{p_q3c}");
+            assert!(p_q3c.contains("Fix bug"), "{p_q3c}");
         }
     }
 }

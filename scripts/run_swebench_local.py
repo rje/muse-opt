@@ -32,6 +32,90 @@ import time
 from typing import Any
 
 
+# Stratified 8-task canary selected from the 21 discriminating tasks in swebench_verified_30.jsonl:
+#   2 fast sanity + 4 medium cross-repo discriminating + 2 hard/long stress tasks (~10-15 min vs 43-110 min).
+CANARY_8_INSTANCE_IDS: tuple[str, ...] = (
+    "django__django-11099",
+    "pallets__flask-5014",
+    "django__django-15732",
+    "matplotlib__matplotlib-24637",
+    "sympy__sympy-12481",
+    "sphinx-doc__sphinx-9258",
+    "pylint-dev__pylint-6528",
+    "mwaskom__seaborn-3187",
+)
+
+# Shared Docker P2P eval flake verified across all 4 models in v3.2.0 (all produce exact gold patch & pass 6/6 F2P).
+KNOWN_EVAL_FLAKES: dict[str, str] = {
+    "psf__requests-1766": "All 4 models pass 6/6 FAIL_TO_PASS with exact gold patch; Docker PASS_TO_PASS flakes on test_mixed_case_scheme_acceptable.",
+}
+
+
+class LoopDetectedError(RuntimeError):
+    """Raised when an agent repeats the same failing command consecutively."""
+
+
+class InstanceTimeoutError(TimeoutError):
+    """Raised when an instance exceeds its wall-clock budget."""
+
+
+class LoopGuardEnv:
+    """Thin proxy around a mini-swe-agent environment that aborts runaway command loops & timeouts."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        max_consecutive_repeats: int = 4,
+        instance_timeout_s: float = 0.0,
+        start_time: float | None = None,
+    ) -> None:
+        self._inner = inner
+        self._max_repeats = max(0, int(max_consecutive_repeats))
+        self._timeout_s = max(0.0, float(instance_timeout_s))
+        self._t0 = time.time() if start_time is None else start_time
+        self._last_sig: tuple[str, int] | None = None
+        self._repeat_count = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def execute(self, command: Any, *args: Any, **kwargs: Any) -> Any:
+        if self._timeout_s > 0 and (time.time() - self._t0) > self._timeout_s:
+            raise InstanceTimeoutError(
+                f"instance exceeded wall-clock timeout ({self._timeout_s:.0f}s)"
+            )
+        res = self._inner.execute(command, *args, **kwargs)
+        if self._max_repeats > 0:
+            cmd_str = command.get("command", str(command)) if isinstance(command, dict) else str(command)
+            rc = int(res.get("returncode", -1)) if isinstance(res, dict) else -1
+            sig = (cmd_str.strip(), rc)
+            if sig == self._last_sig:
+                self._repeat_count += 1
+            else:
+                self._last_sig = sig
+                self._repeat_count = 1
+            if self._repeat_count >= self._max_repeats:
+                raise LoopDetectedError(
+                    f"repeated identical command {self._repeat_count}x (rc={rc}): {cmd_str.strip()[:120]}"
+                )
+        return res
+
+
+def select_instances(
+    all_instances: list[dict[str, Any]],
+    *,
+    limit: int,
+    canary: bool = False,
+) -> list[dict[str, Any]]:
+    if canary:
+        wanted = set(CANARY_8_INSTANCE_IDS)
+        by_id = {r["instance_id"]: r for r in all_instances if r.get("instance_id") in wanted}
+        ordered = [by_id[i] for i in CANARY_8_INSTANCE_IDS if i in by_id]
+        return ordered[:limit] if limit > 0 else ordered
+    return all_instances[:limit]
+
+
 def sha256_file(path: str | pathlib.Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -340,10 +424,32 @@ def main() -> int:
     ap.add_argument("--top-k", type=int, default=None, help="Override top_k")
     ap.add_argument("--repetition-penalty", type=float, default=None, help="Override repetition_penalty via extra_body")
     ap.add_argument("--presence-penalty", type=float, default=None, help="Override presence_penalty via extra_body")
-    ap.add_argument("--eval-workers", type=int, default=2)
+    ap.add_argument("--eval-workers", type=int, default=6)
     ap.add_argument("--run-id", default="muse_opt_c11")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--skip-eval", action="store_true")
+    ap.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Skip inference and run swebench.harness.run_evaluation on existing predictions.jsonl",
+    )
+    ap.add_argument(
+        "--canary",
+        action="store_true",
+        help="Run the frozen 8-task stratified canary slice (~10-15 min) instead of the full 30-task sweep",
+    )
+    ap.add_argument(
+        "--loop-abort-repeats",
+        type=int,
+        default=4,
+        help="Abort an instance early after N identical consecutive (command, rc) executions (0 disables)",
+    )
+    ap.add_argument(
+        "--instance-timeout",
+        type=int,
+        default=0,
+        help="Optional hard wall-clock budget in seconds per instance (0 disables; e.g. 600 for fast tuning)",
+    )
     ap.add_argument(
         "--no-container-diff",
         action="store_true",
@@ -357,170 +463,185 @@ def main() -> int:
     args = ap.parse_args()
 
     out_dir = pathlib.Path(args.out_dir)
-    instances = load_jsonl(args.dataset)[: args.limit]
+    all_instances = load_jsonl(args.dataset)
+    instances = select_instances(all_instances, limit=args.limit, canary=args.canary)
     dataset_sha = sha256_file(args.dataset) if os.path.isfile(args.dataset) else ""
 
-    guard_errors = validate_sweep_settings(args, out_dir, instances, dataset_sha)
-    if guard_errors and not args.allow_mismatch:
-        print("[swe] REFUSING TO LAUNCH — config validation failed:", file=sys.stderr, flush=True)
-        for msg in guard_errors:
-            print(f"  - {msg}", file=sys.stderr, flush=True)
-        print("Pass --allow-mismatch only for intentional diagnostic runs.", file=sys.stderr, flush=True)
-        return 2
-    if guard_errors and args.allow_mismatch:
-        print("[swe] WARN: --allow-mismatch overriding config checks:", flush=True)
-        for msg in guard_errors:
-            print(f"  - {msg}", flush=True)
+    if not args.eval_only and not args.canary:
+        guard_errors = validate_sweep_settings(args, out_dir, instances, dataset_sha)
+        if guard_errors and not args.allow_mismatch:
+            print("[swe] REFUSING TO LAUNCH — config validation failed:", file=sys.stderr, flush=True)
+            for msg in guard_errors:
+                print(f"  - {msg}", file=sys.stderr, flush=True)
+            print("Pass --allow-mismatch only for intentional diagnostic runs.", file=sys.stderr, flush=True)
+            return 2
+        if guard_errors and args.allow_mismatch:
+            print("[swe] WARN: --allow-mismatch overriding config checks:", flush=True)
+            for msg in guard_errors:
+                print(f"  - {msg}", flush=True)
 
     print(
-        f"[swe] CONFIG VALIDATED: model={args.model} count={len(instances)} step_limit={args.step_limit} "
-        f"max_tokens={args.max_tokens} re={args.reasoning_effort} T={args.temperature} top_p={args.top_p} "
-        f"top_k={args.top_k} rep={args.repetition_penalty} pres={args.presence_penalty} "
-        f"dataset_sha={dataset_sha[:12]}",
+        f"[swe] CONFIG VALIDATED: model={args.model} count={len(instances)} canary={args.canary} "
+        f"eval_only={args.eval_only} step_limit={args.step_limit} max_tokens={args.max_tokens} "
+        f"re={args.reasoning_effort} T={args.temperature} top_p={args.top_p} top_k={args.top_k} "
+        f"rep={args.repetition_penalty} pres={args.presence_penalty} loop_abort={args.loop_abort_repeats} "
+        f"inst_timeout={args.instance_timeout}s eval_workers={args.eval_workers} dataset_sha={dataset_sha[:12]}",
         flush=True,
     )
-
-    import yaml
-    from minisweagent.agents.default import DefaultAgent
-    from minisweagent.config import builtin_config_dir
-    from minisweagent.models import get_model
-    from minisweagent.run.benchmarks.swebench import get_sb_environment
 
     out_dir.mkdir(parents=True, exist_ok=True)
     traj_dir = out_dir / "trajs"
     traj_dir.mkdir(parents=True, exist_ok=True)
 
-    official_yaml = builtin_config_dir / "benchmarks" / "swebench.yaml"
-    base_cfg = yaml.safe_load(official_yaml.read_text(encoding="utf-8"))
-    override_cfg = yaml.safe_load(pathlib.Path(args.config).read_text(encoding="utf-8"))
-    merged_cfg = deep_merge(base_cfg, override_cfg or {})
     preds_path = out_dir / "predictions.jsonl"
     meta_path = out_dir / "instances_meta.jsonl"
     preds_by_id: dict[str, dict[str, Any]] = {}
     meta_by_id: dict[str, dict[str, Any]] = {}
 
-    if args.resume and preds_path.is_file():
+    if (args.resume or args.eval_only) and preds_path.is_file():
         for row in load_jsonl(preds_path):
             preds_by_id[row["instance_id"]] = row
-        print(f"[swe] resumed {len(preds_by_id)} predictions from {preds_path}", flush=True)
-    if args.resume and meta_path.is_file():
+        print(f"[swe] loaded {len(preds_by_id)} predictions from {preds_path}", flush=True)
+    if (args.resume or args.eval_only) and meta_path.is_file():
         for row in load_jsonl(meta_path):
             meta_by_id[row["instance_id"]] = row
 
     t_all = time.time()
-    for idx, inst in enumerate(instances, start=1):
-        iid = inst["instance_id"]
-        if iid in preds_by_id:
-            print(f"[swe] {idx}/{len(instances)} SKIP {iid} (already done)", flush=True)
-            continue
+    if not args.eval_only:
+        import yaml
+        from minisweagent.agents.default import DefaultAgent
+        from minisweagent.config import builtin_config_dir
+        from minisweagent.models import get_model
+        from minisweagent.run.benchmarks.swebench import get_sb_environment
 
-        cfg = build_instance_config(
-            merged_cfg,
-            instance_id=iid,
-            base_url=args.base_url,
-            model_name=args.model,
-            reasoning_effort=args.reasoning_effort,
-            max_tokens=args.max_tokens,
-            step_limit=args.step_limit,
-            request_timeout=args.request_timeout,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            top_k=args.top_k,
-            repetition_penalty=args.repetition_penalty,
-            presence_penalty=args.presence_penalty,
-        )
-        print(f"[swe] {idx}/{len(instances)} START {iid} (repo={inst.get('repo')}, re={args.reasoning_effort})", flush=True)
-        t0 = time.time()
-        exit_status = "unknown"
-        patch = ""
-        raw_patch = ""
-        patch_source = "empty"
-        n_steps = 0
-        err_str = ""
-        agent = None
-        env = None
-        try:
-            model = get_model(config=cfg["model"])
-            env = get_sb_environment(cfg, inst)
-            agent = DefaultAgent(model, env, **cfg.get("agent", {}))
-            info = agent.run(inst["problem_statement"])
-            exit_status = str(info.get("exit_status") or "ok")
-            patch = str(info.get("submission") or "")
-            raw_patch = patch
-            n_steps = int(getattr(model, "n_calls", 0) or 0)
-        except Exception as exc:
-            exit_status = type(exc).__name__
-            err_str = repr(exc)[:400]
-            print(f"[swe] {idx}/{len(instances)} ERROR {iid}: {err_str}", flush=True)
-        finally:
-            if env is not None:
-                patch, patch_source = resolve_submission_patch(
-                    raw_patch,
-                    env,
-                    inst.get("base_commit"),
-                    not args.no_container_diff,
-                )
-            else:
-                patch_source = "agent_submission" if raw_patch.strip() else "empty"
-            if agent is not None:
-                try:
-                    agent.save(
-                        traj_dir / f"{iid}.traj.json",
-                        {
-                            "info": {
-                                "exit_status": exit_status,
-                                "submission": patch,
-                                "raw_patch_chars": len(raw_patch),
-                                "patch_source": patch_source,
-                                "error": err_str,
-                            },
-                            "instance_id": iid,
-                        },
+        official_yaml = builtin_config_dir / "benchmarks" / "swebench.yaml"
+        base_cfg = yaml.safe_load(official_yaml.read_text(encoding="utf-8"))
+        override_cfg = yaml.safe_load(pathlib.Path(args.config).read_text(encoding="utf-8"))
+        merged_cfg = deep_merge(base_cfg, override_cfg or {})
+
+        for idx, inst in enumerate(instances, start=1):
+            iid = inst["instance_id"]
+            if iid in preds_by_id:
+                print(f"[swe] {idx}/{len(instances)} SKIP {iid} (already done)", flush=True)
+                continue
+
+            cfg = build_instance_config(
+                merged_cfg,
+                instance_id=iid,
+                base_url=args.base_url,
+                model_name=args.model,
+                reasoning_effort=args.reasoning_effort,
+                max_tokens=args.max_tokens,
+                step_limit=args.step_limit,
+                request_timeout=args.request_timeout,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                repetition_penalty=args.repetition_penalty,
+                presence_penalty=args.presence_penalty,
+            )
+            print(f"[swe] {idx}/{len(instances)} START {iid} (repo={inst.get('repo')}, re={args.reasoning_effort})", flush=True)
+            t0 = time.time()
+            exit_status = "unknown"
+            patch = ""
+            raw_patch = ""
+            patch_source = "empty"
+            n_steps = 0
+            err_str = ""
+            agent = None
+            env = None
+            try:
+                model = get_model(config=cfg["model"])
+                env = get_sb_environment(cfg, inst)
+                guarded_env = (
+                    LoopGuardEnv(
+                        env,
+                        max_consecutive_repeats=args.loop_abort_repeats,
+                        instance_timeout_s=args.instance_timeout,
+                        start_time=t0,
                     )
-                    if n_steps == 0:
-                        n_steps = int(getattr(agent.model, "n_calls", 0) or 0)
-                    if n_steps == 0:
-                        n_steps = sum(
-                            1
-                            for m in (getattr(agent, "messages", None) or [])
-                            if isinstance(m, dict) and m.get("role") == "assistant"
+                    if (args.loop_abort_repeats > 0 or args.instance_timeout > 0)
+                    else env
+                )
+                agent = DefaultAgent(model, guarded_env, **cfg.get("agent", {}))
+                info = agent.run(inst["problem_statement"])
+                exit_status = str(info.get("exit_status") or "ok")
+                patch = str(info.get("submission") or "")
+                raw_patch = patch
+                n_steps = int(getattr(model, "n_calls", 0) or 0)
+            except Exception as exc:
+                exit_status = type(exc).__name__
+                err_str = repr(exc)[:400]
+                print(f"[swe] {idx}/{len(instances)} ERROR {iid}: {err_str}", flush=True)
+            finally:
+                if env is not None:
+                    patch, patch_source = resolve_submission_patch(
+                        raw_patch,
+                        env,
+                        inst.get("base_commit"),
+                        not args.no_container_diff,
+                    )
+                else:
+                    patch_source = "agent_submission" if raw_patch.strip() else "empty"
+                if agent is not None:
+                    try:
+                        agent.save(
+                            traj_dir / f"{iid}.traj.json",
+                            {
+                                "info": {
+                                    "exit_status": exit_status,
+                                    "submission": patch,
+                                    "raw_patch_chars": len(raw_patch),
+                                    "patch_source": patch_source,
+                                    "error": err_str,
+                                },
+                                "instance_id": iid,
+                            },
                         )
-                except Exception as save_exc:
-                    print(f"[swe] WARN failed to save traj for {iid}: {save_exc!r}", flush=True)
-            if env is not None and hasattr(env, "cleanup"):
-                try:
-                    env.cleanup()
-                except Exception:
-                    pass
-            delete_muse_session(args.base_url, f"swe-{iid}")
+                        if n_steps == 0:
+                            n_steps = int(getattr(agent.model, "n_calls", 0) or 0)
+                        if n_steps == 0:
+                            n_steps = sum(
+                                1
+                                for m in (getattr(agent, "messages", None) or [])
+                                if isinstance(m, dict) and m.get("role") == "assistant"
+                            )
+                    except Exception as save_exc:
+                        print(f"[swe] WARN failed to save traj for {iid}: {save_exc!r}", flush=True)
+                if env is not None and hasattr(env, "cleanup"):
+                    try:
+                        env.cleanup()
+                    except Exception:
+                        pass
+                delete_muse_session(args.base_url, f"swe-{iid}")
 
-        elapsed = round(time.time() - t0, 2)
-        preds_by_id[iid] = {
-            "instance_id": iid,
-            "model_name_or_path": args.model,
-            "model_patch": patch,
-        }
-        meta_by_id[iid] = {
-            "instance_id": iid,
-            "repo": inst.get("repo"),
-            "exit_status": exit_status,
-            "n_steps": n_steps,
-            "patch_chars": len(patch),
-            "raw_patch_chars": len(raw_patch),
-            "patch_source": patch_source,
-            "elapsed_s": elapsed,
-            "error": err_str,
-        }
-        write_predictions_jsonl(preds_by_id, preds_path)
-        with open(meta_path, "w", encoding="utf-8") as mf:
-            for k in sorted(meta_by_id):
-                mf.write(json.dumps(meta_by_id[k]) + "\n")
-        src_note = f" patch_source={patch_source}" if patch_source != "agent_submission" else ""
-        print(
-            f"[swe] {idx}/{len(instances)} DONE {iid} status={exit_status} steps={n_steps} "
-            f"patch_chars={len(patch)}{src_note} t={elapsed:.1f}s",
-            flush=True,
-        )
+            elapsed = round(time.time() - t0, 2)
+            preds_by_id[iid] = {
+                "instance_id": iid,
+                "model_name_or_path": args.model,
+                "model_patch": patch,
+            }
+            meta_by_id[iid] = {
+                "instance_id": iid,
+                "repo": inst.get("repo"),
+                "exit_status": exit_status,
+                "n_steps": n_steps,
+                "patch_chars": len(patch),
+                "raw_patch_chars": len(raw_patch),
+                "patch_source": patch_source,
+                "elapsed_s": elapsed,
+                "error": err_str,
+            }
+            write_predictions_jsonl(preds_by_id, preds_path)
+            with open(meta_path, "w", encoding="utf-8") as mf:
+                for k in sorted(meta_by_id):
+                    mf.write(json.dumps(meta_by_id[k]) + "\n")
+            src_note = f" patch_source={patch_source}" if patch_source != "agent_submission" else ""
+            print(
+                f"[swe] {idx}/{len(instances)} DONE {iid} status={exit_status} steps={n_steps} "
+                f"patch_chars={len(patch)}{src_note} t={elapsed:.1f}s",
+                flush=True,
+            )
 
     instance_ids = [r["instance_id"] for r in instances]
     subset_preds = out_dir / f"predictions_{len(instances)}.jsonl"

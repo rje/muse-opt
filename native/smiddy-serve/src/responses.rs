@@ -105,6 +105,12 @@ pub struct CreateResponseRequest {
     #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
+    pub stop: Option<Value>,
+    #[serde(default)]
+    pub ignore_eos: bool,
+    #[serde(default)]
+    pub prefix_cache: Option<bool>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default)]
     pub store: Option<bool>,
@@ -200,10 +206,37 @@ pub fn parse_input_items(input: &Value) -> Result<Vec<ChatMessage>, String> {
         Value::Array(items) => {
             let mut msgs: Vec<ChatMessage> = Vec::new();
             let mut pending_call_names: HashMap<String, String> = HashMap::new();
+            let mut pending_reasoning: Option<String> = None;
             for item in items {
                 let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
                 match itype {
-                    "reasoning" => continue,
+                    "reasoning" => {
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(arr) = item.get("summary").and_then(Value::as_array) {
+                            for s in arr {
+                                if let Some(t) = s.get("text").and_then(Value::as_str) {
+                                    if !t.is_empty() {
+                                        parts.push(t.to_string());
+                                    }
+                                }
+                            }
+                        } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                parts.push(t.to_string());
+                            }
+                        }
+                        if !parts.is_empty() {
+                            let joined = parts.join("\n");
+                            match &mut pending_reasoning {
+                                Some(prev) => {
+                                    prev.push('\n');
+                                    prev.push_str(&joined);
+                                }
+                                None => pending_reasoning = Some(joined),
+                            }
+                        }
+                        continue;
+                    }
                     "function_call" => {
                         let call_id = item
                             .get("call_id")
@@ -234,12 +267,15 @@ pub fn parse_input_items(input: &Value) -> Result<Vec<ChatMessage>, String> {
                             let mut tc2 = tc;
                             tc2.index = Some(list.len());
                             list.push(tc2);
+                            if last.reasoning_content.is_none() {
+                                last.reasoning_content = pending_reasoning.take();
+                            }
                         } else {
                             msgs.push(ChatMessage {
                                 role: "assistant".into(),
                                 content: None,
                                 name: None,
-                                reasoning_content: None,
+                                reasoning_content: pending_reasoning.take(),
                                 tool_calls: Some(vec![tc]),
                                 tool_call_id: None,
                             });
@@ -272,14 +308,22 @@ pub fn parse_input_items(input: &Value) -> Result<Vec<ChatMessage>, String> {
                             .and_then(Value::as_str)
                             .ok_or_else(|| format!("unsupported input item without role: {item}"))?;
                         let content = normalize_content_parts(item.get("content"))?;
+                        let explicit_rc = item
+                            .get("reasoning_content")
+                            .or_else(|| item.get("reasoning"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let rc = if role == "assistant" {
+                            explicit_rc.or_else(|| pending_reasoning.take())
+                        } else {
+                            pending_reasoning = None;
+                            explicit_rc
+                        };
                         msgs.push(ChatMessage {
                             role: role.to_string(),
                             content,
                             name: item.get("name").and_then(Value::as_str).map(str::to_string),
-                            reasoning_content: item
-                                .get("reasoning_content")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
+                            reasoning_content: rc,
                             tool_calls: None,
                             tool_call_id: item
                                 .get("tool_call_id")
@@ -612,8 +656,9 @@ pub async fn create_response(
         repetition_penalty,
         presence_penalty,
         seed: req.seed,
-        stop: Vec::new(),
-        ignore_eos: false,
+        stop: crate::server::parse_stops(req.stop.as_ref()),
+        ignore_eos: req.ignore_eos,
+        prefix_cache: crate::server::resolve_prefix_cache(req.prefix_cache, &headers),
     };
 
     let (req_id, mut rx) = match state.worker.generate(params).await {
@@ -630,6 +675,7 @@ pub async fn create_response(
 
     let resp_id = format!("resp_{}", Uuid::new_v4().simple());
     let model = req.model.unwrap_or_else(|| state.model_id.clone());
+    let parser_format = state.parser_format;
     let created = unix_now();
     let should_store = req.store.unwrap_or(true);
 
@@ -637,6 +683,7 @@ pub async fn create_response(
         let stream = stream_responses_sse(
             resp_id,
             model,
+            parser_format,
             created,
             tools,
             starts_in_reasoning,
@@ -654,7 +701,7 @@ pub async fn create_response(
         return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
     }
 
-    let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
+    let mut parser = StreamParser::with_format(parser_format, tools, starts_in_reasoning);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -743,6 +790,7 @@ pub async fn create_response(
 fn stream_responses_sse(
     resp_id: String,
     model: String,
+    parser_format: crate::parser::ParserFormat,
     created: u64,
     tools: Option<Vec<Value>>,
     starts_in_reasoning: bool,
@@ -809,8 +857,9 @@ fn stream_responses_sse(
             return;
         }
 
-        let mut parser = StreamParser::new_for_model(&model, tools, starts_in_reasoning);
+        let mut parser = StreamParser::with_format(parser_format, tools, starts_in_reasoning);
         let mut reasoning = String::new();
+        let mut cur_rs_text = String::new();
         let mut content = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut stats = WorkerStats::default();
@@ -851,6 +900,7 @@ fn stream_responses_sse(
                         let id = format!("rs_{}", Uuid::new_v4().simple());
                         rs_output_index = next_output_index;
                         next_output_index += 1;
+                        cur_rs_text.clear();
                         let item = json!({
                             "id": id,
                             "type": "reasoning",
@@ -863,6 +913,7 @@ fn stream_responses_sse(
                         rs_item_id = Some(id);
                     }
                     reasoning.push_str(&r);
+                    cur_rs_text.push_str(&r);
                     if !emit(
                         "response.reasoning_summary_text.delta",
                         json!({"item_id": rs_item_id.as_deref().unwrap(), "output_index": rs_output_index, "summary_index": 0, "delta": r}),
@@ -875,13 +926,14 @@ fn stream_responses_sse(
                 }
                 if let Some(c) = d.content {
                     if let Some(rid) = rs_item_id.take() {
+                        let rs_block = std::mem::take(&mut cur_rs_text);
                         let item = json!({
                             "id": rid,
                             "type": "reasoning",
                             "status": "completed",
-                            "summary": [{"type": "summary_text", "text": reasoning}],
+                            "summary": [{"type": "summary_text", "text": rs_block}],
                         });
-                        let _ = emit("response.reasoning_summary_text.done", json!({"item_id": rid, "output_index": rs_output_index, "summary_index": 0, "text": reasoning}), &mut seq).await;
+                        let _ = emit("response.reasoning_summary_text.done", json!({"item_id": rid, "output_index": rs_output_index, "summary_index": 0, "text": rs_block}), &mut seq).await;
                         let _ = emit("response.output_item.done", json!({"output_index": rs_output_index, "item": item}), &mut seq).await;
                         done_items.push(item);
                     }
@@ -927,13 +979,14 @@ fn stream_responses_sse(
 
         // Close any open reasoning/message items.
         if let Some(rid) = rs_item_id.take() {
+            let rs_block = std::mem::take(&mut cur_rs_text);
             let item = json!({
                 "id": rid,
                 "type": "reasoning",
                 "status": "completed",
-                "summary": [{"type": "summary_text", "text": reasoning}],
+                "summary": [{"type": "summary_text", "text": rs_block}],
             });
-            let _ = emit("response.reasoning_summary_text.done", json!({"item_id": rid, "output_index": rs_output_index, "summary_index": 0, "text": reasoning}), &mut seq).await;
+            let _ = emit("response.reasoning_summary_text.done", json!({"item_id": rid, "output_index": rs_output_index, "summary_index": 0, "text": rs_block}), &mut seq).await;
             let _ = emit("response.output_item.done", json!({"output_index": rs_output_index, "item": item}), &mut seq).await;
             done_items.push(item);
         }
@@ -950,6 +1003,20 @@ fn stream_responses_sse(
             let _ = emit("response.content_part.done", json!({"item_id": mid, "output_index": msg_output_index, "content_index": 0, "part": part}), &mut seq).await;
             let _ = emit("response.output_item.done", json!({"output_index": msg_output_index, "item": item}), &mut seq).await;
             done_items.push(item);
+        } else if content.is_empty() && tool_calls.is_empty() {
+            // Parity with non-streaming `build_output_items`: emit an empty assistant message item.
+            let mid = format!("msg_{}", Uuid::new_v4().simple());
+            let idx = next_output_index;
+            next_output_index += 1;
+            let part = json!({"type": "output_text", "text": "", "annotations": []});
+            let pending = json!({"id": mid, "type": "message", "role": "assistant", "status": "in_progress", "content": []});
+            let done = json!({"id": mid, "type": "message", "role": "assistant", "status": "completed", "content": [part.clone()]});
+            let _ = emit("response.output_item.added", json!({"output_index": idx, "item": pending}), &mut seq).await;
+            let _ = emit("response.content_part.added", json!({"item_id": mid, "output_index": idx, "content_index": 0, "part": part}), &mut seq).await;
+            let _ = emit("response.output_text.done", json!({"item_id": mid, "output_index": idx, "content_index": 0, "text": ""}), &mut seq).await;
+            let _ = emit("response.content_part.done", json!({"item_id": mid, "output_index": idx, "content_index": 0, "part": part}), &mut seq).await;
+            let _ = emit("response.output_item.done", json!({"output_index": idx, "item": done}), &mut seq).await;
+            done_items.push(done);
         }
         for tc in &tool_calls {
             let fc_id = format!("fc_{}", Uuid::new_v4().simple());
@@ -994,7 +1061,12 @@ fn stream_responses_sse(
                 },
             );
         }
-        let _ = emit("response.completed", json!({"response": resp_json}), &mut seq).await;
+        let terminal_event = if status == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        let _ = emit(terminal_event, json!({"response": resp_json}), &mut seq).await;
     });
     tokio_stream::wrappers::ReceiverStream::new(out_rx)
 }
@@ -1032,6 +1104,7 @@ mod tests {
         assert_eq!(m2.len(), 3);
         assert_eq!(m2[0].role, "user");
         assert_eq!(m2[1].role, "assistant");
+        assert_eq!(m2[1].reasoning_content.as_deref(), Some("ignored"));
         assert_eq!(m2[1].tool_calls.as_ref().unwrap()[0].function.name.as_deref(), Some("ping"));
         assert_eq!(m2[2].role, "tool");
         assert_eq!(m2[2].name.as_deref(), Some("ping"));

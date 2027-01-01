@@ -1843,23 +1843,143 @@ struct GenericEngine::Impl {
     return ce;
   }
 
+  static int32_t sample_from_top64_host(
+      const float* vals_in,
+      const int32_t* ids_in,
+      const SmiddySampleParams& sp,
+      std::mt19937_64& rng,
+      const std::vector<int32_t>* extra_seen_ids = nullptr) {
+    float vals[64];
+    int32_t ids[64];
+    int n_valid = 0;
+    const float rep = (sp.repetition_penalty > 0.0f) ? sp.repetition_penalty : 1.0f;
+    const bool do_rep = std::abs(rep - 1.0f) > 1e-6f;
+    const float pres = sp.presence_penalty;
+    const bool do_pres = std::abs(pres) > 1e-6f;
+    for (int i = 0; i < 64; ++i) {
+      if (ids_in[i] < 0 || !std::isfinite(vals_in[i])) continue;
+      float v = vals_in[i];
+      if (extra_seen_ids && !extra_seen_ids->empty() && (do_rep || do_pres)) {
+        for (int32_t tid : *extra_seen_ids) {
+          if (tid == ids_in[i]) {
+            if (do_rep) v = (v > 0.0f) ? (v / rep) : (v * rep);
+            if (do_pres) v -= pres;
+            break;
+          }
+        }
+      }
+      vals[n_valid] = v;
+      ids[n_valid] = ids_in[i];
+      ++n_valid;
+    }
+    if (n_valid <= 0) return 0;
+    // Re-sort small 64-element array if intra-batch extra_seen_ids modified values.
+    if (extra_seen_ids && !extra_seen_ids->empty() && (do_rep || do_pres)) {
+      for (int i = 1; i < n_valid; ++i) {
+        float kv = vals[i];
+        int32_t ki = ids[i];
+        int j = i - 1;
+        while (j >= 0 && (vals[j] < kv || (vals[j] == kv && ids[j] > ki))) {
+          vals[j + 1] = vals[j];
+          ids[j + 1] = ids[j];
+          --j;
+        }
+        vals[j + 1] = kv;
+        ids[j + 1] = ki;
+      }
+    }
+    if (sp.temperature <= 0.0f) {
+      return ids[0];
+    }
+    int k = (sp.top_k > 0) ? std::min(std::min(sp.top_k, 64), n_valid) : n_valid;
+    float inv_t = 1.0f / sp.temperature;
+    float max_l = vals[0] * inv_t;
+    double probs[64];
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+      double p = std::exp(static_cast<double>(vals[i] * inv_t - max_l));
+      probs[i] = p;
+      sum += p;
+    }
+    double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
+    for (int i = 0; i < k; ++i) probs[i] *= inv_s;
+
+    int keep = k;
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+      double cum = 0.0;
+      for (int i = 0; i < k; ++i) {
+        cum += probs[i];
+        if (cum >= static_cast<double>(sp.top_p)) {
+          keep = i + 1;
+          break;
+        }
+      }
+    }
+    double keep_sum = 0.0;
+    for (int i = 0; i < keep; ++i) keep_sum += probs[i];
+    std::uniform_real_distribution<double> dist(0.0, keep_sum);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (int i = 0; i < keep; ++i) {
+      acc += probs[i];
+      if (acc >= r) return ids[i];
+    }
+    return ids[keep - 1];
+  }
+
   cudaError_t pick_next_token(
       const SmiddySampleParams* sample,
       std::mt19937_64& rng,
       int32_t* out_tok,
-      const std::vector<uint8_t>* seen_tokens = nullptr) {
+      const std::vector<uint32_t>* rep_bits = nullptr,
+      const std::vector<uint32_t>* pres_bits = nullptr) {
     auto& C = last();
     cudaSetDevice(C.device_id);
-    const bool has_pen = sample &&
-        ((sample->repetition_penalty > 0.0f && std::abs(sample->repetition_penalty - 1.0f) > 1e-6f) ||
-         std::abs(sample->presence_penalty) > 1e-6f);
+    const bool do_rep = sample && sample->repetition_penalty > 0.0f &&
+                        std::abs(sample->repetition_penalty - 1.0f) > 1e-6f;
+    const bool do_pres = sample && std::abs(sample->presence_penalty) > 1e-6f;
+    const bool has_pen = do_rep || do_pres;
     if (sample && (sample->temperature > 0.0f || has_pen)) {
+      if (C.d_sample_top64_vals && C.d_sample_top64_ids &&
+          C.h_sample_top64_vals_pin && C.h_sample_top64_ids_pin) {
+        const uint32_t* d_rep = nullptr;
+        const uint32_t* d_pres = nullptr;
+        cudaError_t ce = cudaSuccess;
+        if (do_rep && rep_bits && C.d_rep_bits && rep_bits->size() == C.seen_bits_words) {
+          ce = cudaMemcpyAsync(C.d_rep_bits, rep_bits->data(), C.seen_bits_words * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, C.stream);
+          d_rep = C.d_rep_bits;
+        }
+        if (ce == cudaSuccess && do_pres && pres_bits && C.d_pres_bits && pres_bits->size() == C.seen_bits_words) {
+          ce = cudaMemcpyAsync(C.d_pres_bits, pres_bits->data(), C.seen_bits_words * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, C.stream);
+          d_pres = C.d_pres_bits;
+        }
+        if (ce == cudaSuccess) {
+          ce = cuda::generic_logits_topk64_bf16(
+              C.logits_bf16, 1, C.mc.vocab_size, C.mc.logit_softcap,
+              d_rep, d_pres, sample->repetition_penalty, sample->presence_penalty,
+              C.d_sample_top64_vals, C.d_sample_top64_ids, C.stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cudaMemcpyAsync(C.h_sample_top64_vals_pin, C.d_sample_top64_vals, 64 * sizeof(float),
+                               cudaMemcpyDeviceToHost, C.stream);
+        }
+        if (ce == cudaSuccess) {
+          ce = cudaMemcpyAsync(C.h_sample_top64_ids_pin, C.d_sample_top64_ids, 64 * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, C.stream);
+        }
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(C.stream);
+        if (ce != cudaSuccess) return ce;
+        *out_tok = sample_from_top64_host(C.h_sample_top64_vals_pin, C.h_sample_top64_ids_pin, *sample, rng);
+        return cudaSuccess;
+      }
       C.h_logits.resize(C.mc.vocab_size);
       cudaError_t ce = cudaMemcpyAsync(C.h_logits.data(), C.logits_f32, size_t(C.mc.vocab_size) * 4,
                                        cudaMemcpyDeviceToHost, C.stream);
       if (ce == cudaSuccess) ce = cudaStreamSynchronize(C.stream);
       if (ce != cudaSuccess) return ce;
-      *out_tok = sample_logits_host(C.h_logits, *sample, rng, seen_tokens);
+      *out_tok = sample_logits_host(C.h_logits, *sample, rng, nullptr);
       return cudaSuccess;
     }
     cudaError_t ce = cudaMemcpyAsync(out_tok, C.d_argmax, 4, cudaMemcpyDeviceToHost, C.stream);
@@ -1867,58 +1987,78 @@ struct GenericEngine::Impl {
     return ce;
   }
 
-  cudaError_t sample_verify_batch_host(
+  cudaError_t sample_verify_batch_gpu_top64(
       int M,
       int k_step,
       const int32_t* draft_toks,
       const SmiddySampleParams& sp,
       std::mt19937_64& rng,
-      std::vector<uint8_t>* seen_tokens,
-      std::vector<uint16_t>& h_bf16_buf,
+      const std::vector<uint32_t>* rep_bits,
+      const std::vector<uint32_t>* pres_bits,
       int32_t* v_preds_out,
       int* n_acc_out) {
     auto& C = last();
     cudaSetDevice(C.device_id);
     const int V = C.mc.vocab_size;
-    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(V);
-    h_bf16_buf.resize(total);
-    cudaError_t ce = cudaMemcpyAsync(
-        h_bf16_buf.data(), C.logits_bf16_batch, total * sizeof(uint16_t),
-        cudaMemcpyDeviceToHost, C.stream);
+    const bool do_rep = sp.repetition_penalty > 0.0f && std::abs(sp.repetition_penalty - 1.0f) > 1e-6f;
+    const bool do_pres = std::abs(sp.presence_penalty) > 1e-6f;
+    const uint32_t* d_rep = nullptr;
+    const uint32_t* d_pres = nullptr;
+    cudaError_t ce = cudaSuccess;
+    if (do_rep && rep_bits && C.d_rep_bits && rep_bits->size() == C.seen_bits_words) {
+      ce = cudaMemcpyAsync(C.d_rep_bits, rep_bits->data(), C.seen_bits_words * sizeof(uint32_t),
+                           cudaMemcpyHostToDevice, C.stream);
+      d_rep = C.d_rep_bits;
+    }
+    if (ce == cudaSuccess && do_pres && pres_bits && C.d_pres_bits && pres_bits->size() == C.seen_bits_words) {
+      ce = cudaMemcpyAsync(C.d_pres_bits, pres_bits->data(), C.seen_bits_words * sizeof(uint32_t),
+                           cudaMemcpyHostToDevice, C.stream);
+      d_pres = C.d_pres_bits;
+    }
+    if (ce == cudaSuccess) {
+      ce = cuda::generic_logits_topk64_bf16(
+          C.logits_bf16_batch, M, V, C.mc.logit_softcap,
+          d_rep, d_pres, sp.repetition_penalty, sp.presence_penalty,
+          C.d_sample_top64_vals, C.d_sample_top64_ids, C.stream);
+    }
+    const size_t n_copy = static_cast<size_t>(M) * 64ULL;
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(C.h_sample_top64_vals_pin, C.d_sample_top64_vals, n_copy * sizeof(float),
+                           cudaMemcpyDeviceToHost, C.stream);
+    }
+    if (ce == cudaSuccess) {
+      ce = cudaMemcpyAsync(C.h_sample_top64_ids_pin, C.d_sample_top64_ids, n_copy * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost, C.stream);
+    }
     if (ce == cudaSuccess) ce = cudaStreamSynchronize(C.stream);
     if (ce != cudaSuccess) return ce;
 
-    C.h_logits.resize(V);
-    const float softcap = C.mc.logit_softcap;
     std::vector<int32_t> temp_flipped;
     temp_flipped.reserve(k_step);
+    auto bit_is_set = [](const std::vector<uint32_t>* bits, int32_t tid) -> bool {
+      if (!bits || tid < 0) return false;
+      size_t w = static_cast<size_t>(tid) >> 5;
+      return w < bits->size() && (((*bits)[w] >> (tid & 31)) & 1u) != 0u;
+    };
     int n_acc = 0;
     for (int i = 0; i <= k_step; ++i) {
-      const uint16_t* row = h_bf16_buf.data() + static_cast<size_t>(i) * static_cast<size_t>(V);
-      for (int v = 0; v < V; ++v) {
-        uint32_t bits = static_cast<uint32_t>(row[v]) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &bits, 4);
-        if (softcap > 0.0f) f = softcap * std::tanh(f / softcap);
-        C.h_logits[v] = f;
-      }
-      int32_t y = sample_logits_host(C.h_logits, sp, rng, seen_tokens);
+      const float* row_v = C.h_sample_top64_vals_pin + static_cast<size_t>(i) * 64ULL;
+      const int32_t* row_i = C.h_sample_top64_ids_pin + static_cast<size_t>(i) * 64ULL;
+      int32_t y = sample_from_top64_host(row_v, row_i, sp, rng, temp_flipped.empty() ? nullptr : &temp_flipped);
       v_preds_out[i] = y;
       if (i < k_step) {
         if (y != draft_toks[i]) {
           n_acc = i;
           break;
         }
-        if (seen_tokens && y >= 0 && y < V && (*seen_tokens)[y] == 0) {
-          (*seen_tokens)[y] = 1;
-          temp_flipped.push_back(y);
+        if ((do_rep && !bit_is_set(rep_bits, y)) || (do_pres && !bit_is_set(pres_bits, y))) {
+          if (std::find(temp_flipped.begin(), temp_flipped.end(), y) == temp_flipped.end()) {
+            temp_flipped.push_back(y);
+          }
         }
       } else {
         n_acc = k_step;
       }
-    }
-    if (seen_tokens) {
-      for (int32_t tid : temp_flipped) (*seen_tokens)[tid] = 0;
     }
     *n_acc_out = n_acc;
     return cudaSuccess;
@@ -2313,26 +2453,73 @@ int32_t GenericEngine::generate(
          ((s_rng_seq.fetch_add(1, std::memory_order_relaxed) + 1ULL) * 0x9e3779b97f4a7c15ULL));
   std::mt19937_64 rng(rng_seed);
 
-  static const bool prefix_cache_enabled =
+  static const bool env_prefix_cache_enabled =
       !(std::getenv("SMIDDY_PREFIX_CACHE") && std::string(std::getenv("SMIDDY_PREFIX_CACHE")) == "0");
+  const bool req_no_prefix_cache =
+      (sample && (sample->flags & SMIDDY_SAMPLE_NO_PREFIX_CACHE) != 0u);
+  const bool prefix_cache_enabled = env_prefix_cache_enabled && !req_no_prefix_cache;
   const bool is_sampling = (sample && sample->temperature > 0.0f);
-  const bool has_penalties = sample &&
-      ((sample->repetition_penalty > 0.0f && std::abs(sample->repetition_penalty - 1.0f) > 1e-6f) ||
-       std::abs(sample->presence_penalty) > 1e-6f);
+  const bool do_rep_pen = sample && sample->repetition_penalty > 0.0f &&
+                          std::abs(sample->repetition_penalty - 1.0f) > 1e-6f;
+  const bool do_pres_pen = sample && std::abs(sample->presence_penalty) > 1e-6f;
+  const bool has_penalties = do_rep_pen || do_pres_pen;
   const bool need_host_sample = is_sampling || has_penalties;
   const bool want_spec = (C.drafter && C.drafter->enabled() && max_new_tokens > 1);
   const bool has_stateful = I->has_any_stateful_layers();
   const bool has_swa_ring = I->has_any_swa_ring_layers();
-  std::vector<uint8_t> seen_tokens;
-  std::vector<uint16_t> h_bf16_buf;
-  if (has_penalties) {
-    seen_tokens.assign(static_cast<size_t>(C.mc.vocab_size), 0);
+  const size_t bits_words = (static_cast<size_t>(C.mc.vocab_size) + 31ULL) / 32ULL;
+  std::vector<uint32_t> rep_seen_bits;
+  std::vector<uint32_t> pres_seen_bits;
+  auto mark_seen_gen = [&](int32_t tid) {
+    if (tid < 0 || tid >= C.mc.vocab_size) return;
+    const size_t w = static_cast<size_t>(tid) >> 5;
+    const uint32_t m = 1u << (tid & 31);
+    if (do_rep_pen) rep_seen_bits[w] |= m;
+    if (do_pres_pen) pres_seen_bits[w] |= m;
+  };
+  if (do_rep_pen) {
+    rep_seen_bits.assign(bits_words, 0u);
     const int p_start = std::max(0, n_prompt - 256);
     for (int i = p_start; i < n_prompt; ++i) {
       int32_t t = prompt_ids[i];
-      if (t >= 0 && t < C.mc.vocab_size) seen_tokens[static_cast<size_t>(t)] = 1;
+      if (t >= 0 && t < C.mc.vocab_size) {
+        rep_seen_bits[static_cast<size_t>(t) >> 5] |= (1u << (t & 31));
+      }
     }
   }
+  if (do_pres_pen) {
+    // OpenAI/vLLM semantics: presence_penalty applies to generated tokens only.
+    pres_seen_bits.assign(bits_words, 0u);
+  }
+  static const bool loop_guard_enabled =
+      !(std::getenv("SMIDDY_LOOP_GUARD") && std::string(std::getenv("SMIDDY_LOOP_GUARD")) == "0");
+  std::vector<int32_t> loop_hist;
+  if (loop_guard_enabled) loop_hist.reserve(2048);
+  auto check_runaway_loop = [&](int32_t tid) -> bool {
+    if (!loop_guard_enabled) return false;
+    loop_hist.push_back(tid);
+    const size_t n = loop_hist.size();
+    if (n < 512 || (n & 31u) != 0u) return false;
+    for (size_t p = 1; p <= 64; ++p) {
+      const size_t need = std::max<size_t>(512, p * 32);
+      if (n < need + p) continue;
+      bool match = true;
+      for (size_t k = 0; k < need; ++k) {
+        if (loop_hist[n - 1 - k] != loop_hist[n - 1 - k - p]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        std::fprintf(stderr, "[smiddy] warn: runaway repetition loop guard triggered (period=%zu, run>=%zu tokens)\n", p, need);
+        return true;
+      }
+    }
+    if (n > 8192) {
+      loop_hist.erase(loop_hist.begin(), loop_hist.begin() + 4096);
+    }
+    return false;
+  };
 
   for (auto& S : I->stages) {
     if (!S->has_stateful_layers) continue;
@@ -2437,15 +2624,16 @@ int32_t GenericEngine::generate(
   double target_ms_sum = 0.0;
   int32_t next_tok = 0;
   if (max_new_tokens > 0) {
-    cudaError_t ce = I->pick_next_token(sample, rng, &next_tok, has_penalties ? &seen_tokens : nullptr);
+    cudaError_t ce = I->pick_next_token(
+        sample, rng, &next_tok,
+        do_rep_pen ? &rep_seen_bits : nullptr,
+        do_pres_pen ? &pres_seen_bits : nullptr);
     if (ce != cudaSuccess) {
       set_err(err_buf, err_cap, std::string("GenericEngine sampling error: ") + cudaGetErrorString(ce));
       cudaSetDevice(F.device_id);
       return -1;
     }
-    if (has_penalties && next_tok >= 0 && next_tok < C.mc.vocab_size) {
-      seen_tokens[static_cast<size_t>(next_tok)] = 1;
-    }
+    mark_seen_gen(next_tok);
   }
 
   const bool use_spec = (C.drafter && C.drafter->enabled() && pos >= 1 && max_new_tokens > 1);
@@ -2499,13 +2687,22 @@ int32_t GenericEngine::generate(
       }
       int k_step = std::min(base_k, max_sam_k);
       if (k_step <= 0) {
-        ce = I->forward_decode_fast(next_tok, pos);
+        ce = need_host_sample
+            ? I->forward_chunk(&next_tok, 1, pos, true, /*greedy_fast=*/false)
+            : I->forward_decode_fast(next_tok, pos);
         if (ce == cudaSuccess) {
           if (prefix_cache_enabled) {
             I->cached_tokens.push_back(next_tok);
             I->cached_dirty_len = std::max(I->cached_dirty_len, pos + 1);
+            cudaSetDevice(C.device_id);
+            ce = C.drafter->on_verify_commit(1, pos, C.h, C.mc.hidden_size, C.stream);
           }
-          ce = I->pick_next_token(sample, rng, &next_tok);
+          if (ce == cudaSuccess) {
+            ce = I->pick_next_token(
+                sample, rng, &next_tok,
+                do_rep_pen ? &rep_seen_bits : nullptr,
+                do_pres_pen ? &pres_seen_bits : nullptr);
+          }
         }
         if (ce != cudaSuccess) {
           I->clear_prefix_cache();
@@ -2513,6 +2710,7 @@ int32_t GenericEngine::generate(
           cudaSetDevice(F.device_id);
           return -1;
         }
+        mark_seen_gen(next_tok);
         if (on_token && on_token(next_tok, user_data) != 0) break;
         ++generated;
         ++pos;
@@ -2559,9 +2757,11 @@ int32_t GenericEngine::generate(
 
       int n_acc = 0;
       if (need_host_sample) {
-        ce = I->sample_verify_batch_host(
+        ce = I->sample_verify_batch_gpu_top64(
             M, k_step, draft_toks, *sample, rng,
-            has_penalties ? &seen_tokens : nullptr, h_bf16_buf, v_preds, &n_acc);
+            do_rep_pen ? &rep_seen_bits : nullptr,
+            do_pres_pen ? &pres_seen_bits : nullptr,
+            v_preds, &n_acc);
         if (ce != cudaSuccess) {
           I->clear_prefix_cache();
           set_err(err_buf, err_cap, std::string("GenericEngine verify sample error: ") + cudaGetErrorString(ce));
@@ -2572,20 +2772,57 @@ int32_t GenericEngine::generate(
         while (n_acc < k_step && v_preds[n_acc] == draft_toks[n_acc]) ++n_acc;
       }
       total_accepted += (n_acc + 1);
-      if (has_penalties) {
-        for (int i = 0; i < n_acc; ++i) {
-          int32_t t = draft_toks[i];
-          if (t >= 0 && t < C.mc.vocab_size) seen_tokens[static_cast<size_t>(t)] = 1;
-        }
-        int32_t bt = v_preds[n_acc];
-        if (bt >= 0 && bt < C.mc.vocab_size) seen_tokens[static_cast<size_t>(bt)] = 1;
-      }
       if (!used_sam) {
         acc_ema = 0.80f * acc_ema + 0.20f * static_cast<float>(n_acc + 1);
       }
+
+      // Emit tokens first to compute exact `n_commit` without overshooting past EOS/stop/max_new_tokens
+      // (prevents stateful GDN/PLE prefix-cache rollback on Turn N+1).
+      bool stopped = false;
+      int n_commit = n_acc + 1;
+      for (int i = 0; i < n_acc; ++i) {
+        mark_seen_gen(draft_toks[i]);
+        if (on_token && on_token(draft_toks[i], user_data) != 0) {
+          n_commit = i + 1;
+          stopped = true;
+          break;
+        }
+        ++generated;
+        if (stop_eos && C.mc.is_eos(draft_toks[i])) {
+          hit_eos = 1;
+          n_commit = i + 2;
+          stopped = true;
+          break;
+        }
+        if (generated >= max_new_tokens || check_runaway_loop(draft_toks[i])) {
+          if (generated < max_new_tokens) hit_eos = 1;
+          n_commit = i + 2;
+          stopped = true;
+          break;
+        }
+      }
+      if (!stopped) {
+        int32_t bonus = v_preds[n_acc];
+        mark_seen_gen(bonus);
+        if (on_token && on_token(bonus, user_data) != 0) {
+          stopped = true;
+        } else {
+          ++generated;
+          if (stop_eos && C.mc.is_eos(bonus)) {
+            hit_eos = 1;
+            stopped = true;
+          } else if (check_runaway_loop(bonus)) {
+            hit_eos = 1;
+            stopped = true;
+          }
+        }
+        next_tok = bonus;
+      }
+      if (n_commit > n_acc + 1) n_commit = n_acc + 1;
+
       const int commit_start = pos;
       auto tc0 = std::chrono::steady_clock::now();
-      ce = I->commit_spec_state(n_acc + 1, commit_start);
+      ce = I->commit_spec_state(n_commit, commit_start);
       auto tc1 = std::chrono::steady_clock::now();
       if (runtime::subop_prof().enabled_step()) {
         auto& sp_s = runtime::subop_prof();
@@ -2601,32 +2838,14 @@ int32_t GenericEngine::generate(
         return -1;
       }
       if (prefix_cache_enabled) {
-        for (int i = 0; i <= n_acc; ++i) I->cached_tokens.push_back(v_toks[i]);
+        for (int i = 0; i < n_commit; ++i) I->cached_tokens.push_back(v_toks[i]);
       }
-
-      bool stopped = false;
-      for (int i = 0; i < n_acc; ++i) {
-        if (on_token && on_token(draft_toks[i], user_data) != 0) { stopped = true; break; }
-        ++generated;
-        if (stop_eos && C.mc.is_eos(draft_toks[i])) { hit_eos = 1; stopped = true; break; }
-        if (generated >= max_new_tokens) { stopped = true; break; }
-      }
-      if (!stopped) {
-        int32_t bonus = v_preds[n_acc];
-        if (on_token && on_token(bonus, user_data) != 0) {
-          stopped = true;
-        } else {
-          ++generated;
-          if (stop_eos && C.mc.is_eos(bonus)) { hit_eos = 1; stopped = true; }
-        }
-        next_tok = bonus;
-      }
-      pos += (n_acc + 1);
+      pos += n_commit;
       if (prefix_cache_enabled) {
         cudaSetDevice(C.device_id);
         ce = C.drafter->on_verify_commit(
-            n_acc + 1, commit_start,
-            C.h + static_cast<size_t>(n_acc) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
+            n_commit, commit_start,
+            C.h + static_cast<size_t>(n_commit - 1) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
         if (ce != cudaSuccess) {
           I->clear_prefix_cache();
           set_err(err_buf, err_cap, std::string("GenericEngine hidden copy error: ") + cudaGetErrorString(ce));
@@ -2642,8 +2861,8 @@ int32_t GenericEngine::generate(
       if (!prefix_cache_enabled) {
         cudaSetDevice(C.device_id);
         ce = C.drafter->on_verify_commit(
-            n_acc + 1, commit_start,
-            C.h + static_cast<size_t>(n_acc) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
+            n_commit, commit_start,
+            C.h + static_cast<size_t>(n_commit - 1) * C.mc.hidden_size, C.mc.hidden_size, C.stream);
         if (ce != cudaSuccess) {
           set_err(err_buf, err_cap, std::string("GenericEngine hidden copy error: ") + cudaGetErrorString(ce));
           cudaSetDevice(F.device_id);
@@ -2659,6 +2878,10 @@ int32_t GenericEngine::generate(
         hit_eos = 1;
         break;
       }
+      if (check_runaway_loop(next_tok)) {
+        hit_eos = 1;
+        break;
+      }
       if (generated >= max_new_tokens) break;
       cudaError_t ce = need_host_sample
           ? I->forward_chunk(&next_tok, 1, pos, true, /*greedy_fast=*/false)
@@ -2668,10 +2891,11 @@ int32_t GenericEngine::generate(
           I->cached_tokens.push_back(next_tok);
           I->cached_dirty_len = std::max(I->cached_dirty_len, pos + 1);
         }
-        ce = I->pick_next_token(sample, rng, &next_tok, has_penalties ? &seen_tokens : nullptr);
-        if (ce == cudaSuccess && has_penalties && next_tok >= 0 && next_tok < C.mc.vocab_size) {
-          seen_tokens[static_cast<size_t>(next_tok)] = 1;
-        }
+        ce = I->pick_next_token(
+            sample, rng, &next_tok,
+            do_rep_pen ? &rep_seen_bits : nullptr,
+            do_pres_pen ? &pres_seen_bits : nullptr);
+        if (ce == cudaSuccess) mark_seen_gen(next_tok);
       }
       if (ce != cudaSuccess) {
         I->clear_prefix_cache();

@@ -29,7 +29,17 @@ const GEMMA_THOUGHT_OPEN: &str = "<|channel>thought";
 const GEMMA_THOUGHT_CLOSE: &str = "<channel|>";
 const GEMMA_TOOL_OPEN: &str = "<|tool_call>";
 const GEMMA_TOOL_CLOSE: &str = "<tool_call|>";
-const GEMMA_CONTROLS: &[&str] = &["<turn|>", "<eos>", "<|turn>"];
+const GEMMA_CONTROLS: &[&str] = &[
+    "<turn|>",
+    "<eos>",
+    "<|turn>",
+    "<channel|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<|think|>",
+    "<|tool>",
+    "<tool|>",
+];
 
 static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:<\|start\|>assistant)?\s?to=([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)(?: constrain=[a-zA-Z0-9_-]+)?<\|message\|>")
@@ -44,6 +54,9 @@ static PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
 static QWEN4_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<function=([^>\n]+)>\s*(.*?)</function>").unwrap()
 });
+static QWEN4_FN_UNCLOSED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<function=([^>\n]+)>\s*(.*)$").unwrap()
+});
 static QWEN4_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<parameter=([^>\n]+)>(.*?)</parameter>").unwrap()
 });
@@ -53,18 +66,16 @@ pub enum ParserFormat {
     Glimmer,
     Qwen4,
     Qwen3,
+    Qwen3Coder,
     Gemma4,
 }
 
 impl ParserFormat {
     pub fn from_model_id(model_id: &str) -> Self {
         let m = model_id.to_ascii_lowercase();
-        if m.contains("qwen4")
-            || m.contains("qwen-4")
-            || m.contains("qwen_4")
-            || m.contains("qwen3-coder")
-            || m.contains("qwen3_coder")
-        {
+        if m.contains("qwen3-coder") || m.contains("qwen3_coder") || m.contains("qwen3coder") {
+            Self::Qwen3Coder
+        } else if m.contains("qwen4") || m.contains("qwen-4") || m.contains("qwen_4") {
             Self::Qwen4
         } else if m.contains("qwen") {
             Self::Qwen3
@@ -229,7 +240,9 @@ impl StreamParser {
     fn drain(&mut self, final_flush: bool) -> Vec<ParsedDelta> {
         match self.format {
             ParserFormat::Glimmer => self.drain_glimmer(final_flush),
-            ParserFormat::Qwen4 | ParserFormat::Qwen3 => self.drain_qwen(final_flush),
+            ParserFormat::Qwen4 | ParserFormat::Qwen3 | ParserFormat::Qwen3Coder => {
+                self.drain_qwen(final_flush)
+            }
             ParserFormat::Gemma4 => self.drain_gemma4(final_flush),
         }
     }
@@ -250,7 +263,9 @@ impl StreamParser {
         };
 
         loop {
-            if self.pending.is_empty() {
+            if self.pending.is_empty()
+                && !(final_flush && self.channel == Channel::ToolBlock && !self.tool_buf.is_empty())
+            {
                 break;
             }
             if self.trim_leading_nl > 0 {
@@ -296,7 +311,20 @@ impl StreamParser {
                 if final_flush {
                     self.tool_buf.push_str(&self.pending);
                     self.pending.clear();
-                    content_acc.push_str(&std::mem::take(&mut self.tool_buf));
+                    flush_text(&mut content_acc, &mut reason_acc, &mut out);
+                    let raw_block = std::mem::take(&mut self.tool_buf);
+                    let cleaned = strip_controls_all(&raw_block, QWEN_CONTROLS);
+                    let calls = self.parse_qwen_tool_block(&cleaned);
+                    if !calls.is_empty() {
+                        self.has_emitted_tool_calls = true;
+                        out.push(ParsedDelta {
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: calls,
+                        });
+                    } else if !cleaned.trim().is_empty() {
+                        content_acc.push_str(&cleaned);
+                    }
                     self.bare_func_tool = false;
                     self.channel = Channel::Content;
                     break;
@@ -318,7 +346,7 @@ impl StreamParser {
                     content_acc.push_str(&slice);
                     continue;
                 } else if final_flush {
-                    let slice = std::mem::take(&mut self.pending);
+                    let slice = strip_controls_all(&std::mem::take(&mut self.pending), QWEN_CONTROLS);
                     self.fences.feed(&slice, &mut self.line_buf);
                     content_acc.push_str(&slice);
                     break;
@@ -345,7 +373,9 @@ impl StreamParser {
                 continue;
             }
 
-            if self.channel == Channel::Reasoning && self.pending.starts_with(QWEN_THINK_CLOSE) {
+            let allow_think = self.format != ParserFormat::Qwen3Coder;
+            let allow_bare_func = matches!(self.format, ParserFormat::Qwen4 | ParserFormat::Qwen3Coder);
+            if allow_think && self.channel == Channel::Reasoning && self.pending.starts_with(QWEN_THINK_CLOSE) {
                 self.pending.drain(..QWEN_THINK_CLOSE.len());
                 self.channel = Channel::Content;
                 self.trim_leading_nl = 2;
@@ -353,12 +383,12 @@ impl StreamParser {
                 self.line_buf.clear();
                 continue;
             }
-            if self.channel == Channel::Reasoning && self.pending.starts_with(QWEN_THINK_OPEN) {
+            if allow_think && self.channel == Channel::Reasoning && self.pending.starts_with(QWEN_THINK_OPEN) {
                 self.pending.drain(..QWEN_THINK_OPEN.len());
                 self.trim_leading_nl = 1;
                 continue;
             }
-            if self.channel == Channel::Content && self.pending.starts_with(QWEN_THINK_OPEN) {
+            if allow_think && self.channel == Channel::Content && self.pending.starts_with(QWEN_THINK_OPEN) {
                 self.pending.drain(..QWEN_THINK_OPEN.len());
                 self.channel = Channel::Reasoning;
                 self.trim_leading_nl = 1;
@@ -372,7 +402,7 @@ impl StreamParser {
                 continue;
             }
             if self.channel == Channel::Content
-                && self.format == ParserFormat::Qwen4
+                && allow_bare_func
                 && self.pending.starts_with(QWEN_FUNC_OPEN)
             {
                 self.tool_buf.clear();
@@ -381,7 +411,7 @@ impl StreamParser {
                 continue;
             }
             if self.channel == Channel::Content
-                && self.format == ParserFormat::Qwen4
+                && allow_bare_func
                 && self.pending.starts_with(QWEN_TOOL_CLOSE)
             {
                 self.pending.drain(..QWEN_TOOL_CLOSE.len());
@@ -436,7 +466,9 @@ impl StreamParser {
         };
 
         loop {
-            if self.pending.is_empty() {
+            if self.pending.is_empty()
+                && !(final_flush && self.channel == Channel::ToolBlock && !self.tool_buf.is_empty())
+            {
                 break;
             }
             if self.trim_leading_nl > 0 {
@@ -475,7 +507,20 @@ impl StreamParser {
                 if final_flush {
                     self.tool_buf.push_str(&self.pending);
                     self.pending.clear();
-                    content_acc.push_str(&std::mem::take(&mut self.tool_buf));
+                    flush_text(&mut content_acc, &mut reason_acc, &mut out);
+                    let raw_block = std::mem::take(&mut self.tool_buf);
+                    let cleaned = strip_controls_all(&raw_block, GEMMA_CONTROLS);
+                    let calls = self.parse_gemma4_tool_block(&cleaned);
+                    if !calls.is_empty() {
+                        self.has_emitted_tool_calls = true;
+                        out.push(ParsedDelta {
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: calls,
+                        });
+                    } else if !cleaned.trim().is_empty() {
+                        content_acc.push_str(&cleaned);
+                    }
                     self.channel = Channel::Content;
                     break;
                 }
@@ -496,7 +541,7 @@ impl StreamParser {
                     content_acc.push_str(&slice);
                     continue;
                 } else if final_flush {
-                    let slice = std::mem::take(&mut self.pending);
+                    let slice = strip_controls_all(&std::mem::take(&mut self.pending), GEMMA_CONTROLS);
                     self.fences.feed(&slice, &mut self.line_buf);
                     content_acc.push_str(&slice);
                     break;
@@ -529,6 +574,11 @@ impl StreamParser {
                 self.trim_leading_nl = 1;
                 self.fences = FenceTracker::new();
                 self.line_buf.clear();
+                continue;
+            }
+            if self.channel == Channel::Reasoning && self.pending.starts_with(GEMMA_THOUGHT_OPEN) {
+                self.pending.drain(..GEMMA_THOUGHT_OPEN.len());
+                self.trim_leading_nl = 1;
                 continue;
             }
             if self.channel == Channel::Content && self.pending.starts_with(GEMMA_THOUGHT_OPEN) {
@@ -591,7 +641,9 @@ impl StreamParser {
         };
 
         loop {
-            if self.pending.is_empty() {
+            if self.pending.is_empty()
+                && !(final_flush && self.channel == Channel::ToolBlock && !self.tool_buf.is_empty())
+            {
                 break;
             }
 
@@ -609,6 +661,8 @@ impl StreamParser {
                             reasoning_content: None,
                             tool_calls: calls,
                         });
+                    } else if !block.trim().is_empty() {
+                        content_acc.push_str(&block);
                     }
                     self.channel = Channel::Content;
                     continue;
@@ -631,8 +685,10 @@ impl StreamParser {
                 break;
             }
 
-            // Inside a Markdown code fence, pass through literally until a newline closes it.
-            if self.fences.in_fence() {
+            // Inside a Markdown code fence in Content, pass through literally until a newline closes it.
+            // Never suppress control tokens inside Reasoning so an unclosed fence in `to=self`
+            // cannot swallow `<|eom|><|start|>assistant to=user<|message|>`.
+            if self.channel == Channel::Content && self.fences.in_fence() {
                 if let Some(nl) = self.pending.find('\n') {
                     let slice = self.pending[..=nl].to_string();
                     self.pending.drain(..=nl);
@@ -640,7 +696,7 @@ impl StreamParser {
                     self.append_text(&slice, &mut content_acc, &mut reason_acc);
                     continue;
                 } else if final_flush {
-                    let slice = std::mem::take(&mut self.pending);
+                    let slice = strip_controls_all(&std::mem::take(&mut self.pending), CONTROLS);
                     self.fences.feed(&slice, &mut self.line_buf);
                     self.append_text(&slice, &mut content_acc, &mut reason_acc);
                     break;
@@ -767,28 +823,61 @@ impl StreamParser {
 
     fn parse_qwen_tool_block(&mut self, block: &str) -> Vec<ToolCall> {
         let mut calls = Vec::new();
-        // Qwen4 XML syntax: <function=NAME><parameter=P>\nVALUE\n</parameter></function>
-        for caps in QWEN4_FN_RE.captures_iter(block) {
-            let name = caps.get(1).unwrap().as_str().trim().to_string();
-            let body = caps.get(2).unwrap().as_str();
+        let parse_params = |name: &str, body: &str, tools: Option<&[Value]>| -> Map<String, Value> {
             let mut args_map = Map::new();
             for pcaps in QWEN4_PARAM_RE.captures_iter(body) {
                 let pname = pcaps.get(1).unwrap().as_str().trim();
                 let mut raw_val = pcaps.get(2).unwrap().as_str();
-                // Qwen4 chat_template emits '\n' right after <parameter=...> and before </parameter>.
                 if let Some(s) = raw_val.strip_prefix("\r\n").or_else(|| raw_val.strip_prefix('\n')) {
                     raw_val = s;
                 }
                 if let Some(s) = raw_val.strip_suffix("\r\n").or_else(|| raw_val.strip_suffix('\n')) {
                     raw_val = s;
                 }
-                let coerced = coerce_param_value(&name, pname, raw_val, self.tools.as_deref());
+                let coerced = coerce_param_value(name, pname, raw_val, tools);
                 args_map.insert(pname.to_string(), coerced);
             }
+            // Fallback for an unclosed trailing `<parameter=NAME>VALUE` at EOF (matches qwen3coder_tool_parser.py).
+            let last_close = body.rfind("</parameter>").map(|i| i + "</parameter>".len()).unwrap_or(0);
+            let tail = &body[last_close..];
+            if let Some(pstart) = tail.find("<parameter=") {
+                let rest = &tail[pstart + "<parameter=".len()..];
+                if let Some(gt) = rest.find('>') {
+                    let pname = rest[..gt].trim();
+                    let mut raw_val = &rest[gt + 1..];
+                    if let Some(s) = raw_val.strip_prefix("\r\n").or_else(|| raw_val.strip_prefix('\n')) {
+                        raw_val = s;
+                    }
+                    if let Some(s) = raw_val.strip_suffix("\r\n").or_else(|| raw_val.strip_suffix('\n')) {
+                        raw_val = s;
+                    }
+                    if !pname.is_empty() && !args_map.contains_key(pname) {
+                        let coerced = coerce_param_value(name, pname, raw_val, tools);
+                        args_map.insert(pname.to_string(), coerced);
+                    }
+                }
+            }
+            args_map
+        };
+        // Qwen4 / Qwen3-Coder XML syntax: <function=NAME><parameter=P>\nVALUE\n</parameter></function>
+        for caps in QWEN4_FN_RE.captures_iter(block) {
+            let name = caps.get(1).unwrap().as_str().trim().to_string();
+            let body = caps.get(2).unwrap().as_str();
+            let args_map = parse_params(&name, body, self.tools.as_deref());
             calls.push(self.push_tool_call(name, Value::Object(args_map)));
         }
         if !calls.is_empty() {
             return calls;
+        }
+        // Fallback for an unclosed `<function=NAME>...` terminated by EOF.
+        if let Some(caps) = QWEN4_FN_UNCLOSED_RE.captures(block) {
+            let name = caps.get(1).unwrap().as_str().trim().to_string();
+            let body = caps.get(2).unwrap().as_str();
+            if !name.is_empty() {
+                let args_map = parse_params(&name, body, self.tools.as_deref());
+                calls.push(self.push_tool_call(name, Value::Object(args_map)));
+                return calls;
+            }
         }
         // Qwen3 JSON syntax: {"name": "...", "arguments": {...}}
         let trimmed = block.trim();
@@ -867,16 +956,30 @@ impl StreamParser {
     }
 }
 
+fn strip_controls_all(s: &str, controls: &[&str]) -> String {
+    let mut out = s.to_string();
+    for ctrl in controls {
+        if out.contains(ctrl) {
+            out = out.replace(ctrl, "");
+        }
+    }
+    out
+}
+
 fn is_potential_qwen_prefix(s: &str, channel: Channel, format: ParserFormat) -> bool {
     if QWEN_CONTROLS.iter().any(|c| c.starts_with(s)) {
         return true;
     }
+    let allow_think = format != ParserFormat::Qwen3Coder;
+    let allow_bare_func = matches!(format, ParserFormat::Qwen4 | ParserFormat::Qwen3Coder);
     match channel {
-        Channel::Reasoning => QWEN_THINK_CLOSE.starts_with(s) || QWEN_THINK_OPEN.starts_with(s),
+        Channel::Reasoning => {
+            allow_think && (QWEN_THINK_CLOSE.starts_with(s) || QWEN_THINK_OPEN.starts_with(s))
+        }
         Channel::Content => {
-            QWEN_THINK_OPEN.starts_with(s)
+            (allow_think && QWEN_THINK_OPEN.starts_with(s))
                 || QWEN_TOOL_OPEN.starts_with(s)
-                || (format == ParserFormat::Qwen4
+                || (allow_bare_func
                     && (QWEN_FUNC_OPEN.starts_with(s) || QWEN_TOOL_CLOSE.starts_with(s)))
         }
         Channel::ToolBlock => QWEN_TOOL_CLOSE.starts_with(s) || QWEN_FUNC_CLOSE.starts_with(s),
@@ -888,7 +991,7 @@ fn is_potential_gemma_prefix(s: &str, channel: Channel) -> bool {
         return true;
     }
     match channel {
-        Channel::Reasoning => GEMMA_THOUGHT_CLOSE.starts_with(s),
+        Channel::Reasoning => GEMMA_THOUGHT_CLOSE.starts_with(s) || GEMMA_THOUGHT_OPEN.starts_with(s),
         Channel::Content => GEMMA_THOUGHT_OPEN.starts_with(s) || GEMMA_TOOL_OPEN.starts_with(s),
         Channel::ToolBlock => GEMMA_TOOL_CLOSE.starts_with(s),
     }
@@ -1116,7 +1219,7 @@ fn partial_suffix_len(s: &str, needle: &str) -> usize {
 }
 
 fn coerce_param_value(tool_name: &str, param_name: &str, raw: &str, tools: Option<&[Value]>) -> Value {
-    let expected_type = tools.and_then(|ts| {
+    let type_val = tools.and_then(|ts| {
         ts.iter().find_map(|t| {
             let fn_obj = t.get("function")?;
             if fn_obj.get("name")?.as_str()? == tool_name {
@@ -1124,14 +1227,29 @@ fn coerce_param_value(tool_name: &str, param_name: &str, raw: &str, tools: Optio
                     .get("parameters")?
                     .get("properties")?
                     .get(param_name)?
-                    .get("type")?
-                    .as_str()
-                    .map(str::to_string)
+                    .get("type")
+                    .cloned()
             } else {
                 None
             }
         })
     });
+    let (expected_type, nullable): (Option<String>, bool) = match type_val {
+        Some(Value::String(s)) => (Some(s.clone()), s == "null"),
+        Some(Value::Array(arr)) => {
+            let has_null = arr.iter().any(|v| v.as_str() == Some("null"));
+            let primary = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|&t| t != "null")
+                .map(str::to_string);
+            (primary, has_null)
+        }
+        _ => (None, false),
+    };
+    if nullable && raw.trim() == "null" {
+        return Value::Null;
+    }
 
     match expected_type.as_deref() {
         Some("boolean") => match raw.trim() {
@@ -1428,5 +1546,88 @@ mod tests {
         assert!(tcsf.is_empty());
         assert!(cf.contains("<function=bash><parameter=command>ls</parameter></function>"), "{cf}");
         assert!(cf.ends_with("End."), "{cf}");
+    }
+
+    #[test]
+    fn gemma4_strips_stray_channel_close_redundant_thought_and_parses_eof_tool() {
+        // Reproduces 4/30 SWE-bench stray `<channel|>` leak in Content.
+        let raw = "<|channel>thought\nPlan.<channel|>Answer<channel|> done.<|tool_response><turn|>";
+        let (c, r, tcs) = collect_for(ParserFormat::Gemma4, false, raw, 1, None);
+        assert_eq!(r, "Plan.");
+        assert_eq!(c, "Answer done.");
+        assert!(tcs.is_empty());
+
+        // Redundant `<|channel>thought` when already in reasoning mode.
+        let raw2 = "<|channel>thought\nInner.<channel|>Final<turn|>";
+        let (c2, r2, _) = collect_for(ParserFormat::Gemma4, true, raw2, 1, None);
+        assert_eq!(r2, "Inner.");
+        assert_eq!(c2, "Final");
+
+        // Unclosed `<|tool_call>` terminated by EOF/<|tool_response>.
+        let raw3 = "<|tool_call>call:bash{command:<|\"|>pwd<|\"|>}<|tool_response>";
+        let (c3, _r3, tcs3) = collect_for(ParserFormat::Gemma4, false, raw3, 1, None);
+        assert!(c3.is_empty(), "{c3:?}");
+        assert_eq!(tcs3.len(), 1);
+        assert_eq!(tcs3[0].function.name.as_deref(), Some("bash"));
+    }
+
+    #[test]
+    fn qwen3_coder_ignores_think_tags_and_parses_unclosed_eof_tools() {
+        assert_eq!(ParserFormat::from_model_id("qwen3-coder-30b-a3b"), ParserFormat::Qwen3Coder);
+        assert_eq!(ParserFormat::from_model_id("Qwen3Coder"), ParserFormat::Qwen3Coder);
+
+        // Literal `<think>` in prose must NOT disappear into reasoning_content on non-thinking Qwen3-Coder.
+        let raw_prose = "Use <think> tags carefully when testing.<|im_end|>";
+        let (c, r, tcs) = collect_for(ParserFormat::Qwen3Coder, false, raw_prose, 1, None);
+        assert!(r.is_empty(), "unexpected reasoning: {r:?}");
+        assert_eq!(c, "Use <think> tags carefully when testing.");
+        assert!(tcs.is_empty());
+
+        // Unclosed `<tool_call>` + `<function=bash>` + `<parameter=command>` at EOF.
+        let raw_unclosed = "<tool_call>\n<function=bash>\n<parameter=command>\ngit status\n<|im_end|>";
+        let (c2, r2, tcs2) = collect_for(ParserFormat::Qwen3Coder, false, raw_unclosed, 1, None);
+        assert!(r2.is_empty());
+        assert!(c2.is_empty(), "leaked: {c2:?}");
+        assert_eq!(tcs2.len(), 1);
+        assert_eq!(tcs2[0].function.name.as_deref(), Some("bash"));
+        let args: Value = serde_json::from_str(tcs2[0].function.arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(args["command"], "git status");
+    }
+
+    #[test]
+    fn glimmer_unclosed_fence_in_reasoning_and_malformed_atem_fallback() {
+        // Unclosed ``` inside to=self must NOT swallow `<|eom|><|start|>assistant to=user<|message|>`.
+        let raw = "<|start|>assistant to=self<|message|>Draft:\n```py\nx = 1\n<|eom|><|start|>assistant to=user<|message|>Final answer.<|eot|>";
+        let (c, r, _) = collect_for(ParserFormat::Glimmer, false, raw, 1, None);
+        assert!(r.contains("x = 1"), "{r:?}");
+        assert_eq!(c, "Final answer.");
+
+        // Malformed ATEM block must fall back to content instead of vanishing.
+        let raw_bad = "<|start|>assistant to=user<|message|><atem:function_calls>broken payload</atem:function_calls><|eot|>";
+        let (c2, _r2, tcs2) = collect_for(ParserFormat::Glimmer, false, raw_bad, 1, None);
+        assert!(tcs2.is_empty());
+        assert_eq!(c2, "broken payload");
+    }
+
+    #[test]
+    fn qwen_fence_final_flush_strips_controls_and_coerces_nullable_types() {
+        let raw = "```txt\nhello\n```<|im_end|>";
+        let (c, _r, _) = collect_for(ParserFormat::Qwen4, false, raw, 1, None);
+        assert!(!c.contains("<|im_end|>"), "{c:?}");
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "fn1",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": ["integer", "null"]}
+                    }
+                }
+            }
+        })];
+        assert_eq!(coerce_param_value("fn1", "limit", "null", Some(&tools)), Value::Null);
+        assert_eq!(coerce_param_value("fn1", "limit", "42", Some(&tools)), serde_json::json!(42));
     }
 }

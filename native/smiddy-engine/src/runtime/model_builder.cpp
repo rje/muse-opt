@@ -159,6 +159,9 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (f_dir.good()) {
         std::string qc((std::istreambuf_iterator<char>(f_dir)), std::istreambuf_iterator<char>());
         if (qc.find("\"W4A16_NVFP4\"") != std::string::npos) is_w4a16_nvfp4 = true;
+      } else if (archive.has_config_json()) {
+        const std::string& cjson = archive.config_json();
+        if (cjson.find("\"W4A16_NVFP4\"") != std::string::npos) is_w4a16_nvfp4 = true;
       }
     }
     I->use_w4a4 = I->is_sm120 && !is_gemma4 && !is_w4a16_nvfp4;
@@ -166,12 +169,19 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (std::string(we) == "0") I->use_w4a4 = false;
       else if (std::string(we) == "1" && I->is_sm120) I->use_w4a4 = true;
     }
-    I->use_w4a8 = false;
+    // v3.3 (W567): auto-enable W4A8 prefill (M>=32) on Ada sm_89 while keeping W4A16 weight layout
+    // so M<32 decode/verify runs unmodified W4A16 with zero overhead. Explicit SMIDDY_W4A8=1 on
+    // sm_120 also works (disabling W4A4) so Ada W4A8 accuracy/parity can be verified locally.
+    I->use_w4a8 = I->is_sm89 && !I->use_w4a4;
     if (const char* w8e = std::getenv("SMIDDY_W4A8")) {
-      if (std::string(w8e) == "0") I->use_w4a8 = false;
-      else if (std::string(w8e) == "1" && (I->is_sm89 || I->is_sm120) && !I->use_w4a4) I->use_w4a8 = true;
+      if (std::string(w8e) == "0") {
+        I->use_w4a8 = false;
+      } else if (std::string(w8e) == "1" && (I->is_sm89 || I->is_sm120)) {
+        I->use_w4a4 = false;
+        I->use_w4a8 = true;
+      }
     }
-    bool f16acc = !I->use_w4a8;
+    bool f16acc = true;
     if (const char* fe = std::getenv("SMIDDY_PREFILL_F16ACC")) f16acc = (std::string(fe) != "0");
     bool pdl = (cc_major >= 9);
     if (const char* pe = std::getenv("SMIDDY_PDL")) pdl = (std::string(pe) != "0");
@@ -179,7 +189,9 @@ std::unique_ptr<RuntimeContext> build_runtime(
     cuda::set_marlin_pdl_enabled(pdl);
   }
   W4A4BuildGuard w4a4_guard(I->use_w4a4);
-  W4A8BuildGuard w4a8_guard(I->use_w4a8);
+  // Keep weights packed in standard MarlinMode::W4A16 layout even when use_w4a8 is active;
+  // W4A8 prefill kernels transpose B in registers and M<32 decode stays fast W4A16.
+  W4A8BuildGuard w4a8_guard(false);
 
   // Auto-detect HF prefix ("model.language_model" for Gemma 4 multimodal checkpoints, else "model").
   const std::string base_pfx =
@@ -1096,7 +1108,7 @@ std::unique_ptr<RuntimeContext> build_runtime(
     I->drafter = try_load_companion_drafter(
         cfg->ptd_path, mc, I->layers, RuntimeContext::kMaxVerifyM,
         max_ctx, I->chunk_m,
-        I->stream, &resident_bytes, err_buf, err_cap);
+        I->stream, &resident_bytes, err_buf, err_cap, I->li_begin, I->tp_size);
   }
   const bool multi_gpu_stage = (!I->is_first_stage || !I->is_last_stage);
   const bool want_rollback =
@@ -1405,6 +1417,16 @@ std::unique_ptr<RuntimeContext> build_runtime(
       cudaMalloc(&I->d_toks, (cm + 1) * 4) != cudaSuccess ||
       cudaMalloc(&I->d_argmax, 4) != cudaSuccess ||
       (has_drafter && cudaMalloc(&I->d_argmax_batch, RuntimeContext::kMaxVerifyM * 4) != cudaSuccess) ||
+      (I->is_last_stage && [&]() {
+        I->seen_bits_words = (static_cast<size_t>(mc.vocab_size) + 31ULL) / 32ULL;
+        const size_t top64_n = static_cast<size_t>(RuntimeContext::kMaxVerifyM) * 64ULL;
+        return cudaMalloc(&I->d_sample_top64_vals, top64_n * sizeof(float)) == cudaSuccess &&
+               cudaMalloc(&I->d_sample_top64_ids, top64_n * sizeof(int32_t)) == cudaSuccess &&
+               cudaMallocHost(&I->h_sample_top64_vals_pin, top64_n * sizeof(float)) == cudaSuccess &&
+               cudaMallocHost(&I->h_sample_top64_ids_pin, top64_n * sizeof(int32_t)) == cudaSuccess &&
+               cudaMalloc(&I->d_rep_bits, I->seen_bits_words * sizeof(uint32_t)) == cudaSuccess &&
+               cudaMalloc(&I->d_pres_bits, I->seen_bits_words * sizeof(uint32_t)) == cudaSuccess;
+      }() == false) ||
       (need_verify_pos && cudaMalloc(&I->d_verify_pos, sizeof(int32_t)) != cudaSuccess) ||
       (need_verify_pos && cudaMallocHost(&I->h_verify_pos_pin, sizeof(int32_t)) != cudaSuccess) ||
       (has_drafter && I->has_stateful_layers &&
@@ -1548,6 +1570,21 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaMalloc(&I->w4a8_a_sc, cm * sizeof(float)) != cudaSuccess) {
       set_err(err_buf, err_cap, "GenericEngine: OOM allocating W4A8 activation scratch");
       return nullptr;
+    }
+    if (I->max_E > 0) {
+      size_t moe_rows = std::max<size_t>(
+          static_cast<size_t>(I->moe_max_sub_rows),
+          std::max<size_t>(cm, static_cast<size_t>(RuntimeContext::kMoeGroupedSubM) * static_cast<size_t>(I->max_top_k)));
+      size_t mid_cap = std::max<size_t>(
+          static_cast<size_t>(moe_mid_elems),
+          cm * static_cast<size_t>(I->max_ffn));
+      I->w4a8_mid_cap_elems = (mid_cap + 63ULL) & ~63ULL;
+      I->w4a8_mid_sc_cap = moe_rows;
+      if (cudaMalloc(&I->w4a8_mid_fp8, I->w4a8_mid_cap_elems) != cudaSuccess ||
+          cudaMalloc(&I->w4a8_mid_sc, I->w4a8_mid_sc_cap * sizeof(float)) != cudaSuccess) {
+        set_err(err_buf, err_cap, "GenericEngine: OOM allocating W4A8 MoE mid activation scratch");
+        return nullptr;
+      }
     }
   }
   if (!q4_ok) {

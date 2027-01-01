@@ -7,7 +7,7 @@ agent:
 
 model:
   model_name: "openai/glimmer_1_5"
-  context_window: 327680
+  context_window: 262144
   cost_tracking: "ignore_errors"
   model_kwargs:
     api_base: "http://127.0.0.1:8000/v1"

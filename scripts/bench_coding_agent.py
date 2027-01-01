@@ -411,6 +411,7 @@ def main() -> int:
     ap.add_argument("--turns", type=int, default=6)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--timeout", type=float, default=300.0)
+    ap.add_argument("--repeats", type=int, default=1, help="Number of timed session repeats (adds median/IQR when >1)")
     ap.add_argument("--no-session-id", action="store_true", help="Do not send session_id or DELETE /v1/sessions")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out", default="")
@@ -427,7 +428,30 @@ def main() -> int:
         print(md)
         return 0
 
-    data = run_benchmark(args)
+    git_sha = ""
+    try:
+        import subprocess
+        git_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        pass
+
+    n_rep = max(1, int(args.repeats))
+    runs = [run_benchmark(args) for _ in range(n_rep)]
+    data = runs[-1]
+    data["git_sha"] = git_sha
+    if n_rep > 1:
+        walls = sorted(float(r["summary"]["total_wall_s"]) for r in runs)
+        decs = sorted(float(r["summary"].get("overall_decode_tok_s") or 0.0) for r in runs)
+        mid = n_rep // 2
+        data["repeats"] = {
+            "count": n_rep,
+            "wall_s_median": walls[mid],
+            "wall_s_min": walls[0],
+            "wall_s_max": walls[-1],
+            "decode_tok_s_median": decs[mid],
+            "decode_tok_s_min": decs[0],
+            "decode_tok_s_max": decs[-1],
+        }
     if args.out:
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
         Path(args.out).write_text(json.dumps(data, indent=2))

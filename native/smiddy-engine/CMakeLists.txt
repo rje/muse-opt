@@ -10,7 +10,6 @@ option(SMIDDY_ENABLE_PDL "Enable Hopper/Blackwell Programmatic Dependent Launch 
 option(SMIDDY_BUILD_TOOLS "Build CLI inspection and benchmark tools" ON)
 
 add_library(smiddy_core STATIC
-    src/ptd_loader.cpp
     src/weight_archive.cpp
 )
 set_target_properties(smiddy_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -70,9 +69,6 @@ if(SMIDDY_ENABLE_CUDA)
 endif()
 
 if(SMIDDY_BUILD_TOOLS)
-    add_executable(ptd_inspect tools/ptd_inspect.cpp)
-    target_link_libraries(ptd_inspect PRIVATE smiddy_core)
-
     add_executable(weight_archive_test tools/weight_archive_test.cpp)
     target_link_libraries(weight_archive_test PRIVATE smiddy_core)
 

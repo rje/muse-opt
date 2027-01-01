@@ -1362,4 +1362,105 @@ cudaError_t generic_quant_bf16_to_fp8_e4m3(
     int K,
     cudaStream_t stream);
 
+// v3.3: GPU fused logit softcap (tanh) + repetition/presence penalty + top-64 extraction.
+// Eliminates multi-MB BF16 logits D2H copies and single-threaded CPU tanh/partial_sort over 152K-262K vocab.
+cudaError_t generic_logits_topk64_bf16(
+    const __nv_bfloat16* logits,
+    int M,
+    int V,
+    float logit_softcap,
+    const uint32_t* d_rep_bits,
+    const uint32_t* d_pres_bits,
+    float rep_penalty,
+    float pres_penalty,
+    float* d_out_vals,
+    int32_t* d_out_ids,
+    cudaStream_t stream);
+
+// v3.3: INT8 per-head-token KV RMSNorm + RoPE + quant write for DFlash drafter.
+cudaError_t generic_kv_norm_rope_write_i8(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* k_norm_bf16,
+    const float* inv_freq,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    float* k_scale,
+    float* v_scale,
+    int M,
+    int Hkv,
+    int D,
+    int start_pos,
+    int cache_cap,
+    bool ring_mode,
+    float eps,
+    cudaStream_t stream,
+    const int32_t* d_pos_opt = nullptr);
+
+// v3.3: INT8 per-head-token DFlash SDPA (halves full-attention DFlash drafter KV VRAM on 16-24 GB cards).
+cudaError_t generic_dflash_sdpa_i8(
+    const __nv_bfloat16* q,
+    const int8_t* k_cache_i8,
+    const int8_t* v_cache_i8,
+    const float* k_scale,
+    const float* v_scale,
+    const __nv_bfloat16* k_noise,
+    const __nv_bfloat16* v_noise,
+    __nv_bfloat16* out,
+    int blk,
+    int Hq,
+    int Hkv,
+    int D,
+    int kv_len,
+    int cache_cap,
+    int window_size,
+    bool ring_mode,
+    bool block_causal,
+    float scale,
+    cudaStream_t stream,
+    const int32_t* d_kv_len_opt = nullptr);
+
+// v3.3 (W567): Ada sm_89 W4A8 dense prefill GEMM reading standard MarlinMode::W4A16 weights.
+// Transposes W4A16->W4A8 weight lane layout in registers (2 shfl + 1 byte_perm) so M<32 decode
+// runs unmodified W4A16 with zero overhead while M>=32 prefill uses FP8 Tensor Cores (sm_89+).
+cudaError_t generic_marlin_w4a16b_w4a8_linear_bf16(
+    const __nv_fp8_e4m3* A_fp8,
+    const float* A_sc,
+    const uint4* B_pack,
+    const uint4* S_pack,
+    const float* w_pts,
+    __nv_bfloat16* C_out,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1);
+
+// v3.3 (W567): Ada sm_89 W4A8 grouped MoE prefill GEMM reading standard MarlinMode::W4A16
+// expert weights (resident or host-zero-copy slabs) with per-row FP8 E4M3 activations.
+cudaError_t generic_marlin_w4a16b_w4a8_moe_grouped_bf16(
+    const __nv_fp8_e4m3* A_fp8,
+    const float* A_sc,
+    const uint4* B_pack_all,
+    const uint4* S_pack_all,
+    const float* w_pts_all,
+    const int32_t* d_tile_meta,
+    int n_tiles,
+    size_t b_stride_u4,
+    size_t s_stride_u4,
+    const int32_t* d_in_rows,
+    const int32_t* d_out_rows,
+    __nv_bfloat16* C_out,
+    int N,
+    int K,
+    cudaStream_t stream,
+    int s_base = -1,
+    int tile_m = 32,
+    const int32_t* d_tile_exp_ids = nullptr,
+    const int32_t* d_n_tiles_opt = nullptr,
+    const uint4* b_host_all = nullptr,
+    const uint4* s_host_all = nullptr,
+    size_t host_b_stride_u4 = 0,
+    size_t host_s_stride_u4 = 0);
+
 }  // namespace smiddy::cuda

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "smiddy/platform_fs.h"
-#include "smiddy/ptd_loader.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,23 +15,22 @@ namespace smiddy {
 
 enum class ArchiveFormat {
   None,
-  Ptd,
   Safetensors,
   SafetensorsDir,
 };
 
 struct TensorInfo {
   std::string name;
-  std::string dtype;  // "F32", "BF16", "F16", "U8", "I8", "F8_E4M3", "I32", etc. ("" for legacy .ptd)
+  std::string dtype;  // "F32", "BF16", "F16", "U8", "I8", "F8_E4M3", "I32", etc.
   std::vector<int64_t> shape;
   uint64_t file_offset = 0;  // Absolute byte offset from start of shard file.
   uint64_t nbytes = 0;
   size_t shard_idx = 0;
 };
 
-// Unified zero-dependency mmap reader supporting single-file `.safetensors`,
-// sharded HuggingFace `.safetensors` directories (`model.safetensors.index.json` +
-// `config.json`), and legacy ExecuTorch `.ptd` files.
+// Unified zero-dependency mmap reader supporting single-file `.safetensors`
+// and sharded HuggingFace `.safetensors` directories (`model.safetensors.index.json` +
+// `config.json`).
 class WeightArchive {
  public:
   bool open(const std::string& path, std::string* err = nullptr);
@@ -81,7 +79,6 @@ class WeightArchive {
   bool load_safetensors_shard(const std::string& path, size_t shard_idx, std::string* err);
 
   ArchiveFormat format_ = ArchiveFormat::None;
-  PtdArchive ptd_;
   std::vector<MappedFile> st_shards_;
   std::string config_json_;
   std::vector<TensorInfo> entries_;

@@ -3503,7 +3503,7 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
   auto fail = [&]() -> SmiddyEngine* { delete E; return nullptr; };
   if (cudaStreamCreate(&E->stream) != cudaSuccess ||
       cudaStreamCreateWithFlags(&E->dma_stream, cudaStreamNonBlocking) != cudaSuccess ||
-      init_marlin_scratch(0, E->stream) != cudaSuccess) {
+      init_marlin_scratch(eng_dev, E->stream) != cudaSuccess) {
     set_err(err_buf, err_cap, "CUDA stream / Marlin scratch init failed");
     return fail();
   }
@@ -4635,13 +4635,20 @@ SMIDDY_API SmiddyEngine* smiddy_engine_create_ex(
 }
 
 static void build_probs_top64(
-    const float vals[64], const SmiddySampleParams& sp,
+    const float vals[64], const int32_t ids[64], const SmiddySampleParams& sp,
     float output_multiplier, float logit_softcap,
+    const std::vector<uint8_t>* rep_seen, const std::vector<uint8_t>* pres_seen,
     float probs[64], int& n_kept) {
+  const bool greedy_pen = (sp.temperature <= 0.0f);
   float temp = std::max(sp.temperature, 1e-5f);
   int k = (sp.top_k > 0 && sp.top_k < 64) ? sp.top_k : 64;
+  const float rep = (sp.repetition_penalty > 0.0f) ? sp.repetition_penalty : 1.0f;
+  const bool do_rep = (rep_seen != nullptr && std::abs(rep - 1.0f) > 1e-6f);
+  const float pres = sp.presence_penalty;
+  const bool do_pres = (pres_seen != nullptr && std::abs(pres) > 1e-6f);
   float sc[64];
   float mx = -1e30f;
+  int best_idx = 0;
   for (int i = 0; i < k; ++i) {
     if (!std::isfinite(vals[i])) {
       sc[i] = -1e30f;
@@ -4651,8 +4658,23 @@ static void build_probs_top64(
     if (logit_softcap > 0.0f) {
       z = logit_softcap * std::tanh(z / logit_softcap);
     }
+    int32_t tid = ids ? ids[i] : -1;
+    if (do_rep && tid >= 0 && static_cast<size_t>(tid) < rep_seen->size() && (*rep_seen)[tid]) {
+      z = (z > 0.0f) ? (z / rep) : (z * rep);
+    }
+    if (do_pres && tid >= 0 && static_cast<size_t>(tid) < pres_seen->size() && (*pres_seen)[tid]) {
+      z -= pres;
+    }
     sc[i] = z;
-    if (z > mx) mx = z;
+    if (z > mx) {
+      mx = z;
+      best_idx = i;
+    }
+  }
+  if (greedy_pen) {
+    for (int i = 0; i < k; ++i) probs[i] = (i == best_idx) ? 1.0f : 0.0f;
+    n_kept = k;
+    return;
   }
   float sum = 0.0f;
   for (int i = 0; i < k; ++i) {
@@ -4724,12 +4746,32 @@ static int32_t generate_core(
     return -2;
   }
   max_new_tokens = std::min(max_new_tokens, E->cfg.max_ctx - n_prompt - 40);
-  bool do_sample = (sample_opt != nullptr && sample_opt->temperature > 0.0f);
+  const bool has_penalties = (sample_opt != nullptr) &&
+      ((sample_opt->repetition_penalty > 0.0f && std::abs(sample_opt->repetition_penalty - 1.0f) > 1e-6f) ||
+       std::abs(sample_opt->presence_penalty) > 1e-6f);
+  bool do_sample = (sample_opt != nullptr && (sample_opt->temperature > 0.0f || has_penalties));
   E->draft_full_head_turn = false;
   SmiddySampleParams sp{};
-  if (do_sample) sp = *sample_opt;
+  if (sample_opt != nullptr) sp = *sample_opt;
   std::mt19937_64 rng(do_sample && sp.seed != 0 ? sp.seed : std::random_device{}());
   std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+  std::vector<uint8_t> rep_seen;
+  std::vector<uint8_t> pres_seen;
+  const bool do_rep_pen = has_penalties && sp.repetition_penalty > 0.0f && std::abs(sp.repetition_penalty - 1.0f) > 1e-6f;
+  const bool do_pres_pen = has_penalties && std::abs(sp.presence_penalty) > 1e-6f;
+  if (do_rep_pen) {
+    rep_seen.assign(static_cast<size_t>(E->mc.vocab_size), 0u);
+    const int ps = std::max(0, n_prompt - 256);
+    for (int i = ps; i < n_prompt; ++i) {
+      int32_t t = prompt_ids[i];
+      if (t >= 0 && t < E->mc.vocab_size) rep_seen[static_cast<size_t>(t)] = 1u;
+    }
+  }
+  if (do_pres_pen) {
+    pres_seen.assign(static_cast<size_t>(E->mc.vocab_size), 0u);
+  }
+  const std::vector<uint8_t>* rep_seen_ptr = do_rep_pen ? &rep_seen : nullptr;
+  const std::vector<uint8_t>* pres_seen_ptr = do_pres_pen ? &pres_seen : nullptr;
 
   auto t_p0 = std::chrono::steady_clock::now();
   bool has_overlays = (overlays_opt != nullptr && !overlays_opt->empty());
@@ -4741,8 +4783,10 @@ static int32_t generate_core(
     if (min_ov_start < 0) min_ov_start = 0;
   }
   // Exact multi-turn KV prefix reuse. For multimodal prompts, reuse text strictly before the first image overlay.
-  static const bool prefix_cache_enabled =
+  static const bool env_prefix_cache_enabled =
       !(std::getenv("SMIDDY_PREFIX_CACHE") && std::string(std::getenv("SMIDDY_PREFIX_CACHE")) == "0");
+  const bool prefix_cache_enabled =
+      env_prefix_cache_enabled && !(sample_opt && (sample_opt->flags & SMIDDY_SAMPLE_NO_PREFIX_CACHE) != 0u);
   int max_lcp = prefix_cache_enabled ? std::min(static_cast<int>(E->cached_tokens.size()), n_prompt - 1) : 0;
   if (has_overlays) {
     max_lcp = std::min(max_lcp, min_ov_start);
@@ -4896,13 +4940,15 @@ static int32_t generate_core(
   if (do_sample) {
     float probs[64];
     int n_kept = 0;
-    build_probs_top64(E->h_tgt_top_vals, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
+    build_probs_top64(E->h_tgt_top_vals, E->h_tgt_top_ids, sp, E->mc.output_multiplier, E->mc.logit_softcap, rep_seen_ptr, pres_seen_ptr, probs, n_kept);
     anchor = sample_from_probs(probs, E->h_tgt_top_ids, n_kept, 1.0f, rng);
   } else {
     anchor = E->h_tgt_ids[0];
   }
   uint16_t miss_ring = 0;
   auto mark_emitted = [&](int32_t tok) {
+    if (do_rep_pen && tok >= 0 && tok < E->mc.vocab_size) rep_seen[static_cast<size_t>(tok)] = 1u;
+    if (do_pres_pen && tok >= 0 && tok < E->mc.vocab_size) pres_seen[static_cast<size_t>(tok)] = 1u;
     if (E->use_split_head && !E->draft_full_head_turn) {
       bool is_miss = (tok < 0 || tok >= E->mc.vocab_size || E->h_inv_perm[tok] >= E->lm_head_hi_n);
       miss_ring = static_cast<uint16_t>((miss_ring << 1) | (is_miss ? 1u : 0u));
@@ -5142,12 +5188,12 @@ static int32_t generate_core(
     int acc = 0;
     int32_t bonus = 0;
     if (is_tree_step) {
-      int32_t win_nodes[32];
+      int32_t win_nodes[64];
       int n_win = 0;
       win_nodes[n_win++] = 0;
       int cur = 0;
       bool need_compact = false;
-      const int max_vstep = E->enable_sam32 ? 31 : 15;
+      const int max_vstep = (prop_m > 32) ? std::min(prop_m - 1, 63) : (E->enable_sam32 ? 31 : 15);
       for (int step = 0; step < max_vstep; ++step) {
         int match = -1;
         int32_t pred = 0;
@@ -5156,7 +5202,7 @@ static int32_t generate_core(
           const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(cur) * 64;
           float probs[64];
           int n_kept = 0;
-          build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
+          build_probs_top64(rv, ri, sp, E->mc.output_multiplier, E->mc.logit_softcap, rep_seen_ptr, pres_seen_ptr, probs, n_kept);
           float rem = 1.0f;
           for (int i = cur + 1; i < prop_m; ++i) {
             if (tree_parent[i] != cur) continue;
@@ -5201,7 +5247,7 @@ static int32_t generate_core(
             const float* rv = E->h_tgt_top_vals + static_cast<size_t>(cur) * 64;
             const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(cur) * 64;
             float probs[64]; int n_kept = 0;
-            build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
+            build_probs_top64(rv, ri, sp, E->mc.output_multiplier, E->mc.logit_softcap, rep_seen_ptr, pres_seen_ptr, probs, n_kept);
             bonus = sample_from_probs(probs, ri, n_kept, 1.0f, rng);
           } else {
             bonus = E->h_tgt_ids[cur];
@@ -5251,7 +5297,7 @@ static int32_t generate_core(
           const float* rv = E->h_tgt_top_vals + static_cast<size_t>(k) * 64;
           const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(k) * 64;
           float probs[64]; int n_kept = 0;
-          build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
+          build_probs_top64(rv, ri, sp, E->mc.output_multiplier, E->mc.logit_softcap, rep_seen_ptr, pres_seen_ptr, probs, n_kept);
           int idx = -1;
           for (int j = 0; j < n_kept; ++j) {
             if (ri[j] == ctok) { idx = j; break; }
@@ -5284,7 +5330,7 @@ static int32_t generate_core(
             const float* rv = E->h_tgt_top_vals + static_cast<size_t>(n_draft) * 64;
             const int32_t* ri = E->h_tgt_top_ids + static_cast<size_t>(n_draft) * 64;
             float probs[64]; int n_kept = 0;
-            build_probs_top64(rv, sp, E->mc.output_multiplier, E->mc.logit_softcap, probs, n_kept);
+            build_probs_top64(rv, ri, sp, E->mc.output_multiplier, E->mc.logit_softcap, rep_seen_ptr, pres_seen_ptr, probs, n_kept);
             bonus = sample_from_probs(probs, ri, n_kept, 1.0f, rng);
           } else {
             bonus = E->h_tgt_ids[n_draft];

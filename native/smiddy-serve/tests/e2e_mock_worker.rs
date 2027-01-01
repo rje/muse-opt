@@ -101,6 +101,7 @@ for line in sys.stdin:
         worker: worker.clone(),
         renderer: Arc::new(ChatRenderer::new()),
         model_id: "glimmer_1_5".into(),
+        parser_format: smiddy::parser::ParserFormat::Glimmer,
         plan,
         slots: Arc::new(Semaphore::new(max_sessions as usize)),
         sessions: Arc::new(Mutex::new(SessionTable::new(max_sessions as usize))),
@@ -539,4 +540,162 @@ async fn e2e_media_capability_enforcement_and_vision_endpoints() {
     assert_eq!(err["error"]["code"], "video_unsupported", "{err}");
 
     worker_vis.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_multimodel_parser_binding_and_responses_streaming_parity() {
+    let cases = [
+        (
+            "qwen4-35b-a3b",
+            smiddy::parser::ParserFormat::Qwen4,
+            "<think>Plan 1</think>Mid<think>Plan 2</think>Final<|im_end|>",
+            "stop",
+            "Final",
+            "Plan 1Plan 2",
+        ),
+        (
+            "gemma-4-31b-it",
+            smiddy::parser::ParserFormat::Gemma4,
+            "<|channel>thought\nCheck<channel|>Hello<channel|> world<turn|>",
+            "length",
+            "Hello world",
+            "Check",
+        ),
+        (
+            "qwen3-coder-30b-a3b",
+            smiddy::parser::ParserFormat::Qwen3Coder,
+            "Note <think> stays literal<|im_end|>",
+            "stop",
+            "Note <think> stays literal",
+            "",
+        ),
+    ];
+
+    for (model_id, parser_format, raw_out, finish_reason, expect_content, expect_reason) in cases {
+        let dir = std::env::temp_dir().join(format!("smiddy_mm_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock_worker.py");
+        let raw_json = serde_json::to_string(raw_out).unwrap();
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+print(json.dumps({{"ready": True, "supports_image": False, "supports_video": False, "supports_audio": False}}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    rid = req.get("request_id")
+    if op == "generate":
+        out = {raw_json}
+        for i in range(0, len(out), 5):
+            print(json.dumps({{"request_id": rid, "token": out[i:i+5]}}), flush=True)
+        print(json.dumps({{
+            "request_id": rid,
+            "done": True,
+            "finish_reason": "{finish_reason}",
+            "cancelled": False,
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "reused_prompt_tokens": 0 if req.get("prefix_cache") is False else 4,
+        }}), flush=True)
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let worker = WorkerClient::spawn(&script_path, &[], &BTreeMap::new()).await.unwrap();
+        let gpu = GpuInfo {
+            name: "Mock GPU".into(),
+            compute_cap: 12.0,
+            vram_total_mib: 16303,
+            pcie_gen_current: Some(5),
+            pcie_width_current: Some(16),
+            pcie_gen_max: Some(5),
+            pcie_width_max: Some(16),
+            driver_version: "0".into(),
+        };
+        let plan = build_launch_plan(PlanOptions {
+            gpu: &gpu,
+            arch: Arch::Sm120,
+            tier: Tier::Vram16Gb,
+            context_override: Some(32768),
+            max_sessions: 1,
+            tiered_256k: false,
+            sam_63: false,
+            tree_verify_override: None,
+            model_path: Path::new("/m/model.pte"),
+            data_path: Path::new("/m/model"),
+            tokenizer_path: Path::new("/t/tokenizer.json"),
+            worker_dir: Path::new("/w"),
+            pos_embed_path: None,
+        });
+        let state = AppState {
+            worker: worker.clone(),
+            renderer: Arc::new(ChatRenderer::from_model_or_path(model_id, None, None).unwrap()),
+            model_id: model_id.into(),
+            parser_format,
+            plan,
+            slots: Arc::new(Semaphore::new(1)),
+            sessions: Arc::new(Mutex::new(SessionTable::new(1))),
+            responses: Arc::new(Mutex::new(smiddy::responses::ResponseStore::new(16))),
+            default_sampling: smiddy::server::DefaultSampling::default(),
+        };
+        let app = build_router(state);
+
+        // 1. Client sends arbitrary `"model": "gpt-4o"` + header `x-smiddy-prefix-cache: 0`
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-smiddy-prefix-cache", "0")
+                    .body(Body::from(
+                        json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["model"], "gpt-4o");
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        let got_content = body["choices"][0]["message"]["content"].as_str().unwrap_or("");
+        assert!(got_content.ends_with(expect_content), "{model_id}: got {got_content:?}");
+        let got_reason = body["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("");
+        assert_eq!(got_reason, expect_reason, "{model_id}: got reason {got_reason:?}");
+
+        // 2. Streaming `/v1/responses` with `"model": "local"` verifies terminal event & non-duplicated interleaved reasoning.
+        let resp_s = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"model": "local", "input": "hi", "stream": true}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_s.status(), StatusCode::OK);
+        let sse = String::from_utf8(axum::body::to_bytes(resp_s.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        if finish_reason == "length" {
+            assert!(sse.contains("event: response.incomplete"), "{model_id}: {sse}");
+            assert!(!sse.contains("event: response.completed"), "{model_id}: {sse}");
+        } else {
+            assert!(sse.contains("event: response.completed"), "{model_id}: {sse}");
+        }
+        if model_id == "qwen4-35b-a3b" {
+            // Second interleaved reasoning item must contain ONLY "Plan 2", not "Plan 1Plan 2".
+            assert!(sse.contains(r#""text":"Plan 1""#), "{sse}");
+            assert!(sse.contains(r#""text":"Plan 2""#), "{sse}");
+            assert!(!sse.contains(r#""text":"Plan 1Plan 2""#), "duplicated interleaved reasoning: {sse}");
+        }
+
+        worker.shutdown().await;
+    }
 }

@@ -1737,6 +1737,19 @@ cudaError_t run_linear(
             reinterpret_cast<const uint4*>(s_ptr),
             proj.w_pts, false, out, M, proj.N, proj.K, ctx.stream, proj.s_base, false);
       }
+    } else if (ctx.use_w4a8 && !proj.is_w4a4 && M >= 32 &&
+               (proj.N % 128) == 0 && (proj.K % 64) == 0 &&
+               ctx.w4a8_a_fp8 != nullptr &&
+               static_cast<size_t>(M) * proj.K <= ctx.w4a8_a_cap_elems) {
+      ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+          in, ctx.w4a8_a_fp8, ctx.w4a8_a_sc, M, proj.K, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_marlin_w4a16b_w4a8_linear_bf16(
+            ctx.w4a8_a_fp8, ctx.w4a8_a_sc,
+            reinterpret_cast<const uint4*>(b_ptr),
+            reinterpret_cast<const uint4*>(s_ptr),
+            proj.w_pts, out, M, proj.N, proj.K, ctx.stream, proj.s_base);
+      }
     } else {
       ce = cuda::marlin_w4a16_linear(
           in,
@@ -1871,6 +1884,19 @@ cudaError_t run_prefetched_nvfp4(
             reinterpret_cast<const uint4*>(ctx.d_lin_b[slot]),
             reinterpret_cast<const uint4*>(ctx.d_lin_s[slot]),
             p.w_pts, false, out, M, p.N, p.K, ctx.stream, p.s_base, false);
+      }
+    } else if (ctx.use_w4a8 && !p.is_w4a4 && M >= 32 &&
+               (p.N % 128) == 0 && (p.K % 64) == 0 &&
+               ctx.w4a8_a_fp8 != nullptr &&
+               static_cast<size_t>(M) * p.K <= ctx.w4a8_a_cap_elems) {
+      ce = cuda::generic_quant_bf16_to_fp8_e4m3(
+          in, ctx.w4a8_a_fp8, ctx.w4a8_a_sc, M, p.K, ctx.stream);
+      if (ce == cudaSuccess) {
+        ce = cuda::generic_marlin_w4a16b_w4a8_linear_bf16(
+            ctx.w4a8_a_fp8, ctx.w4a8_a_sc,
+            reinterpret_cast<const uint4*>(ctx.d_lin_b[slot]),
+            reinterpret_cast<const uint4*>(ctx.d_lin_s[slot]),
+            p.w_pts, out, M, p.N, p.K, ctx.stream, p.s_base);
       }
     } else {
       ce = cuda::marlin_w4a16_linear(
