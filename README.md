@@ -12,7 +12,7 @@
 
 | Preset | Model | Target Weights | Quant | Disk | VRAM (Min / Res.) | Host RAM | Command |
 |---|---|---|---|---|---|---|---|
-| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-ExecuTorch-CUDA) | **Exact Meta INT4** *(repacked `.ptd`)* | `~17.4 GB` | `8G+` / `15.9–18.2 GiB` | **`2.3–2.7 GiB` res./4-off. (`v3.1.2+`) · `12.0 GiB` @ 8G** *(Rec: `16 GB`)* | `smiddy run glimmer15` |
+| **`glimmer15`** | Muse Glimmer 1.5 (30B) | [`rjevans/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-NVFP4) | **Exact Meta INT4** *(standard `.safetensors`)* | `~17.4 GB` | `8G+` / `15.9–18.2 GiB` | **`2.3–2.7 GiB` res./4-off. (`v3.1.2+`) · `12.0 GiB` @ 8G** *(Rec: `16 GB`)* | `smiddy run glimmer15` |
 | **`qwen4`** | Qwen4-35B-A3B | [`rjevans/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~43 GB` | `8G+` / `20.0 GiB` | **`~18 GB` (`--ple-stream on`) / `24+ GB` mmap** *(Rec: `32 GB` SSD · `64 GB` mmap)* | `smiddy run qwen4` |
 | **`gemma4`** | Gemma-4-31B-IT | [`rjevans/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4) | **Custom NVFP4** *(upstream BF16/FP8 only)* | `~21 GB` | `8G+` / `18.6–22.6 GiB` | **`~2–3 GB` res. / `21–29 GB` off.** *(Rec: `16 GB` / `32 GB`)* | `smiddy run gemma4` |
 | **`qwen3-coder`** | Qwen3-Coder-30B-A3B-Instruct | [`Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4`](https://huggingface.co/Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4) | **`W4A16_NVFP4`** *(BF16 `lm_head`)* | `~19 GB` | `8G+` / `17.6–18.1 GiB` | **`~2–3 GB` res. / `18–20 GiB` off.** *(Rec: `16 GB` / `32 GB`)* | `smiddy run qwen3-coder` |
@@ -21,29 +21,29 @@
 
 ---
 
-## v3.2.0 Verified Benchmarks (RTX 5080, 16 GB)
+## v3.3.0 Verified Benchmarks (RTX 5080, 16 GB)
 
-All 4 presets pass **`scripts/release_gate.py --check-parity` (32/32, 100%)** including 16K multi-turn SWA ring wrap and exact greedy parity vs `SMIDDY_PREFIX_CACHE=0`. Pure LLM replay speed (excluding tool time) and SWE-bench E2E wall time (including Docker/`pytest`) are reported separately:
+All 4 presets (100% pure `.safetensors`, zero `.ptd` dependency) pass **`scripts/release_gate.py --check-parity` (36/36, 100%)** including streaming tool calls, live `/v1/responses`, sampled `T=0.7 + rep=1.05 + pres=0.5`, 16K multi-turn SWA ring wrap, and same-process exact greedy parity vs `prefix_cache=false`, plus **4/4 zero-flag `smiddy serve <preset>`** smokes. Pure LLM replay speed (excluding tool time) and SWE-bench E2E wall time (including Docker/`pytest`) are reported separately:
 
 ### Pure LLM 16K 6-Turn Coding-Agent Replay (`scripts/bench_coding_agent.py`)
 
 | Preset | Wall | Cache Hit | Cold / Cached TTFT p50 | Overall Decode | Edit Decode | Peak VRAM |
 |---|---:|---:|---:|---:|---:|---:|
-| **`glimmer15`** | `21.93s` | `80.2%` | `2,681 / 369 ms` | **`227.4 tok/s`** | `213.3 tok/s` | `15,902 MiB` |
-| **`qwen4`** | **`18.26s`** | `80.5%` | `2,713 / 170 ms` | **`256.8 tok/s`** | **`242.3 tok/s`** | `15,634 MiB` |
-| **`qwen3-coder`** | `33.63s` | **`83.0%`** *(T5 `99.8%`)* | `2,464 / 318 ms` | `130.4 tok/s` | `208.5 tok/s` | `15,398 MiB` |
-| **`gemma4`** | `91.08s` | `80.4%` | `11,314 / 1,850 ms` | `53.5 tok/s` | `78.1 tok/s` | `15,746 MiB` |
+| **`glimmer15`** | **`18.99s`** | `80.2%` | `2,640 / 372 ms` | **`273.0 tok/s`** | `226.2 tok/s` | `15,600 MiB` |
+| **`qwen4`** | `20.04s` | `80.3%` | `2,894 / 178 ms` | **`244.9 tok/s`** | `273.9 tok/s` | `15,636 MiB` |
+| **`qwen3-coder`** | **`25.33s`** | **`83.0%`** *(T5 `99.8%`)* | `2,433 / 281 ms` | **`178.2 tok/s`** | **`299.6 tok/s`** | `15,654 MiB` |
+| **`gemma4`** | `88.99s` | `80.4%` | `11,308 / 1,836 ms` | `55.3 tok/s` | `74.0 tok/s` | `15,736 MiB` |
 
 ### SWE-bench Verified 30-Task E2E (`mini-swe-agent` 3.1.0, incl. Docker/`pytest`)
 
 | Preset | Config | Resolved | Non-Empty Patches | Avg Steps | Median / Mean E2E Wall |
 |---|---|---:|---:|---:|---:|
-| **`glimmer15`** | `131K`, `re=xhigh`, `T=0.0` | **`27/30 (90.0%)`** | `30/30` | `33.2` | `61.5s / 73.5s` |
-| **`qwen4`** | `256K`, `re=high`, `T=0.0` | **`27/30 (90.0%)`** | `30/30` | `26.3` | **`44.7s / 142.8s`** |
-| **`gemma4`** | `64K`, `re=high`, `T=0.0` | `23/30 (76.7%)` | `29/30` | `31.5` | `172.6s / 209.3s` |
-| **`qwen3-coder`** | `64K`, `re=none`, `T=0.7`, `rep=1.05`, `step=100` | `7/30 (23.3%)` | `23/30*` | `56.8` | `83.9s / 98.0s` |
+| **`glimmer15`** | `131K`, `re=xhigh`, `T=0.0` (`v3.2.0`) | **`27/30 (90.0%)`** | `30/30` | `33.2` | `61.5s / 73.5s` |
+| **`qwen4`** | `256K`, `re=high`, `T=0.0` (`v3.2.0`) | **`27/30 (90.0%)`** | `30/30` | `26.3` | **`44.7s / 142.8s`** |
+| **`gemma4`** | `64K`, `re=high`, `T=0.0` (`v3.2.0`; `v3.3.0` canary `5/8`, `0` `<channel\|>` leaks) | `23/30 (76.7%)` | `29/30` | `31.5` | `172.6s / 209.3s` |
+| **`qwen3-coder`** | `64K`, `T=0.7`, `p=0.8`, `k=20`, `rep=1.05`, `step=100` (`v3.3.0`) | **`12/30 (40.0%)`** | `29/30*` | `53.4` | `74.8s / 78.0s` |
 
-*\*All 4 models ran at `step_limit=100`, uncapped `max_tokens=0`. `qwen3-coder` had `0` format errors and only `2` step-limit hits (vs `13` at `step=50`, which scored `8/30`), but `10/30` patches failed apply because the model echoed prose summaries or hand-typed diffs instead of `git diff` after `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` in `mini-swe-agent` 3.1.0.*
+*\*All 4 models ran at `step_limit=100`, uncapped `max_tokens=0`. In `v3.3.0`, container `git diff` extraction (`W561`), GPU fused top-64 sampling + `repetition_penalty=1.05`, and `Qwen3Coder` parser/template fixes lifted `qwen3-coder` from `7/30 (23.3%)` to **`12/30 (40.0%)`** (`30/30` submitted, `0` format errors, `0` step-limit hits, `PatchError` halved `10/30 → 5/30`; `13/30` excluding the known `psf__requests-1766` Docker harness flake).*
 
 ---
 
@@ -77,9 +77,9 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 |  | `gemma4` | Offload 32K | `15.5 GiB` | **`21.3 GiB`** *(Rec 32 GB (3.6 pinned + 17.9 mmap))* | **`13–15.5 tok/s`** *(24K: 17)* | `1,229` |
 |  | `qwen3` | Offload 32K | `15.4 GiB` | **`26.7 GiB`** *(Rec 32–48 GB (15.0 pinned + 13.7 mmap))* | **`212–323 tok/s`** *(24K: 176)* | `5,248` |
 |  | `glimmer15` | Offload 32K (`v3.1.1`) | `15.2 GiB` | **`16.2 GiB peak`** *(Rec 16 GB; shmem 0.4 GiB)* | **`77–123 tok/s`** *(24K: 336)* | `3,055` |
-| **1× RTX 4090 (24 GB)** | `qwen4` | Resident 128K | `20.0 GiB` | **`~3–4 / 24 GB*`** *(Rec 16 GB (SSD) · 32–64 GB (mmap))* | **`569–627 tok/s`** *(96K: 444)* | `8,696` |
-|  | `gemma4` | Resident 128K | `22.5 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM; 20.3 @ 32K))* | **`100–118 tok/s`** *(24K: 102 · 96K: 45)* | `2,229` |
-|  | `qwen3` | Resident 32K | `18.0 GiB` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`375–434 tok/s`** *(24K: 240)* | `6,476` |
+| **1× RTX 4090 (24 GB)** | `qwen4` | Resident 128K | `20.0 GiB` | **`4.4 GiB (SSD) / ~24 GB* (mmap)`** *(Rec 16 GB (SSD) · 32–64 GB (mmap))* | **`569–627 tok/s`** *(96K: 444 · SSD 32K: 320–391)* | `8,696` |
+|  | `gemma4` | Resident 32K (`v3.3.0`) | `18.5 GiB` | **`~2–3 GB*`** *(Rec 16 GB; 128K v3.0: 22.5 GiB)* | **`195–243 tok/s`** *(24K: 125 · 128K 96K: 45)* | `2,232` |
+|  | `qwen3-coder` | Resident 32K (`v3.3.0`) | `18.4 GiB` | **`3.1 GiB peak`** *(Rec 16 GB (fully in VRAM))* | **`265–565 tok/s`** *(24K: 207)* | `6,139` |
 |  | `glimmer15` | Resident 32K (`v3.1.1`) | `16.1 GiB` | **`15.9 GiB*`** *(Rec 16 GB; shmem 0.1 GiB)* | **`252–298 tok/s`** *(24K: 565)* | `5,398` |
 | **1× RTX 5060 Ti (16 GB)** | `qwen4` | Offload 32K | `15.2 GiB` | **`~18 GiB*`** *(Rec 32 GB (SSD) · 64 GB (mmap, ~38 GiB*))* | **`267–314 tok/s`** *(24K: 235)* | `8,516` |
 |  | `gemma4` | Offload 32K | `15.3 GiB` | **`21.5 GiB`** *(Rec 32 GB (3.6 pinned + 18.0 mmap))* | **`18–22 tok/s`** *(24K: 24)* | `717` |
@@ -116,9 +116,9 @@ Find your card below for what fits, exact **VRAM used**, **Model RAM needed** *(
 | **2× RTX 5090 (64 GB total)** | `qwen4` | PP def. 128K | `20.7 GiB (10.1+10.6)` | **`~3–4 / 24 GB*`** *(Rec 16 GB (SSD) · 32–64 GB (mmap))* | **`649–819 tok/s`** *(96K: 558)* | `12,493` |
 |  | `gemma4` | PP def. 128K | `21.3 GiB (10.2+11.2)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`174–218 tok/s`** *(24K: 169 · TP=2 96K: 78)* | `5,375` |
 |  | `qwen3` | PP def. 32K | `18.2 GiB (8.9+9.3)` | **`~2–3 GB*`** *(Rec 16 GB (fully in VRAM))* | **`540–737 tok/s`** *(24K: 333)* | `8,442` |
-|  | `glimmer15` | PP res. (`v3.1.2` pending) | `~16 GiB*` | **`—`** *(re-sweep pending; see 1×5090 v3.1.1)* | **`—`** *(re-sweep pending)* | — |
+|  | `glimmer15` | PP res. 128K (`v3.3.0`) | `17.2 GiB (9.2+7.9)` | **`2.4 GiB peak`** *(Rec 16 GB; 32K: 16.7 GiB, 24K: 937)* | **`429–475 tok/s`** *(96K: 607)* | `11,357 (32K: 11,426)` |
 
-*\*`v3.1.1` restored embedded DFlash-2 on Glimmer 1.5 (`draft.fc.parametrizations.weight.original0`), and `v3.1.2` added `MADV_DONTNEED` eviction of source mmap page cache (RTX 5080 peak RSS `16.5 → 2.7 GiB`, steady `RssFile` `244 MiB`, `0.0 MiB` VRAM Δ) plus `nvfp4` auto KV default on `sm_86`. Glimmer 1.5 rows above show exact `v3.1.1` or `v3.1.2` runs (`v3.1.1` peak RSS retains ~15.6 GiB evictable mmap `RssFile`; `2×5090` re-sweep pending after two Vast hosts failed CUDA init). RAM values marked `*` are estimates. `RTX 3080 (10 GB)` and `RTX 4070 Super (12 GB)` fall between adjacent tested cards. On dual GPUs, **PP** (`--gpu-split all`) is default and **TP=2** (`SMIDDY_TP=1`) is opt-in (wins on `2×3090`/`2×4090`, default PP wins on `2×5090`).*
+*\*`v3.1.1` restored embedded DFlash-2 on Glimmer 1.5 (`draft.fc.parametrizations.weight.original0`), `v3.1.2` added `MADV_DONTNEED` eviction of source mmap page cache (RTX 5080 peak RSS `16.5 → 2.7 GiB`, steady `RssFile` `244 MiB`, `0.0 MiB` VRAM Δ) plus `nvfp4` auto KV default on `sm_86`, and `v3.3.0` migrated Glimmer 1.5 onto pure `.safetensors` (`rjevans/Muse-Glimmer-1.5-30B-NVFP4`) and completed the `2×5090` PP sweep. Glimmer 1.5 rows above show exact `v3.1.1`, `v3.1.2`, or `v3.3.0` runs (`v3.1.1` peak RSS retains ~15.6 GiB evictable mmap `RssFile`). RAM values marked `*` are estimates. `RTX 3080 (10 GB)` and `RTX 4070 Super (12 GB)` fall between adjacent tested cards. On dual GPUs, **PP** (`--gpu-split all`) is default and **TP=2** (`SMIDDY_TP=1`) is opt-in (wins on `2×3090`/`2×4090`, default PP wins on `2×5090`).*
 
 **System requirements:** NVIDIA RTX 30/40/50 (`sm_86+`; A6000/L40S covered), **driver `>= 580`** (`595+` rec.), AVX2 CPU, Linux `glibc >= 2.35` or Windows x64 (VC++ Redist 2015–2022). PCIe lanes matter on 8–16 GB offload cards and `SMIDDY_TP=1` (mapped pinned host bounce); no impact on 24–32 GB resident single-card or PP.
 
@@ -174,7 +174,7 @@ Verified on real `16 GB` GPUs over HTTP (`O_DIRECT` 16-thread `pread` + `512 MB`
 | **2×5090** Qwen3 32K | **smiddy PP** | **`540.0 / 737.3`** | `8,442` | **`333.2 PASS`** | — | `18.2 GiB` (`8.9+9.3`) |
 | **2×5090** Qwen3 32K | smiddy TP=2 | `349.4 / 444.9` | `2,278` | `277.6 PASS` | — | `18.3 GiB` (`9.4+9.0`) |
 | **2×5090** Qwen3 32K | `llama.cpp` | `338.3 / 338.3` | `16,847` | `176.9 PASS` | — | `19.7 GiB` (`10.1+9.6`) |
-| **2×5090** Glimmer 1.5 32K/128K | smiddy PP (`v3.1.2` pending) | — | — | — | — | Re-sweep pending (see 1×5090 `v3.1.1`) |
+| **2×5090** Glimmer 1.5 32K/128K | **smiddy PP** (`v3.3.0`) | **`429.4 / 475.5`** | **`11,426`** | **`937.1 PASS`** | **`607.3 PASS`** | **`17.2 GiB`** (`9.2+7.9`) |
 | **2×4090** Qwen4 128K | smiddy PP | `575.2 / 575.2` | `8,081` | `383.0 PASS` | `427.7 PASS` | `20.5 GiB` (`10.0+10.5`) |
 | **2×4090** Qwen4 128K | **smiddy TP=2** | **`605.6 / 606.9`** | `6,198` | **`498.6 PASS`** | **`445.0 PASS`** | **`20.9 GiB`** (`10.7+10.2`) |
 | **2×4090** Qwen4 128K | QEngine TP=2 | `690.5 / 690.5` | `15,180` | `348.8 PASS` | `412.1 PASS` | `44.9 GiB` (`22.5+22.5`) |

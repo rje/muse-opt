@@ -169,10 +169,12 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (std::string(we) == "0") I->use_w4a4 = false;
       else if (std::string(we) == "1" && I->is_sm120) I->use_w4a4 = true;
     }
-    // v3.3 (W567): auto-enable W4A8 prefill (M>=32) on Ada sm_89 while keeping W4A16 weight layout
-    // so M<32 decode/verify runs unmodified W4A16 with zero overhead. Explicit SMIDDY_W4A8=1 on
-    // sm_120 also works (disabling W4A4) so Ada W4A8 accuracy/parity can be verified locally.
-    I->use_w4a8 = I->is_sm89 && !I->use_w4a4;
+    // v3.3 (W567): W4A16-layout-compatible FP32-accum W4A8 dense + MoE prefill kernels
+    // are verified 100% accurate via SMIDDY_W4A8=1, but empirical 1x4090 Ada sm_89 testing
+    // showed FP32-accum FP8 MMA matches (does not beat) FP16-accum W4A16 TFLOPS on GeForce
+    // Ada (7,435 vs 8,696 tok/s on Qwen4, while FP16-accum FP8 overflows on ModelOpt scales).
+    // Keep W4A16 f16acc as default on sm_89 and expose W4A8 prefill as opt-in SMIDDY_W4A8=1.
+    I->use_w4a8 = false;
     if (const char* w8e = std::getenv("SMIDDY_W4A8")) {
       if (std::string(w8e) == "0") {
         I->use_w4a8 = false;

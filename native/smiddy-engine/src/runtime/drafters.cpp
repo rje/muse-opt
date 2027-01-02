@@ -1758,6 +1758,7 @@ class DFlashDrafter final : public IDrafter {
           D->use_w4a4_ = false;
         }
       }
+      cuda::init_generic_sdpa_scratch(D->block_size_, D->num_heads_, D->head_dim_, stream);
       D->vram_bytes_ = avram;
       D->enabled_ = true;
       *resident_bytes += avram;

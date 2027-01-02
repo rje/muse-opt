@@ -1837,7 +1837,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "smiddy"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

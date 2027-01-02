@@ -361,6 +361,7 @@ def run_prefix_turn_pair(
     model_id: str,
     *,
     prefix_cache: bool = True,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     code_blob = _make_filler_code(3800, seed_offset=42)
     extra_hdrs = None if prefix_cache else {"X-Smiddy-Prefix-Cache": "0"}
@@ -381,6 +382,7 @@ def run_prefix_turn_pair(
         messages=m1,
         max_tokens=256,
         temperature=0.0,
+        reasoning_effort=reasoning_effort,
         keep_full_text=True,
         extra_body=extra_body,
         extra_headers=extra_hdrs,
@@ -396,6 +398,7 @@ def run_prefix_turn_pair(
         messages=m2,
         max_tokens=1024,
         temperature=0.0,
+        reasoning_effort=reasoning_effort,
         keep_full_text=True,
         extra_body=extra_body,
         extra_headers=extra_hdrs,
@@ -645,7 +648,8 @@ def gate_model(
             gates["responses_api"] = run_responses_api_gate(base_url, model_id)
 
             # Gate 4: Prefix caching (~4K code prompt Turn 1 -> Turn 2).
-            pair = run_prefix_turn_pair(base_url, model_id)
+            gate_re = "low" if preset in ("glimmer15", "qwen4", "gemma4") else None
+            pair = run_prefix_turn_pair(base_url, model_id, reasoning_effort=gate_re)
             p1, p2 = pair["t1"], pair["t2"]
             pt2 = int(p2.get("prompt_tokens") or 0)
             ct2 = int(p2.get("cached_tokens") or 0)
@@ -706,6 +710,7 @@ def gate_model(
                 max_tokens=512,
                 temperature=0.7,
                 top_p=0.9,
+                reasoning_effort=gate_re,
                 keep_full_text=True,
                 extra_body={
                     "top_k": 20,
@@ -725,7 +730,7 @@ def gate_model(
 
             # Gate 4b (same-process): Greedy parity vs per-request prefix_cache=false (saves 4 cold boots!).
             if check_parity and not parity_reboot:
-                nc = run_prefix_turn_pair(base_url, model_id, prefix_cache=False)
+                nc = run_prefix_turn_pair(base_url, model_id, prefix_cache=False, reasoning_effort=gate_re)
                 cached_txt = gates["prefix_cache"].get("t2_answer_preview", "")
                 nc_txt = (nc["t2"].get("content_text") or "")[:120]
                 nc_cached = int(nc["t2"].get("cached_tokens") or 0)
@@ -762,7 +767,7 @@ def gate_model(
         )
         try:
             wait_ready(f"http://127.0.0.1:{port + 1}", p_proc)
-            nc = run_prefix_turn_pair(f"http://127.0.0.1:{port + 1}", model_id)
+            nc = run_prefix_turn_pair(f"http://127.0.0.1:{port + 1}", model_id, reasoning_effort=gate_re)
             cached_txt = gates["prefix_cache"].get("t2_answer_preview", "")
             nc_txt = (nc["t2"].get("content_text") or "")[:120]
             nc_cached = int(nc["t2"].get("cached_tokens") or 0)
