@@ -37,6 +37,8 @@ class GenericEngine {
       char* err_buf,
       size_t err_cap);
 
+  void set_kv_ram_mb(size_t max_mb);
+
  private:
   struct Impl;
   Impl* impl_ = nullptr;

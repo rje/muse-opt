@@ -2542,6 +2542,299 @@ void test_sdpa_q4_write_and_attend() {
   }
 }
 
+void test_sdpa_q4_rope_key_mean() {
+  // Verify RoPE pre-key mean removal (arXiv:2612.40502 Sec 2.1) across ALL Q4 SDPA paths:
+  // prefill smalld (D=128), prefill splitd (D=256 partial RoPE, D=512), dense_q4_d128_4w,
+  // dense_q4_d256_mma, splitkv_gqa (D=512), and warp fallback (short ctx).
+  struct Case {
+    int M; int Hq; int Hkv; int D; int rotary_dim; int start_pos; int cap;
+    int win; bool ring; float scale; const char* tag;
+  };
+  const Case cases[] = {
+      {64, 32, 4, 128, 128, 0, 384, 0, false, 1.0f / std::sqrt(128.0f), "rope_mu_prefill_d128"},
+      {2, 32, 4, 128, 128, 300, 384, 0, false, 1.0f / std::sqrt(128.0f), "rope_mu_decode_d128_4w"},
+      {1, 32, 4, 128, 128, 32, 384, 0, false, 1.0f / std::sqrt(128.0f), "rope_mu_warp_d128"},
+      {64, 16, 2, 256, 64, 0, 384, 0, false, 1.0f / std::sqrt(256.0f), "rope_mu_prefill_d256_part64"},
+      {2, 16, 2, 256, 64, 240, 384, 0, false, 1.0f / std::sqrt(256.0f), "rope_mu_decode_d256_part64"},
+      {32, 16, 2, 512, 512, 0, 384, 0, false, 1.0f / std::sqrt(512.0f), "rope_mu_prefill_d512"},
+      {1, 16, 2, 512, 512, 240, 384, 0, false, 1.0f / std::sqrt(512.0f), "rope_mu_splitkv_d512"},
+  };
+  for (const auto& c : cases) {
+    const int total_kv = c.start_pos + c.M;
+    const size_t kv_dim = static_cast<size_t>(c.Hkv) * c.D;
+    const size_t q_dim = static_cast<size_t>(c.Hq) * c.D;
+    const int half_r = c.rotary_dim / 2;
+
+    std::vector<float> h_inv(half_r);
+    for (int j = 0; j < half_r; ++j) {
+      h_inv[j] = 1.0f / std::pow(1000000.0f, (2.0f * j) / static_cast<float>(c.rotary_dim));
+    }
+    // Strong per-head pre-RoPE outlier mean (simulating real LLM outlier channels).
+    std::vector<float> h_mu_true(kv_dim, 0.0f);
+    for (int h = 0; h < c.Hkv; ++h) {
+      for (int d = 0; d < c.D; ++d) {
+        float base = ((d % 16) == 0) ? 18.0f : ((d % 7 == 0) ? -9.0f : 1.5f);
+        h_mu_true[size_t(h) * c.D + d] = base * (0.7f + 0.15f * h) * ((d & 1) ? -1.0f : 1.0f);
+      }
+    }
+
+    std::vector<__nv_bfloat16> hq_all(static_cast<size_t>(total_kv) * q_dim);
+    std::vector<__nv_bfloat16> hk_all(static_cast<size_t>(total_kv) * kv_dim);
+    std::vector<__nv_bfloat16> hv_all(static_cast<size_t>(total_kv) * kv_dim);
+    std::vector<double> true_sum(kv_dim, 0.0);
+    for (size_t i = 0; i < hq_all.size(); ++i) hq_all[i] = f2b(deterministic_rand(int(i) * 3 + c.D) * 0.4f);
+    for (int t = 0; t < total_kv; ++t) {
+      for (size_t j = 0; j < kv_dim; ++j) {
+        float v = h_mu_true[j] + deterministic_rand(t * 97 + int(j) * 13 + c.D) * 0.6f;
+        __nv_bfloat16 bv = f2b(v);
+        hk_all[size_t(t) * kv_dim + j] = bv;
+        true_sum[j] += static_cast<double>(b2f(bv));
+      }
+    }
+    for (size_t i = 0; i < hv_all.size(); ++i) hv_all[i] = f2b(deterministic_rand(int(i) + 30011 + c.D) * 0.8f);
+
+    __nv_bfloat16 *dq, *dk, *dv, *dqr, *dk_bf, *dv_bf, *do_bf, *do_q4_stock, *do_q4_mu;
+    uint8_t *dk_q4, *dv_q4;
+    uint16_t *dks_q4, *dvs_q4;
+    float *d_inv, *d_mu, *d_mu_acc;
+    size_t q4_bytes = static_cast<size_t>(c.cap) * kv_dim / 2;
+    size_t sc_bytes = static_cast<size_t>(c.cap) * static_cast<size_t>(c.Hkv) * (c.D / 32) * 2;
+    size_t bf_bytes = static_cast<size_t>(c.cap) * kv_dim * 2;
+    check_cuda(cudaMalloc(&dq, hq_all.size() * 2), "rmu_q");
+    check_cuda(cudaMalloc(&dk, hk_all.size() * 2), "rmu_k");
+    check_cuda(cudaMalloc(&dv, hv_all.size() * 2), "rmu_v");
+    check_cuda(cudaMalloc(&dqr, hq_all.size() * 2), "rmu_qr");
+    check_cuda(cudaMalloc(&dk_bf, bf_bytes), "rmu_kbf");
+    check_cuda(cudaMalloc(&dv_bf, bf_bytes), "rmu_vbf");
+    check_cuda(cudaMalloc(&dk_q4, q4_bytes), "rmu_kq4");
+    check_cuda(cudaMalloc(&dv_q4, q4_bytes), "rmu_vq4");
+    check_cuda(cudaMalloc(&dks_q4, sc_bytes), "rmu_ks");
+    check_cuda(cudaMalloc(&dvs_q4, sc_bytes), "rmu_vs");
+    check_cuda(cudaMalloc(&do_bf, static_cast<size_t>(c.M) * q_dim * 2), "rmu_obf");
+    check_cuda(cudaMalloc(&do_q4_stock, static_cast<size_t>(c.M) * q_dim * 2), "rmu_ostk");
+    check_cuda(cudaMalloc(&do_q4_mu, static_cast<size_t>(c.M) * q_dim * 2), "rmu_omu");
+    check_cuda(cudaMalloc(&d_inv, h_inv.size() * 4), "rmu_inv");
+    check_cuda(cudaMalloc(&d_mu, kv_dim * 4), "rmu_mu");
+    check_cuda(cudaMalloc(&d_mu_acc, kv_dim * 4), "rmu_acc");
+    check_cuda(cudaMemcpy(dq, hq_all.data(), hq_all.size() * 2, cudaMemcpyHostToDevice), "rmu_cq");
+    check_cuda(cudaMemcpy(dk, hk_all.data(), hk_all.size() * 2, cudaMemcpyHostToDevice), "rmu_ck");
+    check_cuda(cudaMemcpy(dv, hv_all.data(), hv_all.size() * 2, cudaMemcpyHostToDevice), "rmu_cv");
+    check_cuda(cudaMemcpy(d_inv, h_inv.data(), h_inv.size() * 4, cudaMemcpyHostToDevice), "rmu_cinv");
+    check_cuda(cudaMemset(d_mu_acc, 0, kv_dim * 4), "rmu_zacc");
+    check_cuda(smiddy::cuda::init_generic_sdpa_scratch(c.M, c.Hq, c.D, nullptr), "rmu_sc_init");
+
+    // 1. BF16 exact reference.
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write(
+        dq, dk, dv, nullptr, nullptr, nullptr, nullptr, d_inv,
+        dqr, dk_bf, dv_bf, total_kv, c.Hq, c.Hkv, c.D, 0, c.cap, c.win, c.ring,
+        false, false, 1e-6f, nullptr, nullptr, false, c.rotary_dim), "rmu_wbf");
+    check_cuda(smiddy::cuda::generic_sdpa_bf16(
+        dqr + static_cast<size_t>(c.start_pos) * q_dim, dk_bf, dv_bf, do_bf,
+        c.M, c.Hq, c.Hkv, c.D, c.start_pos, c.cap, c.win, c.ring, c.scale, nullptr), "rmu_abf");
+
+    // 2. Stock Q4 (also tests k_mu_accum calibration accuracy!).
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_q4(
+        dq, dk, dv, nullptr, nullptr, nullptr, nullptr, d_inv,
+        dqr, dk_q4, dv_q4, dks_q4, dvs_q4, total_kv, c.Hq, c.Hkv, c.D, 0, c.cap, c.win, c.ring,
+        false, false, 1e-6f, nullptr, nullptr, false, c.rotary_dim, nullptr, d_mu_acc), "rmu_wstk");
+    check_cuda(smiddy::cuda::generic_sdpa_q4(
+        dqr + static_cast<size_t>(c.start_pos) * q_dim, dk_q4, dv_q4, dks_q4, dvs_q4, do_q4_stock,
+        c.M, c.Hq, c.Hkv, c.D, c.start_pos, c.cap, c.win, c.ring, c.scale, nullptr), "rmu_astk");
+
+    // Verify k_mu_accum matches ground-truth sample mean.
+    std::vector<float> h_mu_cal(kv_dim);
+    check_cuda(cudaMemcpy(h_mu_cal.data(), d_mu_acc, kv_dim * 4, cudaMemcpyDeviceToHost), "rmu_racc");
+    float max_cal_err = 0.0f;
+    for (size_t j = 0; j < kv_dim; ++j) {
+      h_mu_cal[j] /= static_cast<float>(total_kv);
+      float ref_m = static_cast<float>(true_sum[j] / static_cast<double>(total_kv));
+      max_cal_err = std::fmax(max_cal_err, std::fabs(h_mu_cal[j] - ref_m));
+    }
+    check_close(c.tag, max_cal_err, 0.0f, 1e-2f);
+    check_cuda(cudaMemcpy(d_mu, h_mu_cal.data(), kv_dim * 4, cudaMemcpyHostToDevice), "rmu_cmu");
+
+    // 3. Mean-removed Q4 write + analytical RoPE-mean SDPA recovery.
+    check_cuda(smiddy::cuda::generic_qk_norm_rope_kv_write_q4(
+        dq, dk, dv, nullptr, nullptr, nullptr, nullptr, d_inv,
+        dqr, dk_q4, dv_q4, dks_q4, dvs_q4, total_kv, c.Hq, c.Hkv, c.D, 0, c.cap, c.win, c.ring,
+        false, false, 1e-6f, nullptr, nullptr, false, c.rotary_dim, d_mu, nullptr), "rmu_wmu");
+    check_cuda(smiddy::cuda::generic_sdpa_q4(
+        dqr + static_cast<size_t>(c.start_pos) * q_dim, dk_q4, dv_q4, dks_q4, dvs_q4, do_q4_mu,
+        c.M, c.Hq, c.Hkv, c.D, c.start_pos, c.cap, c.win, c.ring, c.scale, nullptr, nullptr, 0,
+        d_mu, d_inv, c.rotary_dim), "rmu_amu");
+    check_cuda(cudaDeviceSynchronize(), "rmu_sync");
+
+    std::vector<__nv_bfloat16> hbf(static_cast<size_t>(c.M) * q_dim), hstk(hbf.size()), hmu(hbf.size());
+    check_cuda(cudaMemcpy(hbf.data(), do_bf, hbf.size() * 2, cudaMemcpyDeviceToHost), "rmu_dbf");
+    check_cuda(cudaMemcpy(hstk.data(), do_q4_stock, hbf.size() * 2, cudaMemcpyDeviceToHost), "rmu_dstk");
+    check_cuda(cudaMemcpy(hmu.data(), do_q4_mu, hbf.size() * 2, cudaMemcpyDeviceToHost), "rmu_dmu");
+
+    double mse_stk = 0.0, mse_mu = 0.0, dot_stk = 0.0, dot_mu = 0.0, na = 0.0, ns = 0.0, nm = 0.0;
+    for (size_t i = 0; i < hbf.size(); ++i) {
+      double a = b2f(hbf[i]), s = b2f(hstk[i]), m = b2f(hmu[i]);
+      mse_stk += (a - s) * (a - s);
+      mse_mu += (a - m) * (a - m);
+      dot_stk += a * s; dot_mu += a * m;
+      na += a * a; ns += s * s; nm += m * m;
+    }
+    double rmse_stk = std::sqrt(mse_stk / hbf.size());
+    double rmse_mu = std::sqrt(mse_mu / hbf.size());
+    double cos_stk = dot_stk / (std::sqrt(na * ns) + 1e-12);
+    double cos_mu = dot_mu / (std::sqrt(na * nm) + 1e-12);
+    if (!(cos_mu >= 0.995 && rmse_mu < rmse_stk)) {
+      std::fprintf(stderr, "FAIL %s: rmse stock=%.5f -> mu=%.5f, cos stock=%.6f -> mu=%.6f\n",
+                   c.tag, rmse_stk, rmse_mu, cos_stk, cos_mu);
+      std::exit(1);
+    }
+    std::printf("  [OK] %s: rmse %.5f -> %.5f (%.1fx lower), cos %.6f -> %.6f (cal_err=%.5f)\n",
+                c.tag, rmse_stk, rmse_mu, rmse_stk / (rmse_mu + 1e-9), cos_stk, cos_mu, max_cal_err);
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dqr);
+    cudaFree(dk_bf); cudaFree(dv_bf); cudaFree(dk_q4); cudaFree(dv_q4);
+    cudaFree(dks_q4); cudaFree(dvs_q4); cudaFree(do_bf); cudaFree(do_q4_stock); cudaFree(do_q4_mu);
+    cudaFree(d_inv); cudaFree(d_mu); cudaFree(d_mu_acc);
+    ++g_checks;
+  }
+}
+
+void test_dflash_sdpa_i8_mma() {
+  struct Case {
+    int blk; int Hq; int Hkv; int D; int kv_len; int cap; int win;
+    bool ring; bool causal; bool use_dpos; const char* tag;
+  };
+  const Case cases[] = {
+      {16, 32, 4, 128, 1024, 2048, 0, false, false, false, "dflash_i8_mma_blk16_full"},
+      {16, 32, 4, 128, 513, 2048, 0, false, false, true, "dflash_i8_mma_blk16_dpos"},
+      {8, 32, 4, 128, 2100, 2048, 2048, true, true, false, "dflash_i8_mma_blk8_ring_causal"},
+      {7, 32, 4, 128, 256, 512, 0, false, true, false, "dflash_i8_mma_blk7_odd_causal"},
+  };
+  for (const auto& c : cases) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(c.D));
+    const size_t q_n = static_cast<size_t>(c.blk) * c.Hq * c.D;
+    const size_t kn_n = static_cast<size_t>(c.blk) * c.Hkv * c.D;
+    const size_t kc_n = static_cast<size_t>(c.cap) * c.Hkv * c.D;
+    const size_t sc_n = static_cast<size_t>(c.cap) * c.Hkv;
+
+    std::vector<__nv_bfloat16> hq(q_n), hkn(kn_n), hvn(kn_n), ho(q_n);
+    std::vector<int8_t> hkc(kc_n), hvc(kc_n);
+    std::vector<float> hks(sc_n), hvs(sc_n);
+    for (size_t i = 0; i < q_n; ++i) hq[i] = f2b(deterministic_rand(int(i) + c.blk * 13) * 0.5f);
+    for (size_t i = 0; i < kn_n; ++i) {
+      hkn[i] = f2b(deterministic_rand(int(i) + 1013 + c.kv_len) * 0.6f);
+      hvn[i] = f2b(deterministic_rand(int(i) + 2027 + c.kv_len) * 0.6f);
+    }
+    for (size_t i = 0; i < kc_n; ++i) {
+      hkc[i] = static_cast<int8_t>(std::lround(deterministic_rand(int(i) + 3037 + c.blk) * 110.0f));
+      hvc[i] = static_cast<int8_t>(std::lround(deterministic_rand(int(i) + 4049 + c.blk) * 110.0f));
+    }
+    for (size_t i = 0; i < sc_n; ++i) {
+      hks[i] = 0.004f + 0.003f * std::fabs(deterministic_rand(int(i) + 5051));
+      hvs[i] = 0.004f + 0.003f * std::fabs(deterministic_rand(int(i) + 6067));
+    }
+
+    __nv_bfloat16 *dq, *dkn, *dvn, *dout;
+    int8_t *dkc, *dvc;
+    float *dks, *dvs;
+    int32_t* dpos = nullptr;
+    check_cuda(cudaMalloc(&dq, q_n * 2), "dfi8_q");
+    check_cuda(cudaMalloc(&dkn, kn_n * 2), "dfi8_kn");
+    check_cuda(cudaMalloc(&dvn, kn_n * 2), "dfi8_vn");
+    check_cuda(cudaMalloc(&dout, q_n * 2), "dfi8_o");
+    check_cuda(cudaMalloc(&dkc, kc_n), "dfi8_kc");
+    check_cuda(cudaMalloc(&dvc, kc_n), "dfi8_vc");
+    check_cuda(cudaMalloc(&dks, sc_n * 4), "dfi8_ks");
+    check_cuda(cudaMalloc(&dvs, sc_n * 4), "dfi8_vs");
+    check_cuda(cudaMemcpy(dq, hq.data(), q_n * 2, cudaMemcpyHostToDevice), "dfi8_cq");
+    check_cuda(cudaMemcpy(dkn, hkn.data(), kn_n * 2, cudaMemcpyHostToDevice), "dfi8_ckn");
+    check_cuda(cudaMemcpy(dvn, hvn.data(), kn_n * 2, cudaMemcpyHostToDevice), "dfi8_cvn");
+    check_cuda(cudaMemcpy(dkc, hkc.data(), kc_n, cudaMemcpyHostToDevice), "dfi8_ckc");
+    check_cuda(cudaMemcpy(dvc, hvc.data(), kc_n, cudaMemcpyHostToDevice), "dfi8_cvc");
+    check_cuda(cudaMemcpy(dks, hks.data(), sc_n * 4, cudaMemcpyHostToDevice), "dfi8_cks");
+    check_cuda(cudaMemcpy(dvs, hvs.data(), sc_n * 4, cudaMemcpyHostToDevice), "dfi8_cvs");
+    if (c.use_dpos) {
+      check_cuda(cudaMalloc(&dpos, sizeof(int32_t)), "dfi8_dp");
+      int32_t hv = c.kv_len;
+      check_cuda(cudaMemcpy(dpos, &hv, sizeof(int32_t), cudaMemcpyHostToDevice), "dfi8_cdp");
+    }
+    check_cuda(smiddy::cuda::init_generic_sdpa_scratch(c.blk, c.Hq, c.D, nullptr), "dfi8_sc");
+    check_cuda(smiddy::cuda::generic_dflash_sdpa_i8(
+        dq, dkc, dvc, dks, dvs, dkn, dvn, dout,
+        c.blk, c.Hq, c.Hkv, c.D, c.use_dpos ? 0 : c.kv_len, c.cap, c.win, c.ring, c.causal,
+        scale, nullptr, dpos), "dfi8_run");
+    check_cuda(cudaDeviceSynchronize(), "dfi8_sync");
+    check_cuda(cudaMemcpy(ho.data(), dout, q_n * 2, cudaMemcpyDeviceToHost), "dfi8_ro");
+
+    // Exact FP32 CPU reference on a representative subset of (m, h) across all GQA groups.
+    const int gqa = c.Hq / c.Hkv;
+    float max_err = 0.0f;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int m = 0; m < c.blk; ++m) {
+      const int q_pos = c.kv_len + m;
+      const int t_start = (c.win > 0) ? std::max(0, q_pos - c.win + 1) : 0;
+      const int ctx_n = std::max(0, c.kv_len - t_start);
+      const int noise_n = c.causal ? (m + 1) : c.blk;
+      const int tot = ctx_n + noise_n;
+      for (int h = 0; h < c.Hq; h += 3) {
+        const int hkv = h / gqa;
+        const __nv_bfloat16* qp = &hq[(static_cast<size_t>(m) * c.Hq + h) * c.D];
+        std::vector<double> scores(tot);
+        double smax = -1e30;
+        for (int ki = 0; ki < tot; ++ki) {
+          double s = 0.0;
+          if (ki < ctx_n) {
+            int t = t_start + ki;
+            int slot = c.ring ? (t % c.cap) : t;
+            size_t sc_i = static_cast<size_t>(slot) * c.Hkv + hkv;
+            float ks = hks[sc_i];
+            const int8_t* kp = &hkc[sc_i * c.D];
+            for (int d = 0; d < c.D; ++d) s += static_cast<double>(b2f(qp[d])) * (static_cast<double>(kp[d]) * ks);
+          } else {
+            int j = ki - ctx_n;
+            const __nv_bfloat16* kp = &hkn[(static_cast<size_t>(j) * c.Hkv + hkv) * c.D];
+            for (int d = 0; d < c.D; ++d) s += static_cast<double>(b2f(qp[d])) * b2f(kp[d]);
+          }
+          s *= scale;
+          scores[ki] = s;
+          if (s > smax) smax = s;
+        }
+        double denom = 0.0;
+        for (int ki = 0; ki < tot; ++ki) { scores[ki] = std::exp(scores[ki] - smax); denom += scores[ki]; }
+        for (int d = 0; d < c.D; ++d) {
+          double acc = 0.0;
+          for (int ki = 0; ki < tot; ++ki) {
+            double v = 0.0;
+            if (ki < ctx_n) {
+              int t = t_start + ki;
+              int slot = c.ring ? (t % c.cap) : t;
+              size_t sc_i = static_cast<size_t>(slot) * c.Hkv + hkv;
+              v = static_cast<double>(hvc[sc_i * c.D + d]) * hvs[sc_i];
+            } else {
+              int j = ki - ctx_n;
+              v = b2f(hvn[(static_cast<size_t>(j) * c.Hkv + hkv) * c.D + d]);
+            }
+            acc += (scores[ki] / denom) * v;
+          }
+          float ref = static_cast<float>(acc);
+          float got = b2f(ho[(static_cast<size_t>(m) * c.Hq + h) * c.D + d]);
+          max_err = std::fmax(max_err, std::fabs(got - ref));
+          dot += double(got) * double(ref);
+          na += double(got) * double(got);
+          nb += double(ref) * double(ref);
+        }
+      }
+    }
+    double cos = dot / (std::sqrt(na * nb) + 1e-12);
+    if (!(max_err < 1.5e-2f && cos > 0.9995)) {
+      std::fprintf(stderr, "FAIL %s: max_err=%.6f cos=%.6f\n", c.tag, max_err, cos);
+      std::exit(1);
+    }
+    std::printf("  [OK] %s: max_err=%.6f cos=%.6f\n", c.tag, max_err, cos);
+    cudaFree(dq); cudaFree(dkn); cudaFree(dvn); cudaFree(dout);
+    cudaFree(dkc); cudaFree(dvc); cudaFree(dks); cudaFree(dvs);
+    if (dpos) cudaFree(dpos);
+    ++g_checks;
+  }
+}
+
 void test_sdpa_sparse_gqa() {
   constexpr int Hq = 16;
   constexpr int Hkv = 2;
@@ -8588,6 +8881,8 @@ int main(int argc, char** argv) {
   // Sprint 9: vectorized rmsnorm, fused residual+rmsnorm, fused router_topk+pack_verify, GDN M=1 coalesced
   if (want("sprint_9")) test_sprint_9();
   if (want("marlin_w4a4_wide_shapes")) test_marlin_w4a4_wide_shapes();
+  if (want("q4_rope_mu")) test_sdpa_q4_rope_key_mean();
+  if (want("dflash_i8_mma")) test_dflash_sdpa_i8_mma();
   if (want("tp2")) test_tp2_allreduce();
   if (want("ep2")) test_ep2_moe_pack_reduce();
   std::printf("PASS: generic_ops_test (%d checks)\n", g_checks);

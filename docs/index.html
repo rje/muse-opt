@@ -644,7 +644,7 @@
 <div id="copy-status" class="sr-only" aria-live="polite"></div>
 <nav aria-label="Primary">
   <div class="wrap nav-inner">
-    <a class="brand" href="#">smiddy <span class="brand-ver">v3.2.0</span></a>
+    <a class="brand" href="#">smiddy <span class="brand-ver">v3.4.0</span></a>
     <div class="nav-links">
       <a class="hide-sm" href="#expect">GPU Explorer</a>
       <a class="hide-sm" href="#models">Models</a>
@@ -659,7 +659,7 @@
   <div class="wrap">
     <div class="hero-grid">
       <div>
-        <span class="eyebrow">Local AI for NVIDIA RTX · v3.2.0</span>
+        <span class="eyebrow">Local AI for NVIDIA RTX · v3.4.0</span>
         <h1>Run Muse Glimmer 1.5 on the GPU you already own.</h1>
         <p class="lead">
           Run Meta’s 30B Glimmer 1.5 — plus Qwen4, Gemma-4, and Qwen3-Coder — locally on RTX 30, 40, and 50 cards. One command downloads your model and starts an OpenAI-compatible API — no Python or CUDA toolkit required.
@@ -804,12 +804,12 @@
       <div class="step">
         <span class="step-num">1</span>
         <h3>Download smiddy</h3>
-        <p>Grab the <code>v3.2.0</code> bundle and extract it. Requires RTX 30/40/50 (driver ≥ 580) and an AVX2 CPU.</p>
+        <p>Grab the <code>v3.4.0</code> bundle and extract it. Requires RTX 30/40/50 (driver ≥ 580) and an AVX2 CPU.</p>
         <div class="dl-stack">
-          <a class="btn btn-primary btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.2.0/smiddy-linux-x86_64-glibc235.tar.gz">Linux (.tar.gz)</a>
-          <a class="btn btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.2.0/smiddy-windows-x86_64.zip">Windows (.zip)</a>
+          <a class="btn btn-primary btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.4.0/smiddy-linux-x86_64-glibc235.tar.gz">Linux (.tar.gz)</a>
+          <a class="btn btn-sm" href="https://github.com/rje/smiddy/releases/download/v3.4.0/smiddy-windows-x86_64.zip">Windows (.zip)</a>
         </div>
-        <p style="font-size:0.8rem;"><a href="https://github.com/rje/smiddy/releases/tag/v3.2.0">Release notes &amp; SHA-256 checksums</a> · Linux glibc ≥ 2.35 · Windows VC++ Redist 2015–2022</p>
+        <p style="font-size:0.8rem;"><a href="https://github.com/rje/smiddy/releases/tag/v3.4.0">Release notes &amp; SHA-256 checksums</a> · Linux glibc ≥ 2.35 · Windows VC++ Redist 2015–2022</p>
       </div>
 
       <div class="step">
@@ -879,7 +879,7 @@
 ./smiddy run glimmer15 --gpu-split all                  # dual-GPU PP (default; best on 2×5090)
 SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2×3090 &amp; 2×4090)</code></pre>
           <p class="note">
-            Additional knobs: <code>--context &lt;N&gt;</code> · <code>--no-assistant</code> · <code>--vision</code> / <code>--sam-repo</code> (Glimmer 1.5) · <code>--home &lt;DIR&gt;</code> / <code>SMIDDY_HOME</code> · <code>HF_TOKEN</code> · <code>SMIDDY_TP_AR_CTAS=16</code> · <code>SMIDDY_KV_Q4=0</code> (INT8 KV) · <code>SMIDDY_W4A4=0|1</code>. Note: CLI defaults use 131K–262K context and 384–512 MiB VRAM headroom; sweeps set <code>SMIDDY_VRAM_HEADROOM_MB=256</code> and explicit <code>--context</code>.
+            Additional knobs: <code>--context &lt;N&gt;</code> · <code>--kv-cache-ram-mb &lt;N&gt;</code> (<code>SMIDDY_KV_RAM_MB</code>, default <code>4096</code>) · <code>--no-assistant</code> · <code>--vision</code> / <code>--sam-repo</code> (Glimmer 1.5) · <code>--home &lt;DIR&gt;</code> / <code>SMIDDY_HOME</code> · <code>HF_TOKEN</code> · <code>SMIDDY_TP_AR_CTAS=16</code> · <code>SMIDDY_KV_Q4=0</code> (INT8 KV) · <code>SMIDDY_CALIBRATE_KV_MU=&lt;path&gt;</code> / <code>SMIDDY_KV_KEY_MEAN=&lt;path|auto&gt;</code> · <code>SMIDDY_DFLASH_MMA=0</code> · <code>SMIDDY_W4A4=0|1</code>. Note: CLI defaults use 131K–262K context and 384–512 MiB VRAM headroom; sweeps set <code>SMIDDY_VRAM_HEADROOM_MB=256</code> and explicit <code>--context</code>.
           </p>
         </div>
       </details>
@@ -1003,19 +1003,34 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
 <section id="benchmarks">
   <div class="wrap">
     <h2>Highlights &amp; detailed benchmarks</h2>
-    <p class="sec-sub">In <code>v3.3.0</code>, all 4 presets (100% pure <code>.safetensors</code>, zero <code>.ptd</code>) pass a <strong>36/36 parity release gate</strong> (including streaming tool calls, live <code>/v1/responses</code>, sampled <code>T=0.7 + rep=1.05 + pres=0.5</code>, 16K multi-turn SWA ring wrap, and same-process exact parity vs uncached mode) plus <strong>4/4 zero-flag <code>smiddy serve</code></strong> smokes. Pure LLM replay speed and end-to-end SWE-bench wall time are always reported separately below.</p>
+    <p class="sec-sub">In <code>v3.4.0</code>, all 4 presets (100% pure <code>.safetensors</code>, zero <code>.ptd</code>) pass a <strong>40/40 parity release gate</strong> (including streaming tool calls, live <code>/v1/responses</code>, sampled <code>T=0.7 + rep=1.05 + pres=0.5</code>, 16K multi-turn SWA ring wrap, same-process exact parity vs uncached mode, and alternating Session A/B Host-RAM KV swap parity) plus <strong>4/4 zero-flag <code>smiddy serve</code></strong> smokes. Pure LLM replay speed and end-to-end SWE-bench wall time are always reported separately below.</p>
 
     <div class="table-wrap" style="margin-bottom:20px;">
       <table>
         <thead>
-          <tr><th colspan="7">Pure LLM 16K 6-Turn Coding-Agent Replay (RTX 5080, v3.3.0, excludes external tool time)</th></tr>
+          <tr><th colspan="7">Pure LLM 16K 6-Turn Coding-Agent Replay (RTX 5080, v3.4.0, excludes external tool time)</th></tr>
           <tr><th>Preset</th><th>Wall</th><th>Cache Hit</th><th>Cold / Cached TTFT p50</th><th>Overall Decode</th><th>Edit Decode</th><th>Peak VRAM</th></tr>
         </thead>
         <tbody>
-          <tr><td><strong><code>glimmer15</code></strong></td><td class="num hl">18.99s</td><td class="num">80.2%</td><td class="num">2,640 / 372 ms</td><td class="num hl">273.0 tok/s</td><td class="num">226.2 tok/s</td><td class="num">15,600 MiB</td></tr>
-          <tr><td><strong><code>qwen4</code></strong></td><td class="num">20.04s</td><td class="num">80.3%</td><td class="num">2,894 / 178 ms</td><td class="num hl">244.9 tok/s</td><td class="num">273.9 tok/s</td><td class="num">15,636 MiB</td></tr>
-          <tr><td><strong><code>qwen3-coder</code></strong></td><td class="num hl">25.33s</td><td class="num hl">83.0% (T5 99.8%)</td><td class="num">2,433 / 281 ms</td><td class="num hl">178.2 tok/s</td><td class="num hl">299.6 tok/s</td><td class="num">15,654 MiB</td></tr>
-          <tr><td><strong><code>gemma4</code></strong></td><td class="num">88.99s</td><td class="num">80.4%</td><td class="num">11,308 / 1,836 ms</td><td class="num">55.3 tok/s</td><td class="num">74.0 tok/s</td><td class="num">15,736 MiB</td></tr>
+          <tr><td><strong><code>glimmer15</code></strong> <span class="sub">v3.3.0 baseline</span></td><td class="num hl">18.99s</td><td class="num">80.2%</td><td class="num">2,640 / 372 ms</td><td class="num hl">273.0 tok/s</td><td class="num">226.2 tok/s</td><td class="num">15,600 MiB</td></tr>
+          <tr><td><strong><code>qwen4</code></strong> <span class="sub">v3.3.0 baseline</span></td><td class="num">20.04s</td><td class="num">80.3%</td><td class="num">2,894 / 178 ms</td><td class="num hl">244.9 tok/s</td><td class="num">273.9 tok/s</td><td class="num">15,636 MiB</td></tr>
+          <tr><td><strong><code>qwen3-coder</code></strong> <span class="sub">v3.4.0 DFlash MMA</span></td><td class="num hl">19.66s</td><td class="num hl">83.0% (T5 99.8%)</td><td class="num">2,868 / 289 ms</td><td class="num hl">243.0 tok/s</td><td class="num hl">373.0 tok/s (T5 394.7)</td><td class="num">15,654 MiB</td></tr>
+          <tr><td><strong><code>gemma4</code></strong> <span class="sub">v3.3.0 baseline</span></td><td class="num">88.99s</td><td class="num">80.4%</td><td class="num">11,308 / 1,836 ms</td><td class="num">55.3 tok/s</td><td class="num">74.0 tok/s</td><td class="num">15,736 MiB</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="table-wrap" style="margin-bottom:20px;">
+      <table>
+        <thead>
+          <tr><th colspan="6">v3.4.0 Multi-Session Host-RAM KV Swap &amp; 30K DFlash Tensor-Core SDPA (RTX 5080)</th></tr>
+          <tr><th>Feature / Preset</th><th>Context</th><th>Before (Cold / Scalar)</th><th>After (Host-RAM / MMA)</th><th>Gain</th><th>Parity</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong><code>qwen4</code></strong> Host-RAM KV swap</td><td class="num">19.3K</td><td class="num">1,098 ms TTFT</td><td class="num hl">139–177 ms TTFT</td><td class="num hl">6.2×–7.9×</td><td class="num">100% exact</td></tr>
+          <tr><td><strong><code>gemma4</code></strong> Host-RAM KV swap</td><td class="num">20.6K</td><td class="num">11,594 ms TTFT</td><td class="num hl">863–1,020 ms TTFT</td><td class="num hl">11.4×–13.4×</td><td class="num">100% exact</td></tr>
+          <tr><td><strong><code>qwen3-coder</code></strong> Host-RAM KV swap</td><td class="num">18.0K</td><td class="num">2,647 ms TTFT</td><td class="num hl">452–471 ms TTFT</td><td class="num hl">5.6×–5.8×</td><td class="num">100% exact</td></tr>
+          <tr><td><strong><code>qwen3-coder</code></strong> DFlash <code>m16n8k16</code> draft</td><td class="num">30.1K</td><td class="num">15.77 ms / 59.7 tok/s</td><td class="num hl">2.50 ms / 109.2 tok/s</td><td class="num hl">6.32× draft / +82.9% dec</td><td class="num">Exact + NIAH PASS</td></tr>
         </tbody>
       </table>
     </div>
@@ -1050,7 +1065,7 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
       <div>
         <div class="big-delta">−83.5% peak RAM</div>
         <p style="margin:0 0 10px; font-size:0.95rem;">
-          In <code>v3.1.2</code>, Muse Glimmer 1.5 evicts loaded <code>.ptd</code> mmap pages after GPU copy (<code>0.0 MiB</code> VRAM delta, DFlash-2 active), fitting comfortably on 16 GB RAM desktops. On <code>v2.0.1</code>, it scored <strong>52/60 (86.7%)</strong> on a 60-task SWE-bench Verified subset (RTX 5080, 256K) and completed the 6-turn 32K coding-agent replay in <code>8.62s</code> (<code>247.9 ms</code> cached TTFT p50, <code>1,986 tok/s</code> code-edit, RTX 5090).
+          In <code>v3.1.2</code>, Muse Glimmer 1.5 began evicting loaded mmap pages after GPU copy (<code>0.0 MiB</code> VRAM delta, DFlash-2 active; migrated to pure <code>.safetensors</code> in <code>v3.3.0</code>), fitting comfortably on 16 GB RAM desktops. On <code>v2.0.1</code>, it scored <strong>52/60 (86.7%)</strong> on a 60-task SWE-bench Verified subset (RTX 5080, 256K) and completed the 6-turn 32K coding-agent replay in <code>8.62s</code> (<code>247.9 ms</code> cached TTFT p50, <code>1,986 tok/s</code> code-edit, RTX 5090).
         </p>
         <p class="note" style="margin:0;">
           <strong>Qwen4 low-RAM option (<code>v3.1.0</code>):</strong> Direct-SSD PLE streaming (<code>--ple-stream auto</code>) cut Qwen4 peak RAM from <code>54.7 → 18.1 GiB</code> on RTX 5080 (<code>−67%</code>, 17.4 GiB steady) and matched <strong>775/775 exact characters</strong> vs RAM mmap on an RTX 5070 Ti A/B.
@@ -1103,9 +1118,9 @@ SMIDDY_TP=1 ./smiddy run qwen4 --gpu-split all          # opt-in TP=2 (best on 2
               <tr>
                 <td><code>glimmer15</code></td>
                 <td><a href="https://huggingface.co/rjevans/Muse-Glimmer-1.5-30B-NVFP4"><code>rjevans/Muse-Glimmer-1.5-30B-NVFP4</code></a></td>
-                <td><span class="pill pill-info" style="margin:0;">NVFP4 (sm120 blob)</span></td>
+                <td><span class="pill pill-info" style="margin:0;">NVFP4 (.safetensors)</span></td>
                 <td><code>meta-models/Muse-Glimmer-1.5-30B-INT4</code> tokenizer</td>
-                <td><code>sm120/aoti_cuda_blob.ptd</code> repacked at load for <code>sm_86/89/120a</code>; auto KV (NVFP4 &lt;22,000 MiB [21.48 GiB] effective VRAM, aggregate on split GPUs; K8V4 ≥22,000 MiB).</td>
+                <td><code>model.safetensors</code> (+ optional <code>vision.safetensors</code>) repacked at load for <code>sm_86/89/120a</code>; auto KV (NVFP4 &lt;22,000 MiB [21.48 GiB] effective VRAM, aggregate on split GPUs; K8V4 ≥22,000 MiB).</td>
               </tr>
             </tbody>
           </table>
@@ -1202,9 +1217,10 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
       </details>
 
       <details class="acc" id="changelog">
-        <summary>Release changelog (v3.2.0, v3.1.2, v3.1.1, v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
+        <summary>Release changelog (v3.4.0, v3.3.0, v3.2.0, v3.1.2, v3.1.1, v3.1.0, v3.0.0, v2.0.1, v2.0.0, v1.8)</summary>
         <div class="acc-body">
           <ul>
+            <li><strong><code>v3.4.0</code>:</strong> Added BF16 Tensor-Core (<code>m16n8k16</code>) Split-KV DFlash INT8 SDPA (<code>generic_dflash_sdpa_i8_d128_mma_kernel</code>, <code>128</code> regs, <code>0</code> spills, <code>8,704 B</code> smem, opt-out <code>SMIDDY_DFLASH_MMA=0</code>), cutting <code>qwen3-coder</code> 30K drafting <strong>6.32×</strong> (<code>15.77 → 2.50 ms</code>), lifting 30K decode <strong>+82.9%</strong> (<code>59.7 → 109.2 tok/s</code>, exact greedy match + NIAH PASS), and accelerating 16K 6-turn coding-agent replay <strong>+45.7%</strong> vs scalar (<code>166.8 → 243.0 tok/s</code>, <strong>+36.3%</strong> vs <code>v3.3.0</code>; edit turns <code>373.0 tok/s</code>, wall <code>26.45s → 19.66s</code>). Added <strong>multi-session Host-RAM KV prefix caching</strong> across <code>GenericEngine</code> (wired <code>--kv-cache-ram-mb</code> / <code>SMIDDY_KV_RAM_MB</code>, default 4 GiB, pinned 2 GiB cap with pageable fallback + drafter KV save/restore), speeding up alternating 18–20.6K Session A/B TTFT <strong>6.2×–7.9×</strong> on <code>qwen4</code>, <strong>11.4×–13.4×</strong> on <code>gemma4</code>, and <strong>5.6×–5.8×</strong> on <code>qwen3-coder</code> with 100% parity. Added opt-in <strong>RoPE pre-key mean removal</strong> with built-in GPU calibration (<code>SMIDDY_CALIBRATE_KV_MU</code> / <code>SMIDDY_KV_KEY_MEAN</code>, <code>&lt;100 KB</code> sidecar, <code>0%</code> overhead when off, <code>+4.1%</code> decode / <code>+6.9%</code> 30K prefill when enabled on <code>qwen3-coder</code>; fixes stock-Q4 key-outlier drift), plus the KVBits engineering evaluation (<code>docs/KVBITS_EVALUATION.md</code>). Passed <strong>40/40</strong> 4-model parity release gate, <strong>318/318</strong> <code>generic_ops_test</code>, <strong>66/66</strong> <code>weight_archive_test</code>, and <strong>72/72</strong> Rust tests.</li>
             <li><strong><code>v3.3.0</code>:</strong> Migrated <code>glimmer15</code> onto pure <code>.safetensors</code> (<code>rjevans/Muse-Glimmer-1.5-30B-NVFP4</code>, removing <code>ptd_loader.cpp</code> and all <code>.ptd</code> paths) and completed the <code>2×5090</code> PP sweep (<code>429–475 tok/s</code> short, <code>937 @ 24K</code> / <code>607 @ 96K</code>, <code>11,426 tok/s</code> prefill, <code>2.4 GiB</code> RSS). Fixed P0 serving &amp; engine bugs across all 4 models: <code>SpecialAwareDecoder</code> vocab corruption on large vocabs, startup-bound <code>StreamParser</code> + dedicated <code>Qwen3Coder</code> parser, <code>gemma4</code> <code>&lt;channel|&gt;</code> leak (<code>0/8</code> canary leaks), <code>qwen3-coder</code> multipart/null 400 + default <code>repetition_penalty=1.05</code>, GPU fused top-64 sampling with OpenAI <code>presence_penalty</code> / <code>repetition_penalty</code> bitsets + <code>T=0</code> penalty pass-through, per-request <code>prefix_cache=false</code> bypass, stateful prefix-cache EOS overshoot, deterministic QSA tie-break, TP=2 EP/Gemma-4 guards, <code>/v1/responses</code> streaming parity, and runaway loop guard. Added <strong>GQA Split-KV INT8 DFlash KV</strong> (cutting <code>qwen3-coder</code> 16K replay <code>33.63s → 25.33s</code>, <code>130.4 → 178.2 tok/s</code>, <code>+36.7%</code>), <strong>CUDA-graphed <code>Gemma4MtpDrafter</code> (K=6)</strong> (doubling <code>1×4090</code> Gemma-4 decode <code>100–118 → 195–243 tok/s</code>), opt-in FP32-accum Ada W4A8 dense/MoE prefill (<code>SMIDDY_W4A8=1</code>), Tier 0 CPU CI + same-process <strong>36/36</strong> parity release gate, and container <code>git diff</code> SWE-bench extraction lifting <code>qwen3-coder</code> to <strong>12/30 (40.0%)</strong> (up from <code>7/30</code>).</li>
             <li><strong><code>v3.2.0</code>:</strong> Replaced retired <code>qwen3</code> with <code>qwen3-coder</code> backed by <code>Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4</code> (<code>W4A16_NVFP4</code> auto-detected, BF16 <code>lm_head</code> preserved when VRAM permits, <code>z-lab/Qwen3-Coder-30B-A3B-DFlash</code> K=7; SWE-bench Verified apples-to-apples <code>step=100</code>: <code>7/30</code>, <code>23/30</code> patches, <code>0</code> format errors, <code>10/30</code> harness <code>PatchError</code> from prose/fake-diff submission; <code>step=50</code>: <code>8/30</code>; retired <code>NVFP4</code>: <code>4/30</code>). Fixed <code>SMIDDY_EXPERT_POOL=1</code> non-determinism via FP64 Warm Pool Prefill accumulation, opt-in <code>SMIDDY_MOE_MISS_SPLITK</code>, canonical <code>M==1</code> LRU FP32 reduction, and consistent <code>d_verify_pos</code> in verify warmup. Added lossless <code>T&gt;0</code> speculative decoding, OpenAI <code>presence_penalty</code> / recent-window <code>repetition_penalty</code>, model-aware default context limits, uncapped default <code>max_tokens</code>, bare <code>&lt;function=...&gt;</code> XML tool-call parsing, DFlash prefix-cache reuse clamping (Turn 5 hit <code>0% → 99.8%</code>), and mechanical SWE-bench config guardrails in <code>scripts/run_swebench_local.py</code>. Passed <strong>32/32</strong> 4-model parity release gate; Glimmer 1.5 and Qwen4 both hit <strong>27/30 (90.0%)</strong> on SWE-bench Verified, Gemma-4 hit <strong>23/30 (76.7%)</strong>.</li>
             <li><strong><code>v3.1.2</code>:</strong> Evicts Glimmer 1.5 source mmap page cache (<code>MADV_DONTNEED</code> preserving <code>embed_q</code>, <code>embed_s</code>, and selector codebooks), cutting RTX 5080 peak RSS <code>16.5 → 2.7 GiB</code> (<code>−83.5%</code>; steady file cache <code>244 MiB</code>, <code>0.0 MiB</code> VRAM Δ). Changed <code>sm_86</code> (Ampere) auto KV default from <code>k8v4</code> to <code>nvfp4</code>. Swept remaining Glimmer 1.5 rigs on Vast.ai: <code>1×3070</code> (<code>5.0 GiB</code> VRAM, <code>12.0 GiB</code> RSS), <code>2×3060</code> (<code>52–61 tok/s</code>, <code>24K: 69</code>), <code>2×3090</code> (<code>128–137 tok/s</code> @ 128K, <code>96K: 128</code>), and <code>2×4090</code> (<code>212–297 tok/s</code> @ 128K, <code>96K: 253</code>).</li>
@@ -1225,7 +1241,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   <div class="wrap">
     <div class="footer-links">
       <a href="https://github.com/rje/smiddy">GitHub</a>
-      <a href="https://github.com/rje/smiddy/releases/tag/v3.2.0">Releases</a>
+      <a href="https://github.com/rje/smiddy/releases/tag/v3.4.0">Releases</a>
       <a href="https://huggingface.co/rjevans/Qwen4-35B-A3B-NVFP4">Qwen4-NVFP4</a>
       <a href="https://huggingface.co/rjevans/Gemma-4-31B-IT-NVFP4">Gemma-4-NVFP4</a>
       <a href="https://huggingface.co/Xylolabs/Qwen3-Coder-30B-A3B-Instruct-NVFP4">Qwen3-Coder-NVFP4</a>
@@ -1257,18 +1273,21 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
     glimmer15: {
       id: "glimmer15", name: "Glimmer 1.5", shortName: "Glimmer 1.5", slug: "glimmer15",
       modelId: "glimmer_1_5", role: "Flagship · Coding & long context",
-      disk: "~17.4 GB", quant: "NVFP4 (sm120 blob, repacked)", drafter: "DFlash-2 draft (built in)"
+      disk: "~17.4 GB", quant: "NVFP4 (.safetensors, repacked)", drafter: "DFlash-2 draft (built in)"
     }
   };
   const MODEL_ORDER = ["glimmer15", "qwen4", "gemma4", "qwen3"];
 
   const STATUS_LABEL = {
+    "measured-3.4": "Measured (v3.4.0)",
+    "measured-3.3": "Measured (v3.3.0)",
     "measured-3.2": "Measured (v3.2.0)",
     "measured-3.1.2": "Measured (v3.1.2)",
     "measured-3.1.1": "Measured (v3.1.1)",
     "measured-3.1": "Measured (v3.1.0)",
     "measured-3.0": "Measured (v3.0.0; Qwen3 rows = legacy base proxy)",
     "measured-2.0.1": "Measured (v2.0.1)",
+    "verified": "Measured (v3.3.0)",
     "estimated": "Estimated",
     "unmeasured": "Not swept"
   };
@@ -1305,7 +1324,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
           { mem: "offload", label: "CPU offload", ramText: "21.5 GiB", ramRecGB: 32, ramDetail: "Independently sampled maxima: shmem=3.3 GiB, file=18.0 GiB", decodeMin: 20, decodeMax: 26, decodeText: "20–26 tok/s", depth: "24K: 31 tok/s", prefill: "1,662 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
         qwen3: { mode: "Offload", context: "64K", ctxArg: 65536, vramGiB: 15.3, configs: [
-          { mem: "offload", label: "CPU offload (Qwen3-Coder)", ramText: "18.4 GiB peak", ramRecGB: 32, ramDetail: "v3.3.0 Xylolabs W4A16_NVFP4 + z-lab DFlash K=7 (GQA Split-KV INT8 drafter KV) on RTX 5080: 16K 6-turn replay 25.33s / 178.2 overall / 299.6 edit tok/s (+36.7%), 83.0% cache hit; 12/30 SWE-bench Verified", decodeMin: 178, decodeMax: 439, decodeText: "178–439 tok/s", depth: "16K agent: 178–300 tok/s", prefill: "2.43s cold / 281ms cached", status: "verified", ctxLabel: "64K default (v3.3.0)", ctxArg: 65536 }
+          { mem: "offload", label: "CPU offload (Qwen3-Coder)", ramText: "18.4 GiB peak", ramRecGB: 32, ramDetail: "v3.4.0 Xylolabs W4A16_NVFP4 + z-lab DFlash K=7 (m16n8k16 Tensor-Core Split-KV INT8 SDPA) on RTX 5080: 16K 6-turn replay 19.66s / 243.0 overall / 373.0 edit tok/s (+36.3% vs v3.3.0), 30K 109.2 tok/s (+82.9%), 18K Host-RAM swap 5.6x–5.8x faster, 83.0% cache hit; 12/30 SWE-bench Verified (v3.3.0)", decodeMin: 243, decodeMax: 452, decodeText: "243–452 tok/s", depth: "16K agent: 243–373 · 30K: 109 tok/s", prefill: "2.87s cold / 289ms cached", status: "measured-3.4", ctxLabel: "64K default (v3.4.0)", ctxArg: 65536 }
         ]},
         glimmer15: { mode: "Offload", context: "32K", ctxArg: 32768, vramGiB: 15.2, configs: [
           { mem: "offload", label: "CPU offload", ramText: "16.1 GiB peak", ramRecGB: 16, ramDetail: "v3.1.1 DFlash-2 (5L); peak shmem=0.4 GiB, evictable mmap file=15.6 GiB. Separate v3.1.2 local 5080 A/B cut peak RSS to 2.7 GiB (end_file=244 MiB). 52/60 SWE-bench 256K subset (v2.0.1).", decodeMin: 231, decodeMax: 308, decodeText: "231–308 tok/s", depth: "24K: 541 tok/s (32K ctx)", prefill: "6,462 tok/s (@ 24K)", status: "measured-3.1.1", ctxLabel: "32K ctx / 24K depth (v3.1.1)", ctxArg: 32768 }
@@ -1370,14 +1389,14 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
       id: "1x4090", group: "RTX 40", label: "RTX 4090 · 24 GB", full: "1× RTX 4090 (24 GB)", totalVramGiB: 24, dual: false,
       rows: {
         qwen4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 20.0, configs: [
-          { mem: "ssd", label: "SSD streaming", vramText: "19.4 GiB", ramText: "4.4 GiB peak", ramRecGB: 16, ramDetail: "Measured v3.3.0 SSD streaming (PLE table off RAM, 32K ctx, W4A8 prefill, 100% NIAH PASS)", decodeMin: 320, decodeMax: 391, decodeText: "320–391 tok/s", depth: "24K: 232 tok/s", prefill: "7,435 tok/s (32K)", status: "verified", ctxLabel: "32K tested (v3.3.0)", ctxArg: 32768 , pleFlag: "on"},
+          { mem: "ssd", label: "SSD streaming", vramText: "19.4 GiB", ramText: "4.4 GiB peak", ramRecGB: 16, ramDetail: "Measured v3.3.0 SSD streaming (PLE table off RAM, 32K ctx, W4A8 prefill, 100% NIAH PASS)", decodeMin: 320, decodeMax: 391, decodeText: "320–391 tok/s", depth: "24K: 232 tok/s", prefill: "7,435 tok/s (32K)", status: "measured-3.3", ctxLabel: "32K tested (v3.3.0)", ctxArg: 32768 , pleFlag: "on"},
           { mem: "mmap", label: "Warm RAM mmap", ramText: "~24 GB*", ramRecGB: 32, ramDetail: "22 GB FP8 PLE table in host RAM page cache (32K run: 603–627 tok/s, 8,795 prefill)", decodeMin: 569, decodeMax: 586, decodeText: "569–586 tok/s", depth: "96K: 444 tok/s", prefill: "8,696 tok/s (128K)", status: "measured-3.0", ctxLabel: "128K tested", ctxArg: 131072 , pleFlag: "off"}
         ]},
         gemma4: { mode: "Resident", context: "128K", ctxArg: 131072, vramGiB: 18.5, configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Measured v3.3.0 (K=6 CUDA-graphed MTP drafter, nvfp4 KV auto-default: 18.5 GiB @ 32K, 100% NIAH PASS; 128K v3.0: 22.5 GiB, 96K: 45 tok/s)", decodeMin: 195, decodeMax: 243, decodeText: "195–243 tok/s", depth: "24K: 125 tok/s", prefill: "2,232 tok/s (32K)", status: "verified", ctxLabel: "32K tested (v3.3.0)", ctxArg: 32768 }
+          { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Measured v3.3.0 (K=6 CUDA-graphed MTP drafter, nvfp4 KV auto-default: 18.5 GiB @ 32K, 100% NIAH PASS; 128K v3.0: 22.5 GiB, 96K: 45 tok/s)", decodeMin: 195, decodeMax: 243, decodeText: "195–243 tok/s", depth: "24K: 125 tok/s", prefill: "2,232 tok/s (32K)", status: "measured-3.3", ctxLabel: "32K tested (v3.3.0)", ctxArg: 32768 }
         ]},
         qwen3: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 18.4, configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "3.1 GiB peak", ramRecGB: 16, ramDetail: "Measured v3.3.0 Qwen3-Coder-30B-A3B-Instruct-NVFP4 + DFlash K=7 (100% NIAH PASS)", decodeMin: 265, decodeMax: 565, decodeText: "265–565 tok/s", depth: "24K: 207 tok/s", prefill: "6,139 tok/s", status: "verified", ctxLabel: "32K tested (v3.3.0)", ctxArg: 32768 }
+          { mem: "resident", label: "Full VRAM", ramText: "3.1 GiB peak", ramRecGB: 16, ramDetail: "Measured v3.3.0 Qwen3-Coder-30B-A3B-Instruct-NVFP4 + DFlash K=7 (100% NIAH PASS)", decodeMin: 265, decodeMax: 565, decodeText: "265–565 tok/s", depth: "24K: 207 tok/s", prefill: "6,139 tok/s", status: "measured-3.3", ctxLabel: "32K tested (v3.3.0)", ctxArg: 32768 }
         ]},
         glimmer15: { mode: "Resident", context: "32K", ctxArg: 32768, vramGiB: 16.1, configs: [
           { mem: "resident", label: "Full VRAM", ramText: "15.9 GiB peak", ramRecGB: 16, ramDetail: "v3.1.1 DFlash-2 (5L); peak shmem=0.1 GiB, evictable mmap file=15.6 GiB (v3.1.2 evicts mmap after load)", decodeMin: 252, decodeMax: 298, decodeText: "252–298 tok/s", depth: "24K: 565 tok/s (32K ctx)", prefill: "5,398 tok/s (@ 24K)", status: "measured-3.1.1", ctxLabel: "32K ctx / 24K depth (v3.1.1)", ctxArg: 32768 }
@@ -1505,8 +1524,8 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
         qwen3: { mode: "PP (default)", context: "32K", ctxArg: 32768, vramGiB: 18.2, vramText: "18.2 GiB (8.9+9.3)", configs: [
           { mem: "resident", label: "Full VRAM", ramText: "~2–3 GB*", ramRecGB: 16, ramDetail: "Fits fully across 2 GPUs", decodeMin: 540, decodeMax: 737, decodeText: "540–737 tok/s", depth: "24K: 333 tok/s", prefill: "8,442 tok/s", status: "measured-3.0", ctxLabel: "32K tested", ctxArg: 32768 }
         ]},
-        glimmer15: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 16.0, vramText: "~16 GiB*", configs: [
-          { mem: "resident", label: "Full VRAM", ramText: "2.4 GiB peak", ramRecGB: 16, ramDetail: "Measured v3.3.0 pure .safetensors PP: 16.7 GiB @ 32K (9.0+7.7 GiB), 17.2 GiB @ 128K (9.2+7.9 GiB), 2.4 GiB peak RSS (2.7 GiB HWM). 100% NIAH PASS.", decodeMin: 429, decodeMax: 475, decodeText: "429–475 tok/s", depth: "937 @ 24K · 607 @ 96K", prefill: "11,426 tok/s", status: "verified", ctxLabel: "PP resident · 128K", ctxArg: 131072 }
+        glimmer15: { mode: "PP (default)", context: "128K", ctxArg: 131072, vramGiB: 17.2, vramText: "17.2 GiB (9.2+7.9)", configs: [
+          { mem: "resident", label: "Full VRAM", ramText: "2.4 GiB peak", ramRecGB: 16, ramDetail: "Measured v3.3.0 pure .safetensors PP: 16.7 GiB @ 32K (9.0+7.7 GiB), 17.2 GiB @ 128K (9.2+7.9 GiB), 2.4 GiB peak RSS (2.7 GiB HWM). 100% NIAH PASS.", decodeMin: 429, decodeMax: 475, decodeText: "429–475 tok/s", depth: "937 @ 24K · 607 @ 96K", prefill: "11,426 tok/s", status: "measured-3.3", ctxLabel: "PP resident · 128K", ctxArg: 131072 }
         ]}
       }
     },
@@ -1585,7 +1604,7 @@ gh attestation verify smiddy-windows-x86_64.zip --repo rje/smiddy</code></pre>
   if ([16, 24, 32, 48, 64].includes(rp)) curRam = rp;
 
   const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const isMeasured = c => c.status === "measured-3.1.2" || c.status === "measured-3.1.1" || c.status === "measured-3.1" || c.status === "measured-3.0" || c.status === "measured-2.0.1";
+  const isMeasured = c => c.status === "measured-3.4" || c.status === "measured-3.3" || c.status === "measured-3.2" || c.status === "measured-3.1.2" || c.status === "measured-3.1.1" || c.status === "measured-3.1" || c.status === "measured-3.0" || c.status === "measured-2.0.1" || c.status === "verified";
 
   function cmdFor(slug, os, isDual, mode, cfg) {
     const bin = os === "win" ? ".\\smiddy.exe" : "./smiddy";

@@ -984,9 +984,13 @@ std::unique_ptr<RuntimeContext> build_runtime(
       if (!attn.kv.allocate(li, &remaining_kv_bytes, err_buf, err_cap)) {
         return nullptr;
       }
+      attn.kv.inv_freq_ref = attn.inv_freq;
+      attn.kv.rotary_dim_ref = attn.rotary_dim;
       if (shard_kv && tp_r == 0 && (li == gemma4_last_swa || li == gemma4_last_full)) {
         attn.draft_kv.configure(mc, li, max_ctx, I->chunk_m, I->kv_mode);
         if (!attn.draft_kv.allocate(li, nullptr, err_buf, err_cap)) return nullptr;
+        attn.draft_kv.inv_freq_ref = attn.inv_freq;
+        attn.draft_kv.rotary_dim_ref = attn.rotary_dim;
         if (!load_linear_proj(
                 archive, p + ".self_attn.k_proj", full_kv_dim, mc.hidden_size, false, pass_a_res,
                 &resident_bytes, &offloaded_bytes, &max_stage_b, &max_stage_s, &max_stage_bf16,
@@ -1931,6 +1935,75 @@ std::unique_ptr<RuntimeContext> build_runtime(
         cudaStreamSetAttribute(I->stream, cudaStreamAttributeAccessPolicyWindow, &attr);
       } else {
         cudaGetLastError();
+      }
+    }
+  }
+
+  // Optional RoPE pre-key mean calibration / sidecar loading (arXiv:2612.40502 Sec 2.1).
+  if (I->kv_mode == 2) {
+    const char* cal_env = std::getenv("SMIDDY_CALIBRATE_KV_MU");
+    const char* mu_env = std::getenv("SMIDDY_KV_KEY_MEAN");
+    if (cal_env && cal_env[0] != '\0') {
+      int n_cal = 0;
+      for (int li = I->li_begin; li < I->li_end; ++li) {
+        auto& L = I->layers[li];
+        if (L.seq_mixer.kind != SequenceMixer::Kind::Attention) continue;
+        auto& attn = L.seq_mixer.attn;
+        if (attn.qsa.enabled) continue;
+        const size_t n_el = static_cast<size_t>(attn.kv.kv_heads) * static_cast<size_t>(attn.kv.head_dim);
+        if (cudaMalloc(&attn.kv.k_mu_accum, n_el * sizeof(float)) == cudaSuccess) {
+          cudaMemsetAsync(attn.kv.k_mu_accum, 0, n_el * sizeof(float), I->stream);
+          attn.kv.k_mu_accum_tokens = 0;
+          ++n_cal;
+        }
+      }
+      std::fprintf(stderr, "[smiddy] RoPE pre-key mean calibration armed (%d Q4 attention layers -> %s)\n",
+                   n_cal, cal_env);
+    } else if (mu_env && mu_env[0] != '\0' && std::string(mu_env) != "0") {
+      std::string mu_path = mu_env;
+      if (mu_path == "auto" && cfg && cfg->ptd_path) {
+        std::string mp = cfg->ptd_path;
+        size_t sl = mp.find_last_of("/\\");
+        std::string dir = (sl == std::string::npos) ? "." : mp.substr(0, sl);
+        mu_path = dir + "/kv_key_mean.smiddy";
+      }
+      if (std::FILE* fp = std::fopen(mu_path.c_str(), "rb")) {
+        uint32_t hdr[4] = {};
+        if (std::fread(hdr, sizeof(uint32_t), 4, fp) == 4 && hdr[0] == 0x554D564Bu && hdr[1] == 1u) {
+          int loaded_layers = 0;
+          size_t loaded_bytes = 0;
+          for (uint32_t ri = 0; ri < hdr[2]; ++ri) {
+            uint32_t rec[4] = {};
+            if (std::fread(rec, sizeof(uint32_t), 4, fp) != 4) break;
+            const int li = static_cast<int>(rec[0]);
+            const int kh = static_cast<int>(rec[1]);
+            const int hd = static_cast<int>(rec[2]);
+            const uint32_t cnt = rec[3];
+            const size_t n_el = static_cast<size_t>(kh) * static_cast<size_t>(hd);
+            std::vector<float> hbuf(n_el);
+            if (n_el > 0 && std::fread(hbuf.data(), sizeof(float), n_el, fp) != n_el) break;
+            if (cnt == 0 || li < I->li_begin || li >= I->li_end) continue;
+            auto& L = I->layers[li];
+            if (L.seq_mixer.kind != SequenceMixer::Kind::Attention) continue;
+            auto& attn = L.seq_mixer.attn;
+            if (attn.qsa.enabled) continue;
+            if (attn.kv.kv_heads == kh && attn.kv.head_dim == hd && n_el > 0) {
+              if (cudaMalloc(&attn.kv.k_key_mean, n_el * sizeof(float)) == cudaSuccess &&
+                  cudaMemcpyAsync(attn.kv.k_key_mean, hbuf.data(), n_el * sizeof(float),
+                                  cudaMemcpyHostToDevice, I->stream) == cudaSuccess) {
+                ++loaded_layers;
+                loaded_bytes += n_el * sizeof(float);
+              }
+            }
+          }
+          std::fprintf(stderr, "[smiddy] loaded RoPE pre-key mean sidecar: %s (%d layers, %.1f KB VRAM)\n",
+                       mu_path.c_str(), loaded_layers, static_cast<double>(loaded_bytes) / 1024.0);
+        } else {
+          std::fprintf(stderr, "[smiddy] warn: invalid KVMU sidecar header in %s\n", mu_path.c_str());
+        }
+        std::fclose(fp);
+      } else if (std::string(mu_env) != "auto") {
+        std::fprintf(stderr, "[smiddy] warn: could not open SMIDDY_KV_KEY_MEAN=%s\n", mu_path.c_str());
       }
     }
   }

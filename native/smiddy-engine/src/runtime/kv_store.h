@@ -25,6 +25,12 @@ struct KvLayerCache {
   uint8_t* v_cache_q4 = nullptr;
   uint16_t* k_scale_q4 = nullptr;
   uint16_t* v_scale_q4 = nullptr;
+  // Optional pre-RoPE per-head key mean [kv_heads, head_dim] FP32 (arXiv:2612.40502 Sec 2.1).
+  float* k_key_mean = nullptr;
+  float* k_mu_accum = nullptr;
+  mutable uint64_t k_mu_accum_tokens = 0;
+  const float* inv_freq_ref = nullptr;
+  int rotary_dim_ref = 0;
 
   static uint64_t estimate_bytes(
       const ModelConfig& mc, int li, int max_ctx, int chunk_m, int kv_mode);
@@ -34,6 +40,10 @@ struct KvLayerCache {
 
   bool allocate(int li, uint64_t* remaining_kv_bytes, char* err_buf, size_t err_cap);
   void free_all();
+  int snapshot_rows(int tok_len, int dirty_len) const;
+  size_t rows_bytes(int rows) const;
+  cudaError_t save_rows_to_host(int rows, void* dst, cudaStream_t st) const;
+  cudaError_t load_rows_from_host(int rows, const void* src, cudaStream_t st);
   size_t ring_bytes() const;
   cudaError_t save_ring_to_host(void* dst, cudaStream_t st) const;
   cudaError_t load_ring_from_host(const void* src, cudaStream_t st);

@@ -399,7 +399,9 @@ cudaError_t generic_qk_norm_rope_kv_write_q4(
     cudaStream_t stream,
     const int32_t* d_pos_opt = nullptr,
     bool norm_1plus = false,
-    int rotary_dim = 0);
+    int rotary_dim = 0,
+    const float* k_key_mean = nullptr,
+    float* k_mu_accum = nullptr);
 
 // Online-softmax causal GQA SDPA reading symmetric group-32 INT4 KV caches.
 cudaError_t generic_sdpa_q4(
@@ -420,7 +422,10 @@ cudaError_t generic_sdpa_q4(
     float scale,
     cudaStream_t stream,
     const int32_t* d_pos_opt = nullptr,
-    int max_seq_hint = 0);
+    int max_seq_hint = 0,
+    const float* k_key_mean = nullptr,
+    const float* inv_freq = nullptr,
+    int rotary_dim = 0);
 
 // Computes dst[i] = (residual[i] + sublayer[i]) * scale (where scale comes from host_scale
 // unless d_scale != nullptr, which supports Gemma 4 per-layer learned layer_scalar).

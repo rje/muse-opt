@@ -354,6 +354,9 @@ struct KvLayerView {
   const uint8_t* v_cache_q4 = nullptr;
   const uint16_t* k_scale_q4 = nullptr;
   const uint16_t* v_scale_q4 = nullptr;
+  const float* k_key_mean = nullptr;
+  const float* inv_freq = nullptr;
+  int rotary_dim = 0;
 };
 
 struct DensePrefetchState {

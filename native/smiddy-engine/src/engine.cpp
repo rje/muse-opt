@@ -5688,6 +5688,10 @@ SMIDDY_API void smiddy_engine_sam_clear(SmiddyEngine* engine) {
 
 SMIDDY_API void smiddy_engine_set_kv_ram_mb(SmiddyEngine* engine, size_t max_mb) {
   if (!engine) return;
+  if (engine->generic) {
+    engine->generic->set_kv_ram_mb(max_mb);
+    return;
+  }
   engine->kv_ram_budget_bytes = max_mb * 1024ULL * 1024ULL;
   engine->evict_kv_ram_to_budget(0);
 }

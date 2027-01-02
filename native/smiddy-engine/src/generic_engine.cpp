@@ -240,18 +240,445 @@ struct GenericEngine::Impl {
     std::vector<std::vector<uint8_t>> qsa_bufs;
     std::vector<std::vector<uint8_t>> swa_bufs;
   };
+  struct HostBlob {
+    uint8_t* ptr = nullptr;
+    size_t len = 0;
+    bool pinned = false;
+    std::vector<uint8_t> fallback;
+
+    HostBlob() = default;
+    HostBlob(const HostBlob&) = delete;
+    HostBlob& operator=(const HostBlob&) = delete;
+    HostBlob(HostBlob&& o) noexcept
+        : ptr(o.ptr), len(o.len), pinned(o.pinned), fallback(std::move(o.fallback)) {
+      o.ptr = nullptr;
+      o.len = 0;
+      o.pinned = false;
+    }
+    HostBlob& operator=(HostBlob&& o) noexcept {
+      if (this != &o) {
+        release();
+        ptr = o.ptr;
+        len = o.len;
+        pinned = o.pinned;
+        fallback = std::move(o.fallback);
+        o.ptr = nullptr;
+        o.len = 0;
+        o.pinned = false;
+      }
+      return *this;
+    }
+    ~HostBlob() { release(); }
+
+    void release() {
+      if (pinned && ptr) {
+        cudaFreeHost(ptr);
+      }
+      ptr = nullptr;
+      len = 0;
+      pinned = false;
+      fallback.clear();
+    }
+
+    bool allocate(size_t bytes, bool allow_pinned) {
+      release();
+      if (bytes == 0) return true;
+      if (allow_pinned) {
+        void* p = nullptr;
+        if (cudaMallocHost(&p, bytes) == cudaSuccess && p != nullptr) {
+          ptr = static_cast<uint8_t*>(p);
+          len = bytes;
+          pinned = true;
+          return true;
+        }
+        cudaGetLastError();
+      }
+      try {
+        fallback.resize(bytes);
+        ptr = fallback.data();
+        len = bytes;
+        pinned = false;
+        return true;
+      } catch (...) {
+        return false;
+      }
+    }
+
+    uint8_t* data() { return ptr; }
+    const uint8_t* data() const { return ptr; }
+    size_t size() const { return len; }
+  };
+
+  struct KvHostSlot {
+    std::vector<int32_t> tokens;
+    int dirty_len = 0;
+    int prompt_len = 0;
+    std::vector<int32_t> snap_tokens;
+    int snap_prompt_len = 0;
+    std::vector<StageCheckpoint> end_stages;
+    std::vector<StageCheckpoint> snap_stages;
+    HostBlob kv_blob;
+    std::vector<uint8_t> drafter_blob;
+    int drafter_cached_len = 0;
+    int drafter_dirty_len = 0;
+    int drafter_snap_pos = 0;
+    std::vector<std::vector<uint8_t>> drafter_snap_k;
+    std::vector<std::vector<uint8_t>> drafter_snap_v;
+    size_t total_bytes = 0;
+    uint64_t lru_tick = 0;
+  };
+
   std::vector<int32_t> cached_tokens;
   int cached_dirty_len = 0;
+  int last_prompt_len = 0;
   std::vector<int32_t> snap_tokens;
   int cached_prompt_len = 0;
   std::vector<StageCheckpoint> snap_stages;
 
+  std::vector<KvHostSlot> kv_ram_slots;
+  size_t kv_ram_budget_bytes = 4096ULL * 1024 * 1024;
+  size_t kv_ram_used_bytes = 0;
+  uint64_t kv_ram_clock = 0;
+
   void clear_prefix_cache() {
     cached_tokens.clear();
     cached_dirty_len = 0;
+    last_prompt_len = 0;
     snap_tokens.clear();
     cached_prompt_len = 0;
     snap_stages.clear();
+  }
+
+  void evict_kv_ram_to_budget(size_t reserve_bytes) {
+    while (!kv_ram_slots.empty() && (kv_ram_used_bytes + reserve_bytes > kv_ram_budget_bytes)) {
+      size_t oldest = 0;
+      for (size_t i = 1; i < kv_ram_slots.size(); ++i) {
+        if (kv_ram_slots[i].lru_tick < kv_ram_slots[oldest].lru_tick) oldest = i;
+      }
+      kv_ram_used_bytes -= kv_ram_slots[oldest].total_bytes;
+      kv_ram_slots.erase(kv_ram_slots.begin() + static_cast<ptrdiff_t>(oldest));
+    }
+  }
+
+  size_t estimate_kv_blob_bytes(int tok_len, int dirty_len) const {
+    size_t total = 0;
+    for (const auto& S : stages) {
+      for (int li = S->li_begin; li < S->li_end; ++li) {
+        const auto& L = S->layers[li];
+        if (L.seq_mixer.kind != runtime::SequenceMixer::Kind::Attention) continue;
+        const auto& attn = L.seq_mixer.attn;
+        const int rows = attn.kv.snapshot_rows(tok_len, dirty_len);
+        total += attn.kv.rows_bytes(rows);
+        if (attn.has_draft_kv) {
+          const int drows = attn.draft_kv.snapshot_rows(tok_len, dirty_len);
+          total += attn.draft_kv.rows_bytes(drows);
+        }
+      }
+    }
+    return total;
+  }
+
+  static size_t checkpoint_vec_bytes(const std::vector<StageCheckpoint>& cks) {
+    size_t total = 0;
+    for (const auto& ck : cks) {
+      for (const auto& b : ck.gdn_bufs) total += b.size();
+      for (const auto& b : ck.ple_bufs) total += b.size();
+      for (const auto& b : ck.qsa_bufs) total += b.size();
+      for (const auto& b : ck.swa_bufs) total += b.size();
+    }
+    return total;
+  }
+
+  bool capture_stage_checkpoints(std::vector<StageCheckpoint>& out, bool include_swa) {
+    out.resize(stages.size());
+    for (size_t si = 0; si < stages.size(); ++si) {
+      auto& S = *stages[si];
+      auto& ck = out[si];
+      const int n_l = S.li_end - S.li_begin;
+      ck.gdn_bufs.resize(n_l);
+      ck.ple_bufs.resize(n_l);
+      ck.ple_prevs.resize(n_l);
+      ck.qsa_bufs.resize(n_l);
+      ck.swa_bufs.resize(n_l);
+      cudaSetDevice(S.device_id);
+      for (int li = S.li_begin; li < S.li_end; ++li) {
+        const int idx = li - S.li_begin;
+        const auto& L = S.layers[li];
+        if (L.ple.enabled) {
+          size_t nb = L.ple.state_bytes();
+          ck.ple_bufs[idx].resize(nb);
+          if (L.ple.save_state_to_host(nb ? ck.ple_bufs[idx].data() : nullptr, ck.ple_prevs[idx], S.stream) != cudaSuccess) {
+            return false;
+          }
+        }
+        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet) {
+          size_t nb = L.seq_mixer.gdn.state_bytes();
+          ck.gdn_bufs[idx].resize(nb);
+          if (nb && L.seq_mixer.gdn.save_state_to_host(ck.gdn_bufs[idx].data(), S.stream) != cudaSuccess) {
+            return false;
+          }
+        } else {
+          if (L.seq_mixer.attn.qsa.enabled) {
+            size_t qb = L.seq_mixer.attn.qsa.state_bytes();
+            ck.qsa_bufs[idx].resize(qb);
+            if (qb && L.seq_mixer.attn.qsa.save_state_to_host(ck.qsa_bufs[idx].data(), S.stream) != cudaSuccess) {
+              return false;
+            }
+          }
+          if (include_swa && L.seq_mixer.attn.kv.ring_mode) {
+            size_t rb = L.seq_mixer.attn.kv.ring_bytes();
+            ck.swa_bufs[idx].resize(rb);
+            if (rb && L.seq_mixer.attn.kv.save_ring_to_host(ck.swa_bufs[idx].data(), S.stream) != cudaSuccess) {
+              return false;
+            }
+          } else {
+            ck.swa_bufs[idx].clear();
+          }
+        }
+      }
+      if (cudaStreamSynchronize(S.stream) != cudaSuccess) return false;
+    }
+    return true;
+  }
+
+  bool apply_stage_checkpoints(const std::vector<StageCheckpoint>& cks, bool include_swa) {
+    if (cks.size() != stages.size()) return false;
+    for (size_t si = 0; si < stages.size(); ++si) {
+      auto& S = *stages[si];
+      const auto& ck = cks[si];
+      const int n_l = S.li_end - S.li_begin;
+      if (static_cast<int>(ck.gdn_bufs.size()) != n_l) return false;
+      cudaSetDevice(S.device_id);
+      for (int li = S.li_begin; li < S.li_end; ++li) {
+        const int idx = li - S.li_begin;
+        auto& L = S.layers[li];
+        if (L.ple.enabled) {
+          size_t nb = L.ple.state_bytes();
+          if (ck.ple_bufs[idx].size() != nb) return false;
+          if (L.ple.load_state_from_host(nb ? ck.ple_bufs[idx].data() : nullptr, ck.ple_prevs[idx], S.stream) != cudaSuccess) {
+            return false;
+          }
+        }
+        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet) {
+          size_t nb = L.seq_mixer.gdn.state_bytes();
+          if (nb && (ck.gdn_bufs[idx].size() != nb ||
+                     L.seq_mixer.gdn.load_state_from_host(ck.gdn_bufs[idx].data(), S.stream) != cudaSuccess)) {
+            return false;
+          }
+        } else {
+          if (L.seq_mixer.attn.qsa.enabled) {
+            size_t qb = L.seq_mixer.attn.qsa.state_bytes();
+            if (qb && (ck.qsa_bufs[idx].size() != qb ||
+                       L.seq_mixer.attn.qsa.load_state_from_host(ck.qsa_bufs[idx].data(), S.stream) != cudaSuccess)) {
+              return false;
+            }
+          }
+          if (include_swa && L.seq_mixer.attn.kv.ring_mode) {
+            size_t rb = L.seq_mixer.attn.kv.ring_bytes();
+            if (rb && (ck.swa_bufs[idx].size() != rb ||
+                       L.seq_mixer.attn.kv.load_ring_from_host(ck.swa_bufs[idx].data(), S.stream) != cudaSuccess)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  void save_gpu_kv_to_ram() {
+    if (kv_ram_budget_bytes == 0) return;
+    const int tok_len = static_cast<int>(cached_tokens.size());
+    if (tok_len < 256) return;
+    const int dirty = std::max(cached_dirty_len, tok_len);
+    const size_t kv_need = estimate_kv_blob_bytes(tok_len, dirty);
+    auto& C = last();
+    const bool has_dr = (C.drafter && C.drafter->enabled() && C.drafter->has_host_kv());
+    const size_t dr_need = has_dr ? C.drafter->host_slot_bytes() : 0;
+    const size_t snap_need = checkpoint_vec_bytes(snap_stages);
+    const size_t est_need = kv_need + dr_need + snap_need;
+    if (est_need == 0 || est_need > kv_ram_budget_bytes) return;
+
+    // Deduplicate stale prefix snapshots from the same growing conversation thread.
+    for (size_t i = kv_ram_slots.size(); i-- > 0;) {
+      const auto& st = kv_ram_slots[i].tokens;
+      if (st.size() <= cached_tokens.size() &&
+          std::equal(st.begin(), st.end(), cached_tokens.begin())) {
+        kv_ram_used_bytes -= kv_ram_slots[i].total_bytes;
+        kv_ram_slots.erase(kv_ram_slots.begin() + static_cast<ptrdiff_t>(i));
+      }
+    }
+
+    KvHostSlot slot;
+    slot.tokens = cached_tokens;
+    slot.dirty_len = dirty;
+    slot.prompt_len = last_prompt_len;
+    slot.snap_tokens = snap_tokens;
+    slot.snap_prompt_len = cached_prompt_len;
+    slot.snap_stages = snap_stages;
+    slot.lru_tick = ++kv_ram_clock;
+
+    if (has_any_stateful_layers()) {
+      if (!capture_stage_checkpoints(slot.end_stages, /*include_swa=*/false)) {
+        cudaSetDevice(first().device_id);
+        return;
+      }
+    }
+
+    const size_t end_need = checkpoint_vec_bytes(slot.end_stages);
+    size_t dr_snap_need = 0;
+    size_t pinned_used = 0;
+    for (const auto& s : kv_ram_slots) {
+      if (s.kv_blob.pinned) pinned_used += s.kv_blob.size();
+    }
+    constexpr size_t kMaxPinnedKvBytes = 2048ULL * 1024 * 1024;
+    const bool allow_pin = (pinned_used + kv_need <= kMaxPinnedKvBytes);
+    if (!slot.kv_blob.allocate(kv_need, allow_pin)) {
+      cudaSetDevice(first().device_id);
+      return;
+    }
+
+    uint8_t* ptr = slot.kv_blob.data();
+    for (size_t si = 0; si < stages.size(); ++si) {
+      auto& S = *stages[si];
+      cudaSetDevice(S.device_id);
+      for (int li = S.li_begin; li < S.li_end; ++li) {
+        const auto& L = S.layers[li];
+        if (L.seq_mixer.kind != runtime::SequenceMixer::Kind::Attention) continue;
+        const auto& attn = L.seq_mixer.attn;
+        const int rows = attn.kv.snapshot_rows(tok_len, dirty);
+        const size_t rb = attn.kv.rows_bytes(rows);
+        if (rb > 0) {
+          if (attn.kv.save_rows_to_host(rows, ptr, S.stream) != cudaSuccess) {
+            cudaSetDevice(first().device_id);
+            return;
+          }
+          ptr += rb;
+        }
+        if (attn.has_draft_kv) {
+          const int drows = attn.draft_kv.snapshot_rows(tok_len, dirty);
+          const size_t drb = attn.draft_kv.rows_bytes(drows);
+          if (drb > 0) {
+            if (attn.draft_kv.save_rows_to_host(drows, ptr, S.stream) != cudaSuccess) {
+              cudaSetDevice(first().device_id);
+              return;
+            }
+            ptr += drb;
+          }
+        }
+      }
+    }
+
+    if (has_dr) {
+      cudaSetDevice(C.device_id);
+      if (!C.drafter->save_host_slot(
+              slot.drafter_blob, &slot.drafter_cached_len, &slot.drafter_dirty_len,
+              &slot.drafter_snap_pos, slot.drafter_snap_k, slot.drafter_snap_v, C.stream)) {
+        cudaSetDevice(first().device_id);
+        return;
+      }
+      for (const auto& b : slot.drafter_snap_k) dr_snap_need += b.size();
+      for (const auto& b : slot.drafter_snap_v) dr_snap_need += b.size();
+    }
+
+    bool ok = true;
+    for (auto& S : stages) {
+      cudaSetDevice(S->device_id);
+      if (cudaStreamSynchronize(S->stream) != cudaSuccess) ok = false;
+    }
+    cudaSetDevice(first().device_id);
+    if (!ok) return;
+
+    slot.total_bytes = slot.kv_blob.size() + slot.drafter_blob.size() +
+                       snap_need + end_need + dr_snap_need;
+    if (slot.total_bytes > kv_ram_budget_bytes) return;
+    evict_kv_ram_to_budget(slot.total_bytes);
+    kv_ram_used_bytes += slot.total_bytes;
+    kv_ram_slots.push_back(std::move(slot));
+  }
+
+  bool restore_ram_kv_to_gpu(const KvHostSlot& slot, bool use_snap_checkpoint) {
+    const int tok_len = static_cast<int>(slot.tokens.size());
+    const size_t expect = estimate_kv_blob_bytes(tok_len, slot.dirty_len);
+    if (expect != slot.kv_blob.size()) return false;
+
+    const uint8_t* ptr = slot.kv_blob.data();
+    for (size_t si = 0; si < stages.size(); ++si) {
+      auto& S = *stages[si];
+      cudaSetDevice(S.device_id);
+      for (int li = S.li_begin; li < S.li_end; ++li) {
+        auto& L = S.layers[li];
+        if (L.seq_mixer.kind != runtime::SequenceMixer::Kind::Attention) continue;
+        auto& attn = L.seq_mixer.attn;
+        const int rows = attn.kv.snapshot_rows(tok_len, slot.dirty_len);
+        const size_t rb = attn.kv.rows_bytes(rows);
+        if (rb > 0) {
+          if (attn.kv.load_rows_from_host(rows, ptr, S.stream) != cudaSuccess) {
+            cudaSetDevice(first().device_id);
+            return false;
+          }
+          ptr += rb;
+        }
+        if (attn.has_draft_kv) {
+          const int drows = attn.draft_kv.snapshot_rows(tok_len, slot.dirty_len);
+          const size_t drb = attn.draft_kv.rows_bytes(drows);
+          if (drb > 0) {
+            if (attn.draft_kv.load_rows_from_host(drows, ptr, S.stream) != cudaSuccess) {
+              cudaSetDevice(first().device_id);
+              return false;
+            }
+            ptr += drb;
+          }
+        }
+      }
+    }
+
+    auto& C = last();
+    const bool has_dr = (C.drafter && C.drafter->enabled() && C.drafter->has_host_kv());
+    if (has_dr) {
+      cudaSetDevice(C.device_id);
+      if (!C.drafter->restore_host_slot(
+              slot.drafter_blob, slot.drafter_cached_len, slot.drafter_dirty_len,
+              slot.drafter_snap_pos, slot.drafter_snap_k, slot.drafter_snap_v, C.stream)) {
+        cudaSetDevice(first().device_id);
+        return false;
+      }
+      if (use_snap_checkpoint && C.drafter->has_ring_layers() && slot.snap_prompt_len > 0) {
+        if (!C.drafter->restore_prefix_snapshot(slot.snap_prompt_len, C.stream)) {
+          cudaSetDevice(first().device_id);
+          return false;
+        }
+      }
+    }
+
+    if (use_snap_checkpoint) {
+      if ((has_any_stateful_layers() || has_any_swa_ring_layers()) &&
+          !apply_stage_checkpoints(slot.snap_stages, /*include_swa=*/true)) {
+        cudaSetDevice(first().device_id);
+        return false;
+      }
+    } else if (has_any_stateful_layers()) {
+      if (!apply_stage_checkpoints(slot.end_stages, /*include_swa=*/false)) {
+        cudaSetDevice(first().device_id);
+        return false;
+      }
+    }
+
+    for (auto& S : stages) {
+      cudaSetDevice(S->device_id);
+      if (cudaStreamSynchronize(S->stream) != cudaSuccess) {
+        cudaSetDevice(first().device_id);
+        return false;
+      }
+    }
+    cudaSetDevice(first().device_id);
+    cached_tokens = slot.tokens;
+    cached_dirty_len = use_snap_checkpoint ? std::max(slot.snap_prompt_len, 0) : slot.dirty_len;
+    last_prompt_len = slot.prompt_len;
+    snap_tokens = slot.snap_tokens;
+    cached_prompt_len = slot.snap_prompt_len;
+    snap_stages = slot.snap_stages;
+    return true;
   }
 
   bool has_any_stateful_layers() const {
@@ -296,98 +723,11 @@ struct GenericEngine::Impl {
   }
 
   bool save_stage_checkpoints() {
-    snap_stages.resize(stages.size());
-    for (size_t si = 0; si < stages.size(); ++si) {
-      auto& S = *stages[si];
-      auto& ck = snap_stages[si];
-      const int n_l = S.li_end - S.li_begin;
-      ck.gdn_bufs.resize(n_l);
-      ck.ple_bufs.resize(n_l);
-      ck.ple_prevs.resize(n_l);
-      ck.qsa_bufs.resize(n_l);
-      ck.swa_bufs.resize(n_l);
-      cudaSetDevice(S.device_id);
-      for (int li = S.li_begin; li < S.li_end; ++li) {
-        const int idx = li - S.li_begin;
-        const auto& L = S.layers[li];
-        if (L.ple.enabled) {
-          size_t nb = L.ple.state_bytes();
-          ck.ple_bufs[idx].resize(nb);
-          if (L.ple.save_state_to_host(nb ? ck.ple_bufs[idx].data() : nullptr, ck.ple_prevs[idx], S.stream) != cudaSuccess) {
-            return false;
-          }
-        }
-        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet) {
-          size_t nb = L.seq_mixer.gdn.state_bytes();
-          ck.gdn_bufs[idx].resize(nb);
-          if (nb && L.seq_mixer.gdn.save_state_to_host(ck.gdn_bufs[idx].data(), S.stream) != cudaSuccess) {
-            return false;
-          }
-        } else {
-          if (L.seq_mixer.attn.qsa.enabled) {
-            size_t qb = L.seq_mixer.attn.qsa.state_bytes();
-            ck.qsa_bufs[idx].resize(qb);
-            if (qb && L.seq_mixer.attn.qsa.save_state_to_host(ck.qsa_bufs[idx].data(), S.stream) != cudaSuccess) {
-              return false;
-            }
-          }
-          if (L.seq_mixer.attn.kv.ring_mode) {
-            size_t rb = L.seq_mixer.attn.kv.ring_bytes();
-            ck.swa_bufs[idx].resize(rb);
-            if (rb && L.seq_mixer.attn.kv.save_ring_to_host(ck.swa_bufs[idx].data(), S.stream) != cudaSuccess) {
-              return false;
-            }
-          }
-        }
-      }
-      if (cudaStreamSynchronize(S.stream) != cudaSuccess) return false;
-    }
-    return true;
+    return capture_stage_checkpoints(snap_stages, /*include_swa=*/true);
   }
 
   bool restore_stage_checkpoints() {
-    if (snap_stages.size() != stages.size()) return false;
-    for (size_t si = 0; si < stages.size(); ++si) {
-      auto& S = *stages[si];
-      const auto& ck = snap_stages[si];
-      const int n_l = S.li_end - S.li_begin;
-      if (static_cast<int>(ck.gdn_bufs.size()) != n_l) return false;
-      cudaSetDevice(S.device_id);
-      for (int li = S.li_begin; li < S.li_end; ++li) {
-        const int idx = li - S.li_begin;
-        auto& L = S.layers[li];
-        if (L.ple.enabled) {
-          size_t nb = L.ple.state_bytes();
-          if (ck.ple_bufs[idx].size() != nb) return false;
-          if (L.ple.load_state_from_host(nb ? ck.ple_bufs[idx].data() : nullptr, ck.ple_prevs[idx], S.stream) != cudaSuccess) {
-            return false;
-          }
-        }
-        if (L.seq_mixer.kind == runtime::SequenceMixer::Kind::GatedDeltaNet) {
-          size_t nb = L.seq_mixer.gdn.state_bytes();
-          if (nb && (ck.gdn_bufs[idx].size() != nb ||
-                     L.seq_mixer.gdn.load_state_from_host(ck.gdn_bufs[idx].data(), S.stream) != cudaSuccess)) {
-            return false;
-          }
-        } else {
-          if (L.seq_mixer.attn.qsa.enabled) {
-            size_t qb = L.seq_mixer.attn.qsa.state_bytes();
-            if (qb && (ck.qsa_bufs[idx].size() != qb ||
-                       L.seq_mixer.attn.qsa.load_state_from_host(ck.qsa_bufs[idx].data(), S.stream) != cudaSuccess)) {
-              return false;
-            }
-          }
-          if (L.seq_mixer.attn.kv.ring_mode) {
-            size_t rb = L.seq_mixer.attn.kv.ring_bytes();
-            if (rb && (ck.swa_bufs[idx].size() != rb ||
-                       L.seq_mixer.attn.kv.load_ring_from_host(ck.swa_bufs[idx].data(), S.stream) != cudaSuccess)) {
-              return false;
-            }
-          }
-        }
-      }
-    }
-    return true;
+    return apply_stage_checkpoints(snap_stages, /*include_swa=*/true);
   }
 
   ~Impl() {
@@ -2421,10 +2761,22 @@ GenericEngine* GenericEngine::create(
     std::fprintf(stderr, "] force_bounce=%d\n", I->pp_force_bounce ? 1 : 0);
   }
   cudaSetDevice(I->first().device_id);
+  if (const char* kr = (std::getenv("SMIDDY_KV_RAM_MB")
+                            ? std::getenv("SMIDDY_KV_RAM_MB")
+                            : std::getenv("GLIMMER_KV_RAM_MB"))) {
+    long long mb = std::atoll(kr);
+    I->kv_ram_budget_bytes = (mb > 0) ? (static_cast<size_t>(mb) * 1024ULL * 1024ULL) : 0ULL;
+  }
 
   auto* ge = new GenericEngine();
   ge->impl_ = I;
   return ge;
+}
+
+void GenericEngine::set_kv_ram_mb(size_t max_mb) {
+  if (!impl_) return;
+  impl_->kv_ram_budget_bytes = max_mb * 1024ULL * 1024ULL;
+  impl_->evict_kv_ram_to_budget(0);
 }
 
 int32_t GenericEngine::generate(
@@ -2527,7 +2879,8 @@ int32_t GenericEngine::generate(
     I->wait_pending_commit(*S, /*host_sync=*/true);
   }
 
-  int reused = 0;
+  int gpu_reused = 0;
+  bool gpu_used_snap = false;
   if (prefix_cache_enabled && n_prompt > 1) {
     int max_lcp = std::min(static_cast<int>(I->cached_tokens.size()), n_prompt - 1);
     int lcp = 0;
@@ -2538,7 +2891,7 @@ int32_t GenericEngine::generate(
         I->swa_ring_ok(fast_lcp) &&
         (!want_spec || C.drafter->can_reuse_prefix(fast_lcp));
     if (fast_ok) {
-      reused = fast_lcp;
+      gpu_reused = fast_lcp;
     } else if (I->cached_prompt_len > 0 &&
                static_cast<int>(I->snap_tokens.size()) == I->cached_prompt_len) {
       int snap_max = std::min(I->cached_prompt_len, n_prompt - 1);
@@ -2550,13 +2903,89 @@ int32_t GenericEngine::generate(
              I->swa_ring_ok_for(snap_lcp, I->cached_prompt_len) &&
              (!want_spec || !C.drafter->has_ring_layers() || snap_lcp == I->cached_prompt_len));
       if (snap_ok) {
+        gpu_reused = snap_lcp;
+        gpu_used_snap = true;
+      }
+    }
+  }
+
+  // Check multi-session host-RAM LRU KV prefix cache for a significantly longer match.
+  int best_slot_idx = -1;
+  int best_slot_reused = 0;
+  bool best_slot_use_snap = false;
+  if (prefix_cache_enabled && n_prompt > 1 && I->kv_ram_budget_bytes > 0 && !I->kv_ram_slots.empty()) {
+    for (size_t si = 0; si < I->kv_ram_slots.size(); ++si) {
+      const auto& sl = I->kv_ram_slots[si];
+      int cand_reused = 0;
+      bool cand_snap = false;
+      int smax = std::min(static_cast<int>(sl.tokens.size()), n_prompt - 1);
+      int slcp = 0;
+      while (slcp < smax && sl.tokens[slcp] == prompt_ids[slcp]) ++slcp;
+      int fast_slcp = (want_spec && !has_stateful && C.drafter->has_host_kv())
+          ? std::min(slcp, sl.drafter_cached_len)
+          : slcp;
+      bool sfast_ok = (fast_slcp > 0) &&
+          (!has_stateful || fast_slcp == static_cast<int>(sl.tokens.size())) &&
+          I->swa_ring_ok_for(fast_slcp, sl.dirty_len) &&
+          (!want_spec || C.drafter->can_reuse_host_slot(fast_slcp, sl.drafter_cached_len, sl.drafter_dirty_len));
+      if (sfast_ok) {
+        cand_reused = fast_slcp;
+      } else if (sl.snap_prompt_len > 0 &&
+                 static_cast<int>(sl.snap_tokens.size()) == sl.snap_prompt_len) {
+        int s2max = std::min(sl.snap_prompt_len, n_prompt - 1);
+        int s2lcp = 0;
+        while (s2lcp < s2max && sl.snap_tokens[s2lcp] == prompt_ids[s2lcp]) ++s2lcp;
+        bool s2_ok = has_stateful
+            ? (s2lcp == sl.snap_prompt_len)
+            : (s2lcp > 0 &&
+               I->swa_ring_ok_for(s2lcp, sl.snap_prompt_len) &&
+               (!want_spec || !C.drafter->has_ring_layers() || s2lcp == sl.snap_prompt_len));
+        if (s2_ok && (!want_spec || !C.drafter->has_host_kv() || sl.drafter_cached_len >= s2lcp)) {
+          cand_reused = s2lcp;
+          cand_snap = true;
+        }
+      }
+      if (cand_reused > best_slot_reused) {
+        best_slot_reused = cand_reused;
+        best_slot_idx = static_cast<int>(si);
+        best_slot_use_snap = cand_snap;
+      }
+    }
+  }
+
+  int reused = 0;
+  const bool pick_ram_slot =
+      (best_slot_idx >= 0) &&
+      ((gpu_reused == 0 && best_slot_reused >= 256) || (best_slot_reused > gpu_reused + 256));
+  if (pick_ram_slot) {
+    // Move slot out first so saving the outgoing GPU thread cannot invalidate its buffer.
+    GenericEngine::Impl::KvHostSlot incoming = std::move(I->kv_ram_slots[best_slot_idx]);
+    I->kv_ram_used_bytes -= incoming.total_bytes;
+    I->kv_ram_slots.erase(I->kv_ram_slots.begin() + best_slot_idx);
+    I->save_gpu_kv_to_ram();
+    if (I->restore_ram_kv_to_gpu(incoming, best_slot_use_snap)) {
+      reused = best_slot_reused;
+    } else {
+      I->clear_prefix_cache();
+      reused = 0;
+    }
+  } else {
+    // Save outgoing thread whenever switching away discards >256 prompt tokens
+    // (skip snapshot on same-thread next turns that only strip prior <thought> output).
+    if (prefix_cache_enabled && I->last_prompt_len > gpu_reused + 256) {
+      I->save_gpu_kv_to_ram();
+    }
+    if (gpu_reused > 0) {
+      if (gpu_used_snap) {
         cudaSetDevice(C.device_id);
         bool draft_ok = !want_spec || C.drafter->restore_prefix_snapshot(I->cached_prompt_len, C.stream);
         bool stage_ok = (!has_stateful && !has_swa_ring) ? true : I->restore_stage_checkpoints();
         if (draft_ok && stage_ok) {
-          reused = snap_lcp;
+          reused = gpu_reused;
           I->cached_dirty_len = std::max(reused, I->cached_prompt_len);
         }
+      } else {
+        reused = gpu_reused;
       }
     }
   }
@@ -2596,6 +3025,7 @@ int32_t GenericEngine::generate(
   if (prefix_cache_enabled) {
     I->cached_tokens.assign(prompt_ids, prompt_ids + n_prompt);
     I->cached_dirty_len = std::max(I->cached_dirty_len, n_prompt);
+    I->last_prompt_len = n_prompt;
     const bool want_draft_ring_snap = want_spec && C.drafter->has_ring_layers();
     if (n_prompt >= 64 && (has_stateful || has_swa_ring || want_draft_ring_snap)) {
       bool stage_saved = (!has_stateful && !has_swa_ring) ? true : I->save_stage_checkpoints();
@@ -2614,6 +3044,60 @@ int32_t GenericEngine::generate(
   }
   cudaSetDevice(C.device_id);
   cudaStreamSynchronize(C.stream);
+  if (const char* cal_env = std::getenv("SMIDDY_CALIBRATE_KV_MU"); cal_env && cal_env[0] != '\0') {
+    const int n_total_layers = C.mc.num_layers;
+    std::vector<uint32_t> rec_kh(n_total_layers, 0), rec_hd(n_total_layers, 0), rec_cnt(n_total_layers, 0);
+    std::vector<std::vector<float>> rec_mu(n_total_layers);
+    double sum_norm = 0.0;
+    int n_cal_layers = 0;
+    for (auto& S : I->stages) {
+      cudaSetDevice(S->device_id);
+      cudaStreamSynchronize(S->stream);
+      for (int li = S->li_begin; li < S->li_end; ++li) {
+        auto& L = S->layers[li];
+        if (L.seq_mixer.kind != runtime::SequenceMixer::Kind::Attention) continue;
+        auto& kv = L.seq_mixer.attn.kv;
+        if (!kv.k_mu_accum || kv.k_mu_accum_tokens == 0) continue;
+        const size_t n_el = static_cast<size_t>(kv.kv_heads) * static_cast<size_t>(kv.head_dim);
+        std::vector<float> h(n_el, 0.0f);
+        if (cudaMemcpy(h.data(), kv.k_mu_accum, n_el * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+          const float inv_n = 1.0f / static_cast<float>(kv.k_mu_accum_tokens);
+          double sq = 0.0;
+          for (float& x : h) {
+            x *= inv_n;
+            sq += static_cast<double>(x) * static_cast<double>(x);
+          }
+          rec_kh[li] = static_cast<uint32_t>(kv.kv_heads);
+          rec_hd[li] = static_cast<uint32_t>(kv.head_dim);
+          rec_cnt[li] = static_cast<uint32_t>(std::min<uint64_t>(kv.k_mu_accum_tokens, 0xFFFFFFFFULL));
+          rec_mu[li] = std::move(h);
+          sum_norm += std::sqrt(sq / std::max(1, kv.kv_heads));
+          ++n_cal_layers;
+        }
+      }
+    }
+    cudaSetDevice(C.device_id);
+    if (n_cal_layers > 0) {
+      std::string tmp_path = std::string(cal_env) + ".tmp";
+      if (std::FILE* fp = std::fopen(tmp_path.c_str(), "wb")) {
+        uint32_t hdr[4] = {0x554D564Bu, 1u, static_cast<uint32_t>(n_total_layers), 0u};
+        std::fwrite(hdr, sizeof(uint32_t), 4, fp);
+        for (int li = 0; li < n_total_layers; ++li) {
+          uint32_t rec[4] = {static_cast<uint32_t>(li), rec_kh[li], rec_hd[li], rec_cnt[li]};
+          std::fwrite(rec, sizeof(uint32_t), 4, fp);
+          if (!rec_mu[li].empty()) {
+            std::fwrite(rec_mu[li].data(), sizeof(float), rec_mu[li].size(), fp);
+          }
+        }
+        std::fclose(fp);
+        std::rename(tmp_path.c_str(), cal_env);
+        std::fprintf(stderr,
+                     "[smiddy] wrote RoPE pre-key mean sidecar: %s (%d layers, tokens=%u, avg_head_mu_l2=%.3f)\n",
+                     cal_env, n_cal_layers, rec_cnt[0] ? rec_cnt[0] : (n_cal_layers ? rec_cnt[I->first().li_begin] : 0u),
+                     sum_norm / static_cast<double>(n_cal_layers));
+      }
+    }
+  }
   auto t1 = std::chrono::steady_clock::now();
 
   int generated = 0;

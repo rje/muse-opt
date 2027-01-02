@@ -52,6 +52,39 @@ class IDrafter {
     return can_reuse_prefix(max_lcp) ? max_lcp : 0;
   }
   virtual bool has_ring_layers() const { return false; }
+  virtual bool has_host_kv() const { return false; }
+  virtual bool can_reuse_host_slot(
+      int reused_len, int slot_cached_len, int slot_dirty_len) const {
+    (void)reused_len; (void)slot_cached_len; (void)slot_dirty_len;
+    return true;
+  }
+  virtual size_t host_slot_bytes() const { return 0; }
+  virtual bool save_host_slot(
+      std::vector<uint8_t>& out_kv,
+      int* out_cached_len,
+      int* out_dirty_len,
+      int* out_snap_pos,
+      std::vector<std::vector<uint8_t>>& out_snap_k,
+      std::vector<std::vector<uint8_t>>& out_snap_v,
+      cudaStream_t stream) const {
+    (void)out_kv; (void)out_snap_k; (void)out_snap_v; (void)stream;
+    if (out_cached_len) *out_cached_len = 0;
+    if (out_dirty_len) *out_dirty_len = 0;
+    if (out_snap_pos) *out_snap_pos = 0;
+    return true;
+  }
+  virtual bool restore_host_slot(
+      const std::vector<uint8_t>& in_kv,
+      int cached_len,
+      int dirty_len,
+      int snap_pos,
+      const std::vector<std::vector<uint8_t>>& snap_k,
+      const std::vector<std::vector<uint8_t>>& snap_v,
+      cudaStream_t stream) {
+    (void)in_kv; (void)cached_len; (void)dirty_len;
+    (void)snap_pos; (void)snap_k; (void)snap_v; (void)stream;
+    return true;
+  }
   virtual bool save_prefix_snapshot(int pos, cudaStream_t stream) {
     (void)pos; (void)stream;
     return true;

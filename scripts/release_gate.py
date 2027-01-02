@@ -406,6 +406,117 @@ def run_prefix_turn_pair(
     return {"t1": r1, "t2": r2}
 
 
+def run_multisession_host_ram_gate(
+    base_url: str,
+    model_id: str,
+    *,
+    check_parity: bool = True,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Exercise Host-RAM LRU KV prefix cache by alternating two distinct ~2K-token sessions:
+    Session A Turn 1 -> Session B Turn 1 (evicts A to Host RAM) -> Session A Turn 2
+    (restores A from Host RAM, evicts B) -> Session B Turn 2 (restores B from Host RAM).
+    """
+    blob_a = _make_filler_code(2200, seed_offset=101)
+    blob_b = _make_filler_code(2200, seed_offset=202)
+    a_m1 = [
+        {
+            "role": "user",
+            "content": (
+                "Session A code review. Remember code word COBALT-7719.\n\n"
+                f"```python\n{blob_a}\n```\n\n"
+                "Reply with the single word READY."
+            ),
+        }
+    ]
+    b_m1 = [
+        {
+            "role": "user",
+            "content": (
+                "Session B code review. Remember code word AMBER-3304.\n\n"
+                f"```python\n{blob_b}\n```\n\n"
+                "Reply with the single word READY."
+            ),
+        }
+    ]
+    a_t1 = stream_chat_completion(
+        base_url=base_url, model=model_id, messages=a_m1, max_tokens=128,
+        temperature=0.0, reasoning_effort=reasoning_effort, keep_full_text=True,
+    )
+    b_t1 = stream_chat_completion(
+        base_url=base_url, model=model_id, messages=b_m1, max_tokens=128,
+        temperature=0.0, reasoning_effort=reasoning_effort, keep_full_text=True,
+    )
+    a_m2 = a_m1 + [
+        {"role": "assistant", "content": a_t1.get("content_text") or "READY"},
+        {"role": "user", "content": "What was the Session A code word? Reply with just the code word."},
+    ]
+    b_m2 = b_m1 + [
+        {"role": "assistant", "content": b_t1.get("content_text") or "READY"},
+        {"role": "user", "content": "What was the Session B code word? Reply with just the code word."},
+    ]
+    a_t2 = stream_chat_completion(
+        base_url=base_url, model=model_id, messages=a_m2, max_tokens=512,
+        temperature=0.0, reasoning_effort=reasoning_effort, keep_full_text=True,
+    )
+    b_t2 = stream_chat_completion(
+        base_url=base_url, model=model_id, messages=b_m2, max_tokens=512,
+        temperature=0.0, reasoning_effort=reasoning_effort, keep_full_text=True,
+    )
+    a_hit = int(a_t2.get("cached_tokens") or 0)
+    b_hit = int(b_t2.get("cached_tokens") or 0)
+    a_txt = (a_t2.get("content_text") or "").strip()
+    b_txt = (b_t2.get("content_text") or "").strip()
+    a_recall = "COBALT-7719" in a_txt
+    b_recall = "AMBER-3304" in b_txt
+
+    parity_a_ok = True
+    parity_b_ok = True
+    a_nc_txt = ""
+    b_nc_txt = ""
+    if check_parity:
+        a_nc = stream_chat_completion(
+            base_url=base_url, model=model_id, messages=a_m2, max_tokens=512,
+            temperature=0.0, reasoning_effort=reasoning_effort, keep_full_text=True,
+            extra_body={"prefix_cache": False}, extra_headers={"X-Smiddy-Prefix-Cache": "0"},
+        )
+        b_nc = stream_chat_completion(
+            base_url=base_url, model=model_id, messages=b_m2, max_tokens=512,
+            temperature=0.0, reasoning_effort=reasoning_effort, keep_full_text=True,
+            extra_body={"prefix_cache": False}, extra_headers={"X-Smiddy-Prefix-Cache": "0"},
+        )
+        a_nc_txt = (a_nc.get("content_text") or "").strip()
+        b_nc_txt = (b_nc.get("content_text") or "").strip()
+        parity_a_ok = (a_txt[:120] == a_nc_txt[:120]) and (int(a_nc.get("cached_tokens") or 0) == 0)
+        parity_b_ok = (b_txt[:120] == b_nc_txt[:120]) and (int(b_nc.get("cached_tokens") or 0) == 0)
+
+    ok = (
+        a_hit >= 512
+        and b_hit >= 512
+        and a_recall
+        and b_recall
+        and parity_a_ok
+        and parity_b_ok
+    )
+    return {
+        "pass": ok,
+        "session_a_t1_ttft_ms": a_t1.get("ttft_ms"),
+        "session_a_t2_ttft_ms": a_t2.get("ttft_ms"),
+        "session_a_t2_cached_tokens": a_hit,
+        "session_b_t1_ttft_ms": b_t1.get("ttft_ms"),
+        "session_b_t2_ttft_ms": b_t2.get("ttft_ms"),
+        "session_b_t2_cached_tokens": b_hit,
+        "session_a_recall": a_recall,
+        "session_b_recall": b_recall,
+        "parity_a_ok": parity_a_ok,
+        "parity_b_ok": parity_b_ok,
+        "session_a_preview": a_txt[:120],
+        "session_b_preview": b_txt[:120],
+        "session_a_nocache_preview": a_nc_txt[:120],
+        "session_b_nocache_preview": b_nc_txt[:120],
+    }
+
+
 def run_16k_multiturn_gate(base_url: str, model_id: str, preset: str) -> dict[str, Any]:
     turns, source = build_agent_turns(
         REPO_ROOT,
@@ -742,6 +853,11 @@ def gate_model(
                     "nocache_preview": nc_txt,
                     "nocache_reported_cached_tokens": nc_cached,
                 }
+
+            # Gate 4c: Multi-session Host-RAM LRU KV prefix cache (A1 -> B1 -> A2 -> B2 + parity).
+            gates["multisession_host_ram_parity"] = run_multisession_host_ram_gate(
+                base_url, model_id, check_parity=check_parity, reasoning_effort=gate_re
+            )
 
             # Gate 6: 16K multi-turn coding-agent prefix cache (>512-tok Turn 3 exercises ring wrap).
             if not skip_16k_multiturn:

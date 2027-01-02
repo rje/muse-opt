@@ -438,7 +438,7 @@ class Gemma4MtpDrafter final : public IDrafter {
             e = cuda::generic_sdpa_q4(
                 q_rope_, TL.k_cache_q4, TL.v_cache_q4, TL.k_scale_q4, TL.v_scale_q4, attn_out_,
                 1, num_heads_, TL.kv_heads, D, sdpa_pos, TL.cache_cap, TL.window_size, TL.ring_mode,
-                attn_scale, stream, d_pos_ptr);
+                attn_scale, stream, d_pos_ptr, 0, TL.k_key_mean, TL.inv_freq, TL.rotary_dim);
           } else if (TL.kv_mode == 1) {
             e = cuda::generic_sdpa_i8(
                 q_rope_, TL.k_cache_i8, TL.v_cache_i8, TL.k_scale, TL.v_scale, attn_out_,
@@ -903,6 +903,171 @@ class DFlashDrafter final : public IDrafter {
       if (L.ring_mode && L.k_cache && L.v_cache) return true;
     }
     return false;
+  }
+
+  bool has_host_kv() const override { return !layers_.empty(); }
+
+  bool can_reuse_host_slot(
+      int reused_len, int slot_cached_len, int slot_dirty_len) const override {
+    if (reused_len <= 0) return true;
+    if (reused_len > slot_cached_len) return false;
+    for (const auto& L : layers_) {
+      if (!L.ring_mode) continue;
+      if (slot_dirty_len > L.cache_cap &&
+          (slot_dirty_len - reused_len) > (L.cache_cap - L.window_size)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  size_t host_slot_bytes() const override {
+    if (layers_.empty() || cached_len_ <= 0) return 0;
+    const int kv_dim = num_kv_heads_ * head_dim_;
+    size_t total = 0;
+    for (const auto& L : layers_) {
+      const int rows = L.ring_mode
+          ? ((cached_dirty_len_ <= L.cache_cap)
+                 ? std::min(L.cache_cap, std::max(cached_len_, cached_dirty_len_))
+                 : L.cache_cap)
+          : std::min(L.cache_cap, std::max(cached_len_, 0));
+      if (rows <= 0) continue;
+      if (L.use_i8_kv) {
+        if (!L.k_cache_i8 || !L.v_cache_i8 || !L.k_scale || !L.v_scale) return 0;
+        total += 2ULL * static_cast<size_t>(rows) *
+                 (static_cast<size_t>(kv_dim) * sizeof(int8_t) +
+                  static_cast<size_t>(num_kv_heads_) * sizeof(float));
+      } else {
+        if (!L.k_cache || !L.v_cache) return 0;
+        total += 2ULL * static_cast<size_t>(rows) * static_cast<size_t>(kv_dim) * sizeof(__nv_bfloat16);
+      }
+    }
+    return total;
+  }
+
+  bool save_host_slot(
+      std::vector<uint8_t>& out_kv,
+      int* out_cached_len,
+      int* out_dirty_len,
+      int* out_snap_pos,
+      std::vector<std::vector<uint8_t>>& out_snap_k,
+      std::vector<std::vector<uint8_t>>& out_snap_v,
+      cudaStream_t stream) const override {
+    const size_t nb = host_slot_bytes();
+    if (nb == 0) {
+      out_kv.clear();
+      if (out_cached_len) *out_cached_len = 0;
+      if (out_dirty_len) *out_dirty_len = 0;
+      if (out_snap_pos) *out_snap_pos = 0;
+      out_snap_k.clear();
+      out_snap_v.clear();
+      return true;
+    }
+    try {
+      out_kv.resize(nb);
+    } catch (...) {
+      return false;
+    }
+    const int kv_dim = num_kv_heads_ * head_dim_;
+    uint8_t* p = out_kv.data();
+    auto cp = [&](const void* src, size_t bytes) -> bool {
+      if (bytes == 0) return true;
+      if (cudaMemcpyAsync(p, src, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+      p += bytes;
+      return true;
+    };
+    for (const auto& L : layers_) {
+      const int rows = L.ring_mode
+          ? ((cached_dirty_len_ <= L.cache_cap)
+                 ? std::min(L.cache_cap, std::max(cached_len_, cached_dirty_len_))
+                 : L.cache_cap)
+          : std::min(L.cache_cap, std::max(cached_len_, 0));
+      if (rows <= 0) continue;
+      if (L.use_i8_kv) {
+        const size_t kb = static_cast<size_t>(rows) * static_cast<size_t>(kv_dim) * sizeof(int8_t);
+        const size_t sb = static_cast<size_t>(rows) * static_cast<size_t>(num_kv_heads_) * sizeof(float);
+        if (!cp(L.k_cache_i8, kb) || !cp(L.v_cache_i8, kb) ||
+            !cp(L.k_scale, sb) || !cp(L.v_scale, sb)) {
+          return false;
+        }
+      } else {
+        const size_t kb = static_cast<size_t>(rows) * static_cast<size_t>(kv_dim) * sizeof(__nv_bfloat16);
+        if (!cp(L.k_cache, kb) || !cp(L.v_cache, kb)) return false;
+      }
+    }
+    if (out_cached_len) *out_cached_len = cached_len_;
+    if (out_dirty_len) *out_dirty_len = cached_dirty_len_;
+    if (out_snap_pos) *out_snap_pos = snap_pos_;
+    out_snap_k = snap_k_;
+    out_snap_v = snap_v_;
+    return true;
+  }
+
+  bool restore_host_slot(
+      const std::vector<uint8_t>& in_kv,
+      int cached_len,
+      int dirty_len,
+      int snap_pos,
+      const std::vector<std::vector<uint8_t>>& snap_k,
+      const std::vector<std::vector<uint8_t>>& snap_v,
+      cudaStream_t stream) override {
+    if (layers_.empty() || cached_len <= 0) {
+      cached_len_ = 0;
+      cached_dirty_len_ = 0;
+      ctx_len_ = 0;
+      return true;
+    }
+    const int kv_dim = num_kv_heads_ * head_dim_;
+    size_t expect = 0;
+    for (const auto& L : layers_) {
+      const int rows = L.ring_mode
+          ? ((dirty_len <= L.cache_cap)
+                 ? std::min(L.cache_cap, std::max(cached_len, dirty_len))
+                 : L.cache_cap)
+          : std::min(L.cache_cap, std::max(cached_len, 0));
+      if (rows <= 0) continue;
+      if (L.use_i8_kv) {
+        expect += 2ULL * static_cast<size_t>(rows) *
+                  (static_cast<size_t>(kv_dim) * sizeof(int8_t) +
+                   static_cast<size_t>(num_kv_heads_) * sizeof(float));
+      } else {
+        expect += 2ULL * static_cast<size_t>(rows) * static_cast<size_t>(kv_dim) * sizeof(__nv_bfloat16);
+      }
+    }
+    if (expect != in_kv.size()) return false;
+    const uint8_t* p = in_kv.data();
+    auto cp = [&](void* dst, size_t bytes) -> bool {
+      if (bytes == 0) return true;
+      if (cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+      p += bytes;
+      return true;
+    };
+    for (auto& L : layers_) {
+      const int rows = L.ring_mode
+          ? ((dirty_len <= L.cache_cap)
+                 ? std::min(L.cache_cap, std::max(cached_len, dirty_len))
+                 : L.cache_cap)
+          : std::min(L.cache_cap, std::max(cached_len, 0));
+      if (rows <= 0) continue;
+      if (L.use_i8_kv) {
+        const size_t kb = static_cast<size_t>(rows) * static_cast<size_t>(kv_dim) * sizeof(int8_t);
+        const size_t sb = static_cast<size_t>(rows) * static_cast<size_t>(num_kv_heads_) * sizeof(float);
+        if (!cp(L.k_cache_i8, kb) || !cp(L.v_cache_i8, kb) ||
+            !cp(L.k_scale, sb) || !cp(L.v_scale, sb)) {
+          return false;
+        }
+      } else {
+        const size_t kb = static_cast<size_t>(rows) * static_cast<size_t>(kv_dim) * sizeof(__nv_bfloat16);
+        if (!cp(L.k_cache, kb) || !cp(L.v_cache, kb)) return false;
+      }
+    }
+    cached_len_ = cached_len;
+    cached_dirty_len_ = dirty_len;
+    ctx_len_ = cached_len;
+    snap_pos_ = snap_pos;
+    snap_k_ = snap_k;
+    snap_v_ = snap_v;
+    return true;
   }
 
   bool can_reuse_prefix(int reused_len) const override {

@@ -2,7 +2,7 @@
 
 **Simple, fast, zero-Python CUDA inference for Muse Glimmer 1.5, Qwen4, Gemma-4 & Qwen3-Coder on everyday RTX GPUs.**
 
-> Project page: **[https://rje.github.io/smiddy/](https://rje.github.io/smiddy/)** · Version: **`v3.2.0`** · License: **Apache-2.0**
+> Project page: **[https://rje.github.io/smiddy/](https://rje.github.io/smiddy/)** · Version: **`v3.4.0`** · License: **Apache-2.0**
 
 `smiddy` is a standalone C++/CUDA engine (`native/smiddy-engine/`, **zero `libcublas`**, `sm_86 / sm_89 / sm_120a`) and Rust OpenAI-compatible server (`native/smiddy-serve/`). Pick a model, run one command — weights, tokenizer, and speculative drafter download automatically with zero Python, PyTorch, or CUDA toolkit required.
 
@@ -21,18 +21,23 @@
 
 ---
 
-## v3.3.0 Verified Benchmarks (RTX 5080, 16 GB)
+## v3.4.0 Verified Benchmarks (RTX 5080, 16 GB)
 
-All 4 presets (100% pure `.safetensors`, zero `.ptd` dependency) pass **`scripts/release_gate.py --check-parity` (36/36, 100%)** including streaming tool calls, live `/v1/responses`, sampled `T=0.7 + rep=1.05 + pres=0.5`, 16K multi-turn SWA ring wrap, and same-process exact greedy parity vs `prefix_cache=false`, plus **4/4 zero-flag `smiddy serve <preset>`** smokes. Pure LLM replay speed (excluding tool time) and SWE-bench E2E wall time (including Docker/`pytest`) are reported separately:
+All 4 presets (100% pure `.safetensors`, zero `.ptd` dependency) pass **`scripts/release_gate.py --check-parity` (40/40, 100%)** including streaming tool calls, live `/v1/responses`, sampled `T=0.7 + rep=1.05 + pres=0.5`, 16K multi-turn SWA ring wrap, same-process exact greedy parity vs `prefix_cache=false`, and `multisession_host_ram_parity` (alternating Session A/B Host-RAM KV swap with exact greedy parity), plus **4/4 zero-flag `smiddy serve <preset>`** smokes. Pure LLM replay speed (excluding tool time) and SWE-bench E2E wall time (including Docker/`pytest`) are reported separately:
 
 ### Pure LLM 16K 6-Turn Coding-Agent Replay (`scripts/bench_coding_agent.py`)
 
 | Preset | Wall | Cache Hit | Cold / Cached TTFT p50 | Overall Decode | Edit Decode | Peak VRAM |
 |---|---:|---:|---:|---:|---:|---:|
-| **`glimmer15`** | **`18.99s`** | `80.2%` | `2,640 / 372 ms` | **`273.0 tok/s`** | `226.2 tok/s` | `15,600 MiB` |
-| **`qwen4`** | `20.04s` | `80.3%` | `2,894 / 178 ms` | **`244.9 tok/s`** | `273.9 tok/s` | `15,636 MiB` |
-| **`qwen3-coder`** | **`25.33s`** | **`83.0%`** *(T5 `99.8%`)* | `2,433 / 281 ms` | **`178.2 tok/s`** | **`299.6 tok/s`** | `15,654 MiB` |
-| **`gemma4`** | `88.99s` | `80.4%` | `11,308 / 1,836 ms` | `55.3 tok/s` | `74.0 tok/s` | `15,736 MiB` |
+| **`glimmer15`** *(v3.3.0)* | **`18.99s`** | `80.2%` | `2,640 / 372 ms` | **`273.0 tok/s`** | `226.2 tok/s` | `15,600 MiB` |
+| **`qwen4`** *(v3.3.0)* | `20.04s` | `80.3%` | `2,894 / 178 ms` | **`244.9 tok/s`** | `273.9 tok/s` | `15,636 MiB` |
+| **`qwen3-coder`** *(v3.4.0)* | **`19.66s`** | **`83.0%`** *(T5 `99.8%`)* | `2,868 / 289 ms` | **`243.0 tok/s`** | **`373.0 tok/s`** *(T5 `394.7`)* | `15,654 MiB` |
+| **`gemma4`** *(v3.3.0)* | `88.99s` | `80.4%` | `11,308 / 1,836 ms` | `55.3 tok/s` | `74.0 tok/s` | `15,736 MiB` |
+
+**v3.4.0 highlights (measured on RTX 5080):**
+- **DFlash Tensor-Core (`m16n8k16`) Split-KV INT8 SDPA:** cuts `qwen3-coder` 30K drafting **6.32×** (`15.77 → 2.50 ms`), lifting 30K decode **+82.9%** (`59.7 → 109.2 tok/s`, exact greedy match) and 16K coding-agent decode **+45.7%** vs scalar (**+36.3%** vs `v3.3.0`'s `178.2 tok/s`, wall `25.33s → 19.66s`).
+- **Multi-Session Host-RAM KV Prefix Cache (`--kv-cache-ram-mb` / `SMIDDY_KV_RAM_MB`, default 4 GiB):** speeds up alternating 18–20.6K Session A/B TTFT **6.2×–7.9×** on `qwen4` (`1,098 → 139–177 ms`), **11.4×–13.4×** on `gemma4` (`11,594 → 863–1,020 ms`), and **5.6×–5.8×** on `qwen3-coder` (`2,647 → 452–471 ms`) with 100% exact parity.
+- **Opt-in RoPE Pre-Key Mean Removal (`SMIDDY_CALIBRATE_KV_MU` / `SMIDDY_KV_KEY_MEAN`):** `<100 KB` GPU-calibrated sidecar (`0%` overhead when off; `+4.1%` decode / `+6.9%` 30K prefill when enabled on `qwen3-coder`; fixes stock-Q4 key-outlier drift). See also the KVBits engineering evaluation in [docs/KVBITS_EVALUATION.md](docs/KVBITS_EVALUATION.md).
 
 ### SWE-bench Verified 30-Task E2E (`mini-swe-agent` 3.1.0, incl. Docker/`pytest`)
 
@@ -145,7 +150,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"glimmer_1_5","max_tokens":4096,"messages":[{"role":"user","content":"Write a Rust LRU cache."}]}'
 ```
 
-**Useful knobs:** `--context <N>` · `--ple-stream auto|on|off` (Qwen4 SSD PLE streaming, default `auto`) · `--ple-cache-mb <N>` (default `512`) · `--no-assistant` · `--home <DIR>` / `SMIDDY_HOME` · `HF_TOKEN` · `SMIDDY_TP=1` (`SMIDDY_TP_AR_CTAS=16`) · `SMIDDY_KV_Q4=0` (INT8 KV) · `SMIDDY_W4A4=0|1` (auto-off on Gemma-4 `sm_120a`).
+**Useful knobs:** `--context <N>` · `--kv-cache-ram-mb <N>` (`SMIDDY_KV_RAM_MB`, default `4096`) · `--ple-stream auto|on|off` (Qwen4 SSD PLE streaming, default `auto`) · `--ple-cache-mb <N>` (default `512`) · `--no-assistant` · `--home <DIR>` / `SMIDDY_HOME` · `HF_TOKEN` · `SMIDDY_TP=1` (`SMIDDY_TP_AR_CTAS=16`) · `SMIDDY_KV_Q4=0` (INT8 KV) · `SMIDDY_CALIBRATE_KV_MU=<path>` / `SMIDDY_KV_KEY_MEAN=<path|auto>` · `SMIDDY_DFLASH_MMA=0` · `SMIDDY_W4A4=0|1` (auto-off on Gemma-4 `sm_120a`).
 
 ### Low-RAM Qwen4 (`--ple-stream`, `v3.1.0`)
 
